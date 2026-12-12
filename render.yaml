@@ -17,6 +17,9 @@ services:
         sync: false
       - key: OWNER_TELEGRAM_ID
         sync: false
+      # Set DATABASE_URL in Render Dashboard using Supabase Transaction Pooler (IPv4, port 6543, ?sslmode=require):
+      # Supabase Dashboard -> Connect -> Transaction pooler -> replace [YOUR-PASSWORD] -> append ?sslmode=require
+      # (Direct db.<ref>.supabase.co:5432 is IPv6-only and unreachable from Render.)
       - key: DATABASE_URL
         sync: false
       - key: ETH_RPC_URL

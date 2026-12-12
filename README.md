@@ -15,8 +15,8 @@ Matches the specification layout with two small helper modules (`bot/formatting.
 binance-events-bot/
 ├── bot/
 │   ├── main.py                # Single-worker startup, long polling, scheduler, 5m heartbeat
-│   ├── config.py              # Pydantic env validation (enforces Supabase DIRECT DB) + log redaction
-│   ├── db.py                  # Async psycopg v3 pool (min=1, max=5, 30s timeout) & queries
+│   ├── config.py              # Pydantic env validation (Supabase Transaction Pooler + fallbacks) + log redaction
+│   ├── db.py                  # Async psycopg v3 pool (min=1, max=5, prepare_threshold=None, transactional _tx()) & queries
 │   ├── i18n.py                # All Bengali (bn) + English (en) strings in one file
 │   ├── formatting.py          # UTC + Asia/Dhaka formatting + 5 event detail templates (+ Team variant)
 │   ├── checkers/
@@ -69,20 +69,21 @@ binance-events-bot/
    - On first startup, the bot automatically seeds this user ID into `admins` with role `owner`.
    - Only the owner can appoint or remove admins.
 
-### 3. Create Supabase Project & Run `db/schema.sql` (DIRECT Connection)
+### 3. Create Supabase Project, Run `db/schema.sql`, & Get `DATABASE_URL` (Transaction Pooler)
 1. Go to [https://supabase.com](https://supabase.com) and create a new project.
-2. In your Supabase dashboard, go to **Settings → Database → Connection string**.
-3. Select **URI** and make sure **Direct connection** is selected (NOT Transaction pooler / Session pooler):
-   - Host format: `db.<project-ref>.supabase.co`
-   - Port: **`5432`** (never `6543`)
-   - SSL: append `?sslmode=require`
+2. Open **SQL Editor** in Supabase, paste the entire contents of [`db/schema.sql`](db/schema.sql), and click **Run** once to create all tables, indexes, and the exact 3-category tree.
+   *(Run `db/schema.sql` once directly in the Supabase SQL Editor — **not** through the transaction pooler. On startup, the bot verifies connectivity and confirms all required tables exist.)*
+3. In your Supabase dashboard, click **Connect** → choose **Transaction pooler** (chosen by owner for Render compatibility):
+   - Copy the URI, replace `[YOUR-PASSWORD]` with your database password (URL-encode special characters if any), and append `?sslmode=require`.
+   - Host format: `aws-<n>-<region>.pooler.supabase.com`
+   - Port: **`6543`**
+   - Username: `postgres.<project-ref>` (contains a dot)
    - Example:
      ```text
-     postgres://postgres:<YOUR_DB_PASSWORD>@db.<project-ref>.supabase.co:5432/postgres?sslmode=require
+     postgresql://postgres.<project-ref>:<YOUR_DB_PASSWORD>@aws-0-<region>.pooler.supabase.com:6543/postgres?sslmode=require
      ```
-   - The bot's startup validator intentionally **rejects** `*.pooler.supabase.com` URLs and port `6543`.
-4. Open **SQL Editor** in Supabase, paste the entire contents of [`db/schema.sql`](db/schema.sql), and click **Run** to create all tables, indexes, and the exact 3-category tree.
-   *(The bot also runs `schema.sql` idempotently on startup, so tables and categories stay synced.)*
+   - Paste this value into your Render (or Railway) **Environment** tab as `DATABASE_URL`. Never commit it to Git.
+   - **Honest engineering note:** Supabase's Direct endpoint (`db.<project-ref>.supabase.co:5432`) is IPv6-only and cannot be reached from Render (no outbound IPv6). The bot is explicitly built for Supabase **Transaction pooler** (`prepare_threshold=None` disables psycopg prepared statements for Supavisor/PgBouncer compatibility; every unit of work runs inside one explicit transaction with `SET LOCAL statement_timeout`, zero session state, checkout health checks, and a small `min=1, max=5` client pool). Session pooler (`*.pooler.supabase.com:5432`) and Direct (`db.<project-ref>.supabase.co:5432`) with `?sslmode=require` are also accepted as fallbacks if you ever switch hosts without changing code.
 
 ### 4. Get Read-Only RPC Keys for Ethereum & BSC (`ETH_RPC_URL`, `BSC_RPC_URL`)
 > **Read-only keys only.** Never use a wallet seed phrase or private key.
@@ -128,7 +129,7 @@ python -m bot.main
 4. In the Render dashboard **Environment** tab, add the secret variables:
    - `BOT_TOKEN`
    - `OWNER_TELEGRAM_ID`
-   - `DATABASE_URL` *(Supabase DIRECT connection, port 5432, `?sslmode=require`)*
+   - `DATABASE_URL` *(Supabase **Transaction pooler**, `*.pooler.supabase.com:6543`, username `postgres.<project-ref>`, `?sslmode=require`)*
    - `ETH_RPC_URL` *(optional read-only key)*
    - `BSC_RPC_URL` *(optional read-only key)*
    - `TZ=Asia/Dhaka`
@@ -160,7 +161,7 @@ python -m bot.main
 4. Go to your service's **Variables** tab and add:
    - `BOT_TOKEN`
    - `OWNER_TELEGRAM_ID`
-   - `DATABASE_URL` *(Supabase DIRECT connection, port 5432, `?sslmode=require`)*
+   - `DATABASE_URL` *(Supabase **Transaction pooler**, `*.pooler.supabase.com:6543`, username `postgres.<project-ref>`, `?sslmode=require`)*
    - `ETH_RPC_URL`
    - `BSC_RPC_URL`
    - `TZ=Asia/Dhaka`

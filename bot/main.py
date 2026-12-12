@@ -119,13 +119,19 @@ def build_application(settings: Settings) -> Application:
         app.bot_data["health_server"] = health_server
 
         try:
+            logger.info("Connecting to Supabase PostgreSQL via %s", settings.safe_db_target())
             await db.open()
-            await db.apply_schema()
+            await db.verify_connection_and_schema()
             await db.ensure_owner(settings.owner_telegram_id)
             health_state.set_db(db)
             health_state.set_database_status("ok")
-        except Exception:
+        except Exception as exc:  # noqa: BLE001
             health_state.set_database_status("error")
+            logger.critical(
+                "Database startup failed (%s): %s",
+                settings.safe_db_target(),
+                exc,
+            )
             raise
 
         error_log = ErrorLogService(

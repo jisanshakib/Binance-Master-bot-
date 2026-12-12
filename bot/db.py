@@ -1,12 +1,26 @@
-"""Supabase PostgreSQL async database pool and data access layer (psycopg v3)."""
+"""Supabase PostgreSQL async database pool and data access layer (psycopg v3).
+
+Designed for Supabase Transaction Pooler (Supavisor/PgBouncer, port 6543) as well as
+Session Pooler (5432) and Direct (5432) connections:
+  - Disables psycopg prepared statements (`prepare_threshold=None`) so pooled backend
+    switches never trigger prepared-statement errors.
+  - Keeps zero session-level state (no startup `-c` options, no `SET` outside a
+    transaction, no `LISTEN`/`NOTIFY`, no cross-transaction advisory locks, no temp tables).
+  - Runs every read/write unit inside one explicit transaction (`_tx()`) on one
+    checked-out connection with transaction-scoped `SET LOCAL statement_timeout`.
+  - Validates pooled connections on checkout (`check=AsyncConnectionPool.check_connection`)
+    so recycled Supavisor sockets reconnect cleanly without crashing handlers.
+"""
 
 from __future__ import annotations
 
 import logging
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, AsyncIterator
+from urllib.parse import urlparse
 from uuid import UUID
 
 from psycopg.rows import dict_row
@@ -15,6 +29,23 @@ from psycopg_pool import AsyncConnectionPool
 
 logger = logging.getLogger(__name__)
 
+REQUIRED_TABLES: tuple[str, ...] = (
+    "users",
+    "admins",
+    "categories",
+    "subcategories",
+    "events",
+    "event_details",
+    "leaderboard_snapshots",
+    "defi_vaults",
+    "defi_mints",
+    "notifications_log",
+    "audit_log",
+    "checker_state",
+    "error_logs",
+    "user_sessions",
+)
+
 
 def _to_uuid_str(value: str | UUID | None) -> str | None:
     if value is None:
@@ -22,8 +53,19 @@ def _to_uuid_str(value: str | UUID | None) -> str | None:
     return str(value)
 
 
+def _safe_db_endpoint(database_url: str) -> str:
+    """Return host:port only — never includes username, password, or full URL."""
+    parsed = urlparse(database_url)
+    host = (parsed.hostname or "unknown").lower()
+    try:
+        port = parsed.port or 5432
+    except ValueError:
+        port = 5432
+    return f"{host}:{port}"
+
+
 class Database:
-    """Single-process small async connection pool to Supabase DIRECT Postgres."""
+    """Single-process small async connection pool compatible with Supabase Transaction Pooler."""
 
     def __init__(
         self,
@@ -35,23 +77,60 @@ class Database:
         self._database_url = database_url
         self._min_size = min_size
         self._max_size = max_size
-        self._statement_timeout_ms = statement_timeout_ms
+        self._statement_timeout_ms = int(statement_timeout_ms)
         self._pool: AsyncConnectionPool | None = None
+
+    def build_connection_kwargs(self) -> dict[str, Any]:
+        """Return psycopg v3 connection kwargs safe behind a transaction pooler."""
+        return {
+            "row_factory": dict_row,
+            "prepare_threshold": None,
+            "connect_timeout": 15,
+            "keepalives": 1,
+            "keepalives_idle": 30,
+            "keepalives_interval": 10,
+            "keepalives_count": 5,
+        }
+
+    def build_pool_kwargs(self) -> dict[str, Any]:
+        """Return AsyncConnectionPool kwargs with checkout health check and pooler recycling."""
+        return {
+            "min_size": self._min_size,
+            "max_size": self._max_size,
+            "kwargs": self.build_connection_kwargs(),
+            "check": AsyncConnectionPool.check_connection,
+            "timeout": 30.0,
+            "max_idle": 300.0,
+            "max_lifetime": 1800.0,
+            "reconnect_timeout": 30.0,
+            "open": False,
+        }
 
     async def open(self) -> None:
         if self._pool is not None:
             return
-        options = f"-c statement_timeout={self._statement_timeout_ms} -c timezone=UTC"
-        self._pool = AsyncConnectionPool(
+        pool = AsyncConnectionPool(
             conninfo=self._database_url,
-            min_size=self._min_size,
-            max_size=self._max_size,
-            kwargs={"row_factory": dict_row, "options": options},
-            open=False,
+            **self.build_pool_kwargs(),
         )
-        await self._pool.open(wait=True, timeout=30.0)
+        try:
+            await pool.open(wait=True, timeout=30.0)
+        except Exception as exc:  # noqa: BLE001
+            try:
+                await pool.close()
+            except Exception:  # noqa: BLE001
+                pass
+            endpoint = _safe_db_endpoint(self._database_url)
+            raise RuntimeError(
+                f"Failed to connect to Supabase PostgreSQL at {endpoint} "
+                f"({type(exc).__name__}). Verify DATABASE_URL in Render/Railway environment "
+                "variables uses the IPv4 Supabase Transaction Pooler "
+                "(*.pooler.supabase.com:6543, username postgres.<project-ref>, ?sslmode=require)."
+            ) from exc
+        self._pool = pool
         logger.info(
-            "Database pool opened (min=%d, max=%d, statement_timeout=%dms)",
+            "Database pool opened at %s (min=%d, max=%d, prepare_threshold=None, statement_timeout=%dms)",
+            _safe_db_endpoint(self._database_url),
             self._min_size,
             self._max_size,
             self._statement_timeout_ms,
@@ -69,20 +148,54 @@ class Database:
             raise RuntimeError("Database pool is not open")
         return self._pool
 
+    @asynccontextmanager
+    async def _tx(self) -> AsyncIterator[Any]:
+        """Check out one connection and execute inside one explicit transaction.
+
+        Uses transaction-scoped `SET LOCAL statement_timeout` (strictly inside the
+        active transaction) so zero session-level state leaks across pooled backends.
+        """
+        async with self.pool.connection() as conn:
+            async with conn.transaction():
+                await conn.execute(
+                    f"SET LOCAL statement_timeout = {self._statement_timeout_ms}"
+                )
+                yield conn
+
+    async def verify_connection_and_schema(self) -> None:
+        """Verify DB reachability and confirm schema tables exist (schema.sql runs in SQL Editor)."""
+        async with self._tx() as conn:
+            cur = await conn.execute("SELECT 1 AS ok")
+            row = await cur.fetchone()
+            if not row or row.get("ok") != 1:
+                raise RuntimeError("Database connectivity check returned unexpected result.")
+            missing: list[str] = []
+            for table in REQUIRED_TABLES:
+                tcur = await conn.execute(
+                    "SELECT to_regclass(%s) AS reg", (f"public.{table}",)
+                )
+                trow = await tcur.fetchone()
+                if not trow or trow.get("reg") is None:
+                    missing.append(table)
+            if missing:
+                raise RuntimeError(
+                    f"Database schema incomplete — missing table(s): {', '.join(missing)}. "
+                    "Run db/schema.sql once in the Supabase SQL Editor before starting the bot."
+                )
+
     async def apply_schema(self, schema_path: Path | None = None) -> None:
-        """Execute db/schema.sql idempotently (safe on startup)."""
+        """Execute db/schema.sql idempotently (intended for local dev/setup, not pooler startup)."""
         path = schema_path or Path(__file__).resolve().parent.parent / "db" / "schema.sql"
         sql = path.read_text(encoding="utf-8")
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             await conn.execute(sql)
-            await conn.commit()
 
     # ------------------------------------------------------------------
     # Users
     # ------------------------------------------------------------------
     async def upsert_user(self, user_id: int, username: str | None) -> dict[str, Any]:
         clean_username = username.lstrip("@") if username else None
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             cur = await conn.execute(
                 """
                 INSERT INTO users (id, username, last_seen_at)
@@ -96,18 +209,17 @@ class Database:
                 (user_id, clean_username),
             )
             row = await cur.fetchone()
-            await conn.commit()
             return dict(row)
 
     async def get_user(self, user_id: int) -> dict[str, Any] | None:
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             cur = await conn.execute("SELECT * FROM users WHERE id = %s", (user_id,))
             row = await cur.fetchone()
             return dict(row) if row else None
 
     async def get_user_by_username(self, username: str) -> dict[str, Any] | None:
         clean = username.lstrip("@").strip().lower()
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             cur = await conn.execute(
                 "SELECT * FROM users WHERE lower(username) = %s LIMIT 1", (clean,)
             )
@@ -117,7 +229,7 @@ class Database:
     async def set_user_language(self, user_id: int, language: str) -> dict[str, Any]:
         if language not in ("bn", "en"):
             raise ValueError("language must be 'bn' or 'en'")
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             cur = await conn.execute(
                 """
                 INSERT INTO users (id, language, last_seen_at)
@@ -130,11 +242,10 @@ class Database:
                 (user_id, language),
             )
             row = await cur.fetchone()
-            await conn.commit()
             return dict(row)
 
     async def set_user_notifications(self, user_id: int, enabled: bool) -> dict[str, Any]:
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             cur = await conn.execute(
                 """
                 UPDATE users
@@ -147,11 +258,10 @@ class Database:
                 (enabled, enabled, user_id),
             )
             row = await cur.fetchone()
-            await conn.commit()
             return dict(row)
 
     async def mark_user_blocked(self, user_id: int) -> None:
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             await conn.execute(
                 """
                 UPDATE users
@@ -160,11 +270,10 @@ class Database:
                 """,
                 (user_id,),
             )
-            await conn.commit()
 
     async def get_notifiable_users(self) -> list[dict[str, Any]]:
         """Users who started the bot, have notifications ON, and have not blocked it."""
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             cur = await conn.execute(
                 """
                 SELECT id, username, COALESCE(language, 'en') AS language
@@ -176,7 +285,7 @@ class Database:
             return [dict(r) for r in await cur.fetchall()]
 
     async def get_user_stats(self) -> dict[str, int]:
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             cur = await conn.execute(
                 """
                 SELECT
@@ -193,7 +302,7 @@ class Database:
     # Admins (§11)
     # ------------------------------------------------------------------
     async def ensure_owner(self, owner_id: int) -> None:
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             await conn.execute(
                 """
                 INSERT INTO admins (user_id, role, appointed_by, appointed_at)
@@ -203,10 +312,9 @@ class Database:
                 """,
                 (owner_id, owner_id),
             )
-            await conn.commit()
 
     async def get_admin(self, user_id: int) -> dict[str, Any] | None:
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             cur = await conn.execute(
                 "SELECT * FROM admins WHERE user_id = %s", (user_id,)
             )
@@ -221,7 +329,7 @@ class Database:
         return admin is not None and admin.get("role") == "owner"
 
     async def list_admins(self) -> list[dict[str, Any]]:
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             cur = await conn.execute(
                 "SELECT * FROM admins ORDER BY CASE WHEN role = 'owner' THEN 0 ELSE 1 END, appointed_at"
             )
@@ -230,10 +338,14 @@ class Database:
     async def add_admin(
         self, actor_id: int, target_user_id: int, username: str | None
     ) -> dict[str, Any]:
-        if not await self.is_owner(actor_id):
-            raise PermissionError("Only the owner can do that.")
         clean_username = username.lstrip("@") if username else None
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
+            owner_cur = await conn.execute(
+                "SELECT role FROM admins WHERE user_id = %s", (actor_id,)
+            )
+            owner_row = await owner_cur.fetchone()
+            if not owner_row or owner_row.get("role") != "owner":
+                raise PermissionError("Only the owner can do that.")
             cur = await conn.execute(
                 """
                 INSERT INTO admins (user_id, username, role, appointed_by, appointed_at)
@@ -245,41 +357,46 @@ class Database:
                 (target_user_id, clean_username, actor_id),
             )
             row = await cur.fetchone()
-            await conn.commit()
             return dict(row)
 
     async def remove_admin(self, actor_id: int, target_user_id: int) -> bool:
-        if not await self.is_owner(actor_id):
-            raise PermissionError("Only the owner can do that.")
-        target = await self.get_admin(target_user_id)
-        if not target:
-            return False
-        if target["role"] == "owner":
-            raise PermissionError("Cannot remove the owner.")
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
+            owner_cur = await conn.execute(
+                "SELECT role FROM admins WHERE user_id = %s", (actor_id,)
+            )
+            owner_row = await owner_cur.fetchone()
+            if not owner_row or owner_row.get("role") != "owner":
+                raise PermissionError("Only the owner can do that.")
+            target_cur = await conn.execute(
+                "SELECT role FROM admins WHERE user_id = %s", (target_user_id,)
+            )
+            target = await target_cur.fetchone()
+            if not target:
+                return False
+            if target["role"] == "owner":
+                raise PermissionError("Cannot remove the owner.")
             cur = await conn.execute(
                 "DELETE FROM admins WHERE user_id = %s AND role != 'owner'",
                 (target_user_id,),
             )
-            await conn.commit()
             return cur.rowcount > 0
 
     # ------------------------------------------------------------------
     # Categories & Sub-categories (§3)
     # ------------------------------------------------------------------
     async def list_categories(self) -> list[dict[str, Any]]:
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             cur = await conn.execute("SELECT * FROM categories ORDER BY sort_order, id")
             return [dict(r) for r in await cur.fetchall()]
 
     async def get_category(self, category_id: int) -> dict[str, Any] | None:
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             cur = await conn.execute("SELECT * FROM categories WHERE id = %s", (category_id,))
             row = await cur.fetchone()
             return dict(row) if row else None
 
     async def list_subcategories(self, category_id: int) -> list[dict[str, Any]]:
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             cur = await conn.execute(
                 "SELECT * FROM subcategories WHERE category_id = %s ORDER BY sort_order, id",
                 (category_id,),
@@ -287,7 +404,7 @@ class Database:
             return [dict(r) for r in await cur.fetchall()]
 
     async def get_subcategory(self, subcategory_id: int) -> dict[str, Any] | None:
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             cur = await conn.execute(
                 """
                 SELECT s.*, c.key AS category_key, c.name_bn AS category_name_bn, c.name_en AS category_name_en
@@ -301,7 +418,7 @@ class Database:
             return dict(row) if row else None
 
     async def get_subcategory_by_key(self, key: str) -> dict[str, Any] | None:
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             cur = await conn.execute(
                 """
                 SELECT s.*, c.key AS category_key, c.name_bn AS category_name_bn, c.name_en AS category_name_en
@@ -318,7 +435,7 @@ class Database:
     # Events & Event Details
     # ------------------------------------------------------------------
     async def get_event(self, event_id: str | UUID) -> dict[str, Any] | None:
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             cur = await conn.execute(
                 "SELECT * FROM events WHERE id = %s::uuid", (_to_uuid_str(event_id),)
             )
@@ -328,7 +445,7 @@ class Database:
     async def get_event_by_source(
         self, source: str, source_event_id: str
     ) -> dict[str, Any] | None:
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             cur = await conn.execute(
                 "SELECT * FROM events WHERE source = %s AND source_event_id = %s",
                 (source, source_event_id),
@@ -340,7 +457,7 @@ class Database:
         self, official_url: str
     ) -> dict[str, Any] | None:
         clean = official_url.strip().rstrip("/")
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             cur = await conn.execute(
                 "SELECT * FROM events WHERE rtrim(official_url, '/') = %s LIMIT 1",
                 (clean,),
@@ -351,7 +468,7 @@ class Database:
     async def get_event_detail(
         self, event_id: str | UUID, language: str
     ) -> dict[str, Any] | None:
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             cur = await conn.execute(
                 "SELECT * FROM event_details WHERE event_id = %s::uuid AND language = %s",
                 (_to_uuid_str(event_id), language),
@@ -362,16 +479,28 @@ class Database:
     async def get_event_with_detail(
         self, event_id: str | UUID, language: str
     ) -> tuple[dict[str, Any], dict[str, Any]] | None:
-        event = await self.get_event(event_id)
-        if not event:
-            return None
-        detail = await self.get_event_detail(event_id, language)
-        if not detail:
-            fallback = "en" if language == "bn" else "bn"
-            detail = await self.get_event_detail(event_id, fallback)
-        if not detail:
-            return None
-        return event, detail
+        ev_str = _to_uuid_str(event_id)
+        fallback = "en" if language == "bn" else "bn"
+        async with self._tx() as conn:
+            ev_cur = await conn.execute(
+                "SELECT * FROM events WHERE id = %s::uuid", (ev_str,)
+            )
+            ev_row = await ev_cur.fetchone()
+            if not ev_row:
+                return None
+            det_cur = await conn.execute(
+                """
+                SELECT * FROM event_details
+                WHERE event_id = %s::uuid AND language IN (%s, %s)
+                ORDER BY CASE WHEN language = %s THEN 0 ELSE 1 END
+                LIMIT 1
+                """,
+                (ev_str, language, fallback, language),
+            )
+            det_row = await det_cur.fetchone()
+            if not det_row:
+                return None
+            return dict(ev_row), dict(det_row)
 
     async def list_visible_events_for_subcategory(
         self,
@@ -386,7 +515,7 @@ class Database:
         """
         now_dt = now_utc or datetime.now(timezone.utc)
         ended_cutoff = now_dt - timedelta(days=7)
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             cur = await conn.execute(
                 """
                 SELECT e.*,
@@ -446,7 +575,7 @@ class Database:
             "review": "e.needs_review = true AND e.status != 'deleted'",
         }.get(status_filter, "e.status != 'deleted'")
 
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             cur = await conn.execute(
                 f"""
                 SELECT e.*,
@@ -483,7 +612,7 @@ class Database:
             return results
 
     async def count_events_by_state(self) -> dict[str, int]:
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             cur = await conn.execute(
                 """
                 SELECT
@@ -495,7 +624,7 @@ class Database:
             return dict(await cur.fetchone())
 
     async def list_active_events_by_type(self, event_type: str) -> list[dict[str, Any]]:
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             cur = await conn.execute(
                 """
                 SELECT * FROM events
@@ -510,7 +639,7 @@ class Database:
             return [dict(r) for r in await cur.fetchall()]
 
     async def list_published_non_ended_events(self) -> list[dict[str, Any]]:
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             cur = await conn.execute(
                 """
                 SELECT * FROM events
@@ -528,7 +657,7 @@ class Database:
         detail_en: dict[str, Any],
         detail_bn: dict[str, Any],
     ) -> dict[str, Any]:
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             cur = await conn.execute(
                 """
                 INSERT INTO events (
@@ -575,7 +704,6 @@ class Database:
                         Jsonb(det.get("extra_json") or {}),
                     ),
                 )
-            await conn.commit()
             return event
 
     ALLOWED_EVENT_UPDATE_COLUMNS = frozenset(
@@ -620,13 +748,12 @@ class Database:
             values.append(val)
         set_clauses.append("updated_at = now()")
         values.append(_to_uuid_str(event_id))
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             cur = await conn.execute(
                 f"UPDATE events SET {', '.join(set_clauses)} WHERE id = %s::uuid RETURNING *",
                 values,
             )
             row = await cur.fetchone()
-            await conn.commit()
             return dict(row)
 
     async def upsert_event_detail(
@@ -635,7 +762,7 @@ class Database:
         language: str,
         detail: dict[str, Any],
     ) -> dict[str, Any]:
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             cur = await conn.execute(
                 """
                 INSERT INTO event_details (
@@ -668,14 +795,13 @@ class Database:
                 "UPDATE events SET updated_at = now() WHERE id = %s::uuid",
                 (_to_uuid_str(event_id),),
             )
-            await conn.commit()
             return dict(row)
 
     # ------------------------------------------------------------------
     # Leaderboard Snapshots (§6)
     # ------------------------------------------------------------------
     async def get_latest_leaderboard(self, event_id: str | UUID) -> dict[str, Any] | None:
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             cur = await conn.execute(
                 """
                 SELECT * FROM leaderboard_snapshots
@@ -696,7 +822,7 @@ class Database:
         total_participants: int | None,
         total_volume: Decimal | None,
     ) -> dict[str, Any]:
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             cur = await conn.execute(
                 """
                 INSERT INTO leaderboard_snapshots (
@@ -719,14 +845,13 @@ class Database:
                 "UPDATE events SET updated_at = now() WHERE id = %s::uuid",
                 (_to_uuid_str(event_id),),
             )
-            await conn.commit()
             return dict(row)
 
     # ------------------------------------------------------------------
     # DeFi Vaults & Mints (§7)
     # ------------------------------------------------------------------
     async def upsert_defi_vault(self, vault: dict[str, Any]) -> dict[str, Any]:
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             cur = await conn.execute(
                 """
                 INSERT INTO defi_vaults (
@@ -753,11 +878,10 @@ class Database:
                 {**vault, "event_id": _to_uuid_str(vault["event_id"])},
             )
             row = await cur.fetchone()
-            await conn.commit()
             return dict(row)
 
     async def get_defi_vault(self, event_id: str | UUID) -> dict[str, Any] | None:
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             cur = await conn.execute(
                 "SELECT * FROM defi_vaults WHERE event_id = %s::uuid",
                 (_to_uuid_str(event_id),),
@@ -766,7 +890,7 @@ class Database:
             return dict(row) if row else None
 
     async def list_active_defi_vaults(self) -> list[dict[str, Any]]:
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             cur = await conn.execute(
                 """
                 SELECT v.*
@@ -787,7 +911,7 @@ class Database:
             return 0
         ev_str = _to_uuid_str(event_id)
         inserted = 0
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             async with conn.cursor() as cur:
                 for m in mints:
                     await cur.execute(
@@ -809,13 +933,12 @@ class Database:
                         ),
                     )
                     inserted += cur.rowcount
-            await conn.commit()
         return inserted
 
     async def update_vault_last_scanned_block(
         self, event_id: str | UUID, last_scanned_block: int
     ) -> None:
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             await conn.execute(
                 """
                 UPDATE defi_vaults
@@ -828,19 +951,24 @@ class Database:
                 "UPDATE events SET updated_at = now() WHERE id = %s::uuid",
                 (_to_uuid_str(event_id),),
             )
-            await conn.commit()
 
     async def get_defi_onchain_stats(self, event_id: str | UUID) -> dict[str, Any] | None:
-        vault = await self.get_defi_vault(event_id)
-        if not vault:
-            return None
-        decimals = int(vault["receipt_decimals"])
-        scale = Decimal(10) ** decimals
-        min_dep = Decimal(str(vault["min_deposit"]))
-        low_band = min_dep * Decimal("0.9") * scale
-        high_band = min_dep * Decimal("1.1") * scale
+        ev_str = _to_uuid_str(event_id)
+        async with self._tx() as conn:
+            v_cur = await conn.execute(
+                "SELECT * FROM defi_vaults WHERE event_id = %s::uuid",
+                (ev_str,),
+            )
+            vault_row = await v_cur.fetchone()
+            if not vault_row:
+                return None
+            vault = dict(vault_row)
+            decimals = int(vault["receipt_decimals"])
+            scale = Decimal(10) ** decimals
+            min_dep = Decimal(str(vault["min_deposit"]))
+            low_band = min_dep * Decimal("0.9") * scale
+            high_band = min_dep * Decimal("1.1") * scale
 
-        async with self.pool.connection() as conn:
             cur = await conn.execute(
                 """
                 SELECT
@@ -851,7 +979,7 @@ class Database:
                 FROM defi_mints
                 WHERE event_id = %s::uuid
                 """,
-                (low_band, high_band, _to_uuid_str(event_id)),
+                (low_band, high_band, ev_str),
             )
             row = dict(await cur.fetchone())
 
@@ -880,7 +1008,7 @@ class Database:
     async def has_notification_been_sent(
         self, event_id: str | UUID, kind: str, dedupe_key: str
     ) -> bool:
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             cur = await conn.execute(
                 """
                 SELECT 1 FROM notifications_log
@@ -899,7 +1027,7 @@ class Database:
         sent_count: int,
         failed_count: int,
     ) -> None:
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             await conn.execute(
                 """
                 INSERT INTO notifications_log (
@@ -910,7 +1038,6 @@ class Database:
                 """,
                 (_to_uuid_str(event_id), kind, dedupe_key, sent_count, failed_count),
             )
-            await conn.commit()
 
     # ------------------------------------------------------------------
     # Audit Log & Checker State
@@ -922,7 +1049,7 @@ class Database:
         event_id: str | UUID | None = None,
         details: dict[str, Any] | None = None,
     ) -> None:
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             await conn.execute(
                 """
                 INSERT INTO audit_log (admin_id, action, event_id, details, created_at)
@@ -930,12 +1057,11 @@ class Database:
                 """,
                 (admin_id, action, _to_uuid_str(event_id), Jsonb(details or {})),
             )
-            await conn.commit()
 
     async def record_checker_run(
         self, checker_name: str, success: bool, error_msg: str | None = None
     ) -> None:
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             await conn.execute(
                 """
                 INSERT INTO checker_state (
@@ -964,10 +1090,9 @@ class Database:
                     success,
                 ),
             )
-            await conn.commit()
 
     async def get_last_check_time(self) -> datetime | None:
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             cur = await conn.execute(
                 "SELECT MAX(last_run_at) AS last_run FROM checker_state"
             )
@@ -975,7 +1100,7 @@ class Database:
             return row["last_run"] if row else None
 
     async def list_checker_states(self) -> list[dict[str, Any]]:
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             cur = await conn.execute(
                 "SELECT * FROM checker_state ORDER BY checker_name"
             )
@@ -1005,7 +1130,7 @@ class Database:
         Returns (row_dict, is_new).
         """
         ts = now_utc or datetime.now(timezone.utc)
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             cur = await conn.execute(
                 """
                 SELECT * FROM error_logs
@@ -1047,7 +1172,6 @@ class Database:
                     ),
                 )
                 updated = dict(await cur2.fetchone())
-                await conn.commit()
                 return updated, False
 
             cur3 = await conn.execute(
@@ -1083,11 +1207,10 @@ class Database:
                 ),
             )
             created = dict(await cur3.fetchone())
-            await conn.commit()
             return created, True
 
     async def get_error_log(self, log_id: str) -> dict[str, Any] | None:
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             cur = await conn.execute(
                 "SELECT * FROM error_logs WHERE log_id = %s LIMIT 1", (log_id,)
             )
@@ -1110,7 +1233,7 @@ class Database:
             "db": "component = 'db'",
         }.get(filter_key, "TRUE")
 
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             c_cur = await conn.execute(
                 f"SELECT COUNT(*)::int AS cnt FROM error_logs WHERE {where_sql}"
             )
@@ -1131,7 +1254,7 @@ class Database:
     ) -> dict[str, Any]:
         now_dt = now_utc or datetime.now(timezone.utc)
         since_24h = now_dt - timedelta(hours=24)
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             cur = await conn.execute(
                 """
                 SELECT
@@ -1146,15 +1269,21 @@ class Database:
                 (since_24h, since_24h, since_24h, since_24h),
             )
             summary = dict(await cur.fetchone())
-        summary["checkers"] = await self.list_checker_states()
-        return summary
+            cs_cur = await conn.execute(
+                "SELECT * FROM checker_state ORDER BY checker_name"
+            )
+            summary["checkers"] = [dict(r) for r in await cs_cur.fetchall()]
+            return summary
 
     async def clear_error_logs(self, actor_id: int) -> int:
-        if not await self.is_owner(actor_id):
-            raise PermissionError("Only the owner can do that.")
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
+            owner_cur = await conn.execute(
+                "SELECT role FROM admins WHERE user_id = %s", (actor_id,)
+            )
+            owner_row = await owner_cur.fetchone()
+            if not owner_row or owner_row.get("role") != "owner":
+                raise PermissionError("Only the owner can do that.")
             cur = await conn.execute("DELETE FROM error_logs")
-            await conn.commit()
             return cur.rowcount
 
     async def prune_error_logs(
@@ -1169,7 +1298,7 @@ class Database:
         iw_cutoff = now_dt - timedelta(days=info_warn_days)
         ec_cutoff = now_dt - timedelta(days=err_crit_days)
         deleted = 0
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             cur1 = await conn.execute(
                 """
                 DELETE FROM error_logs
@@ -1191,7 +1320,6 @@ class Database:
                 (int(max_rows),),
             )
             deleted += cur2.rowcount
-            await conn.commit()
         return deleted
 
     # ------------------------------------------------------------------
@@ -1210,7 +1338,7 @@ class Database:
     ) -> dict[str, Any]:
         now = datetime.now(timezone.utc)
         expires = now + timedelta(seconds=ttl_seconds)
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             cur = await conn.execute(
                 """
                 INSERT INTO user_sessions (
@@ -1240,11 +1368,10 @@ class Database:
                 ),
             )
             row = await cur.fetchone()
-            await conn.commit()
             return dict(row)
 
     async def get_user_session(self, user_id: int) -> dict[str, Any] | None:
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             cur = await conn.execute(
                 "SELECT * FROM user_sessions WHERE user_id = %s LIMIT 1",
                 (user_id,),
@@ -1253,8 +1380,7 @@ class Database:
             return dict(row) if row else None
 
     async def delete_user_session(self, user_id: int) -> None:
-        async with self.pool.connection() as conn:
+        async with self._tx() as conn:
             await conn.execute(
                 "DELETE FROM user_sessions WHERE user_id = %s", (user_id,)
             )
-            await conn.commit()

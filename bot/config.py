@@ -31,38 +31,93 @@ class Settings(BaseModel):
     web3_poll_seconds: int = Field(default=600, ge=60)
     heartbeat_seconds: int = Field(default=300, ge=30)
 
-    # DB pool sizing — §8 (small direct pool for single long-running worker)
+    # DB pool sizing — single Render/Railway worker behind Supabase Transaction Pooler:
+    # min=1 keeps 1 warm client slot; max=5 bounds concurrent queries (3 bounded
+    # background checkers + Telegram update handlers + health probe) well under
+    # Supabase pooler limits while keeping memory/socket overhead tiny.
     db_pool_min: int = Field(default=1, ge=1, le=5)
     db_pool_max: int = Field(default=5, ge=1, le=10)
     db_statement_timeout_ms: int = Field(default=30_000, ge=1000)
 
     @field_validator("database_url")
     @classmethod
-    def validate_direct_supabase_url(cls, value: str) -> str:
-        parsed = urlparse(value.strip())
+    def validate_supabase_database_url(cls, value: str) -> str:
+        """Accept Supabase Transaction Pooler (recommended on Render), plus Session Pooler and Direct fallbacks.
+
+        Never includes passwords or the full URL in error messages.
+        """
+        cleaned = (value or "").strip()
+        parsed = urlparse(cleaned)
         if parsed.scheme not in ("postgres", "postgresql"):
             raise ValueError(
                 "DATABASE_URL must start with postgres:// or postgresql://"
             )
-        host = (parsed.hostname or "").lower()
-        port = parsed.port or 5432
 
-        if "pooler.supabase.com" in host or port == 6543:
+        try:
+            port = parsed.port
+        except ValueError as exc:
             raise ValueError(
-                "DATABASE_URL must be a Supabase DIRECT connection "
-                "(db.<project-ref>.supabase.co, port 5432, sslmode=require). "
-                "Pooler URLs (*.pooler.supabase.com) and port 6543 are forbidden."
+                "DATABASE_URL has an invalid port or unencoded special characters in credentials."
+            ) from exc
+
+        host = (parsed.hostname or "").lower()
+        username = parsed.username or ""
+        effective_port = port if port is not None else 5432
+
+        qs = parse_qs(parsed.query)
+        sslmode = (qs.get("sslmode") or [""])[0].lower()
+        if sslmode != "require":
+            raise ValueError(
+                "DATABASE_URL must include ?sslmode=require for encrypted Supabase connections."
             )
 
-        if host.endswith(".supabase.co"):
-            qs = parse_qs(parsed.query)
-            sslmode = (qs.get("sslmode") or [""])[0].lower()
-            if sslmode != "require":
+        # 1. Supabase Pooler host: Transaction Pooler (:6543, recommended) or Session Pooler (:5432, fallback)
+        if host.endswith(".pooler.supabase.com") and len(host) > len(".pooler.supabase.com"):
+            if effective_port not in (6543, 5432):
                 raise ValueError(
-                    "Supabase DIRECT DATABASE_URL must include sslmode=require "
-                    "(e.g., postgres://postgres:<pw>@db.<ref>.supabase.co:5432/postgres?sslmode=require)."
+                    "Supabase pooler DATABASE_URL must use port 6543 (transaction pooler, recommended) "
+                    "or port 5432 (session pooler fallback)."
                 )
-        return value.strip()
+            if not re.match(r"^postgres\.[A-Za-z0-9_-]+$", username):
+                raise ValueError(
+                    "Supabase pooler DATABASE_URL username must be 'postgres.<project-ref>' (containing a dot)."
+                )
+            return cleaned
+
+        # 2. Supabase Direct host fallback (IPv6-only on Supabase, port 5432)
+        if host.startswith("db.") and host.endswith(".supabase.co") and len(host) > len("db..supabase.co"):
+            if effective_port != 5432:
+                raise ValueError(
+                    "Supabase direct DATABASE_URL (db.<project-ref>.supabase.co) must use port 5432."
+                )
+            if not username or "." in username:
+                raise ValueError(
+                    "Supabase direct DATABASE_URL username must be 'postgres' (without a dot)."
+                )
+            return cleaned
+
+        raise ValueError(
+            "DATABASE_URL must use a supported Supabase host: "
+            "Transaction pooler (*.pooler.supabase.com:6543, recommended on Render), "
+            "Session pooler (*.pooler.supabase.com:5432), or "
+            "Direct (db.<project-ref>.supabase.co:5432), with ?sslmode=require."
+        )
+
+    @property
+    def db_connection_mode(self) -> str:
+        parsed = urlparse(self.database_url)
+        host = (parsed.hostname or "").lower()
+        port = parsed.port or 5432
+        if host.endswith(".pooler.supabase.com"):
+            return "transaction_pooler" if port == 6543 else "session_pooler"
+        return "direct"
+
+    def safe_db_target(self) -> str:
+        """Secret-free description of the DB host, port, and pooling mode for logs."""
+        parsed = urlparse(self.database_url)
+        host = (parsed.hostname or "unknown").lower()
+        port = parsed.port or 5432
+        return f"{host}:{port} ({self.db_connection_mode})"
 
     @field_validator("eth_rpc_url", "bsc_rpc_url")
     @classmethod

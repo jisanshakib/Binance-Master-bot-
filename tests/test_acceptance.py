@@ -46,32 +46,43 @@ OWNER_ID = 100001
 # ------------------------------------------------------------------
 # Core Security & Accuracy Engine Tests (§0, §8)
 # ------------------------------------------------------------------
-def test_config_rejects_supabase_pooler_and_port_6543() -> None:
-    with pytest.raises(ValueError, match="DIRECT"):
+def test_config_validates_supabase_transaction_pooler_and_fallbacks() -> None:
+    tx_pooler = Settings(
+        bot_token="123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi",
+        owner_telegram_id=OWNER_ID,
+        database_url="postgresql://postgres.abc123:SuperSecretPw@aws-0-ap-southeast-1.pooler.supabase.com:6543/postgres?sslmode=require",
+    )
+    assert tx_pooler.db_connection_mode == "transaction_pooler"
+    assert tx_pooler.db_pool_min == 1
+    assert tx_pooler.db_pool_max == 5
+    assert tx_pooler.db_statement_timeout_ms == 30_000
+
+    sess_pooler = Settings(
+        bot_token="123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi",
+        owner_telegram_id=OWNER_ID,
+        database_url="postgres://postgres.abc123:SuperSecretPw@aws-0-ap-southeast-1.pooler.supabase.com:5432/postgres?sslmode=require",
+    )
+    assert sess_pooler.db_connection_mode == "session_pooler"
+
+    direct = Settings(
+        bot_token="123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi",
+        owner_telegram_id=OWNER_ID,
+        database_url="postgres://postgres:SuperSecretPw@db.abc123.supabase.co:5432/postgres?sslmode=require",
+    )
+    assert direct.db_connection_mode == "direct"
+
+    with pytest.raises(ValueError, match="port 5432"):
         Settings(
             bot_token="123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi",
             owner_telegram_id=OWNER_ID,
-            database_url="postgres://postgres.abc:secret@aws-0-ap-southeast-1.pooler.supabase.com:5432/postgres?sslmode=require",
-        )
-    with pytest.raises(ValueError, match="DIRECT"):
-        Settings(
-            bot_token="123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi",
-            owner_telegram_id=OWNER_ID,
-            database_url="postgres://postgres:secret@db.abc.supabase.co:6543/postgres?sslmode=require",
+            database_url="postgres://postgres:SuperSecretPw@db.abc123.supabase.co:6543/postgres?sslmode=require",
         )
     with pytest.raises(ValueError, match="sslmode=require"):
         Settings(
             bot_token="123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi",
             owner_telegram_id=OWNER_ID,
-            database_url="postgres://postgres:secret@db.abc.supabase.co:5432/postgres",
+            database_url="postgresql://postgres.abc123:SuperSecretPw@aws-0-ap-southeast-1.pooler.supabase.com:6543/postgres",
         )
-    valid = Settings(
-        bot_token="123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi",
-        owner_telegram_id=OWNER_ID,
-        database_url="postgres://postgres:secret@db.abc.supabase.co:5432/postgres?sslmode=require",
-    )
-    assert valid.db_pool_max == 5
-    assert valid.db_statement_timeout_ms == 30_000
 
 
 def test_secret_redaction_filter_strips_tokens_and_rpc_keys() -> None:
