@@ -764,12 +764,31 @@ class EventService:
         locked = list(event.get("locked_fields") or [])
 
         # Shared event-level fields
-        if field_name in ("start_at", "end_at", "prize_pool", "official_url"):
+        if field_name in ("start_at", "end_at", "prize_pool", "official_url", "leaderboard_resource_id"):
             old_val = event.get(
                 "prize_pool_text" if field_name == "prize_pool" else field_name
             )
             updates: dict[str, Any] = {}
-            if field_name == "prize_pool":
+            if field_name == "leaderboard_resource_id":
+                raw_rid = str(new_value).strip()
+                if not raw_rid.isdigit() or int(raw_rid) <= 0:
+                    return False, "Leaderboard Resource ID must be a positive numeric ID (e.g. 100048970)."
+                rid = int(raw_rid)
+                old_val = event.get("leaderboard_url")
+                updates["leaderboard_url"] = (
+                    f"https://www.binance.com/bapi/growth/v1/friendly/growth-paas/resource/summary/list?resourceId={rid}"
+                )
+                for dlang in ("en", "bn"):
+                    det = await self.db.get_event_detail(event_id, dlang)
+                    if det:
+                        upd_det = dict(det)
+                        ex = dict(det.get("extra_json") or {})
+                        ex["leaderboard_resource_id"] = rid
+                        upd_det["extra_json"] = ex
+                        await self.db.upsert_event_detail(event_id, dlang, upd_det)
+                if "leaderboard_url" not in locked:
+                    locked.append("leaderboard_url")
+            elif field_name == "prize_pool":
                 amt, tok = parse_money_amount_and_token(str(new_value))
                 if amt is None or not tok:
                     return False, "Prize pool must include amount and token symbol (e.g. '400 BNB')."
@@ -863,3 +882,113 @@ class EventService:
             {"field": field_name, "language": lang, "old": old_val, "new": new_value},
         )
         return True, "OK"
+
+    async def admin_set_after_1000_stats(
+        self,
+        admin_id: int,
+        event_id: str,
+        after_1000_count: int,
+        after_1000_total_volume: Decimal | str,
+        *,
+        ranked_total: int | None = None,
+        now_utc: datetime | None = None,
+    ) -> tuple[bool, str, dict[str, Any] | None]:
+        """Step 3a manual fallback: admin enters After-Top-1,000 count + total volume, bot calculates per-1,000."""
+        event = await self.db.get_event(event_id)
+        if not event:
+            return False, "Event not found.", None
+        if event.get("event_type") != "spot_tournament":
+            return False, "After-Top-1,000 stats apply only to Spot Trading Tournaments.", None
+        if not isinstance(after_1000_count, int) or isinstance(after_1000_count, bool) or after_1000_count <= 0:
+            return False, "after_1000_count must be a positive integer.", None
+        try:
+            vol_dec = (
+                after_1000_total_volume
+                if isinstance(after_1000_total_volume, Decimal)
+                else Decimal(str(after_1000_total_volume).replace(",", "").replace("$", "").strip())
+            )
+        except InvalidOperation:
+            return False, "after_1000_total_volume must be a valid positive number.", None
+        if vol_dec <= 0:
+            return False, "after_1000_total_volume must be greater than 0.", None
+
+        eff_ranked = (
+            int(ranked_total)
+            if (ranked_total is not None and int(ranked_total) >= 1000 + after_1000_count)
+            else (1000 + after_1000_count)
+        )
+        ts = now_utc or datetime.now(timezone.utc)
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        vol_plain = format(vol_dec.normalize(), "f")
+        if "." in vol_plain:
+            vol_plain = vol_plain.rstrip("0").rstrip(".")
+
+        det_en = await self.db.get_event_detail(event_id, "en")
+        existing_cutoffs = {}
+        if det_en:
+            prev_meta = (det_en.get("extra_json") or {}).get("leaderboard_after_1000")
+            if isinstance(prev_meta, dict) and isinstance(prev_meta.get("tier_cutoffs"), dict):
+                existing_cutoffs = dict(prev_meta["tier_cutoffs"])
+
+        payload = {
+            "snapshot_hash": "",
+            "ranked_total": eff_ranked,
+            "after_1000_count": int(after_1000_count),
+            "after_1000_total_volume": vol_plain,
+            "tier_cutoffs": existing_cutoffs,
+            "binance_updated_at": ts.astimezone(timezone.utc).isoformat(),
+            "source": "admin_manual",
+            "entered_by": int(admin_id),
+        }
+
+        for lang in ("en", "bn"):
+            det = await self.db.get_event_detail(event_id, lang)
+            if not det:
+                continue
+            updated = dict(det)
+            extra = dict(det.get("extra_json") or {})
+            extra["leaderboard_after_1000"] = dict(payload)
+            updated["extra_json"] = extra
+            await self.db.upsert_event_detail(event_id, lang, updated)
+
+        # Compute per-1,000 reward using exact Decimal math
+        from bot.checkers.leaderboard import clear_after_1000_cache, extract_proportional_tier
+
+        clear_after_1000_cache()
+
+        pool_amt, token, cap = (
+            extract_proportional_tier(det_en, event) if det_en else (None, event.get("prize_token"), None)
+        )
+        reward_per_1000 = (
+            (pool_amt / vol_dec) * Decimal("1000")
+            if pool_amt is not None and pool_amt > 0
+            else None
+        )
+
+        self._invalidate_event_cache(event_id, event.get("subcategory_id"))
+        await self.db.log_audit(
+            admin_id,
+            "set_after_1000_manual",
+            event_id,
+            {
+                "after_1000_count": int(after_1000_count),
+                "after_1000_total_volume": vol_plain,
+                "ranked_total": eff_ranked,
+                "source": "admin_manual",
+            },
+        )
+        return (
+            True,
+            "OK",
+            {
+                "after_1000_count": int(after_1000_count),
+                "after_1000_total_volume": vol_dec,
+                "ranked_total": eff_ranked,
+                "reward_per_1000": reward_per_1000,
+                "token": token,
+                "cap_per_user": cap,
+                "leaderboard_updated_at": ts,
+                "source": "admin_manual",
+            },
+        )

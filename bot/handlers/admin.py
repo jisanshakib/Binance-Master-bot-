@@ -13,7 +13,14 @@ from telegram import Update
 from telegram.constants import ParseMode
 from telegram.ext import Application, CommandHandler, ContextTypes
 
-from bot.formatting import escape, format_utc_dhaka, render_event_detail
+from bot.formatting import (
+    escape,
+    format_decimal,
+    format_reward_estimate,
+    format_usd_amount,
+    format_utc_dhaka,
+    render_event_detail,
+)
 from bot.handlers.start import show_main_menu
 from bot.i18n import normalize_lang, t
 from bot.security import invalidate_role_session, resolve_user_role, sanitize_text
@@ -56,7 +63,13 @@ SUBCAT_TO_EVENT_TYPES: dict[str, list[tuple[str, str]]] = {
     "alpha_trading_competition": [("alpha_trading", "Alpha Trading Competition")],
 }
 
-SHARED_EDIT_FIELDS = ("start_at", "end_at", "prize_pool", "official_url")
+SHARED_EDIT_FIELDS = (
+    "start_at",
+    "end_at",
+    "prize_pool",
+    "official_url",
+    "leaderboard_resource_id",
+)
 
 EDIT_FIELDS_BY_TYPE: dict[str, list[tuple[str, str]]] = {
     "spot_tournament": [
@@ -68,6 +81,7 @@ EDIT_FIELDS_BY_TYPE: dict[str, list[tuple[str, str]]] = {
         ("pairs", "Eligible Pairs"),
         ("min_volume", "Minimum Volume"),
         ("rank_table", "Rank Table"),
+        ("leaderboard_resource_id", "Leaderboard Resource ID"),
         ("how_to_join", "How to Join"),
         ("official_url", "Official Link"),
     ],
@@ -427,6 +441,8 @@ async def _dispatch_admin_action(
         await _admin_approve_event(update, context, str(action_obj["event_id"]))
     elif act == "adm_refresh":
         await _admin_refresh_event(update, context, str(action_obj["event_id"]))
+    elif act == "adm_after1000_ask":
+        await _admin_after_1000_prompt(update, context, str(action_obj["event_id"]))
     elif act == "adm_scan_all":
         await _owner_scan_all(update, context)
     # Manage Admins (Owner ONLY)
@@ -522,6 +538,8 @@ async def handle_admin_text_input(
         await _add_admin_receive_target(update, context)
     elif screen == "adm_edit_value":
         await _edit_receive_value(update, context, session)
+    elif screen == "adm_after1000_input":
+        await _admin_after_1000_receive(update, context, session)
     elif screen == "wiz_title_bn":
         await _wiz_receive_title_bn(update, context, session)
     elif screen == "wiz_title_en":
@@ -747,6 +765,10 @@ async def _show_admin_event_actions(
         back_lbl: {"action": "adm_events"},
         panel_lbl: {"action": "adm_menu"},
     }
+    if ev.get("event_type") == "spot_tournament" and ev["status"] != "deleted":
+        a1000_lbl = t(lang, "btn_admin_set_after_1000")
+        rows.append([a1000_lbl])
+        bmap[a1000_lbl] = {"action": "adm_after1000_ask", "event_id": event_id}
     if ev.get("needs_review") and ev["status"] != "deleted":
         app_lbl = t(lang, "btn_admin_approve_publish")
         rows.append([app_lbl])
@@ -1331,6 +1353,8 @@ async def _edit_prompt_value(
         hint = "Comma-separated pairs, e.g. <code>ETH/USDC, SIGN/USDT</code>"
     elif fkey == "quests":
         hint = "One quest per line, e.g. <code>Swap $50 on BNB Chain</code>"
+    elif fkey == "leaderboard_resource_id":
+        hint = "Numeric Main leaderboard resourceId (e.g. <code>100048970</code>). Do NOT enter a Sprint Round ID."
 
     lang_label = "All" if target_lang is None else ("বাংলা" if target_lang == "bn" else "English")
     back_lbl = t(lang, "btn_back")
@@ -1429,6 +1453,94 @@ async def _edit_receive_value(
     lang_label = "All" if target_lang is None else ("বাংলা" if target_lang == "bn" else "English")
     note = t(lang, "admin_edit_saved", field=fkey, lang_label=lang_label)
     await _show_admin_event_actions(update, context, event_id, prefix_note=note)
+
+
+async def _admin_after_1000_prompt(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, event_id: str
+) -> None:
+    db = context.bot_data["db"]
+    lang = await _get_admin_lang(db, update.effective_user.id)
+    back_lbl = t(lang, "btn_back")
+    cancel_lbl = t(lang, "btn_cancel")
+    await show_screen(
+        update,
+        context,
+        screen="adm_after1000_input",
+        text=t(lang, "admin_after_1000_prompt"),
+        rows=[[back_lbl, cancel_lbl]],
+        button_map={
+            back_lbl: {"action": "adm_ev", "event_id": event_id},
+            cancel_lbl: {"action": "adm_ev", "event_id": event_id},
+        },
+        lang=lang,
+        state_json={"event_id": event_id},
+    )
+
+
+async def _admin_after_1000_receive(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    session: dict[str, Any],
+) -> None:
+    db = context.bot_data["db"]
+    event_service = context.bot_data["event_service"]
+    user_id = update.effective_user.id
+    lang = await _get_admin_lang(db, user_id)
+    state = session.get("state_json") or {}
+    event_id = state.get("event_id")
+    if not event_id:
+        await show_admin_menu(update, context)
+        return
+
+    raw = sanitize_text(update.effective_message.text, max_length=120, allow_newlines=False)
+    parts = [p.strip() for p in raw.split("|")]
+    if len(parts) not in (2, 3):
+        await update.effective_message.reply_text(
+            t(lang, "admin_after_1000_bad_input"), parse_mode=ParseMode.HTML
+        )
+        return
+
+    try:
+        cnt = int(parts[0].replace(",", "").strip())
+        vol_str = parts[1].replace(",", "").replace("$", "").strip()
+        vol_dec = Decimal(vol_str)
+        ranked_total = int(parts[2].replace(",", "").strip()) if len(parts) == 3 else None
+    except Exception:  # noqa: BLE001
+        await update.effective_message.reply_text(
+            t(lang, "admin_after_1000_bad_input"), parse_mode=ParseMode.HTML
+        )
+        return
+
+    ok, msg, summary = await event_service.admin_set_after_1000_stats(
+        admin_id=user_id,
+        event_id=str(event_id),
+        after_1000_count=cnt,
+        after_1000_total_volume=vol_dec,
+        ranked_total=ranked_total,
+    )
+    if not ok or summary is None:
+        await update.effective_message.reply_text(
+            f"❌ {escape(msg)}", parse_mode=ParseMode.HTML
+        )
+        return
+
+    per_1000_part = ""
+    if summary.get("reward_per_1000") is not None and summary.get("token"):
+        tok = str(summary["token"])
+        per_fmt = format_reward_estimate(summary["reward_per_1000"])
+        cap_part = ""
+        if summary.get("cap_per_user") is not None:
+            cap_part = t(lang, "spot_cap_suffix", cap=format_decimal(summary["cap_per_user"]), token=tok)
+        per_1000_part = f" (~{per_fmt} {tok}{cap_part})"
+
+    note = t(
+        lang,
+        "admin_after_1000_saved",
+        count=f"{summary['after_1000_count']:,}",
+        volume=format_usd_amount(summary["after_1000_total_volume"]),
+        per_1000_part=escape(per_1000_part),
+    )
+    await _show_admin_event_actions(update, context, str(event_id), prefix_note=note)
 
 
 # ------------------------------------------------------------------

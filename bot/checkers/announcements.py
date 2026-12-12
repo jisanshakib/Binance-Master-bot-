@@ -11,7 +11,12 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from bot.checkers.http_client import OfficialBinanceClient
-from bot.services.events import EventCandidate, EventService, parse_money_amount_and_token
+from bot.services.events import (
+    EventCandidate,
+    EventService,
+    is_official_binance_url,
+    parse_money_amount_and_token,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -536,11 +541,77 @@ def _extract_alpha_round_ranges(body: str) -> list[tuple[datetime, datetime]]:
     return fallback
 
 
+_LANDING_URL_RE = re.compile(
+    r"https://(?:www\.)?binance\.com/[a-zA-Z0-9_-]+/activity/trading-competition/[A-Za-z0-9._-]+(?:\?[^\s\"'<>)]*)?",
+    re.IGNORECASE,
+)
+
+
+def _walk_cms_links(node: Any, out: list[str]) -> None:
+    if isinstance(node, list):
+        for item in node:
+            _walk_cms_links(item, out)
+        return
+    if not isinstance(node, dict):
+        return
+    for attr_key in ("attr", "attrs"):
+        attrs = node.get(attr_key)
+        if isinstance(attrs, dict):
+            href = attrs.get("href")
+            if isinstance(href, str) and href.strip():
+                cleaned = _clean_cms_text(href.strip())
+                if cleaned.startswith("/"):
+                    cleaned = f"https://www.binance.com{cleaned}"
+                out.append(cleaned)
+    for child_key in ("child", "children"):
+        children = node.get(child_key)
+        if children:
+            _walk_cms_links(children, out)
+
+
+def _extract_landing_url(detail_payload: dict[str, Any], body_text: str = "") -> str | None:
+    """Derive official campaign landing URL (e.g. /activity/trading-competition/<slug>) from CMS data."""
+    links: list[str] = []
+    raw_body = detail_payload.get("body")
+    if isinstance(raw_body, str) and raw_body.strip():
+        stripped = raw_body.strip()
+        if stripped.startswith("{") and '"node"' in stripped[:120]:
+            try:
+                _walk_cms_links(json.loads(stripped), links)
+            except ValueError:
+                pass
+        else:
+            links.extend(_LANDING_URL_RE.findall(_clean_cms_text(stripped)))
+    elif isinstance(raw_body, dict):
+        _walk_cms_links(raw_body, links)
+
+    if "bodyJson" in detail_payload:
+        bj = detail_payload["bodyJson"]
+        if isinstance(bj, str) and bj.strip().startswith("{"):
+            try:
+                bj = json.loads(bj)
+            except ValueError:
+                bj = None
+        if bj is not None:
+            _walk_cms_links(bj, links)
+
+    if body_text:
+        links.extend(_LANDING_URL_RE.findall(_clean_cms_text(body_text)))
+
+    for cand in links:
+        norm = cand.strip().rstrip(".,;)")
+        if "/activity/trading-competition/" in norm.lower() and is_official_binance_url(norm):
+            return norm
+    return None
+
+
 def parse_announcement_to_candidate(
     article_code: str,
     title: str,
     body: str,
     official_url: str | None = None,
+    *,
+    landing_url: str | None = None,
 ) -> EventCandidate | None:
     """Parse an official Binance announcement into an EventCandidate (or None if unrelated)."""
     event_type = classify_announcement(title, body)
@@ -581,6 +652,12 @@ def parse_announcement_to_candidate(
 
     # Extract prize pool (never parses '$200K Worth' as '200 K')
     prize_pool_text, prize_amount, prize_token = _extract_prize_pool(title, body)
+
+    resolved_landing = landing_url
+    if not resolved_landing and event_type == "spot_tournament":
+        m_land = _LANDING_URL_RE.search(_clean_cms_text(body))
+        if m_land and is_official_binance_url(m_land.group(0)):
+            resolved_landing = m_land.group(0)
 
     short_title = title[:28].strip()
 
@@ -631,6 +708,8 @@ def parse_announcement_to_candidate(
             "proportional_formula": prop_m.group(0).strip() if prop_m else None,
             "distribution": dist_m.group(0).strip() if dist_m else None,
         }
+        if resolved_landing:
+            extra_en["landing_url"] = resolved_landing
         if is_team:
             extra_en["team_split"] = (
                 "Top 10 teams share pool: Leader 15%, Top 20 members 30%, rest 55% proportionally."
@@ -863,6 +942,7 @@ def parse_announcement_to_candidate(
         official_url=url,
         detail_en=detail_en,
         detail_bn=None,
+        leaderboard_url=resolved_landing if event_type == "spot_tournament" else None,
     )
 
 
@@ -964,7 +1044,8 @@ class AnnouncementChecker:
             if not detail:
                 continue
             body = _extract_body_text(detail)
-            cand = parse_announcement_to_candidate(code, title, body)
+            landing_url = _extract_landing_url(detail, body)
+            cand = parse_announcement_to_candidate(code, title, body, landing_url=landing_url)
             if cand is not None:
                 candidates.append(cand)
         return candidates
@@ -986,7 +1067,10 @@ class AnnouncementChecker:
                     if not detail:
                         continue
                     body = _extract_body_text(detail)
-                    candidate = parse_announcement_to_candidate(code, title, body)
+                    landing_url = _extract_landing_url(detail, body)
+                    candidate = parse_announcement_to_candidate(
+                        code, title, body, landing_url=landing_url
+                    )
                     if candidate is None:
                         logger.warning(
                             "Classified announcement could not be parsed (missing dates/core fields): code=%s title=%s",

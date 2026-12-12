@@ -13,6 +13,7 @@ from telegram.ext import Application, ContextTypes
 from bot.formatting import (
     _render_leaderboard_block,
     escape,
+    format_usd_amount,
     render_event_button_label,
     render_event_detail,
 )
@@ -467,6 +468,22 @@ async def show_event_leaderboard(
     )
     lines = [f"🏆 <b>{escape(det.get('title') or '')}</b>\n"]
     lines.extend(_render_leaderboard_block(snapshot, lang, allow_leaderboard=allow_lb))
+
+    # Show tier cutoffs (rank 20/50/200/1000 volume) on Leaderboard screen when available
+    after_meta = (det.get("extra_json") or {}).get("leaderboard_after_1000")
+    if isinstance(after_meta, dict) and isinstance(after_meta.get("tier_cutoffs"), dict):
+        cutoffs = after_meta["tier_cutoffs"]
+        cutoff_parts = []
+        for rk in ("20", "50", "200", "1000"):
+            if rk in cutoffs and cutoffs[rk]:
+                try:
+                    cutoff_parts.append(f"#{int(rk):,}: {format_usd_amount(cutoffs[rk])}")
+                except Exception:  # noqa: BLE001
+                    continue
+        if cutoff_parts:
+            lines.append(
+                f"\n<b>{t(lang, 'label_tier_cutoffs')}:</b>\n  • " + " | ".join(cutoff_parts)
+            )
 
     rows, _ = _build_detail_rows_and_map(lang, event_id, int(ev["subcategory_id"]))
     await update.effective_message.reply_text(

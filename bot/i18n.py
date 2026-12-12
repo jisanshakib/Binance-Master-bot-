@@ -83,10 +83,14 @@ STRINGS: dict[str, dict[str, str]] = {
         "spot_after_1000_not_published": "After Top 1,000: not published by Binance yet",
         "label_after_1000": "After Top 1,000",
         "spot_after_1000_users": "{count} users",
+        "spot_ranked_suffix": " ({ranked} ranked participants)",
+        "spot_under_1000_notice": "1,000 or fewer ranked participants so far ({ranked} ranked participants)",
+        "spot_admin_entered_suffix": " (admin-entered)",
         "label_after_1000_volume": "Their total volume",
         "label_per_1000_volume": "Per 1,000 volume",
         "spot_cap_suffix": " (cap {cap} {token} per user)",
         "label_leaderboard_updated": "Leaderboard updated",
+        "label_tier_cutoffs": "Tier Cutoffs (Min Volume)",
         "label_official_link": "Official Binance Link",
         # Team Tournament labels (§4A)
         "label_team_pool": "Dynamic Prize Pool",
@@ -292,7 +296,24 @@ STRINGS: dict[str, dict[str, str]] = {
         "btn_admin_delete": "🗑️ Delete",
         "btn_admin_restore": "♻️ Restore",
         "btn_admin_refresh_now": "🔄 Refresh Now",
+        "btn_admin_set_after_1000": "📊 Set After-1,000 Stats",
         "btn_admin_approve_publish": "✅ Approve & Publish",
+        "admin_after_1000_prompt": (
+            "📊 <b>Set After-Top-1,000 Stats (Manual Fallback)</b>\n\n"
+            "Send: <code>after_1000_count | total_volume_usd</code>\n"
+            "Optional 3rd value: <code>after_1000_count | total_volume_usd | ranked_total</code>\n"
+            "Example: <code>545 | 286246.85</code> or <code>545 | 286246.85 | 1545</code>\n\n"
+            "The bot will calculate per-1,000 reward with Decimal precision and stamp it as admin-entered.\n"
+            "Send /cancel to abort."
+        ),
+        "admin_after_1000_bad_input": (
+            "❌ Invalid format. Use <code>count | total_volume</code> with positive numbers "
+            "(e.g. <code>545 | 286246.85</code>). Zero or negative values are not allowed."
+        ),
+        "admin_after_1000_saved": (
+            "✅ Saved admin-entered After-Top-1,000 stats: <b>{count}</b> users, "
+            "volume <b>{volume}</b>{per_1000_part}."
+        ),
         "admin_confirm_delete": "Delete this event? Users will no longer see it.",
         "admin_deleted_ok": "🗑️ Event deleted (kept in DB for audit).",
         "admin_restored_ok": "♻️ Event restored.",
@@ -537,10 +558,14 @@ STRINGS: dict[str, dict[str, str]] = {
         "spot_after_1000_not_published": "Top 1,000-এর পরে: Binance এখনো প্রকাশ করেনি",
         "label_after_1000": "Top 1,000-এর পরে",
         "spot_after_1000_users": "{count} জন ব্যবহারকারী",
+        "spot_ranked_suffix": " (মোট র‍্যাংকড অংশগ্রহণকারী: {ranked})",
+        "spot_under_1000_notice": "এখনো 1,000 বা তার কম র‍্যাংকড অংশগ্রহণকারী ({ranked} জন র‍্যাংকড অংশগ্রহণকারী)",
+        "spot_admin_entered_suffix": " (অ্যাডমিন প্রদত্ত)",
         "label_after_1000_volume": "তাদের মোট ভলিউম",
         "label_per_1000_volume": "প্রতি 1,000 ভলিউমে",
         "spot_cap_suffix": " (সর্বোচ্চ {cap} {token} প্রতি ব্যবহারকারী)",
         "label_leaderboard_updated": "লিডারবোর্ড আপডেট",
+        "label_tier_cutoffs": "টিয়ার কাটঅফ (ন্যূনতম ভলিউম)",
         "label_official_link": "অফিসিয়াল বাইন্যান্স লিংক",
         # Team Tournament labels
         "label_team_pool": "ডায়নামিক প্রাইজ পুল",
@@ -745,7 +770,24 @@ STRINGS: dict[str, dict[str, str]] = {
         "btn_admin_delete": "🗑️ ডিলিট",
         "btn_admin_restore": "♻️ পুনরুদ্ধার",
         "btn_admin_refresh_now": "🔄 এখনই রিফ্রেশ",
+        "btn_admin_set_after_1000": "📊 Top 1,000-পরবর্তী ডেটা সেট",
         "btn_admin_approve_publish": "✅ অনুমোদন ও পাবলিশ",
+        "admin_after_1000_prompt": (
+            "📊 <b>Top 1,000-পরবর্তী ডেটা সেট (ম্যানুয়াল ফলব্যাক)</b>\n\n"
+            "পাঠান: <code>after_1000_count | total_volume_usd</code>\n"
+            "ঐচ্ছিক ৩য় মান: <code>after_1000_count | total_volume_usd | ranked_total</code>\n"
+            "উদাহরণ: <code>545 | 286246.85</code> অথবা <code>545 | 286246.85 | 1545</code>\n\n"
+            "বট নিজেই Decimal হিসাব করে প্রতি 1,000 ভলিউমে রিওয়ার্ড বের করবে এবং অ্যাডমিন প্রদত্ত হিসেবে সময়সহ সংরক্ষণ করবে।\n"
+            "বাতিল করতে /cancel পাঠান।"
+        ),
+        "admin_after_1000_bad_input": (
+            "❌ অবৈধ ফরম্যাট। ধনাত্মক সংখ্যা দিয়ে <code>count | total_volume</code> লিখুন "
+            "(যেমন <code>545 | 286246.85</code>)। শূন্য বা ঋণাত্মক মান গ্রহণযোগ্য নয়।"
+        ),
+        "admin_after_1000_saved": (
+            "✅ অ্যাডমিন প্রদত্ত Top 1,000-পরবর্তী ডেটা সংরক্ষিত: <b>{count}</b> জন ব্যবহারকারী, "
+            "ভলিউম <b>{volume}</b>{per_1000_part}।"
+        ),
         "admin_confirm_delete": "এই ইভেন্টটি ডিলিট করবেন? ব্যবহারকারীরা আর দেখতে পাবে না।",
         "admin_deleted_ok": "🗑️ ইভেন্ট ডিলিট করা হয়েছে (অডিটের জন্য DB-তে সংরক্ষিত)।",
         "admin_restored_ok": "♻️ ইভেন্ট পুনরুদ্ধার করা হয়েছে।",

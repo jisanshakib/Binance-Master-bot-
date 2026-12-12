@@ -227,32 +227,48 @@ def render_spot_tournament(
         f"<b>{t(lang, 'label_prize_pool')}:</b> {_val(event.get('prize_pool_text'), lang)}"
     )
 
-    # 5. After Top 1,000 (proportional tier — cached per snapshot hash, never invented)
+    # 5. After Top 1,000 (proportional tier — cached per snapshot hash & persisted in DB, never invented)
     after_stats = get_cached_after_1000_stats(snapshot, detail, event)
     lines.append("")
     if after_stats is not None:
-        cnt_fmt = f"{int(after_stats['after_1000_count']):,}"
-        vol_fmt = format_usd_amount(after_stats["after_1000_total_volume"])
-        lines.append(
-            f"<b>{t(lang, 'label_after_1000')}:</b> "
-            f"{escape(t(lang, 'spot_after_1000_users', count=cnt_fmt))}"
-        )
-        lines.append(f"<b>{t(lang, 'label_after_1000_volume')}:</b> {escape(vol_fmt)}")
-        if after_stats.get("reward_per_1000") is not None and after_stats.get("token"):
-            tok = str(after_stats["token"])
-            per_1000_fmt = format_reward_estimate(after_stats["reward_per_1000"])
-            cap_part = ""
-            if after_stats.get("cap_per_user") is not None:
-                cap_fmt = format_decimal(after_stats["cap_per_user"])
-                cap_part = t(lang, "spot_cap_suffix", cap=cap_fmt, token=tok)
+        is_manual = after_stats.get("source") == "admin_manual"
+        manual_suffix = t(lang, "spot_admin_entered_suffix") if is_manual else ""
+
+        if after_stats.get("status") == "under_1000":
+            ranked_fmt = f"{int(after_stats['ranked_total']):,}"
             lines.append(
-                f"<b>{t(lang, 'label_per_1000_volume')}:</b> "
-                f"~{escape(per_1000_fmt)} {escape(tok)}{escape(cap_part)}"
+                f"<b>{t(lang, 'label_after_1000')}:</b> "
+                f"{escape(t(lang, 'spot_under_1000_notice', ranked=ranked_fmt))}"
             )
+        else:
+            cnt_fmt = f"{int(after_stats['after_1000_count']):,}"
+            vol_fmt = format_usd_amount(after_stats["after_1000_total_volume"])
+            ranked_part = ""
+            if after_stats.get("ranked_total") is not None and int(after_stats["ranked_total"]) > 0:
+                ranked_part = t(
+                    lang, "spot_ranked_suffix", ranked=f"{int(after_stats['ranked_total']):,}"
+                )
+            lines.append(
+                f"<b>{t(lang, 'label_after_1000')}:</b> "
+                f"{escape(t(lang, 'spot_after_1000_users', count=cnt_fmt))}{escape(ranked_part)}"
+            )
+            lines.append(f"<b>{t(lang, 'label_after_1000_volume')}:</b> {escape(vol_fmt)}")
+            if after_stats.get("reward_per_1000") is not None and after_stats.get("token"):
+                tok = str(after_stats["token"])
+                per_1000_fmt = format_reward_estimate(after_stats["reward_per_1000"])
+                cap_part = ""
+                if after_stats.get("cap_per_user") is not None:
+                    cap_fmt = format_decimal(after_stats["cap_per_user"])
+                    cap_part = t(lang, "spot_cap_suffix", cap=cap_fmt, token=tok)
+                lines.append(
+                    f"<b>{t(lang, 'label_per_1000_volume')}:</b> "
+                    f"~{escape(per_1000_fmt)} {escape(tok)}{escape(cap_part)}"
+                )
         if after_stats.get("leaderboard_updated_at") is not None:
             lines.append(
                 f"<b>{t(lang, 'label_leaderboard_updated')}:</b> "
                 f"{escape(format_utc_dhaka(after_stats['leaderboard_updated_at'], lang))}"
+                f"{escape(manual_suffix)}"
             )
     else:
         lines.append(escape(t(lang, "spot_after_1000_not_published")))

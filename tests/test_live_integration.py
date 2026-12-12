@@ -12,6 +12,8 @@ from decimal import Decimal
 
 import pytest
 
+from bot.checkers.http_client import OfficialBinanceClient
+from bot.checkers.leaderboard import fetch_growth_paas_leaderboard
 from bot.checkers.onchain import OnChainChecker, RpcPool
 from bot.services.events import EventCandidate, EventService
 from tests.conftest import InMemoryDatabase
@@ -75,3 +77,21 @@ async def test_live_nfxcf_onchain_backfill_from_ethereum_mainnet() -> None:
         assert ref_matches[0]["amount_raw"] == Decimal("96825099")
     finally:
         await rpc.close()
+
+
+@pytest.mark.asyncio
+async def test_live_season_15_growth_paas_plain_http_pagination() -> None:
+    """Live Step 1/2 check: plain HTTP (no browser, no cookies, no login) Season 15 SENT leaderboard."""
+    client = OfficialBinanceClient()
+    try:
+        res = await fetch_growth_paas_leaderboard(client, 100048550, bypass_cache=True)
+    finally:
+        await client.close()
+
+    assert res is not None
+    assert res.ranked_total is not None and res.ranked_total > 1000
+    assert res.after_1000_count == res.ranked_total - 1000
+    assert res.after_1000_total_volume is not None and res.after_1000_total_volume > Decimal("0")
+    assert res.binance_updated_at is not None
+    assert len(res.top_10) == 10
+    assert "1000" in res.tier_cutoffs
