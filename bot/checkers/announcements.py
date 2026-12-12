@@ -24,9 +24,15 @@ CMS_DETAIL_URL = (
 )
 ANNOUNCEMENT_BASE_URL = "https://www.binance.com/en/support/announcement/detail/"
 
-# Catalog IDs on Binance Announcements:
-# 93 = Latest Activities, 48 = New Cryptocurrency Listing, 49 = Latest Binance News
-CATALOG_IDS = (93, 48, 49)
+# Catalog IDs on Binance Announcements (live-verified):
+# 93 = Latest Activities, 49 = Latest Binance News (carries RWA Earn / Wallet DeFi),
+# 48 = New Cryptocurrency Listing
+CATALOG_IDS = (93, 49, 48)
+CATALOG_PAGES: tuple[tuple[int, int], ...] = (
+    (93, 3),  # 45 latest activities
+    (49, 3),  # 45 latest news (includes RWA Earn / Binance Wallet DeFi launches)
+    (48, 1),  # 15 latest listings
+)
 
 # Date patterns commonly found in official Binance announcements
 ISO_UTC_RE = re.compile(
@@ -36,6 +42,10 @@ PERIOD_RANGE_RE = re.compile(
     r"(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?)\s*(?:\(?UTC\)?)?\s*"
     r"(?:to|-|–|—|until)\s*"
     r"(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?)\s*(?:\(?UTC\)?)?",
+    re.IGNORECASE,
+)
+DATE_ONLY_RANGE_RE = re.compile(
+    r"\b(\d{4}-\d{2}-\d{2})\s*(?:to|–|—|until)\s*(\d{4}-\d{2}-\d{2})\b",
     re.IGNORECASE,
 )
 PAIR_RE = re.compile(r"\b([A-Z0-9]{2,12}/(?:USDT|USDC|BTC|BNB|FDUSD|ETH|TRY|EUR))\b")
@@ -172,10 +182,61 @@ def parse_utc_datetime(text: str) -> datetime | None:
     return None
 
 
+_NON_DEFI_TITLE_EXCLUSIONS = (
+    "wallet maintenance",
+    "performs wallet maintenance",
+    "discontinue support",
+    "system upgrade",
+    "reward distribution system upgrade",
+    "gacha",
+    "tokenized stocks",
+    "xstocks",
+    "hodler airdrops",
+    "delist",
+    "quiz to earn",
+    "agentic wallet experience",
+    "on-chain trade & win",
+)
+
+_DEFI_STRONG_SIGNALS = (
+    "rwa earn",
+    "rwa season",
+    "nestvault",
+    "nfxcf",
+    "nopal",
+    "yield+",
+    "binance wallet defi",
+    "defi vault",
+    "defi event",
+    "structured credit",
+)
+
+_DEFI_WALLET_CUES = ("binance wallet", "web3 wallet", "web3", "defi")
+_DEFI_ACTION_CUES = (
+    "vault",
+    "rwa",
+    "receipt token",
+    "deposit",
+    "subscribe",
+    "subscription",
+    "apy",
+    "apr",
+    "yield",
+    "usdc",
+    "usdt",
+    "plume",
+    "ember",
+    "concrete",
+    "pharos",
+    "stake",
+)
+
+
 def classify_announcement(title: str, body: str) -> str | None:
     """Classify an official Binance announcement strictly into our 5 types (§3, §4)."""
     t_low = title.lower()
     b_low = body.lower()
+    combined = f"{t_low} {b_low}"
 
     # 1. Spot Trading Tournament (Internal)
     if (
@@ -193,7 +254,13 @@ def classify_announcement(title: str, body: str) -> str | None:
     ):
         return "alpha_trading"
 
-    # 3. Alpha Points Events (Alpha)
+    # 3. Booster Campaign (Web3) — checked BEFORE DeFi so Booster always stays its own type
+    if "booster" in t_low and any(
+        k in combined for k in ("binance wallet", "web3", "pre-tge", "alpha points")
+    ):
+        return "booster"
+
+    # 4. Alpha Points Events (Alpha)
     if (
         "alpha points" in t_low
         or "alpha box" in t_low
@@ -202,16 +269,31 @@ def classify_announcement(title: str, body: str) -> str | None:
     ):
         return "alpha_points"
 
-    # 4. Booster Campaign (Web3)
-    if "booster" in t_low and any(k in (t_low + " " + b_low) for k in ("binance wallet", "web3", "pre-tge", "alpha points")):
-        return "booster"
+    # Exclusions to prevent CEX Simple Earn / maintenance / listing / gacha false positives
+    if any(excl in t_low for excl in _NON_DEFI_TITLE_EXCLUSIONS):
+        return None
+    if "binance will add" in t_low and "on earn" in t_low:
+        return None
+    if ("simple earn" in combined or "flexible products" in t_low or "locked products" in t_low) and not any(
+        k in combined for k in ("binance wallet", "web3", "rwa earn", "defi", "vault", "receipt token")
+    ):
+        return None
 
-    # 5. DeFi Event (Web3)
-    if any(
-        k in t_low
-        for k in ("rwa earn", "defi", "vault", "yield+")
-    ) and any(k in (t_low + " " + b_low) for k in ("binance wallet", "web3", "receipt token", "subscribe", "apy", "apr")):
+    # 5. DeFi Event (Web3): layered detection (strong signals OR Wallet/Web3/DeFi + deposit/vault cues)
+    if any(sig in combined for sig in _DEFI_STRONG_SIGNALS):
         return "defi"
+
+    has_wallet_or_defi = any(w in combined for w in _DEFI_WALLET_CUES)
+    if has_wallet_or_defi:
+        if not body:
+            # Title-only pre-filter: require explicit DeFi/deposit/yield/protocol cue in title
+            if any(c in t_low for c in _DEFI_ACTION_CUES) or ("earn" in t_low and "binance wallet" in t_low):
+                return "defi"
+        else:
+            # Full-body classification: require at least 2 distinct DeFi deposit/vault cues
+            cue_hits = sum(1 for c in _DEFI_ACTION_CUES if c in combined)
+            if cue_hits >= 2:
+                return "defi"
 
     return None
 
@@ -229,6 +311,18 @@ def _extract_prize_pool(title: str, body: str) -> tuple[str, Decimal | None, str
             if amt is not None and amt > 0 and tok:
                 return prize_pool_text, amt, tok
     return "", None, None
+
+
+def _fmt_plain_decimal(value: Decimal) -> str:
+    """Format Decimal as plain fixed-point string with zero scientific notation (never '4E+4')."""
+    if value == value.to_integral_value():
+        return f"{int(value):,}"
+    s = format(value.normalize(), "f")
+    if "." in s:
+        whole, frac = s.split(".", 1)
+        frac = frac.rstrip("0")
+        return f"{int(whole):,}.{frac}" if frac else f"{int(whole):,}"
+    return f"{int(s):,}"
 
 
 def _parse_spot_rank_table(body: str, prize_token: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -313,7 +407,7 @@ def _parse_spot_rank_table(body: str, prize_token: str) -> tuple[list[dict[str, 
                     if len(parsed_row_amts) == len(sprint_col_headers):
                         for col_idx, val in enumerate(parsed_row_amts):
                             sprint_col_totals[col_idx] += val
-                            sprint_col_details[col_idx].append(f"{rank_lbl}: {val.normalize()} {prize_token}")
+                            sprint_col_details[col_idx].append(f"{rank_lbl}: {_fmt_plain_decimal(val)} {prize_token}")
                         continue
 
             sm = sprint_inline_re.search(line)
@@ -357,13 +451,16 @@ def _parse_spot_rank_table(body: str, prize_token: str) -> tuple[list[dict[str, 
         for (r_name, r_period), total_val, details in zip(
             sprint_col_headers, sprint_col_totals, sprint_col_details
         ):
-            norm_str = format(total_val.normalize(), "f")
+            raw_amt = format(total_val.normalize(), "f")
+            if "." in raw_amt:
+                raw_amt = raw_amt.rstrip("0").rstrip(".")
+            pretty_amt = _fmt_plain_decimal(total_val)
             sprint_rounds.append(
                 {
                     "round": f"Sprint {r_name}",
                     "period": r_period,
-                    "reward": f"{norm_str} {prize_token} (Top {len(details)}: {', '.join(details[:3])}{'...' if len(details) > 3 else ''})",
-                    "amount": norm_str,
+                    "reward": f"{pretty_amt} {prize_token} (Top {len(details)}: {', '.join(details[:3])}{'...' if len(details) > 3 else ''})",
+                    "amount": raw_amt,
                     "token": prize_token,
                 }
             )
@@ -462,6 +559,12 @@ def parse_announcement_to_candidate(
             e_dt = parse_utc_datetime(e_str)
             if s_dt and e_dt and s_dt < e_dt:
                 parsed_ranges.append((s_dt, e_dt))
+        if not parsed_ranges and event_type == "defi":
+            for s_date, e_date in DATE_ONLY_RANGE_RE.findall(body):
+                s_dt = parse_utc_datetime(f"{s_date} 00:00:00")
+                e_dt = parse_utc_datetime(f"{e_date} 23:59:59")
+                if s_dt and e_dt and s_dt < e_dt:
+                    parsed_ranges.append((s_dt, e_dt))
 
     start_at: datetime | None = None
     end_at: datetime | None = None
@@ -473,7 +576,7 @@ def parse_announcement_to_candidate(
             if event_type == "alpha_trading"
             else parsed_ranges[0][1]
         )
-    else:
+    elif event_type != "defi":
         return None
 
     # Extract prize pool (never parses '$200K Worth' as '200 K')
@@ -573,7 +676,7 @@ def parse_announcement_to_candidate(
             wc = int(winners_count.replace(",", ""))
             if wc > 0:
                 each = prize_amount / Decimal(wc)
-                per_winner = f"{each.normalize()} {tok}"
+                per_winner = f"{_fmt_plain_decimal(each)} {tok}"
 
         early_bird = _parse_early_bird_table(body)
         rising_m = (
@@ -654,20 +757,57 @@ def parse_announcement_to_candidate(
         }
 
     elif event_type == "defi":
-        dep_m = re.search(r"(?:deposit|subscribe)\s+(?:at\s+least\s+)?([0-9][0-9,]*(?:\.[0-9]+)?\s*(?:USDC|USDT|BNB|ETH|BTC))", body, re.IGNORECASE)
+        dep_m = re.search(
+            r"(?:deposit|subscribe|minimum(?:\s+deposit|\s+subscription)?(?:\s+of)?)\s+(?:at\s+least\s+)?\$?([0-9][0-9,]*(?:\.[0-9]+)?\s*(?:USDC|USDT|BNB|ETH|BTC))\b",
+            body,
+            re.IGNORECASE,
+        )
         apy_m = re.search(r"(~?\d+(?:\.\d+)?%\s*(?:APY|APR))", body, re.IGNORECASE)
-        lock_m = re.search(r"(?:lock|hold)[^\n.]{0,120}", body, re.IGNORECASE)
-        red_m = re.search(r"(?:redemption|redeem)[^\n]{0,220}", body, re.IGNORECASE)
+        lock_m = re.search(
+            r"(?:lock(?:-?up)?\s+period|hold\s+period|\d+[- ](?:day|month)\s+lock|hold\s+the\s+receipt[^\n.]{0,100})[^\n.]{0,120}",
+            body,
+            re.IGNORECASE,
+        )
+        red_m = re.search(
+            r"(?:redemption|redeem)[^\n]{0,220}", body, re.IGNORECASE
+        )
+        receipt_m = re.search(r"\b(nFXCF|nOPAL|ctDefi[A-Z]+|sUSDe|st[A-Z]{2,6})\b", body)
+        proto_matches = [
+            p
+            for p in ("Plume", "NestVault", "Ember", "Bitwise", "Concrete", "Pharos", "Unitas")
+            if re.search(rf"\b{p}\b", f"{title} {body}", re.IGNORECASE)
+        ]
+        protocol_name = ", ".join(proto_matches) if proto_matches else "Binance Wallet DeFi"
+
+        # If body states "$1,000,000 worth of rewards" or "$50,000 in BNB", capture accurately without inventing
+        if not prize_pool_text:
+            usd_rew_m = re.search(
+                r"(?:total\s+of\s+|pool\s+of\s+|share\s+(?:up\s+to\s+)?)?\$([0-9][0-9,]*(?:\.[0-9]+)?)\s*(?:in\s+([A-Z]{2,10})\b|worth\s+of\s+rewards)",
+                body,
+                re.IGNORECASE,
+            )
+            if usd_rew_m:
+                raw_n = usd_rew_m.group(1)
+                tok_n = (usd_rew_m.group(2) or "USD").upper()
+                prize_pool_text = f"{raw_n} {tok_n}"
+                prize_amount, prize_token = parse_money_amount_and_token(prize_pool_text)
+
         min_dep_text = dep_m.group(1).strip() if dep_m else None
         _, dep_tok = parse_money_amount_and_token(min_dep_text) if min_dep_text else (None, None)
+        if not dep_tok:
+            tok_hint_m = re.search(r"\b(USDC|USDT|BNB|ETH)\b", body)
+            dep_tok = tok_hint_m.group(1).upper() if tok_hint_m else None
+
         extra_en = {
             "vault_name": title,
-            "protocol": "Binance Wallet DeFi",
+            "protocol": protocol_name,
             "deposit_token": dep_tok,
             "min_deposit": min_dep_text,
             "apy": apy_m.group(1) if apy_m else None,
             "lock_period": lock_m.group(0).strip() if lock_m else None,
             "redemption_rules": red_m.group(0).strip() if red_m else None,
+            "receipt_token_symbol": receipt_m.group(1) if receipt_m else None,
+            "dates_missing": start_at is None or end_at is None,
         }
         detail_en = {
             "title": title,
@@ -752,31 +892,36 @@ class AnnouncementChecker:
         seen_codes: set[str] = set()
         succeeded_any = False
         last_err: Exception | None = None
-        for catalog_id in CATALOG_IDS:
-            try:
-                payload = await self.http.get_json(
-                    CMS_LIST_URL,
-                    params={
-                        "type": 1,
-                        "catalogId": catalog_id,
-                        "pageNo": 1,
-                        "pageSize": page_size,
-                    },
-                    bypass_cache=bypass_cache,
-                    raise_on_error=raise_on_error,
-                )
-            except Exception as exc:  # noqa: BLE001
-                last_err = exc
-                continue
-            if not payload or not isinstance(payload.get("data"), dict):
-                continue
-            succeeded_any = True
-            for cat in payload["data"].get("catalogs") or []:
-                for art in cat.get("articles") or []:
-                    code = str(art.get("code") or art.get("id") or "").strip()
-                    if code and code not in seen_codes:
-                        seen_codes.add(code)
-                        articles.append(art)
+        for catalog_id, max_pages in CATALOG_PAGES:
+            for page_no in range(1, max_pages + 1):
+                try:
+                    payload = await self.http.get_json(
+                        CMS_LIST_URL,
+                        params={
+                            "type": 1,
+                            "catalogId": catalog_id,
+                            "pageNo": page_no,
+                            "pageSize": page_size,
+                        },
+                        bypass_cache=bypass_cache,
+                        raise_on_error=raise_on_error,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    last_err = exc
+                    break
+                if not payload or not isinstance(payload.get("data"), dict):
+                    break
+                succeeded_any = True
+                page_count = 0
+                for cat in payload["data"].get("catalogs") or []:
+                    for art in cat.get("articles") or []:
+                        page_count += 1
+                        code = str(art.get("code") or art.get("id") or "").strip()
+                        if code and code not in seen_codes:
+                            seen_codes.add(code)
+                            articles.append(art)
+                if page_count < page_size:
+                    break
         if raise_on_error and not succeeded_any and last_err is not None:
             raise last_err
         return articles

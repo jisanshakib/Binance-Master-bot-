@@ -287,13 +287,20 @@ async def test_acceptance_04_spot_season_16_and_rank_reconciliation() -> None:
     assert ev["needs_review"] is False
 
     det = await db.get_event_detail(ev["id"], "en")
+    # Full parsed data stays stored in DB for admin/calculations
+    assert len(det["rank_table_json"]) == 10
+    assert len(det["extra_json"]["sprint_rounds"]) == 2
+
+    # User-facing Spot card is the short version
     rendered = render_event_detail(ev, det, "en")
     assert "400 BNB" in rendered
     assert "ETH/USDC, SIGN/USDT" in rendered
+    assert "500 USD" in rendered
     assert "2026-12-10 10:00 UTC / 16:00 Dhaka" in rendered
     assert "2026-12-17 10:00 UTC / 16:00 Dhaka" in rendered
-    assert "201-1000" in rendered
-    assert "Sprint Round 1" in rendered
+    assert "After Top 1,000: not published by Binance yet" in rendered
+    assert "Main Rank Table" not in rendered
+    assert "Sprint Rounds" not in rendered
     assert "https://www.binance.com/en/support/announcement/detail/spot-tournament-s16" in rendered
 
     broken_body = SEASON_16_ANNOUNCEMENT.replace(
@@ -569,14 +576,26 @@ async def test_acceptance_07_leaderboard_change_notifies_once_per_hash() -> None
         {"rank": 1, "user_masked": "ch***9", "volume": "$1,600,000", "reward": "4 BNB"},
         {"rank": 2, "user_masked": "al***1", "volume": "$1,250,000", "reward": "3.2 BNB"},
     ]
-    assert await lb_checker.process_snapshot(ev, snap_v2, total_participants=430) is True
+    assert (
+        await lb_checker.process_snapshot(
+            ev,
+            snap_v2,
+            total_participants=1430,
+            after_1000_count=430,
+            after_1000_total_volume=Decimal("200000"),
+        )
+        is True
+    )
     assert len(bot.sent_messages) == 4
 
     latest = await db.get_latest_leaderboard(ev["id"])
     det = await db.get_event_detail(ev["id"], "en")
     rendered = render_event_detail(ev, det, "en", snapshot=latest)
-    assert "ch***9" in rendered
-    assert "430" in rendered
+    # Short Spot card hides Top-10 names and shows After Top 1,000 stats
+    assert "ch***9" not in rendered
+    assert "430 users" in rendered
+    assert "$200,000" in rendered
+    assert "~0.4 BNB" in rendered
 
 
 # ------------------------------------------------------------------
@@ -923,11 +942,12 @@ async def test_all_remaining_templates_and_7day_ended_rule() -> None:
     )
     team_ev, act = await svc.ingest_candidate(team_cand, now_utc=NOW_REF, notify=False)
     assert act == "created"
-    team_text = render_event_detail(
-        team_ev, await db.get_event_detail(team_ev["id"], "en"), "en"
-    )
-    assert "Dynamic Prize Pool" in team_text
-    assert "Leader 15%" in team_text
+    team_det = await db.get_event_detail(team_ev["id"], "en")
+    assert "Leader 15%" in team_det["extra_json"]["team_split"]
+    team_text = render_event_detail(team_ev, team_det, "en")
+    assert "650,000 USDC" in team_text
+    assert "BTC/USDC, ETH/USDC" in team_text
+    assert "After Top 1,000: not published by Binance yet" in team_text
 
     ap_cand = EventCandidate(
         source="binance_alpha",

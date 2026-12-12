@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from html import escape as _html_escape
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from bot.checkers.leaderboard import get_cached_after_1000_stats
 from bot.i18n import normalize_lang, t
 
 DHAKA_TZ = ZoneInfo("Asia/Dhaka")
@@ -77,6 +78,38 @@ def format_money(amount: Decimal | int | float | str | None, token: str | None, 
     if amount is None or not token:
         return t(lang, "not_published")
     return f"{format_decimal(amount)} {token.strip()}"
+
+
+def format_usd_amount(value: Decimal | int | float | str) -> str:
+    """Format USD total volume cleanly with commas and zero scientific notation (e.g. $267,000)."""
+    dec = value if isinstance(value, Decimal) else Decimal(str(value))
+    if dec == dec.to_integral_value():
+        return f"${int(dec):,}"
+    rounded = dec.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    if rounded == rounded.to_integral_value():
+        return f"${int(rounded):,}"
+    s = format(rounded, "f")
+    whole, frac = s.split(".", 1)
+    return f"${int(whole):,}.{frac}"
+
+
+def format_reward_estimate(value: Decimal | int | float | str) -> str:
+    """Format per-1,000-volume reward with sensible rounding and zero scientific notation."""
+    dec = value if isinstance(value, Decimal) else Decimal(str(value))
+    if dec >= Decimal("100"):
+        rounded = dec.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        return f"{int(rounded):,}"
+    if dec >= Decimal("1"):
+        rounded = dec.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        s = format(rounded, "f")
+    else:
+        rounded = dec.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+        s = format(rounded, "f")
+    if "." in s:
+        whole, frac = s.split(".", 1)
+        frac = frac.rstrip("0")
+        return f"{int(whole):,}.{frac}" if frac else f"{int(whole):,}"
+    return f"{int(s):,}"
 
 
 def _val(value: Any, lang: str) -> str:
@@ -170,77 +203,64 @@ def render_spot_tournament(
     snapshot: dict[str, Any] | None,
     lang: str,
 ) -> str:
-    """§4A Spot Trading Tournament — Individual AND Team Tournament variant."""
+    """Short Spot Trading Tournament user card (ONLY the 7 owner-approved fields, BN + EN)."""
     extra = detail.get("extra_json") or {}
-    rank_table = detail.get("rank_table_json") or []
-    is_team = extra.get("variant") == "team"
 
-    lines: list[str] = [f"🏆 <b>{escape(detail.get('title') or '')}</b>"]
-    if extra.get("season"):
-        lines.append(f"<b>{t(lang, 'label_season')}:</b> {escape(str(extra['season']))}")
-    lines.append(f"<b>{t(lang, 'label_status')}:</b> {_status_label(event['status'], lang)}")
-    lines.append(
+    # 1. Title + Status
+    lines: list[str] = [
+        f"🏆 <b>{escape(detail.get('title') or '')}</b>",
+        f"<b>{t(lang, 'label_status')}:</b> {_status_label(event['status'], lang)}",
+        # 2. Full period (start & end, UTC + Asia/Dhaka)
         f"<b>{t(lang, 'label_period')}:</b>\n"
         f"  • {t(lang, 'starts_label')}: {escape(format_utc_dhaka(event.get('start_at'), lang))}\n"
-        f"  • {t(lang, 'ends_label')}: {escape(format_utc_dhaka(event.get('end_at'), lang))}"
-    )
+        f"  • {t(lang, 'ends_label')}: {escape(format_utc_dhaka(event.get('end_at'), lang))}",
+    ]
 
+    # 3. Eligible pairs + minimum volume
     pairs = extra.get("pairs")
     pairs_str = ", ".join(pairs) if isinstance(pairs, list) else pairs
     lines.append(f"<b>{t(lang, 'label_pairs')}:</b> {_val(pairs_str, lang)}")
     lines.append(f"<b>{t(lang, 'label_min_volume')}:</b> {_val(extra.get('min_volume'), lang)}")
-    lines.append(f"<b>{t(lang, 'label_who_can_join')}:</b> {_val(extra.get('eligibility'), lang)}")
-    lines.append(f"\n<b>{t(lang, 'label_how_to_join')}:</b>\n{_val(detail.get('how_to_join'), lang)}")
 
-    if is_team:
+    # 4. Prize pool (one line)
+    lines.append(
+        f"<b>{t(lang, 'label_prize_pool')}:</b> {_val(event.get('prize_pool_text'), lang)}"
+    )
+
+    # 5. After Top 1,000 (proportional tier — cached per snapshot hash, never invented)
+    after_stats = get_cached_after_1000_stats(snapshot, detail, event)
+    lines.append("")
+    if after_stats is not None:
+        cnt_fmt = f"{int(after_stats['after_1000_count']):,}"
+        vol_fmt = format_usd_amount(after_stats["after_1000_total_volume"])
         lines.append(
-            f"\n<b>{t(lang, 'label_team_pool')}:</b> {_val(event.get('prize_pool_text'), lang)}"
+            f"<b>{t(lang, 'label_after_1000')}:</b> "
+            f"{escape(t(lang, 'spot_after_1000_users', count=cnt_fmt))}"
         )
-        if extra.get("team_split"):
+        lines.append(f"<b>{t(lang, 'label_after_1000_volume')}:</b> {escape(vol_fmt)}")
+        if after_stats.get("reward_per_1000") is not None and after_stats.get("token"):
+            tok = str(after_stats["token"])
+            per_1000_fmt = format_reward_estimate(after_stats["reward_per_1000"])
+            cap_part = ""
+            if after_stats.get("cap_per_user") is not None:
+                cap_fmt = format_decimal(after_stats["cap_per_user"])
+                cap_part = t(lang, "spot_cap_suffix", cap=cap_fmt, token=tok)
             lines.append(
-                f"<b>{t(lang, 'label_team_split')}:</b> {_val(extra.get('team_split'), lang)}"
+                f"<b>{t(lang, 'label_per_1000_volume')}:</b> "
+                f"~{escape(per_1000_fmt)} {escape(tok)}{escape(cap_part)}"
             )
-        if extra.get("volume_multipliers"):
+        if after_stats.get("leaderboard_updated_at") is not None:
             lines.append(
-                f"<b>{t(lang, 'label_volume_multipliers')}:</b> "
-                f"{_val(extra.get('volume_multipliers'), lang)}"
+                f"<b>{t(lang, 'label_leaderboard_updated')}:</b> "
+                f"{escape(format_utc_dhaka(after_stats['leaderboard_updated_at'], lang))}"
             )
     else:
-        lines.append(
-            f"\n<b>{t(lang, 'label_prize_pool')}:</b> {_val(event.get('prize_pool_text'), lang)}"
-        )
+        lines.append(escape(t(lang, "spot_after_1000_not_published")))
 
-    if rank_table:
-        lines.append(f"\n<b>{t(lang, 'label_main_ranks')}:</b>")
-        for row in rank_table:
-            rng = escape(str(row.get("rank_range", "")))
-            rew = escape(str(row.get("reward", "")))
-            note = f" ({escape(str(row['note']))})" if row.get("note") else ""
-            lines.append(f"  • <b>{rng}:</b> {rew}{note}")
-
-    sprint_rounds = extra.get("sprint_rounds") or []
-    if sprint_rounds:
-        lines.append(f"\n<b>{t(lang, 'label_sprint_rounds')}:</b>")
-        for sr in sprint_rounds:
-            name = escape(str(sr.get("round", "Sprint")))
-            period = escape(str(sr.get("period", "")))
-            rew = escape(str(sr.get("reward", "")))
-            lines.append(f"  • <b>{name}</b> ({period}): {rew}")
-
-    if extra.get("proportional_formula"):
-        lines.append(
-            f"\n<b>{t(lang, 'label_proportional_formula')}:</b>\n"
-            f"{escape(str(extra['proportional_formula']))}"
-        )
-
+    # 6. Official Binance link + 7. Last updated time
     lines.append("")
-    lines.extend(_render_leaderboard_block(snapshot, lang, allow_leaderboard=True))
-
     lines.append(
-        f"\n<b>{t(lang, 'label_distribution')}:</b> {_val(extra.get('distribution'), lang)}"
-    )
-    lines.append(
-        f"<b>{t(lang, 'label_official_source')}:</b> {escape(event.get('official_url') or '')}"
+        f"<b>{t(lang, 'label_official_link')}:</b> {escape(event.get('official_url') or '')}"
     )
     lines.append(
         f"<i>{t(lang, 'label_last_updated')}: "

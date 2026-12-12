@@ -8,7 +8,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -73,22 +73,30 @@ def compute_status_from_dates(
 
 def compute_core_hash(
     title_en: str,
-    start_at: datetime,
-    end_at: datetime,
+    start_at: datetime | None,
+    end_at: datetime | None,
     prize_pool_text: str,
     pairs_or_token: Any,
 ) -> str:
     """SHA256 of canonical core fields (§0.5)."""
-    s_utc = start_at.astimezone(timezone.utc) if start_at.tzinfo else start_at.replace(tzinfo=timezone.utc)
-    e_utc = end_at.astimezone(timezone.utc) if end_at.tzinfo else end_at.replace(tzinfo=timezone.utc)
+    s_str = (
+        (start_at.astimezone(timezone.utc) if start_at.tzinfo else start_at.replace(tzinfo=timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if start_at is not None
+        else "missing"
+    )
+    e_str = (
+        (end_at.astimezone(timezone.utc) if end_at.tzinfo else end_at.replace(tzinfo=timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if end_at is not None
+        else "missing"
+    )
     if isinstance(pairs_or_token, list):
         norm_pt = sorted(str(x).strip().upper() for x in pairs_or_token)
     else:
         norm_pt = str(pairs_or_token or "").strip().upper()
     payload = {
         "title_en": title_en.strip(),
-        "start_at": s_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "end_at": e_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "start_at": s_str,
+        "end_at": e_str,
         "prize_pool_text": prize_pool_text.strip(),
         "pairs_or_token": norm_pt,
     }
@@ -237,8 +245,8 @@ class EventCandidate:
     source: str
     source_event_id: str
     event_type: str
-    start_at: datetime
-    end_at: datetime
+    start_at: datetime | None
+    end_at: datetime | None
     prize_pool_text: str
     official_url: str
     detail_en: dict[str, Any]
@@ -564,12 +572,21 @@ class EventService:
                 )
                 return existing, "rejected_keep_old"
 
-            # New broken event: save as needs_review (NEVER published, NEVER notified)
+            # New broken/incomplete event: save as needs_review (NEVER published, NEVER notified)
+            now_dt = now_utc or datetime.now(timezone.utc)
+            db_start = candidate_with_bn.start_at or now_dt
+            db_end = candidate_with_bn.end_at or (db_start + timedelta(days=1))
+            if db_end <= db_start:
+                db_end = db_start + timedelta(days=1)
             status = (
                 compute_status_from_dates(
                     candidate_with_bn.start_at, candidate_with_bn.end_at, now_utc
                 )
-                if candidate_with_bn.start_at < candidate_with_bn.end_at
+                if (
+                    candidate_with_bn.start_at is not None
+                    and candidate_with_bn.end_at is not None
+                    and candidate_with_bn.start_at < candidate_with_bn.end_at
+                )
                 else "upcoming"
             )
             event_row = await self.db.insert_event_with_details(
@@ -581,9 +598,9 @@ class EventService:
                     "status": status,
                     "is_hidden": False,
                     "is_manual": candidate_with_bn.is_manual,
-                    "start_at": candidate_with_bn.start_at,
-                    "end_at": candidate_with_bn.end_at,
-                    "prize_pool_text": candidate_with_bn.prize_pool_text,
+                    "start_at": db_start,
+                    "end_at": db_end,
+                    "prize_pool_text": candidate_with_bn.prize_pool_text or "Not published",
                     "prize_pool_amount": candidate_with_bn.prize_pool_amount,
                     "prize_token": candidate_with_bn.prize_token,
                     "official_url": candidate_with_bn.official_url,

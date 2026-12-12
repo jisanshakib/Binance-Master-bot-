@@ -16,7 +16,7 @@ from telegram.ext import Application, CommandHandler, ContextTypes
 from bot.formatting import escape, format_utc_dhaka, render_event_detail
 from bot.handlers.start import show_main_menu
 from bot.i18n import normalize_lang, t
-from bot.security import sanitize_text
+from bot.security import invalidate_role_session, resolve_user_role, sanitize_text
 from bot.services.error_log import (
     ErrorSecretRedactor,
     format_copy_for_muse,
@@ -192,20 +192,13 @@ async def _get_admin_lang(db: Any, user_id: int) -> str:
 
 
 async def _is_live_owner(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> bool:
-    """Server-side owner check: NEVER cached; checks DB role AND OWNER_TELEGRAM_ID if configured."""
-    db = context.bot_data["db"]
-    if not await db.is_owner(user_id):
-        return False
-    settings = context.bot_data.get("settings")
-    if settings is not None and int(settings.owner_telegram_id) != int(user_id):
-        return False
-    return True
+    """Server-side owner check: env OWNER_TELEGRAM_ID is authoritative, checked first as int."""
+    return (await resolve_user_role(context, user_id)) == "owner"
 
 
 async def _is_live_admin(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> bool:
-    """Server-side admin check: NEVER cached; re-verified against DB on every action."""
-    db = context.bot_data["db"]
-    return await db.is_admin(user_id)
+    """Server-side admin/owner check: NEVER cached; owner env ID checked before DB admins."""
+    return (await resolve_user_role(context, user_id)) in ("owner", "admin")
 
 
 def _invalidate_event_cache(
@@ -235,20 +228,20 @@ async def _reply_owner_only(
     db = context.bot_data["db"]
     lang = await _get_admin_lang(db, update.effective_user.id)
     back_lbl = t(lang, "btn_back")
-    main_lbl = t(lang, "btn_main_menu")
+    panel_lbl = t(lang, "btn_admin_panel")
     await show_screen(
         update,
         context,
         screen="adm_denied",
         text=t("en", "admin_only_owner"),
-        rows=[[back_lbl, main_lbl]],
-        button_map={back_lbl: back_action, main_lbl: {"action": "main_menu"}},
+        rows=[[back_lbl, panel_lbl]],
+        button_map={back_lbl: back_action, panel_lbl: {"action": "adm_menu"}},
         lang=lang,
     )
 
 
 # ------------------------------------------------------------------
-# Admin Main Menu
+# Owner / Admin Main Panel (strict role separation — no public menu)
 # ------------------------------------------------------------------
 async def show_admin_menu(
     update: Update,
@@ -256,60 +249,81 @@ async def show_admin_menu(
     prefix_note: str | None = None,
 ) -> None:
     db = context.bot_data["db"]
+    error_log = context.bot_data.get("error_log")
     user_id = update.effective_user.id
-    admin = await db.get_admin(user_id)
-    if not admin:
-        # Never reveal that an admin panel exists to non-admins
+    role = await resolve_user_role(context, user_id)
+    if role not in ("owner", "admin"):
+        # Never reveal that an admin panel exists to public users
         await show_main_menu(update, context)
         return
 
-    is_owner = await _is_live_owner(context, user_id)
-    lang = await _get_admin_lang(db, user_id)
-    counts = await db.count_events_by_state()
+    try:
+        is_owner = role == "owner"
+        lang = await _get_admin_lang(db, user_id)
+        counts = await db.count_events_by_state()
 
-    all_ev_lbl = t(lang, "btn_admin_all_events")
-    rev_lbl = t(lang, "btn_admin_needs_review", count=counts["review_events"])
-    add_lbl = t(lang, "btn_admin_manual_add")
-    err_lbl = t(lang, "btn_admin_error_logs")
-    stats_lbl = t(lang, "btn_admin_stats")
-    main_lbl = t(lang, "btn_main_menu")
+        all_ev_lbl = t(lang, "btn_admin_all_events")
+        rev_lbl = t(lang, "btn_admin_needs_review", count=counts["review_events"])
+        add_lbl = t(lang, "btn_admin_manual_add")
+        err_lbl = t(lang, "btn_admin_error_logs")
+        stats_lbl = t(lang, "btn_admin_stats")
+        lang_lbl = t(lang, "btn_panel_lang")
 
-    rows: list[list[str]] = [
-        [all_ev_lbl, rev_lbl],
-        [add_lbl, err_lbl],
-    ]
-    bmap: dict[str, dict[str, Any]] = {
-        all_ev_lbl: {"action": "adm_events"},
-        rev_lbl: {"action": "adm_list", "filter": "review", "page": 0},
-        add_lbl: {"action": "wiz_start"},
-        err_lbl: {"action": "adm_err_home"},
-        stats_lbl: {"action": "adm_stats"},
-        main_lbl: {"action": "main_menu"},
-    }
+        rows: list[list[str]] = [
+            [all_ev_lbl, rev_lbl],
+            [add_lbl, err_lbl],
+        ]
+        bmap: dict[str, dict[str, Any]] = {
+            all_ev_lbl: {"action": "adm_events"},
+            rev_lbl: {"action": "adm_list", "filter": "review", "page": 0},
+            add_lbl: {"action": "wiz_start"},
+            err_lbl: {"action": "adm_err_home"},
+            stats_lbl: {"action": "adm_stats"},
+            lang_lbl: {"action": "adm_lang"},
+        }
 
-    if is_owner:
-        scan_lbl = t(lang, "btn_owner_scan_all")
-        mng_lbl = t(lang, "btn_admin_manage_admins")
-        rows.append([scan_lbl])
-        rows.append([mng_lbl])
-        bmap[scan_lbl] = {"action": "adm_scan_all"}
-        bmap[mng_lbl] = {"action": "adm_admins"}
+        if is_owner:
+            scan_lbl = t(lang, "btn_owner_scan_all")
+            mng_lbl = t(lang, "btn_admin_manage_admins")
+            rows.append([scan_lbl])
+            rows.append([mng_lbl])
+            bmap[scan_lbl] = {"action": "adm_scan_all"}
+            bmap[mng_lbl] = {"action": "adm_admins"}
 
-    rows.append([stats_lbl, main_lbl])
+        rows.append([stats_lbl, lang_lbl])
 
-    text = t(lang, "admin_menu_title", role=admin["role"].upper())
-    if prefix_note:
-        text = f"{prefix_note}\n\n{text}"
+        text = (
+            t(lang, "owner_menu_title")
+            if is_owner
+            else t(lang, "admin_menu_title", role=role.upper())
+        )
+        if prefix_note:
+            text = f"{prefix_note}\n\n{text}"
 
-    await show_screen(
-        update,
-        context,
-        screen="admin_menu",
-        text=text,
-        rows=rows,
-        button_map=bmap,
-        lang=lang,
-    )
+        await show_screen(
+            update,
+            context,
+            screen="owner_menu" if is_owner else "admin_menu",
+            text=text,
+            rows=rows,
+            button_map=bmap,
+            lang=lang,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Failed rendering %s panel: %s", role, type(exc).__name__)
+        if error_log is not None:
+            await error_log.log(
+                severity="ERROR",
+                component="admin",
+                error_type=type(exc).__name__,
+                message=f"Failed rendering {role} panel: {exc}",
+                exc=exc,
+                bot_action="sent fallback error message to owner/admin",
+            )
+        if update.effective_message is not None:
+            await update.effective_message.reply_text(
+                "⚠️ Panel error logged in Error Logs. Please try /start again."
+            )
 
 
 async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -355,6 +369,34 @@ async def handle_admin_action(
         return
 
     act = str(action_obj.get("action"))
+    try:
+        await _dispatch_admin_action(update, context, session, action_obj, act)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Admin action '%s' failed: %s", act, type(exc).__name__)
+        error_log = context.bot_data.get("error_log")
+        if error_log is not None:
+            await error_log.log(
+                severity="ERROR",
+                component="admin",
+                error_type=type(exc).__name__,
+                message=f"Admin action '{act}' failed: {exc}",
+                exc=exc,
+                bot_action="returned admin to panel with error notice",
+            )
+        await show_admin_menu(
+            update,
+            context,
+            prefix_note="⚠️ Action failed (logged in Error Logs). Please try again.",
+        )
+
+
+async def _dispatch_admin_action(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    session: dict[str, Any],
+    action_obj: dict[str, Any],
+    act: str,
+) -> None:
 
     if act == "adm_menu":
         await show_admin_menu(update, context)
@@ -526,14 +568,14 @@ async def _show_admin_stats(
         last_check=escape(format_utc_dhaka(last_check, lang)),
     )
     back_lbl = t(lang, "btn_back")
-    main_lbl = t(lang, "btn_main_menu")
+    panel_lbl = t(lang, "btn_admin_panel")
     await show_screen(
         update,
         context,
         screen="adm_stats",
         text=text,
-        rows=[[back_lbl, main_lbl]],
-        button_map={back_lbl: {"action": "adm_menu"}, main_lbl: {"action": "main_menu"}},
+        rows=[[back_lbl, panel_lbl]],
+        button_map={back_lbl: {"action": "adm_menu"}, panel_lbl: {"action": "adm_menu"}},
         lang=lang,
     )
 
@@ -550,13 +592,13 @@ async def _show_admin_events_filter(
     rev_lbl = t(lang, "btn_filter_review")
     d_lbl = t(lang, "btn_filter_deleted")
     back_lbl = t(lang, "btn_back")
-    main_lbl = t(lang, "btn_main_menu")
+    panel_lbl = t(lang, "btn_admin_panel")
 
     rows = [
         [r_lbl, u_lbl],
         [h_lbl, e_lbl],
         [rev_lbl, d_lbl],
-        [back_lbl, main_lbl],
+        [back_lbl, panel_lbl],
     ]
     bmap = {
         r_lbl: {"action": "adm_list", "filter": "running", "page": 0},
@@ -566,7 +608,7 @@ async def _show_admin_events_filter(
         rev_lbl: {"action": "adm_list", "filter": "review", "page": 0},
         d_lbl: {"action": "adm_list", "filter": "deleted", "page": 0},
         back_lbl: {"action": "adm_menu"},
-        main_lbl: {"action": "main_menu"},
+        panel_lbl: {"action": "adm_menu"},
     }
     await show_screen(
         update,
@@ -622,10 +664,10 @@ async def _show_admin_events_list(
             rows.append(nav)
 
     back_lbl = t(lang, "btn_back")
-    main_lbl = t(lang, "btn_main_menu")
-    rows.append([back_lbl, main_lbl])
+    panel_lbl = t(lang, "btn_admin_panel")
+    rows.append([back_lbl, panel_lbl])
     bmap[back_lbl] = {"action": "adm_events"}
-    bmap[main_lbl] = {"action": "main_menu"}
+    bmap[panel_lbl] = {"action": "adm_menu"}
 
     header = f"📋 <b>Events ({escape(status_filter)})</b> — {len(events)} found"
     if total_pages > 1:
@@ -685,7 +727,7 @@ async def _show_admin_event_actions(
     del_lbl = t(lang, "btn_admin_restore") if ev["status"] == "deleted" else t(lang, "btn_admin_delete")
     ref_lbl = t(lang, "btn_admin_refresh_now")
     back_lbl = t(lang, "btn_back")
-    main_lbl = t(lang, "btn_main_menu")
+    panel_lbl = t(lang, "btn_admin_panel")
 
     rows: list[list[str]] = [
         [edit_lbl, hide_lbl],
@@ -703,14 +745,14 @@ async def _show_admin_event_actions(
         },
         ref_lbl: {"action": "adm_refresh", "event_id": event_id},
         back_lbl: {"action": "adm_events"},
-        main_lbl: {"action": "main_menu"},
+        panel_lbl: {"action": "adm_menu"},
     }
     if ev.get("needs_review") and ev["status"] != "deleted":
         app_lbl = t(lang, "btn_admin_approve_publish")
         rows.append([app_lbl])
         bmap[app_lbl] = {"action": "adm_approve", "event_id": event_id}
 
-    rows.append([back_lbl, main_lbl])
+    rows.append([back_lbl, panel_lbl])
 
     await show_screen(
         update,
@@ -883,7 +925,7 @@ async def _owner_scan_all(
     lang = await _get_admin_lang(db, user_id)
     scanner = context.bot_data.get("scanner")
     back_lbl = t(lang, "btn_back")
-    main_lbl = t(lang, "btn_main_menu")
+    panel_lbl = t(lang, "btn_admin_panel")
 
     if scanner is None:
         await show_screen(
@@ -891,8 +933,8 @@ async def _owner_scan_all(
             context,
             screen="adm_scan_done",
             text="Scanner service is not initialized.",
-            rows=[[back_lbl, main_lbl]],
-            button_map={back_lbl: {"action": "adm_menu"}, main_lbl: {"action": "main_menu"}},
+            rows=[[back_lbl, panel_lbl]],
+            button_map={back_lbl: {"action": "adm_menu"}, panel_lbl: {"action": "adm_menu"}},
             lang=lang,
         )
         return
@@ -903,8 +945,8 @@ async def _owner_scan_all(
             context,
             screen="adm_scan_done",
             text=t(lang, "scan_already_running"),
-            rows=[[back_lbl, main_lbl]],
-            button_map={back_lbl: {"action": "adm_menu"}, main_lbl: {"action": "main_menu"}},
+            rows=[[back_lbl, panel_lbl]],
+            button_map={back_lbl: {"action": "adm_menu"}, panel_lbl: {"action": "adm_menu"}},
             lang=lang,
         )
         return
@@ -938,8 +980,8 @@ async def _owner_scan_all(
         context,
         screen="adm_scan_done",
         text=summary_text,
-        rows=[[back_lbl, main_lbl]],
-        button_map={back_lbl: {"action": "adm_menu"}, main_lbl: {"action": "main_menu"}},
+        rows=[[back_lbl, panel_lbl]],
+        button_map={back_lbl: {"action": "adm_menu"}, panel_lbl: {"action": "adm_menu"}},
         lang=lang,
     )
 
@@ -964,13 +1006,13 @@ async def _show_manage_admins(
     lines = [t(lang, "admin_manage_title")]
     add_lbl = t(lang, "btn_add_admin")
     back_lbl = t(lang, "btn_back")
-    main_lbl = t(lang, "btn_main_menu")
+    panel_lbl = t(lang, "btn_admin_panel")
 
     rows: list[list[str]] = [[add_lbl]]
     bmap: dict[str, dict[str, Any]] = {
         add_lbl: {"action": "adm_add_admin"},
         back_lbl: {"action": "adm_menu"},
-        main_lbl: {"action": "main_menu"},
+        panel_lbl: {"action": "adm_menu"},
     }
 
     rm_pairs: list[tuple[str, str]] = []
@@ -987,7 +1029,7 @@ async def _show_manage_admins(
         rows.append([lbl])
         bmap[lbl] = {"action": "adm_rm_admin", "target_user_id": int(target_uid)}
 
-    rows.append([back_lbl, main_lbl])
+    rows.append([back_lbl, panel_lbl])
     body = "\n".join(lines)
     if prefix_note:
         body = f"{prefix_note}\n\n{body}"
@@ -1011,10 +1053,12 @@ async def _remove_admin(
         await _reply_owner_only(update, context, {"action": "adm_menu"})
         return
     db = context.bot_data["db"]
+    cache = context.bot_data.get("cache")
     lang = await _get_admin_lang(db, user_id)
     try:
         removed = await db.remove_admin(user_id, target_id)
         if removed:
+            await invalidate_role_session(db, cache, target_id)
             await db.log_audit(user_id, "remove_admin", None, {"target_user_id": target_id})
             note = t(lang, "admin_removed_ok", user_id=target_id)
         else:
@@ -1154,11 +1198,13 @@ async def _add_admin_confirm(
         return
 
     db = context.bot_data["db"]
+    cache = context.bot_data.get("cache")
     lang = await _get_admin_lang(db, user_id)
     target_uid = int(state["target_user_id"])
     target_uname = state.get("target_username")
 
     await db.add_admin(user_id, target_uid, target_uname)
+    await invalidate_role_session(db, cache, target_uid)
     await db.log_audit(
         user_id,
         "appoint_admin",
@@ -1490,10 +1536,10 @@ async def _show_error_logs_list(
     rows.append(action_row)
 
     back_lbl = t(lang, "btn_back")
-    main_lbl = t(lang, "btn_main_menu")
-    rows.append([back_lbl, main_lbl])
+    panel_lbl = t(lang, "btn_admin_panel")
+    rows.append([back_lbl, panel_lbl])
     bmap[back_lbl] = {"action": "adm_menu"}
-    bmap[main_lbl] = {"action": "main_menu"}
+    bmap[panel_lbl] = {"action": "adm_menu"}
 
     await show_screen(
         update,
@@ -1541,17 +1587,17 @@ async def _show_error_log_detail(
     )
     copy_lbl = t(lang, "btn_err_copy_muse")
     back_lbl = t(lang, "btn_back")
-    main_lbl = t(lang, "btn_main_menu")
+    panel_lbl = t(lang, "btn_admin_panel")
     await show_screen(
         update,
         context,
         screen="adm_err_detail",
         text=detail,
-        rows=[[copy_lbl], [back_lbl, main_lbl]],
+        rows=[[copy_lbl], [back_lbl, panel_lbl]],
         button_map={
             copy_lbl: {"action": "adm_err_copy", "log_id": log_id},
             back_lbl: {"action": "adm_err_home"},
-            main_lbl: {"action": "main_menu"},
+            panel_lbl: {"action": "adm_menu"},
         },
         lang=lang,
         state_json={"log_id": log_id},

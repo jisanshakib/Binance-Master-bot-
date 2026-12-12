@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from typing import Any
 
 import httpx
@@ -164,14 +165,15 @@ async def test_security_non_owner_and_non_admin_blocked_from_admin_and_scan() ->
         u_owner_bn.effective_message.replies[0]["reply_markup"]
     )
 
-    # Appointed admin does NOT see scan button and typing the label manually gets Main Menu
+    # Appointed admin does NOT see scan button and typing the label manually returns Admin Panel (never runs scan!)
     u_adm = FakeUpdate(5501, text="/admin")
     await admin_handlers.admin_command(u_adm, ctx)
     assert "🔍 Check All Events & Add" not in extract_button_texts(
         u_adm.effective_message.replies[0]["reply_markup"]
     )
     r_adm_try = await tap_button(5501, "🔍 Check All Events & Add", ctx)
-    assert "Binance Events Tracker" in r_adm_try["text"]
+    assert "Admin Panel" in r_adm_try["text"]
+    assert "Full Scan" not in r_adm_try["text"]
 
     # Direct server-side action invocation by appointed admin -> "Only the owner can do that."
     u_adm_direct = FakeUpdate(5501, text="🔍 Check All Events & Add")
@@ -256,11 +258,15 @@ async def test_cache_hits_invalidation_and_bn_en_isolation() -> None:
     await lb.process_snapshot(
         ev,
         [{"rank": 1, "user_masked": "zz***9", "volume": "$2,000,000", "reward": "4 BNB"}],
-        total_participants=500,
+        total_participants=1500,
+        after_1000_count=500,
+        after_1000_total_volume=Decimal("250000"),
     )
     u_en_lb = FakeUpdate(6101, text="open")
     await browse_handlers.show_event_detail(u_en_lb, ctx, ev_id)
-    assert "zz***9" in u_en_lb.effective_message.replies[0]["text"]
+    assert "500 users" in u_en_lb.effective_message.replies[0]["text"]
+    assert "$250,000" in u_en_lb.effective_message.replies[0]["text"]
+    assert "zz***9" not in u_en_lb.effective_message.replies[0]["text"]
 
     # Hide event -> invalidates cache immediately so user CANNOT see cached detail!
     await admin_handlers._admin_toggle_hide(FakeUpdate(OWNER_ID, text="hide"), ctx, ev_id, True)

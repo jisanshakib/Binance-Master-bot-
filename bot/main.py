@@ -119,6 +119,10 @@ def build_application(settings: Settings) -> Application:
         app.bot_data["health_server"] = health_server
 
         try:
+            logger.info(
+                "owner configured: %s",
+                "yes" if settings.owner_telegram_id > 0 else "no",
+            )
             logger.info("Connecting to Supabase PostgreSQL via %s", settings.safe_db_target())
             await db.open()
             await db.verify_connection_and_schema()

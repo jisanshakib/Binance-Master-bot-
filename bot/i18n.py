@@ -79,6 +79,15 @@ STRINGS: dict[str, dict[str, str]] = {
         "label_last_updated": "Last Updated",
         "leaderboard_not_published_yet": "Leaderboard not published yet",
         "leaderboard_not_published_by_binance": "Leaderboard not published by Binance",
+        # Spot Trading Tournament Short Card labels
+        "spot_after_1000_not_published": "After Top 1,000: not published by Binance yet",
+        "label_after_1000": "After Top 1,000",
+        "spot_after_1000_users": "{count} users",
+        "label_after_1000_volume": "Their total volume",
+        "label_per_1000_volume": "Per 1,000 volume",
+        "spot_cap_suffix": " (cap {cap} {token} per user)",
+        "label_leaderboard_updated": "Leaderboard updated",
+        "label_official_link": "Official Binance Link",
         # Team Tournament labels (§4A)
         "label_team_pool": "Dynamic Prize Pool",
         "label_team_split": "Team Reward Split",
@@ -213,7 +222,11 @@ STRINGS: dict[str, dict[str, str]] = {
         ),
         # Admin Panel (§11)
         "admin_only_owner": "Only the owner can do that.",
+        "owner_menu_title": "👑 <b>Owner Panel</b>\nRole: <b>OWNER</b>\nSelect an action:",
         "admin_menu_title": "🛠️ <b>Admin Panel</b>\nRole: <b>{role}</b>\nSelect an action:",
+        "btn_admin_panel": "🛠️ Admin Panel",
+        "btn_panel_lang": "🌐 Language: বাংলা / English",
+        "admin_text_fallback_note": "Use the panel buttons below:",
         "btn_admin_all_events": "📋 All Events",
         "btn_admin_needs_review": "⚠️ Needs Review ({count})",
         "btn_admin_manual_add": "➕ Add Event Manually",
@@ -255,6 +268,7 @@ STRINGS: dict[str, dict[str, str]] = {
             "• Failed / invalid: <b>{invalid}</b>"
         ),
         "scan_section_added": "Newly Added Events",
+        "scan_section_defi": "DeFi Events Scan",
         "scan_section_invalid": "Flagged / Invalid Events",
         "scan_section_source_errors": "Failed Sources",
         "scan_source_error_note": "Existing events were kept untouched. Failed sources are reported above instead of claiming zero events.",
@@ -519,6 +533,15 @@ STRINGS: dict[str, dict[str, str]] = {
         "label_last_updated": "সর্বশেষ আপডেট",
         "leaderboard_not_published_yet": "লিডারবোর্ড এখনো প্রকাশিত হয়নি",
         "leaderboard_not_published_by_binance": "বাইন্যান্স লিডারবোর্ড প্রকাশ করেনি",
+        # Spot Trading Tournament Short Card labels
+        "spot_after_1000_not_published": "Top 1,000-এর পরে: Binance এখনো প্রকাশ করেনি",
+        "label_after_1000": "Top 1,000-এর পরে",
+        "spot_after_1000_users": "{count} জন ব্যবহারকারী",
+        "label_after_1000_volume": "তাদের মোট ভলিউম",
+        "label_per_1000_volume": "প্রতি 1,000 ভলিউমে",
+        "spot_cap_suffix": " (সর্বোচ্চ {cap} {token} প্রতি ব্যবহারকারী)",
+        "label_leaderboard_updated": "লিডারবোর্ড আপডেট",
+        "label_official_link": "অফিসিয়াল বাইন্যান্স লিংক",
         # Team Tournament labels
         "label_team_pool": "ডায়নামিক প্রাইজ পুল",
         "label_team_split": "টিম রিওয়ার্ড বিভাজন",
@@ -652,7 +675,11 @@ STRINGS: dict[str, dict[str, str]] = {
         ),
         # Admin Panel
         "admin_only_owner": "Only the owner can do that.",
+        "owner_menu_title": "👑 <b>ওনার প্যানেল</b>\nরোল: <b>OWNER</b>\nএকটি অপশন বেছে নিন:",
         "admin_menu_title": "🛠️ <b>অ্যাডমিন প্যানেল</b>\nরোল: <b>{role}</b>\nএকটি অপশন বেছে নিন:",
+        "btn_admin_panel": "🛠️ অ্যাডমিন প্যানেল",
+        "btn_panel_lang": "🌐 ভাষা: বাংলা / English",
+        "admin_text_fallback_note": "নিচের প্যানেল বাটনগুলো ব্যবহার করুন:",
         "btn_admin_all_events": "📋 সব ইভেন্ট",
         "btn_admin_needs_review": "⚠️ রিভিউ প্রয়োজন ({count})",
         "btn_admin_manual_add": "➕ ম্যানুয়ালি ইভেন্ট যোগ করুন",
@@ -694,6 +721,7 @@ STRINGS: dict[str, dict[str, str]] = {
             "• ব্যর্থ / অবৈধ: <b>{invalid}</b>"
         ),
         "scan_section_added": "নতুন যোগ হওয়া ইভেন্ট",
+        "scan_section_defi": "DeFi ইভেন্ট স্ক্যান",
         "scan_section_invalid": "অবৈধ / রিভিউ প্রয়োজন",
         "scan_section_source_errors": "ব্যর্থ সূত্রসমূহ",
         "scan_source_error_note": "আগের কোনো ইভেন্ট মুছে ফেলা হয়নি। ব্যর্থ সূত্রগুলো উপরে জানানো হয়েছে।",

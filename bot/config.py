@@ -12,6 +12,27 @@ from dotenv import load_dotenv
 from pydantic import BaseModel, Field, field_validator
 
 
+def parse_owner_telegram_id(raw: Any) -> int:
+    """Parse OWNER_TELEGRAM_ID safely (strips whitespace & quotes, rejects non-numeric/<=0, never leaks ID)."""
+    if isinstance(raw, bool):
+        raise ValueError("OWNER_TELEGRAM_ID must be a positive integer.")
+    if isinstance(raw, int):
+        if raw <= 0:
+            raise ValueError("OWNER_TELEGRAM_ID must be a positive integer.")
+        return raw
+    if raw is None:
+        raise ValueError("OWNER_TELEGRAM_ID is required and must be a positive integer.")
+    cleaned = str(raw).strip().strip('"').strip("'").strip()
+    if not cleaned or not cleaned.isdigit():
+        raise ValueError(
+            "OWNER_TELEGRAM_ID must be a numeric Telegram user ID (digits only, no letters or symbols)."
+        )
+    val = int(cleaned)
+    if val <= 0:
+        raise ValueError("OWNER_TELEGRAM_ID must be a positive integer.")
+    return val
+
+
 class Settings(BaseModel):
     """Validated application settings loaded from environment variables."""
 
@@ -22,6 +43,11 @@ class Settings(BaseModel):
     bsc_rpc_url: str = Field(default="")
     tz: str = Field(default="Asia/Dhaka")
     log_level: str = Field(default="INFO")
+
+    @field_validator("owner_telegram_id", mode="before")
+    @classmethod
+    def validate_owner_id(cls, value: Any) -> int:
+        return parse_owner_telegram_id(value)
 
     # Polling intervals (seconds) — §5.2
     announcement_poll_seconds: int = Field(default=60, ge=15)
@@ -231,9 +257,14 @@ def load_settings(env_file: str | None = ".env") -> Settings:
             "Set them in .env or your Render/Railway service environment."
         )
 
+    try:
+        owner_id = parse_owner_telegram_id(os.environ["OWNER_TELEGRAM_ID"])
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from exc
+
     return Settings(
         bot_token=os.environ["BOT_TOKEN"].strip(),
-        owner_telegram_id=int(os.environ["OWNER_TELEGRAM_ID"].strip()),
+        owner_telegram_id=owner_id,
         database_url=os.environ["DATABASE_URL"].strip(),
         eth_rpc_url=os.getenv("ETH_RPC_URL", "").strip(),
         bsc_rpc_url=os.getenv("BSC_RPC_URL", "").strip(),

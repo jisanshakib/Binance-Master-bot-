@@ -38,6 +38,10 @@ class ScanReport:
     newly_added: list[dict[str, str]] = field(default_factory=list)
     failed_invalid: list[dict[str, str]] = field(default_factory=list)
     failed_sources: list[dict[str, str]] = field(default_factory=list)
+    defi_found: int = 0
+    defi_added: int = 0
+    defi_skipped: int = 0
+    defi_needs_review: int = 0
     duration_seconds: float = 0.0
 
     def to_audit_dict(self) -> dict[str, Any]:
@@ -50,6 +54,10 @@ class ScanReport:
             "newly_added_titles": [x["title"] for x in self.newly_added[:20]],
             "failed_invalid_count": len(self.failed_invalid),
             "failed_sources": [x["source"] for x in self.failed_sources],
+            "defi_found": self.defi_found,
+            "defi_added": self.defi_added,
+            "defi_skipped": self.defi_skipped,
+            "defi_needs_review": self.defi_needs_review,
             "duration_seconds": round(self.duration_seconds, 2),
         }
 
@@ -79,6 +87,12 @@ def format_scan_summary(report: ScanReport, lang: str) -> str:
         for item in report.newly_added:
             cat = item["category_bn"] if norm == "bn" else item["category_en"]
             lines.append(f"  ✅ <b>{escape(item['title'])}</b> — <i>{escape(cat)}</i>")
+
+    lines.append(
+        f"\n<b>{t(norm, 'scan_section_defi')}:</b> "
+        f"found=<b>{report.defi_found}</b>, added=<b>{report.defi_added}</b>, "
+        f"skipped=<b>{report.defi_skipped}</b>, needs_review=<b>{report.defi_needs_review}</b>"
+    )
 
     if report.failed_invalid:
         lines.append(f"\n<b>{t(norm, 'scan_section_invalid')}:</b>")
@@ -248,6 +262,9 @@ class FullScanService:
             for cand in all_candidates:
                 if cand.event_type not in EVENT_TYPE_TO_SUBCATEGORY_KEY:
                     continue
+                is_defi = cand.event_type == "defi"
+                if is_defi:
+                    report.defi_found += 1
                 title = (cand.detail_en.get("title") or cand.source_event_id).strip()
 
                 # Check if already present in DB by (source, source_event_id) OR official_url
@@ -259,6 +276,8 @@ class FullScanService:
 
                 if existing is not None:
                     report.skipped += 1
+                    if is_defi:
+                        report.defi_skipped += 1
                     if existing.get("is_hidden") or existing.get("status") in (
                         "hidden",
                         "deleted",
@@ -270,6 +289,8 @@ class FullScanService:
                     cand, now_utc=now_utc, allow_ended=False, notify=True
                 )
                 if action == "created" and ev_row is not None:
+                    if is_defi:
+                        report.defi_added += 1
                     cat_en, cat_bn = EVENT_TYPE_CATEGORY_LABEL.get(
                         cand.event_type, (cand.event_type, cand.event_type)
                     )
@@ -283,9 +304,13 @@ class FullScanService:
                     )
                 elif action in ("unchanged", "updated", "skipped_hidden_or_deleted"):
                     report.skipped += 1
+                    if is_defi:
+                        report.defi_skipped += 1
                     if action == "skipped_hidden_or_deleted":
                         report.skipped_hidden_or_deleted += 1
                 else:
+                    if is_defi:
+                        report.defi_needs_review += 1
                     reason = (
                         (ev_row or {}).get("review_reason")
                         or "Failed pre-publish accuracy validation"

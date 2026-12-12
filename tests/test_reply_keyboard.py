@@ -171,10 +171,10 @@ async def test_stale_old_screen_button_and_confirmation_replay_blocked() -> None
     ev, _ = await svc.ingest_candidate(cand, now_utc=NOW_REF, notify=False)
     ctx = FakeContext(FakeBot(), {"db": db, "event_service": svc, "error_log": err_svc})
 
-    # 1. Stale button from old screen (user went to Main Menu, then sends old "📌 Spot Trading Tournament")
+    # 1. Stale button from old screen (owner sends old "📌 Spot Trading Tournament" -> returns Owner Panel!)
     await start_handlers.menu_command(FakeUpdate(OWNER_ID, text="/menu"), ctx)
     r_stale = await tap_button(OWNER_ID, "📌 Spot Trading Tournament", ctx)
-    assert "Binance Events Tracker" in r_stale["text"]  # Safely returned Main Menu!
+    assert "Owner Panel" in r_stale["text"]  # Safely returned Owner Panel!
 
     # 2. Enter Delete confirmation -> cancel with ❌ No -> send stale "✅ Yes" -> MUST NOT delete!
     await admin_handlers.admin_command(FakeUpdate(OWNER_ID, text="/admin"), ctx)
@@ -185,7 +185,7 @@ async def test_stale_old_screen_button_and_confirmation_replay_blocked() -> None
     await tap_button(OWNER_ID, "❌ No", ctx)  # Cancelled!
     r_replay = await tap_button(OWNER_ID, "✅ Yes", ctx)  # Replayed old Yes!
     assert (await db.get_event(ev["id"]))["status"] != "deleted"
-    assert "Binance Events Tracker" in r_replay["text"]
+    assert "Owner Panel" in r_replay["text"]
 
     # 3. Enter Clear Logs confirmation -> cancel with ❌ No -> send stale "✅ Yes" -> MUST NOT clear!
     await admin_handlers.admin_command(FakeUpdate(OWNER_ID, text="/admin"), ctx)
@@ -216,9 +216,9 @@ async def test_wizard_back_and_cancel_with_reply_buttons() -> None:
     r_back = await tap_button(OWNER_ID, "⬅️ Back", ctx)
     assert "Step 4/13" in r_back["text"]
 
-    # Tap ❌ Cancel -> returns cleanly to Admin Panel!
+    # Tap ❌ Cancel -> returns cleanly to Owner Panel!
     r_cancel = await tap_button(OWNER_ID, "❌ Cancel", ctx)
-    assert "Admin Panel" in r_cancel["text"]
+    assert "Owner Panel" in r_cancel["text"]
 
 
 @pytest.mark.asyncio

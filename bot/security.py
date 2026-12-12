@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import ipaddress
+import logging
 import re
 import time
 from collections import defaultdict, deque
+from typing import Any
 from urllib.parse import urlparse
+
+logger = logging.getLogger(__name__)
 
 # Control characters except newline (\n) and tab (\t)
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -110,3 +114,111 @@ class RateLimiter:
         stale = [uid for uid, q in self._buckets.items() if not q or q[-1] <= cutoff]
         for uid in stale:
             del self._buckets[uid]
+
+
+def get_configured_owner_id(context: Any) -> int | None:
+    """Return configured OWNER_TELEGRAM_ID as int from settings (source of truth), or None if unset."""
+    bot_data = getattr(context, "bot_data", None)
+    if not isinstance(bot_data, dict):
+        return None
+    settings = bot_data.get("settings")
+    if settings is not None and getattr(settings, "owner_telegram_id", None) is not None:
+        try:
+            oid = int(settings.owner_telegram_id)
+            return oid if oid > 0 else None
+        except (TypeError, ValueError):
+            return None
+    raw_override = bot_data.get("owner_telegram_id")
+    if raw_override is not None:
+        try:
+            oid = int(raw_override)
+            return oid if oid > 0 else None
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+async def resolve_user_role(context: Any, user_id: int | str) -> str:
+    """Resolve user role server-side on every request: 'owner' | 'admin' | 'public'.
+
+    Strict order:
+    1. Configured env OWNER_TELEGRAM_ID (compared strictly as int) ALWAYS resolves to 'owner'
+       first — never depends on a DB row in `admins` existing.
+    2. Live DB `admins` lookup (never cached) resolves appointed 'admin' (or DB-seeded 'owner'
+       when settings is not injected in tests).
+    3. Everyone else resolves to 'public'.
+    """
+    try:
+        uid = int(user_id)
+    except (TypeError, ValueError):
+        return "public"
+
+    bot_data = getattr(context, "bot_data", None) or {}
+    db = bot_data.get("db")
+    error_log = bot_data.get("error_log")
+
+    # 1. Owner env ID is ALWAYS authoritative (checked first as int)
+    configured_owner = get_configured_owner_id(context)
+    if configured_owner is not None and uid == configured_owner:
+        # Best-effort heal of DB admins row if missing (never blocks owner access!)
+        if db is not None:
+            try:
+                adm = await db.get_admin(uid)
+                if not adm or adm.get("role") != "owner":
+                    await db.ensure_owner(uid)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Owner DB row verification failed (env owner still honored): %s", type(exc).__name__)
+                if error_log is not None:
+                    try:
+                        await error_log.log(
+                            severity="ERROR",
+                            component="admin",
+                            error_type="OwnerRoleDbSyncError",
+                            message=f"Failed verifying owner row in DB ({type(exc).__name__}); env owner ID still honored.",
+                            exc=exc,
+                            bot_action="granted owner role from env owner ID",
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+        return "owner"
+
+    # 2. Live DB check for appointed admins (or test-only DB owner when settings not injected)
+    if db is not None:
+        try:
+            adm = await db.get_admin(uid)
+            if adm:
+                role = str(adm.get("role") or "").lower()
+                if role == "owner":
+                    # Only trust DB 'owner' if no conflicting env owner ID is configured
+                    if configured_owner is None:
+                        return "owner"
+                    return "admin"
+                if role == "admin":
+                    return "admin"
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Admin role DB lookup failed: %s", type(exc).__name__)
+            if error_log is not None:
+                try:
+                    await error_log.log(
+                        severity="ERROR",
+                        component="admin",
+                        error_type="RoleResolutionDbError",
+                        message=f"DB role lookup failed ({type(exc).__name__}).",
+                        exc=exc,
+                        bot_action="defaulted non-owner lookup to public",
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+
+    return "public"
+
+
+async def invalidate_role_session(db: Any, cache: Any | None, user_id: int) -> None:
+    """Clear a user's stored ReplyKeyboard session when their role changes (appoint/remove)."""
+    if cache is not None:
+        cache.invalidate_session(int(user_id))
+    if db is not None and hasattr(db, "delete_user_session"):
+        try:
+            await db.delete_user_session(int(user_id))
+        except Exception:  # noqa: BLE001
+            pass

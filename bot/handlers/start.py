@@ -15,6 +15,7 @@ from telegram.ext import (
 )
 
 from bot.i18n import BTN_LANG_BN, BTN_LANG_EN, LANG_PROMPT, normalize_lang, t
+from bot.security import resolve_user_role
 from bot.ui import load_user_session, show_screen
 
 logger = logging.getLogger(__name__)
@@ -161,8 +162,25 @@ async def show_main_menu(
     )
 
 
+async def show_role_home(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    lang: str | None = None,
+    prefix_note: str | None = None,
+) -> None:
+    """Route to the exact home screen for the user's server-side role (owner/admin vs public)."""
+    user_id = update.effective_user.id
+    role = await resolve_user_role(context, user_id)
+    if role in ("owner", "admin"):
+        from bot.handlers import admin as admin_handlers
+
+        await admin_handlers.show_admin_menu(update, context, prefix_note=prefix_note)
+        return
+    await show_main_menu(update, context, lang=lang, prefix_note=prefix_note)
+
+
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """First /start MUST ask for language via Reply Keyboard buttons."""
+    """First /start asks for language; then opens Owner Panel / Admin Panel / Public Main Menu by role."""
     if not check_rate_limit(update, context):
         return
     db = context.bot_data["db"]
@@ -174,7 +192,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not user.get("language"):
         await show_language_choice(update, context)
         return
-    await show_main_menu(update, context, lang=user["language"])
+    await show_role_home(update, context, lang=user["language"])
 
 
 async def menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -191,7 +209,7 @@ async def menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not user.get("language"):
         await show_language_choice(update, context)
         return
-    await show_main_menu(update, context, lang=user["language"])
+    await show_role_home(update, context, lang=user["language"])
 
 
 async def handle_set_language(
@@ -206,7 +224,7 @@ async def handle_set_language(
     updated = await db.set_user_language(tg_user.id, lang)
     if cache is not None:
         cache.set_user(tg_user.id, updated)
-    await show_main_menu(update, context, lang=lang)
+    await show_role_home(update, context, lang=lang)
 
 
 async def dispatch_text_message(
@@ -249,15 +267,23 @@ async def dispatch_text_message(
 
     # 3. No match -> free text or stale button from an old screen (NO typed search!)
     # Log at INFO level only — never flood error_logs with normal free-text messages
+    role = await resolve_user_role(context, user_id)
     logger.info(
-        "Unmapped text / stale button from user_id=%s on screen=%s; returning Main Menu",
-        user_id,
+        "Unmapped text / stale button on screen=%s (role=%s); returning role home",
         session.get("screen") if session else "none",
+        role,
     )
     if not user.get("language"):
         await show_language_choice(update, context)
         return
     lang = normalize_lang(user["language"])
+    if role in ("owner", "admin"):
+        from bot.handlers import admin as admin_handlers
+
+        await admin_handlers.show_admin_menu(
+            update, context, prefix_note=t(lang, "admin_text_fallback_note")
+        )
+        return
     await show_main_menu(
         update,
         context,
@@ -277,10 +303,30 @@ async def _execute_mapped_action(
     from bot.handlers import settings as settings_handlers
 
     act = str(action_obj.get("action"))
+    user_id = update.effective_user.id
+    role = await resolve_user_role(context, user_id)
 
+    # Language picker works for all roles (routes back to role home after pick)
     if act == "set_lang":
         await handle_set_language(update, context, str(action_obj.get("lang", "en")))
         return
+    if act in ("settings_lang", "adm_lang"):
+        await show_language_choice(update, context)
+        return
+
+    # Strict role separation: owner/admin actions require owner/admin role
+    if act.startswith("adm_") or act.startswith("wiz_"):
+        if role not in ("owner", "admin"):
+            await show_main_menu(update, context)
+            return
+        await admin_handlers.handle_admin_action(update, context, session, action_obj)
+        return
+
+    # Strict role separation: owner/admin NEVER enter public user menu/categories
+    if role in ("owner", "admin"):
+        await admin_handlers.show_admin_menu(update, context)
+        return
+
     if act == "main_menu":
         await show_main_menu(update, context)
         return
@@ -319,20 +365,14 @@ async def _execute_mapped_action(
     if act == "settings_open":
         await settings_handlers.show_settings(update, context)
         return
-    if act == "settings_lang":
-        await show_language_choice(update, context)
-        return
     if act == "settings_toggle_notif":
         await settings_handlers.toggle_notifications(update, context)
         return
     if act == "settings_about":
         await settings_handlers.show_about(update, context)
         return
-    if act.startswith("adm_") or act.startswith("wiz_"):
-        await admin_handlers.handle_admin_action(update, context, session, action_obj)
-        return
 
-    # Unknown action -> safely reset to Main Menu
+    # Unknown action -> safely reset to Public Main Menu
     await show_main_menu(update, context)
 
 
