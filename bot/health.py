@@ -10,11 +10,12 @@ import time
 from datetime import datetime, timezone
 from typing import Any
 
+from bot.config import BOT_VERSION
 from bot.formatting import ensure_utc
 
 logger = logging.getLogger(__name__)
 
-APP_VERSION = "1.0.0"
+APP_VERSION = BOT_VERSION
 SERVICE_NAME = "binance-events-bot"
 HEALTH_PATHS = frozenset({"/healthz", "/health", "/"})
 DEFAULT_HEALTH_CACHE_TTL = 30.0

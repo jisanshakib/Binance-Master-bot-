@@ -123,7 +123,7 @@ async def test_growth_paas_multipage_pagination_dedup_tied_ranks_and_tier_cutoff
         transport=httpx.MockTransport(_handler), follow_redirects=False
     )
     try:
-        res = await fetch_growth_paas_leaderboard(client, rid)
+        res = await fetch_growth_paas_leaderboard(client, rid, page_delay_range=(0.0, 0.0))
     finally:
         await client.close()
 
@@ -205,7 +205,9 @@ async def test_missing_page_aborts_whole_snapshot_and_keeps_last_good_data() -> 
         transport=httpx.MockTransport(_fail_page_5), follow_redirects=False
     )
     try:
-        lb = LeaderboardChecker(http_fail, db, notifier=None, error_log=err_log)
+        lb = LeaderboardChecker(
+            http_fail, db, notifier=None, error_log=err_log, page_delay_range=(0.0, 0.0)
+        )
         changed = await lb.check_event(ev)
     finally:
         await http_fail.close()
@@ -372,7 +374,9 @@ async def test_hash_change_notifies_once_and_persists_across_worker_restart() ->
         transport=httpx.MockTransport(_dynamic_lb), follow_redirects=False
     )
     try:
-        lb = LeaderboardChecker(client, db, notifier=notifier, cache=cache)
+        lb = LeaderboardChecker(
+            client, db, notifier=notifier, cache=cache, page_delay_range=(0.0, 0.0)
+        )
         # First poll -> changed -> 1 broadcast (2 users)
         assert await lb.check_event(ev) is True
         assert len(bot.sent_messages) == 2

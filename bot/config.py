@@ -5,11 +5,13 @@ from __future__ import annotations
 import logging
 import os
 import re
-from typing import Iterable
+from typing import Any, Iterable
 from urllib.parse import parse_qs, urlparse
 
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, field_validator
+
+BOT_VERSION = "1.2.0"
 
 
 def parse_owner_telegram_id(raw: Any) -> int:
@@ -41,6 +43,8 @@ class Settings(BaseModel):
     database_url: str = Field(..., min_length=10)
     eth_rpc_url: str = Field(default="")
     bsc_rpc_url: str = Field(default="")
+    gemini_api_key: str = Field(default="")
+    gemini_model: str = Field(default="gemini-2.5-flash")
     tz: str = Field(default="Asia/Dhaka")
     log_level: str = Field(default="INFO")
 
@@ -49,10 +53,10 @@ class Settings(BaseModel):
     def validate_owner_id(cls, value: Any) -> int:
         return parse_owner_telegram_id(value)
 
-    # Polling intervals (seconds) — §5.2
+    # Polling intervals (seconds) — modest polite defaults (Spot leaderboards update roughly daily)
     announcement_poll_seconds: int = Field(default=60, ge=15)
     alpha_poll_seconds: int = Field(default=60, ge=15)
-    leaderboard_poll_seconds: int = Field(default=300, ge=30)
+    leaderboard_poll_seconds: int = Field(default=3600, ge=60)
     defi_onchain_poll_seconds: int = Field(default=900, ge=60)
     web3_poll_seconds: int = Field(default=600, ge=60)
     heartbeat_seconds: int = Field(default=300, ge=30)
@@ -165,8 +169,10 @@ class Settings(BaseModel):
         return lvl
 
     def secrets_for_redaction(self) -> list[str]:
-        """Return raw secret strings that must never appear in logs."""
+        """Return raw secret strings that must never appear in logs or exports."""
         items: list[str] = [self.bot_token, self.database_url]
+        if self.gemini_api_key:
+            items.append(self.gemini_api_key)
         for url in (self.eth_rpc_url, self.bsc_rpc_url):
             if url:
                 items.append(url)
@@ -262,12 +268,18 @@ def load_settings(env_file: str | None = ".env") -> Settings:
     except ValueError as exc:
         raise RuntimeError(str(exc)) from exc
 
+    lb_poll_raw = os.getenv("LEADERBOARD_POLL_SECONDS", "").strip()
+    lb_poll = int(lb_poll_raw) if lb_poll_raw.isdigit() else 3600
+
     return Settings(
         bot_token=os.environ["BOT_TOKEN"].strip(),
         owner_telegram_id=owner_id,
         database_url=os.environ["DATABASE_URL"].strip(),
         eth_rpc_url=os.getenv("ETH_RPC_URL", "").strip(),
         bsc_rpc_url=os.getenv("BSC_RPC_URL", "").strip(),
+        gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
+        gemini_model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash",
+        leaderboard_poll_seconds=lb_poll,
         tz=os.getenv("TZ", "Asia/Dhaka").strip() or "Asia/Dhaka",
         log_level=os.getenv("LOG_LEVEL", "INFO").strip() or "INFO",
     )

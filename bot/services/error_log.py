@@ -13,11 +13,14 @@ from typing import Any, Iterable
 from telegram import Bot
 from telegram.constants import ParseMode
 
-from bot.config import SecretRedactingFilter
+from bot.config import BOT_VERSION, SecretRedactingFilter
 from bot.formatting import DHAKA_TZ, ensure_utc, escape
 from bot.ui import build_reply_keyboard, load_user_session
 
 logger = logging.getLogger(__name__)
+
+ERROR_LOGS_TXT_MAX_ENTRIES = 200
+ERROR_LOGS_TXT_MAX_BYTES = 512 * 1024
 
 VALID_SEVERITIES = ("INFO", "WARNING", "ERROR", "CRITICAL")
 VALID_COMPONENTS = (
@@ -33,6 +36,7 @@ VALID_COMPONENTS = (
     "wizard",
     "cache",
     "health",
+    "gemini",
     "main",
 )
 
@@ -48,6 +52,11 @@ _EXTRA_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         re.compile(r"(/(?:v2|v3)/)([A-Za-z0-9_-]{12,})"),
         r"\1[REDACTED_RPC_KEY]",
     ),
+    # Google / Gemini API keys (AIza...)
+    (
+        re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"),
+        "[REDACTED_API_KEY]",
+    ),
     # Bearer tokens
     (
         re.compile(r"(Bearer\s+)[A-Za-z0-9._-]{12,}", re.IGNORECASE),
@@ -56,7 +65,7 @@ _EXTRA_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # Key/value secret assignments: password=..., secret=..., token=..., api_key=..., apikey=...
     (
         re.compile(
-            r"(\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|bot[_-]?token|private[_-]?key|seed[_-]?phrase|token)\s*[=:]\s*)([^\s,;\"'&]+)",
+            r"(\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|bot[_-]?token|gemini[_-]?api[_-]?key|private[_-]?key|seed[_-]?phrase|token)\s*[=:]\s*)([^\s,;\"'&]+)",
             re.IGNORECASE,
         ),
         r"\1[REDACTED]",
@@ -65,10 +74,18 @@ _EXTRA_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 
 
 class ErrorSecretRedactor:
-    """Reuses SecretRedactingFilter + generic secret/password/RPC regex patterns."""
+    """Reuses SecretRedactingFilter + generic secret/password/RPC/Gemini/owner-ID regex patterns."""
 
-    def __init__(self, secrets: Iterable[str] = ()) -> None:
+    def __init__(
+        self,
+        secrets: Iterable[str] = (),
+        *,
+        owner_telegram_id: int | None = None,
+    ) -> None:
         self._filter = SecretRedactingFilter(secrets)
+        self._owner_re: re.Pattern[str] | None = None
+        if owner_telegram_id is not None and int(owner_telegram_id) > 0:
+            self._owner_re = re.compile(rf"\b{re.escape(str(int(owner_telegram_id)))}\b")
 
     def redact(self, text: str | None) -> str:
         if not text:
@@ -76,6 +93,8 @@ class ErrorSecretRedactor:
         out = self._filter._redact(str(text))
         for pat, repl in _EXTRA_SECRET_PATTERNS:
             out = pat.sub(repl, out)
+        if self._owner_re is not None:
+            out = self._owner_re.sub("[REDACTED_OWNER_ID]", out)
         return out
 
 
@@ -197,6 +216,149 @@ def format_copy_last_10(
     return chunks
 
 
+def build_error_logs_filename(now_utc: datetime | None = None) -> str:
+    """Build Dhaka-stamped filename: binance-bot-error-logs-YYYYMMDD-HHMM-Dhaka.txt."""
+    dt_utc = ensure_utc(now_utc or datetime.now(timezone.utc))
+    dt_dhaka = dt_utc.astimezone(DHAKA_TZ)
+    return f"binance-bot-error-logs-{dt_dhaka.strftime('%Y%m%d-%H%M')}-Dhaka.txt"
+
+
+def format_error_log_txt_block(
+    entry: dict[str, Any],
+    redactor: ErrorSecretRedactor | None = None,
+) -> str:
+    """Single human + Muse friendly error block for downloadable .txt export (redacted)."""
+    red = redactor or ErrorSecretRedactor()
+    ts = entry.get("last_seen_at") or entry.get("first_seen_at") or datetime.now(timezone.utc)
+    utc_dt = ensure_utc(ts)
+    dhaka_dt = utc_dt.astimezone(DHAKA_TZ)
+
+    log_id = red.redact(str(entry.get("log_id") or "-"))
+    severity = str(entry.get("severity") or "ERROR")
+    component = str(entry.get("component") or "main")
+
+    ev_name = red.redact(str(entry.get("event_name") or "")).strip()
+    ev_id = str(entry.get("event_id") or "").strip()
+    if ev_name and ev_id:
+        event_line = f"{ev_name} ({ev_id})"
+    elif ev_name:
+        event_line = ev_name
+    elif ev_id:
+        event_line = ev_id
+    else:
+        event_line = "-"
+
+    err_type = red.redact(str(entry.get("error_type") or "Error"))
+    err_msg = red.redact(str(entry.get("error_message") or "-"))
+    action = red.redact(str(entry.get("bot_action") or "-")) or "-"
+    tb = red.redact(str(entry.get("traceback_short") or "-")) or "-"
+    occ = int(entry.get("occurrence_count") or 1)
+    retries = int(entry.get("retry_count") or 0)
+
+    return (
+        "--- BOT ERROR REPORT ---\n"
+        f"Log ID: {log_id}\n"
+        f"Time (Dhaka / UTC): {dhaka_dt.strftime('%Y-%m-%d %H:%M:%S')} Dhaka / {utc_dt.strftime('%Y-%m-%d %H:%M:%S')} UTC\n"
+        f"Severity: {severity}\n"
+        f"Component: {component}\n"
+        f"Event: {event_line}\n"
+        f"Error type: {err_type}\n"
+        f"Message: {err_msg}\n"
+        f"Bot action: {action}\n"
+        f"Retry/occurrence count: seen {occ} time(s), retries {retries}\n"
+        f"Short traceback: {tb}\n"
+        "--- END ---"
+    )
+
+
+def format_error_logs_txt_report(
+    entries: list[dict[str, Any]],
+    *,
+    summary: dict[str, Any] | None = None,
+    total_in_db: int | None = None,
+    max_entries: int = ERROR_LOGS_TXT_MAX_ENTRIES,
+    max_bytes: int = ERROR_LOGS_TXT_MAX_BYTES,
+    redactor: ErrorSecretRedactor | None = None,
+    now_utc: datetime | None = None,
+    bot_version: str = BOT_VERSION,
+) -> tuple[str, bytes, int, bool]:
+    """Generate a secret-redacted downloadable .txt error report sorted newest first.
+
+    Returns (filename, utf8_bytes, included_count, truncated).
+    """
+    red = redactor or ErrorSecretRedactor()
+    ts_utc = ensure_utc(now_utc or datetime.now(timezone.utc))
+    ts_dhaka = ts_utc.astimezone(DHAKA_TZ)
+    filename = build_error_logs_filename(ts_utc)
+
+    # Sort newest first deterministically
+    def _sort_key(e: dict[str, Any]) -> datetime:
+        raw_dt = e.get("last_seen_at") or e.get("first_seen_at")
+        return ensure_utc(raw_dt) if isinstance(raw_dt, datetime) else datetime.min.replace(tzinfo=timezone.utc)
+
+    ordered = sorted(entries, key=_sort_key, reverse=True)
+    effective_cap = max(1, min(int(max_entries), ERROR_LOGS_TXT_MAX_ENTRIES))
+    db_total = total_in_db if total_in_db is not None else len(ordered)
+    truncated = len(ordered) > effective_cap or db_total > effective_cap
+    capped_entries = ordered[:effective_cap]
+
+    # Build checker status summary lines
+    checker_lines: list[str] = []
+    for st in (summary or {}).get("checkers") or []:
+        cname = str(st.get("checker_name") or "unknown")
+        ok_dt = st.get("last_success_at")
+        ok_str = (
+            f"{ensure_utc(ok_dt).astimezone(DHAKA_TZ).strftime('%Y-%m-%d %H:%M')} Dhaka"
+            if isinstance(ok_dt, datetime)
+            else "never"
+        )
+        err_txt = red.redact(str(st.get("last_error") or "")).strip()
+        fails = int(st.get("consecutive_failures") or 0)
+        status_str = f"FAIL(x{fails}): {err_txt[:120]}" if err_txt else "OK"
+        checker_lines.append(f"  - {cname}: {status_str} (last ok: {ok_str})")
+
+    blocks: list[str] = []
+    running_bytes = 2048  # Reserve room for header
+    for entry in capped_entries:
+        block = format_error_log_txt_block(entry, redactor=red)
+        block_bytes = len(block.encode("utf-8")) + 2
+        if running_bytes + block_bytes > max_bytes:
+            truncated = True
+            break
+        blocks.append(block)
+        running_bytes += block_bytes
+
+    header_lines = [
+        "====================================================================",
+        "BINANCE EVENTS BOT — ERROR LOGS REPORT",
+        "====================================================================",
+        f"Generated: {ts_dhaka.strftime('%Y-%m-%d %H:%M:%S')} Dhaka / {ts_utc.strftime('%Y-%m-%d %H:%M:%S')} UTC",
+        f"Bot version: {bot_version}",
+        f"Total errors in file: {len(blocks)} (Total in DB: {db_total})",
+        f"Order: Newest first | Max entries cap: {effective_cap}",
+    ]
+    if truncated:
+        header_lines.append(
+            f"NOTE: Truncated to the newest {len(blocks)} error(s) (cap: {effective_cap} entries / {max_bytes // 1024} KB)."
+        )
+    if summary:
+        header_lines.append(
+            f"Last 24h counts: CRITICAL={summary.get('critical_24h', 0)} | "
+            f"ERROR={summary.get('error_24h', 0)} | WARNING={summary.get('warning_24h', 0)} | "
+            f"INFO={summary.get('info_24h', 0)}"
+        )
+    if checker_lines:
+        header_lines.append("Checker status summary:")
+        header_lines.extend(checker_lines)
+    header_lines.append("====================================================================")
+
+    body = "\n\n".join(blocks) if blocks else "(No error logs recorded.)"
+    full_text = "\n".join(header_lines) + "\n\n" + body + "\n"
+    # Final whole-document secret redaction pass before encoding bytes
+    redacted_text = red.redact(full_text)
+    return filename, redacted_text.encode("utf-8"), len(blocks), truncated
+
+
 class ErrorLogService:
     """Central admin-only error logger: secret redaction, DB dedup, stdout fallback, owner CRITICAL alert."""
 
@@ -214,7 +376,7 @@ class ErrorLogService:
         self.db = db
         self.bot = bot
         self.owner_telegram_id = owner_telegram_id
-        self.redactor = ErrorSecretRedactor(secrets)
+        self.redactor = ErrorSecretRedactor(secrets, owner_telegram_id=owner_telegram_id)
         self.info_warn_retention_days = info_warn_retention_days
         self.err_crit_retention_days = err_crit_retention_days
         self.max_rows = max_rows

@@ -7,11 +7,13 @@ import hashlib
 import json
 import logging
 import math
+import random
 import re
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
-from typing import Any
+from typing import Any, Awaitable, Callable
 from urllib.parse import parse_qs, urlparse
 
 from bot.checkers.http_client import FetchError, OfficialBinanceClient
@@ -28,8 +30,11 @@ GROWTH_PAAS_PARTICIPANT_URL = (
 )
 # Verified max pageSize accepted by Binance growth-paas (200/500 return HTTP 400 "illegal parameter")
 GROWTH_PAAS_MAX_PAGE_SIZE = 100
-LEADERBOARD_PAGE_CONCURRENCY = 3
+LEADERBOARD_PAGE_CONCURRENCY = 2
+LEADERBOARD_PAGE_DELAY_RANGE = (0.15, 0.35)
 LEADERBOARD_MAX_PAGES = 100
+MANUAL_UPDATE_COOLDOWN_SECONDS = 60.0
+LANDING_HTML_ATTEMPT_COOLDOWN_SECONDS = 3600.0
 TIER_CUTOFF_RANKS = (20, 50, 200, 1000)
 
 _CAP_RE = re.compile(
@@ -60,6 +65,8 @@ class LeaderboardFetchResult:
     binance_updated_at: datetime | None = None
     resource_id: int | None = None
     source: str = "binance_api"
+    pages_fetched: int = 1
+    duration_seconds: float = 0.0
 
 
 def _fmt_plain_decimal(value: Decimal) -> str:
@@ -783,19 +790,25 @@ async def fetch_growth_paas_leaderboard(
     *,
     page_size: int = GROWTH_PAAS_MAX_PAGE_SIZE,
     concurrency: int = LEADERBOARD_PAGE_CONCURRENCY,
+    page_delay_range: tuple[float, float] = LEADERBOARD_PAGE_DELAY_RANGE,
+    sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    jitter_fn: Callable[[float, float], float] = random.uniform,
     bypass_cache: bool = True,
 ) -> LeaderboardFetchResult | None:
     """Fetch ALL ranked rows for ONE Main leaderboard resourceId via Binance growth-paas POST pagination.
 
-    Fail-safe guarantees:
+    Polite & fail-safe guarantees:
     - Enforces pageSize <= 100 (verified Binance max).
-    - Bounded concurrency (default 3) to respect Binance rate limits.
+    - Bounded concurrency (max 2-3) + small jittered delay between pages so Binance never sees bursts.
     - Verifies every row's resourceId matches the requested Main resourceId (no Sprint pollution).
     - If ANY page fails, returns success != True, or final deduped count < reported total,
       raises FetchError so NO partial After-Top-1,000 sum is ever published!
     """
     rid = int(resource_id)
     eff_page_size = min(max(1, int(page_size)), GROWTH_PAAS_MAX_PAGE_SIZE)
+    eff_concurrency = min(max(1, int(concurrency)), 3)
+    delay_min, delay_max = page_delay_range
+    fetch_started = time.monotonic()
 
     p1 = await http_client.post_json(
         GROWTH_PAAS_SUMMARY_URL,
@@ -834,10 +847,12 @@ async def fetch_growth_paas_leaderboard(
     all_raw_rows: list[dict[str, Any]] = list(page1_rows)
 
     if total_pages > 1:
-        sem = asyncio.Semaphore(max(1, concurrency))
+        sem = asyncio.Semaphore(eff_concurrency)
 
         async def _fetch_page(page_idx: int) -> list[dict[str, Any]]:
             async with sem:
+                if delay_max > 0:
+                    await sleep_fn(jitter_fn(max(0.0, delay_min), max(delay_min, delay_max)))
                 resp = await http_client.post_json(
                     GROWTH_PAAS_SUMMARY_URL,
                     json_body={"resourceId": rid, "pageIndex": page_idx, "pageSize": eff_page_size},
@@ -888,6 +903,17 @@ async def fetch_growth_paas_leaderboard(
         )
 
     agg = compute_leaderboard_aggregates(deduped)
+    ranked_total = int(agg["ranked_total"])
+    after_1000_count = int(agg["after_1000_count"])
+    after_1000_vol = agg["after_1000_total_volume"]
+    # Accuracy gate: counts & volumes must stay mathematically consistent
+    max_possible_after = max(ranked_total - 1000, 0)
+    if after_1000_count < 0 or after_1000_count > max_possible_after or after_1000_vol < 0:
+        raise FetchError(
+            f"Inconsistent leaderboard aggregate for resourceId={rid}: "
+            f"ranked={ranked_total}, after_1000={after_1000_count}, vol={after_1000_vol}"
+        )
+
     top_10 = [
         {
             "rank": r["rank"],
@@ -904,23 +930,34 @@ async def fetch_growth_paas_leaderboard(
         total_volume = sum((r["volume_dec"] for r in deduped), Decimal("0"))
 
     binance_updated_at = _parse_iso_dt(data_obj.get("updatedTime"))
+    duration_s = max(0.0, time.monotonic() - fetch_started)
+    logger.info(
+        "leaderboard_fetch source=growth_paas resource_id=%d pages=%d rows=%d after_1000=%d duration_ms=%d outcome=ok",
+        rid,
+        total_pages,
+        ranked_total,
+        after_1000_count,
+        int(duration_s * 1000),
+    )
 
     return LeaderboardFetchResult(
         top_10=top_10,
-        total_participants=agg["ranked_total"],
+        total_participants=ranked_total,
         total_volume=total_volume,
-        ranked_total=agg["ranked_total"],
-        after_1000_count=agg["after_1000_count"],
-        after_1000_total_volume=agg["after_1000_total_volume"],
+        ranked_total=ranked_total,
+        after_1000_count=after_1000_count,
+        after_1000_total_volume=after_1000_vol,
         tier_cutoffs=agg["tier_cutoffs"],
         binance_updated_at=binance_updated_at,
         resource_id=rid,
         source="binance_api",
+        pages_fetched=total_pages,
+        duration_seconds=duration_s,
     )
 
 
 class LeaderboardChecker:
-    """Polls official Spot Tournament leaderboards every 5 minutes and on Refresh (§6)."""
+    """Polite Spot Tournament leaderboard checker with global + per-event locks & cooldowns (§6)."""
 
     def __init__(
         self,
@@ -929,12 +966,59 @@ class LeaderboardChecker:
         notifier: Any,
         cache: Any | None = None,
         error_log: Any | None = None,
+        *,
+        manual_cooldown_seconds: float = MANUAL_UPDATE_COOLDOWN_SECONDS,
+        page_concurrency: int = LEADERBOARD_PAGE_CONCURRENCY,
+        page_delay_range: tuple[float, float] = LEADERBOARD_PAGE_DELAY_RANGE,
+        sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        jitter_fn: Callable[[float, float], float] = random.uniform,
     ) -> None:
         self.http = http_client
         self.db = db
         self.notifier = notifier
         self.cache = cache
         self.error_log = error_log
+        self.manual_cooldown_seconds = max(0.0, float(manual_cooldown_seconds))
+        self.page_concurrency = min(max(1, int(page_concurrency)), 3)
+        self.page_delay_range = page_delay_range
+        self._sleep = sleep_fn
+        self._jitter = jitter_fn
+        # Global lock ensures multiple tournaments (e.g. Season 15 + 16) NEVER burst together
+        self._global_fetch_lock = asyncio.Lock()
+        self._event_locks: dict[str, asyncio.Lock] = {}
+        self._last_manual_mono: dict[str, float] = {}
+        self._last_landing_attempt_mono: dict[str, float] = {}
+        self._fetch_meta: dict[str, dict[str, Any]] = {}
+        self._last_fetch_result: dict[str, LeaderboardFetchResult] = {}
+
+    def _get_event_lock(self, event_id: str) -> asyncio.Lock:
+        lock = self._event_locks.get(event_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._event_locks[event_id] = lock
+        return lock
+
+    def get_last_fetch_meta(self, event_id: str) -> dict[str, Any] | None:
+        meta = self._fetch_meta.get(str(event_id))
+        return dict(meta) if meta else None
+
+    def manual_cooldown_remaining(self, event_id: str) -> int:
+        last = self._last_manual_mono.get(str(event_id), 0.0)
+        if last <= 0:
+            return 0
+        rem = self.manual_cooldown_seconds - (time.monotonic() - last)
+        return max(0, int(math.ceil(rem))) if rem > 0 else 0
+
+    def _record_fetch_meta(
+        self, event_id: str, status: str, message: str = ""
+    ) -> dict[str, Any]:
+        meta = {
+            "last_fetch_at": datetime.now(timezone.utc).isoformat(),
+            "status": status,
+            "message": message[:240],
+        }
+        self._fetch_meta[str(event_id)] = meta
+        return meta
 
     async def _persist_after_1000_to_db(
         self,
@@ -1084,7 +1168,13 @@ class LeaderboardChecker:
         resource_id = extract_resource_id_from_event(event, detail)
         if resource_id is not None:
             return await fetch_growth_paas_leaderboard(
-                self.http, resource_id, bypass_cache=True
+                self.http,
+                resource_id,
+                concurrency=self.page_concurrency,
+                page_delay_range=self.page_delay_range,
+                sleep_fn=self._sleep,
+                jitter_fn=self._jitter,
+                bypass_cache=True,
             )
 
         url = event.get("leaderboard_url") or (
@@ -1108,7 +1198,17 @@ class LeaderboardChecker:
                     )
             return None
 
-        # 3. Official landing page: try read-only GET (NEVER bypass HTTP 202 AWS WAF challenge!)
+        # 3. Official landing page: AT MOST ONE lightweight attempt per cooldown window when resourceId is unknown
+        ev_key = str(event.get("id") or url)
+        last_try = self._last_landing_attempt_mono.get(ev_key, 0.0)
+        if last_try > 0 and (time.monotonic() - last_try) < LANDING_HTML_ATTEMPT_COOLDOWN_SECONDS:
+            raise FetchError(
+                "Landing page resourceId discovery skipped (polite cooldown); "
+                "set Leaderboard Resource ID in Admin Panel",
+                status_code=202,
+            )
+        self._last_landing_attempt_mono[ev_key] = time.monotonic()
+
         status_res = await self.http.get_text_with_status(url, raise_on_error=True)
         if not status_res:
             return None
@@ -1117,7 +1217,8 @@ class LeaderboardChecker:
         if status_code == 202:
             raise FetchError(
                 f"Landing page returned HTTP 202 challenge ({urlparse(url).path}); "
-                "set Leaderboard Resource ID or manual After-1,000 stats in Admin Panel"
+                "set Leaderboard Resource ID or manual After-1,000 stats in Admin Panel",
+                status_code=202,
             )
 
         # 3a. If unchallenged 200 HTML contains the Main leaderboard resourceId, extract & paginate via growth-paas!
@@ -1126,7 +1227,13 @@ class LeaderboardChecker:
             if event.get("id"):
                 await self._persist_discovered_resource_id(str(event["id"]), discovered_rid)
             return await fetch_growth_paas_leaderboard(
-                self.http, discovered_rid, bypass_cache=True
+                self.http,
+                discovered_rid,
+                concurrency=self.page_concurrency,
+                page_delay_range=self.page_delay_range,
+                sleep_fn=self._sleep,
+                jitter_fn=self._jitter,
+                bypass_cache=True,
             )
 
         # 3b. Fallback: embedded leaderboard blob in __APP_DATA / __NEXT_DATA__
@@ -1175,40 +1282,102 @@ class LeaderboardChecker:
             return False
         if event.get("status") != "running" or event.get("is_hidden") or event.get("needs_review"):
             return False
+        ev_id = str(event.get("id") or "")
+        ev_lock = self._get_event_lock(ev_id)
+        async with ev_lock:
+            async with self._global_fetch_lock:
+                try:
+                    fetched = await self.fetch_official_leaderboard(event)
+                    if not fetched:
+                        self._record_fetch_meta(ev_id, "not_available", "No leaderboard rows published yet")
+                        return False
+                    self._last_fetch_result[ev_id] = fetched
+                    changed = await self.process_snapshot(
+                        event,
+                        fetched.top_10,
+                        fetched.total_participants,
+                        fetched.total_volume,
+                        ranked_total=fetched.ranked_total,
+                        after_1000_count=fetched.after_1000_count,
+                        after_1000_total_volume=fetched.after_1000_total_volume,
+                        tier_cutoffs=fetched.tier_cutoffs,
+                        binance_updated_at=fetched.binance_updated_at,
+                        resource_id=fetched.resource_id,
+                        source=fetched.source,
+                    )
+                    self._record_fetch_meta(
+                        ev_id,
+                        "updated" if changed else "unchanged",
+                        f"ranked={fetched.ranked_total}, after_1000={fetched.after_1000_count}, "
+                        f"pages={fetched.pages_fetched}, {fetched.duration_seconds:.2f}s",
+                    )
+                    return changed
+                except Exception as exc:  # noqa: BLE001
+                    status_code = getattr(exc, "status_code", None)
+                    meta_status = (
+                        "blocked_202"
+                        if status_code == 202
+                        else "rate_limited"
+                        if status_code in (403, 429)
+                        else "error"
+                    )
+                    self._record_fetch_meta(ev_id, meta_status, str(exc))
+                    logger.warning(
+                        "Leaderboard poll failed for event_id=%s: %s", event.get("id"), exc
+                    )
+                    if self.error_log is not None:
+                        await self.error_log.log(
+                            severity="ERROR",
+                            component="leaderboard",
+                            error_type=type(exc).__name__,
+                            message=str(exc),
+                            exc=exc,
+                            event_id=ev_id or None,
+                            bot_action="kept last good snapshot",
+                        )
+                    if raise_on_error:
+                        raise
+                    return False
+
+    async def manual_update_event(self, event: dict[str, Any]) -> dict[str, Any]:
+        """Admin/Owner-triggered polite Update Leaderboard with per-event cooldown & global lock."""
+        ev_id = str(event.get("id") or "")
+        rem = self.manual_cooldown_remaining(ev_id)
+        if rem > 0:
+            return {
+                "status": "cooldown",
+                "remaining_seconds": rem,
+                "message": f"Please wait {rem}s before updating this leaderboard again.",
+            }
+        self._last_manual_mono[ev_id] = time.monotonic()
+        self._last_fetch_result.pop(ev_id, None)
+        started = time.monotonic()
         try:
-            fetched = await self.fetch_official_leaderboard(event)
-            if not fetched:
-                return False
-            return await self.process_snapshot(
-                event,
-                fetched.top_10,
-                fetched.total_participants,
-                fetched.total_volume,
-                ranked_total=fetched.ranked_total,
-                after_1000_count=fetched.after_1000_count,
-                after_1000_total_volume=fetched.after_1000_total_volume,
-                tier_cutoffs=fetched.tier_cutoffs,
-                binance_updated_at=fetched.binance_updated_at,
-                resource_id=fetched.resource_id,
-                source=fetched.source,
-            )
+            changed = await self.check_event(event, raise_on_error=True)
+            meta = self.get_last_fetch_meta(ev_id) or {}
+            res = self._last_fetch_result.get(ev_id)
+            return {
+                "status": "updated" if changed else meta.get("status", "unchanged"),
+                "changed": changed,
+                "message": meta.get("message", ""),
+                "ranked_total": res.ranked_total if res else None,
+                "after_1000_count": res.after_1000_count if res else None,
+                "after_1000_total_volume": res.after_1000_total_volume if res else None,
+                "binance_updated_at": res.binance_updated_at if res else None,
+                "pages_fetched": res.pages_fetched if res else 0,
+                "duration_seconds": (
+                    res.duration_seconds if res else max(0.0, time.monotonic() - started)
+                ),
+                "tier_cutoffs": dict(res.tier_cutoffs) if res else {},
+            }
         except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "Leaderboard poll failed for event_id=%s: %s", event.get("id"), exc
-            )
-            if self.error_log is not None:
-                await self.error_log.log(
-                    severity="ERROR",
-                    component="leaderboard",
-                    error_type=type(exc).__name__,
-                    message=str(exc),
-                    exc=exc,
-                    event_id=str(event.get("id")) if event.get("id") else None,
-                    bot_action="kept last good snapshot",
-                )
-            if raise_on_error:
-                raise
-            return False
+            meta = self.get_last_fetch_meta(ev_id) or {}
+            return {
+                "status": meta.get("status", "error"),
+                "changed": False,
+                "message": str(exc),
+                "duration_seconds": max(0.0, time.monotonic() - started),
+            }
 
     async def run_once(self) -> int:
         updated = 0

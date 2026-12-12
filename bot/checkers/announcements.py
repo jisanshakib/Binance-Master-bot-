@@ -955,11 +955,108 @@ class AnnouncementChecker:
         event_service: EventService,
         db: Any,
         error_log: Any | None = None,
+        gemini: Any | None = None,
     ) -> None:
         self.http = http_client
         self.events = event_service
         self.db = db
         self.error_log = error_log
+        self.gemini = gemini
+
+    async def try_gemini_ambiguous_draft(
+        self,
+        article_code: str,
+        title: str,
+        body: str,
+        *,
+        landing_url: str | None = None,
+    ) -> tuple[dict[str, Any] | None, str]:
+        """When deterministic rules return None & Gemini is enabled, save a needs_review draft ONLY.
+
+        NEVER auto-publishes; failures are swallowed so deterministic checking is never blocked.
+        """
+        if self.gemini is None or not getattr(self.gemini, "enabled", False):
+            return None, "disabled"
+        if any(excl in title.lower() for excl in _NON_DEFI_TITLE_EXCLUSIONS):
+            return None, "excluded"
+        try:
+            cls_draft = await self.gemini.classify_ambiguous_announcement(title, body)
+            if cls_draft is None:
+                return None, "none"
+            field_draft = await self.gemini.extract_draft_fields(
+                title, body, cls_draft.event_type
+            )
+            url = f"{ANNOUNCEMENT_BASE_URL}{article_code}"
+            start_at = (
+                parse_utc_datetime(field_draft.period_start_utc)
+                if field_draft and field_draft.period_start_utc
+                else None
+            )
+            end_at = (
+                parse_utc_datetime(field_draft.period_end_utc)
+                if field_draft and field_draft.period_end_utc
+                else None
+            )
+            prize_text = (field_draft.prize_pool_text if field_draft else None) or ""
+            prize_amt, prize_tok = parse_money_amount_and_token(prize_text)
+
+            ai_meta = {
+                "label_en": cls_draft.label_en,
+                "label_bn": cls_draft.label_bn,
+                "suggested_type": cls_draft.event_type,
+                "confidence": cls_draft.confidence,
+                "reason": cls_draft.reason,
+                "discarded_unverified": (
+                    list(field_draft.discarded_unverified) if field_draft else []
+                ),
+            }
+            extra_en: dict[str, Any] = {
+                "ai_suggestion": ai_meta,
+                "ai_label_en": cls_draft.label_en,
+                "ai_label_bn": cls_draft.label_bn,
+            }
+            if field_draft:
+                if field_draft.pairs:
+                    extra_en["pairs"] = list(field_draft.pairs)
+                if field_draft.min_volume:
+                    extra_en["min_volume"] = field_draft.min_volume
+            if landing_url:
+                extra_en["landing_url"] = landing_url
+
+            # Always route AI suggestions to needs_review (NEVER auto-publish!)
+            cand = EventCandidate(
+                source="binance_announcement",
+                source_event_id=str(article_code),
+                event_type=cls_draft.event_type,
+                start_at=start_at,
+                end_at=end_at,
+                prize_pool_text=prize_text,
+                prize_pool_amount=prize_amt,
+                prize_token=prize_tok,
+                official_url=url,
+                detail_en={
+                    "title": (field_draft.title if field_draft and field_draft.title else title),
+                    "short_title": title[:28].strip(),
+                    "how_to_join": "",
+                    "reward_text": prize_text,
+                    "rank_table_json": [],
+                    "extra_json": extra_en,
+                },
+                detail_bn=None,
+                leaderboard_url=landing_url if cls_draft.event_type == "spot_tournament" else None,
+            )
+            existing = await self.db.get_event_by_source(cand.source, cand.source_event_id)
+            if existing is not None:
+                return existing, "exists"
+            # Force needs_review=True regardless of validation so admin MUST approve
+            ev_row = await self.events.ingest_ai_review_draft(
+                cand,
+                review_reason=f"{cls_draft.label_en} / {cls_draft.label_bn}: {cls_draft.reason}",
+            )
+            return ev_row, "needs_review"
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Gemini ambiguous draft skipped (non-blocking): %s", exc)
+            return None, "error"
 
     async def fetch_recent_articles(
         self,
@@ -1060,7 +1157,22 @@ class AnnouncementChecker:
                 if not code or not title:
                     continue
                 # Quick pre-filter on title before fetching full body
-                if classify_announcement(title, "") is None:
+                pre_cls = classify_announcement(title, "")
+                if pre_cls is None:
+                    # Optional guarded Gemini fallback ONLY for ambiguous announcements when enabled
+                    if self.gemini is not None and getattr(self.gemini, "enabled", False):
+                        try:
+                            detail = await self.fetch_article_detail(code)
+                            if detail:
+                                body = _extract_body_text(detail)
+                                landing_url = _extract_landing_url(detail, body)
+                                await self.try_gemini_ambiguous_draft(
+                                    code, title, body, landing_url=landing_url
+                                )
+                        except Exception as g_exc:  # noqa: BLE001
+                            logger.warning(
+                                "Non-blocking Gemini check failed for code=%s: %s", code, g_exc
+                            )
                     continue
                 try:
                     detail = await self.fetch_article_detail(code)

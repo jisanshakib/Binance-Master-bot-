@@ -133,19 +133,19 @@ async def test_error_logs_auth_non_admin_blocked_admin_view_only_owner_can_clear
     assert "Binance Events Tracker" in r_norm["text"]
     assert "Error Logs" not in r_norm["text"]
 
-    # 3. Appointed admin CAN view & copy logs, CANNOT see or use Clear logs!
+    # 3. Appointed admin CAN view, download .txt & copy logs, CANNOT see or use Clear logs!
     await admin_handlers.admin_command(FakeUpdate(8101, text="/admin"), ctx)
     r_adm_logs = await tap_button(8101, "🧾 Error Logs", ctx)
     adm_btns = extract_button_texts(r_adm_logs["reply_markup"])
+    assert "📄 Download Error Logs (.txt)" in adm_btns
+    assert "📄 Download Last 50 (.txt)" in adm_btns
     assert "📋 Copy last 10 errors" in adm_btns
     assert "🗑 Clear logs" not in adm_btns
 
-    # Tap entry -> detail -> Copy for Muse
-    entry_btn = next(b for b in adm_btns if entry["log_id"] in b)
-    r_det = await tap_button(8101, entry_btn, ctx)
-    assert entry["log_id"] in r_det["text"]
-
-    await admin_handlers._copy_error_log_for_muse(FakeUpdate(8101, text="📋 Copy for Muse"), ctx, entry["log_id"])
+    # Direct Copy for Muse helper still works cleanly
+    await admin_handlers._copy_error_log_for_muse(
+        FakeUpdate(8101, text="📋 Copy for Muse"), ctx, entry["log_id"]
+    )
     assert any(
         m["chat_id"] == 8101 and "--- BOT ERROR REPORT ---" in m["text"]
         for m in bot.sent_messages

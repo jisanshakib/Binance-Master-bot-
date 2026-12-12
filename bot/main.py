@@ -12,12 +12,10 @@ from telegram import Update
 from telegram.ext import Application, ApplicationBuilder
 
 from bot.cache import BotCache
-from bot.checkers.alpha import AlphaChecker
 from bot.checkers.announcements import AnnouncementChecker
 from bot.checkers.http_client import OfficialBinanceClient
 from bot.checkers.leaderboard import LeaderboardChecker
 from bot.checkers.onchain import OnChainChecker, RpcPool
-from bot.checkers.web3 import Web3Checker
 from bot.config import Settings, configure_logging, load_settings
 from bot.db import Database
 from bot.formatting import format_utc_dhaka
@@ -30,6 +28,7 @@ from bot.i18n import normalize_lang, t
 from bot.security import RateLimiter
 from bot.services.error_log import ErrorLogService
 from bot.services.events import EventService
+from bot.services.gemini import GeminiAdvisor
 from bot.services.notify import NotificationService
 from bot.services.scanner import FullScanService
 
@@ -161,6 +160,12 @@ def build_application(settings: Settings) -> Application:
                 message=f"Health HTTP server listening on 0.0.0.0:{health_server.bound_port} (/healthz)",
                 bot_action="serving GET/HEAD health checks",
             )
+        gemini = GeminiAdvisor(
+            api_key=settings.gemini_api_key,
+            model=settings.gemini_model,
+            redactor=error_log.redactor,
+            db=db,
+        )
         notifier = NotificationService(
             db=db, bot=app.bot, cache=cache, error_log=error_log
         )
@@ -169,13 +174,7 @@ def build_application(settings: Settings) -> Application:
         )
 
         ann_checker = AnnouncementChecker(
-            http_client, event_service, db, error_log=error_log
-        )
-        alpha_checker = AlphaChecker(
-            http_client, event_service, db, error_log=error_log
-        )
-        web3_checker = Web3Checker(
-            http_client, event_service, db, error_log=error_log
+            http_client, event_service, db, error_log=error_log, gemini=gemini
         )
         lb_checker = LeaderboardChecker(
             http_client, db, notifier, cache=cache, error_log=error_log
@@ -184,10 +183,14 @@ def build_application(settings: Settings) -> Application:
             rpc_pool, db, cache=cache, error_log=error_log
         )
 
+        # Only live-verified official sources run by default in production:
+        # 1. Binance CMS Announcements API (Spot, Alpha Trading, Alpha Points, DeFi, Booster)
+        # 2. Binance growth-paas Leaderboard API (Spot After-Top-1,000)
+        # 3. Ethereum/BSC JSON-RPC On-Chain Mint Logs (DeFi vaults)
+        # Unverified direct /alpha-trade/airdrop/list and /wallet-direct/*/campaign/list
+        # currently return HTTP 404 live and are NOT polled to avoid noise & degraded health.
         checkers = {
             "announcements": ann_checker,
-            "alpha": alpha_checker,
-            "web3": web3_checker,
             "leaderboard": lb_checker,
             "onchain": onchain_checker,
         }
@@ -203,6 +206,7 @@ def build_application(settings: Settings) -> Application:
         app.bot_data["cache"] = cache
         app.bot_data["rate_limiter"] = rate_limiter
         app.bot_data["error_log"] = error_log
+        app.bot_data["gemini"] = gemini
         app.bot_data["notifier"] = notifier
         app.bot_data["event_service"] = event_service
         app.bot_data["checkers"] = checkers
@@ -216,22 +220,13 @@ def build_application(settings: Settings) -> Application:
                 cache.stats(),
             )
 
-        # Schedule background polling jobs in the SAME worker process (§5.2, §9)
+        # Schedule background polling jobs for live-verified sources only (§1B, §9)
         scheduler.add_job(
             _bounded,
             "interval",
             args=[ann_checker.run_once],
             seconds=settings.announcement_poll_seconds,
             id="announcements",
-            max_instances=1,
-            coalesce=True,
-        )
-        scheduler.add_job(
-            _bounded,
-            "interval",
-            args=[alpha_checker.run_once],
-            seconds=settings.alpha_poll_seconds,
-            id="alpha",
             max_instances=1,
             coalesce=True,
         )
@@ -250,15 +245,6 @@ def build_application(settings: Settings) -> Application:
             args=[onchain_checker.run_once],
             seconds=settings.defi_onchain_poll_seconds,
             id="onchain",
-            max_instances=1,
-            coalesce=True,
-        )
-        scheduler.add_job(
-            _bounded,
-            "interval",
-            args=[web3_checker.run_once],
-            seconds=settings.web3_poll_seconds,
-            id="web3",
             max_instances=1,
             coalesce=True,
         )
@@ -318,6 +304,9 @@ def build_application(settings: Settings) -> Application:
                 )
             except Exception:  # noqa: BLE001
                 pass
+        gemini_svc = app.bot_data.get("gemini")
+        if gemini_svc is not None:
+            await gemini_svc.close()
         await http_client.close()
         await rpc_pool.close()
         await db.close()

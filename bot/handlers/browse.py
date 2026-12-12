@@ -103,8 +103,8 @@ async def _trigger_subcategory_refresh(
     checkers: dict[str, Any] = context.bot_data.get("checkers") or {}
     tasks: list[Any] = []
     if subcat_key == "spot_trading_tournament":
-        if "leaderboard" in checkers:
-            tasks.append(checkers["leaderboard"].run_once())
+        # Cache-first policy: NEVER fetch leaderboard HTTP on public user taps;
+        # leaderboards update only on modest schedule, Owner Scan, or Admin Update Leaderboard.
         if "announcements" in checkers:
             tasks.append(checkers["announcements"].run_once())
     elif subcat_key == "defi_event":
@@ -247,12 +247,11 @@ async def show_subcategory(
 async def _trigger_event_refresh(
     context: ContextTypes.DEFAULT_TYPE, event: dict[str, Any]
 ) -> None:
+    """User Refresh re-reads DB/cache for Spot leaderboards (NEVER triggers Binance leaderboard HTTP per user tap)."""
     checkers: dict[str, Any] = context.bot_data.get("checkers") or {}
     etype = event.get("event_type")
     try:
-        if etype == "spot_tournament" and "leaderboard" in checkers:
-            await asyncio.wait_for(checkers["leaderboard"].check_event(event), timeout=6.0)
-        elif etype == "defi" and "onchain" in checkers:
+        if etype == "defi" and "onchain" in checkers:
             await asyncio.wait_for(
                 checkers["onchain"].scan_event_by_id(str(event["id"])), timeout=6.0
             )

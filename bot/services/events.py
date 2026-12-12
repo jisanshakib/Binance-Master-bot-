@@ -715,6 +715,72 @@ class EventService:
             await self.notifier.notify_new_event(created)
         return created, "created"
 
+    async def ingest_ai_review_draft(
+        self,
+        candidate: EventCandidate,
+        *,
+        review_reason: str,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        """Persist a Gemini-suggested event strictly as needs_review (NEVER auto-published, NEVER notified)."""
+        existing = await self.db.get_event_by_source(
+            candidate.source, candidate.source_event_id
+        )
+        if existing is not None:
+            return existing
+        subcat_key = EVENT_TYPE_TO_SUBCATEGORY_KEY.get(candidate.event_type)
+        subcat = await self.db.get_subcategory_by_key(subcat_key) if subcat_key else None
+        if not subcat:
+            return None
+
+        detail_bn = self._prepare_bn_detail(candidate)
+        now_dt = now_utc or datetime.now(timezone.utc)
+        db_start = candidate.start_at or now_dt
+        db_end = candidate.end_at or (db_start + timedelta(days=1))
+        if db_end <= db_start:
+            db_end = db_start + timedelta(days=1)
+        status = (
+            compute_status_from_dates(candidate.start_at, candidate.end_at, now_utc)
+            if (
+                candidate.start_at is not None
+                and candidate.end_at is not None
+                and candidate.start_at < candidate.end_at
+            )
+            else "upcoming"
+        )
+        core_hash = compute_core_hash(
+            candidate.detail_en.get("title") or "",
+            candidate.start_at,
+            candidate.end_at,
+            candidate.prize_pool_text or "",
+            candidate.prize_token or "",
+        )
+        return await self.db.insert_event_with_details(
+            {
+                "source": candidate.source,
+                "source_event_id": candidate.source_event_id,
+                "subcategory_id": subcat["id"],
+                "event_type": candidate.event_type,
+                "status": status,
+                "is_hidden": False,
+                "is_manual": False,
+                "start_at": db_start,
+                "end_at": db_end,
+                "prize_pool_text": candidate.prize_pool_text or "Not published",
+                "prize_pool_amount": candidate.prize_pool_amount,
+                "prize_token": candidate.prize_token,
+                "official_url": candidate.official_url,
+                "source_hash": core_hash,
+                "locked_fields": [],
+                "needs_review": True,
+                "review_reason": review_reason[:400],
+                "notify_on_change": False,
+                "leaderboard_url": candidate.leaderboard_url,
+            },
+            candidate.detail_en,
+            detail_bn,
+        )
+
     async def _merge_unlocked_details(
         self,
         event: dict[str, Any],

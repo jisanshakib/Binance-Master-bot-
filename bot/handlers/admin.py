@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import io
 import logging
 import re
+import time
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -25,9 +27,11 @@ from bot.handlers.start import show_main_menu
 from bot.i18n import normalize_lang, t
 from bot.security import invalidate_role_session, resolve_user_role, sanitize_text
 from bot.services.error_log import (
+    ERROR_LOGS_TXT_MAX_ENTRIES,
     ErrorSecretRedactor,
     format_copy_for_muse,
     format_copy_last_10,
+    format_error_logs_txt_report,
 )
 from bot.services.events import (
     EventCandidate,
@@ -47,6 +51,9 @@ logger = logging.getLogger(__name__)
 
 ERROR_LOGS_PER_PAGE = 10
 ADMIN_EVENTS_PER_PAGE = 10
+ERROR_TXT_DOWNLOAD_COOLDOWN_SECONDS = 10.0
+
+_ERROR_TXT_LAST_DOWNLOAD: dict[int, float] = {}
 
 _SEVERITY_ICON = {
     "CRITICAL": "🚨",
@@ -231,7 +238,12 @@ def _get_redactor(context: ContextTypes.DEFAULT_TYPE) -> ErrorSecretRedactor:
         return err_svc.redactor
     settings = context.bot_data.get("settings")
     secrets = settings.secrets_for_redaction() if settings is not None else ()
-    return ErrorSecretRedactor(secrets)
+    owner_id = (
+        settings.owner_telegram_id
+        if settings is not None
+        else context.bot_data.get("owner_id")
+    )
+    return ErrorSecretRedactor(secrets, owner_telegram_id=owner_id)
 
 
 async def _reply_owner_only(
@@ -441,6 +453,10 @@ async def _dispatch_admin_action(
         await _admin_approve_event(update, context, str(action_obj["event_id"]))
     elif act == "adm_refresh":
         await _admin_refresh_event(update, context, str(action_obj["event_id"]))
+    elif act == "adm_update_lb":
+        await _admin_update_leaderboard(update, context, str(action_obj["event_id"]))
+    elif act == "adm_ai_bn_draft":
+        await _admin_ai_bn_draft(update, context, str(action_obj["event_id"]))
     elif act == "adm_after1000_ask":
         await _admin_after_1000_prompt(update, context, str(action_obj["event_id"]))
     elif act == "adm_scan_all":
@@ -479,6 +495,14 @@ async def _dispatch_admin_action(
             filter_key=str(action_obj.get("filter", "all")),
             page=int(action_obj.get("page", 0)),
         )
+    elif act == "adm_err_download_txt":
+        await _download_error_logs_txt(
+            update,
+            context,
+            limit=int(action_obj.get("limit", ERROR_LOGS_TXT_MAX_ENTRIES)),
+        )
+    elif act == "adm_err_explain_bn":
+        await _admin_explain_latest_error_bn(update, context)
     elif act == "adm_err_view":
         await _show_error_log_detail(update, context, str(action_obj["log_id"]))
     elif act == "adm_err_copy":
@@ -724,6 +748,16 @@ async def _show_admin_event_actions(
         if ev.get("review_reason")
         else ""
     )
+    fetch_line = ""
+    if ev.get("event_type") == "spot_tournament":
+        checkers = context.bot_data.get("checkers") or {}
+        lb_chk = checkers.get("leaderboard")
+        meta = lb_chk.get_last_fetch_meta(event_id) if lb_chk and hasattr(lb_chk, "get_last_fetch_meta") else None
+        if meta:
+            fetch_line = (
+                f"\n📊 Last leaderboard fetch: <code>{escape(str(meta.get('status', '-')))}</code> "
+                f"at {escape(str(meta.get('last_fetch_at', '-'))[:19])} UTC"
+            )
     text = (
         t(
             lang,
@@ -736,6 +770,7 @@ async def _show_admin_event_actions(
             locked=locked_str,
         )
         + reason_line
+        + fetch_line
     )
     if prefix_note:
         text = f"{prefix_note}\n\n{text}"
@@ -743,7 +778,11 @@ async def _show_admin_event_actions(
     edit_lbl = t(lang, "btn_admin_edit")
     hide_lbl = t(lang, "btn_admin_unhide") if ev.get("is_hidden") else t(lang, "btn_admin_hide")
     del_lbl = t(lang, "btn_admin_restore") if ev["status"] == "deleted" else t(lang, "btn_admin_delete")
-    ref_lbl = t(lang, "btn_admin_refresh_now")
+    ref_lbl = (
+        t(lang, "btn_admin_update_leaderboard")
+        if ev.get("event_type") == "spot_tournament"
+        else t(lang, "btn_admin_refresh_now")
+    )
     back_lbl = t(lang, "btn_back")
     panel_lbl = t(lang, "btn_admin_panel")
 
@@ -761,7 +800,10 @@ async def _show_admin_event_actions(
             "action": "adm_restore" if ev["status"] == "deleted" else "adm_del_ask",
             "event_id": event_id,
         },
-        ref_lbl: {"action": "adm_refresh", "event_id": event_id},
+        ref_lbl: {
+            "action": "adm_update_lb" if ev.get("event_type") == "spot_tournament" else "adm_refresh",
+            "event_id": event_id,
+        },
         back_lbl: {"action": "adm_events"},
         panel_lbl: {"action": "adm_menu"},
     }
@@ -769,6 +811,11 @@ async def _show_admin_event_actions(
         a1000_lbl = t(lang, "btn_admin_set_after_1000")
         rows.append([a1000_lbl])
         bmap[a1000_lbl] = {"action": "adm_after1000_ask", "event_id": event_id}
+    gemini = context.bot_data.get("gemini")
+    if gemini is not None and getattr(gemini, "enabled", False) and ev["status"] != "deleted":
+        ai_bn_lbl = t(lang, "btn_admin_ai_bn_draft")
+        rows.append([ai_bn_lbl])
+        bmap[ai_bn_lbl] = {"action": "adm_ai_bn_draft", "event_id": event_id}
     if ev.get("needs_review") and ev["status"] != "deleted":
         app_lbl = t(lang, "btn_admin_approve_publish")
         rows.append([app_lbl])
@@ -930,6 +977,142 @@ async def _admin_refresh_event(
                 )
             prefix_note = "⚠️ Live refresh failed — kept last good data (logged in Error Logs)."
     await _show_admin_event_actions(update, context, event_id, prefix_note=prefix_note)
+
+
+async def _admin_update_leaderboard(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, event_id: str
+) -> None:
+    """Admin/Owner polite Update Leaderboard: progress -> fetch -> compute -> save -> BN/EN summary."""
+    user_id = update.effective_user.id
+    if not await _is_live_admin(context, user_id):
+        await show_main_menu(update, context)
+        return
+
+    db = context.bot_data["db"]
+    lang = await _get_admin_lang(db, user_id)
+    ev = await db.get_event(event_id)
+    checkers = context.bot_data.get("checkers") or {}
+    lb = checkers.get("leaderboard")
+    if not ev or lb is None:
+        await _show_admin_event_actions(
+            update, context, event_id, prefix_note="⚠️ Leaderboard checker unavailable."
+        )
+        return
+
+    # Respect cooldown BEFORE sending a progress message (zero HTTP!)
+    rem = lb.manual_cooldown_remaining(event_id) if hasattr(lb, "manual_cooldown_remaining") else 0
+    if rem > 0:
+        await _show_admin_event_actions(
+            update,
+            context,
+            event_id,
+            prefix_note=t(lang, "lb_update_cooldown", seconds=rem),
+        )
+        return
+
+    if update.effective_message is not None:
+        try:
+            await update.effective_message.reply_text(
+                text=t(lang, "lb_update_progress"),
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    res = await lb.manual_update_event(ev)
+    status = res.get("status")
+    if status == "cooldown":
+        note = t(lang, "lb_update_cooldown", seconds=res.get("remaining_seconds", 60))
+    elif status in ("updated", "unchanged"):
+        if status == "updated":
+            _invalidate_event_cache(context, event_id, ev.get("subcategory_id"))
+        det = await db.get_event_detail(event_id, lang) or await db.get_event_detail(event_id, "en") or {}
+        from bot.checkers.leaderboard import extract_proportional_tier
+
+        pool_amt, token, cap = extract_proportional_tier(det, ev)
+        headline = t(
+            lang,
+            "lb_update_summary_updated" if status == "updated" else "lb_update_summary_unchanged",
+        )
+        lines = [headline]
+        ranked = res.get("ranked_total")
+        a1000_cnt = res.get("after_1000_count")
+        a1000_vol = res.get("after_1000_total_volume")
+        if ranked is not None:
+            if a1000_cnt is not None and a1000_cnt > 0 and a1000_vol is not None and a1000_vol > 0:
+                lines.append(
+                    f"• <b>{t(lang, 'label_after_1000')}:</b> "
+                    f"{escape(t(lang, 'spot_after_1000_users', count=f'{int(a1000_cnt):,}'))}"
+                    f"{escape(t(lang, 'spot_ranked_suffix', ranked=f'{int(ranked):,}'))}"
+                )
+                lines.append(
+                    f"• <b>{t(lang, 'label_after_1000_volume')}:</b> {escape(format_usd_amount(a1000_vol))}"
+                )
+                if pool_amt is not None and pool_amt > 0 and token:
+                    per_1000 = (pool_amt / a1000_vol) * Decimal("1000")
+                    cap_part = (
+                        t(lang, "spot_cap_suffix", cap=format_decimal(cap), token=token)
+                        if cap is not None
+                        else ""
+                    )
+                    lines.append(
+                        f"• <b>{t(lang, 'label_per_1000_volume')}:</b> "
+                        f"~{escape(format_reward_estimate(per_1000))} {escape(token)}{escape(cap_part)}"
+                    )
+            else:
+                lines.append(
+                    f"• <b>{t(lang, 'label_after_1000')}:</b> "
+                    f"{escape(t(lang, 'spot_under_1000_notice', ranked=f'{int(ranked):,}'))}"
+                )
+        if res.get("binance_updated_at") is not None:
+            lines.append(
+                f"• <b>{t(lang, 'label_leaderboard_updated')}:</b> "
+                f"{escape(format_utc_dhaka(res['binance_updated_at'], lang))}"
+            )
+        pages = int(res.get("pages_fetched") or 0)
+        dur = float(res.get("duration_seconds") or 0.0)
+        lines.append(f"• Pages: <b>{pages}</b> | Duration: <b>{dur:.2f}s</b>")
+        note = "\n".join(lines)
+    elif status == "blocked_202":
+        note = t(lang, "lb_update_blocked_202")
+    else:
+        note = t(lang, "lb_update_failed")
+    await _show_admin_event_actions(update, context, event_id, prefix_note=note)
+
+
+async def _admin_ai_bn_draft(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, event_id: str
+) -> None:
+    """Generate a guarded AI Bengali translation draft labelled 'AI সাজেশন — অ্যাডমিন রিভিউ'."""
+    db = context.bot_data["db"]
+    user_id = update.effective_user.id
+    gemini = context.bot_data.get("gemini")
+    if gemini is None or not getattr(gemini, "enabled", False):
+        await _show_admin_event_actions(
+            update, context, event_id, prefix_note="ℹ️ Gemini AI advisor is OFF (GEMINI_API_KEY not set)."
+        )
+        return
+    det_en = await db.get_event_detail(event_id, "en")
+    if not det_en:
+        await _show_admin_event_actions(update, context, event_id, prefix_note="⚠️ English detail not found.")
+        return
+    draft = await gemini.draft_bengali_translation(det_en, admin_id=user_id, event_id=event_id)
+    if draft is None:
+        await _show_admin_event_actions(
+            update, context, event_id, prefix_note="⚠️ AI Bengali draft unavailable right now (non-blocking)."
+        )
+        return
+    lines = [
+        f"🤖 <b>{escape(draft.label_en)} / {escape(draft.label_bn)}</b>",
+        f"<b>Title (BN):</b> {escape(draft.title_bn or '(discarded / unchanged)')}",
+        f"<b>Short Title (BN):</b> {escape(draft.short_title_bn or '(discarded / unchanged)')}",
+    ]
+    if draft.how_to_join_bn:
+        lines.append(f"<b>How to Join (BN):</b>\n{escape(draft.how_to_join_bn)}")
+    if draft.discarded_unverified:
+        lines.append(f"<i>Discarded unverified fields: {escape(', '.join(draft.discarded_unverified))}</i>")
+    await _show_admin_event_actions(update, context, event_id, prefix_note="\n".join(lines))
 
 
 # ------------------------------------------------------------------
@@ -1544,7 +1727,7 @@ async def _admin_after_1000_receive(
 
 
 # ------------------------------------------------------------------
-# Admin-Only Error Logs UI (Reply Keyboard)
+# Admin-Only Error Logs UI (Summary + Downloadable .txt + Clear)
 # ------------------------------------------------------------------
 async def _show_error_logs_list(
     update: Update,
@@ -1561,13 +1744,18 @@ async def _show_error_logs_list(
     summary = await db.get_error_logs_summary()
     entries, total = await db.list_error_logs(
         filter_key=filter_key,
-        limit=ERROR_LOGS_PER_PAGE,
-        offset=page * ERROR_LOGS_PER_PAGE,
+        limit=1,
+        offset=0,
     )
 
     last_crit = (
         escape(format_utc_dhaka(summary["last_critical_at"], lang))
         if summary.get("last_critical_at")
+        else "-"
+    )
+    last_err = (
+        escape(format_utc_dhaka(entries[0].get("last_seen_at"), lang))
+        if entries
         else "-"
     )
     checker_lines: list[str] = []
@@ -1581,7 +1769,8 @@ async def _show_error_logs_list(
         status_mark = "❌" if st.get("last_error") else "✅"
         checker_lines.append(f"  {status_mark} <code>{cname}</code>: ok={escape(ok_time)}")
     checkers_block = (
-        "<b>Checkers:</b>\n" + "\n".join(checker_lines) if checker_lines else ""
+        f"<b>Last Error:</b> {last_err}\n"
+        + ("<b>Checkers:</b>\n" + "\n".join(checker_lines) if checker_lines else "")
     )
 
     header = t(
@@ -1598,60 +1787,41 @@ async def _show_error_logs_list(
     )
     if prefix_note:
         header = f"{prefix_note}\n\n{header}"
-    if not entries:
+    if total == 0:
         header += f"\n\n<i>{escape(t(lang, 'err_logs_empty'))}</i>"
 
+    dl_all_lbl = t(lang, "btn_err_download_txt")
+    dl_50_lbl = t(lang, "btn_err_download_last50")
+    copy10_lbl = t(lang, "btn_err_copy_last10")
+    back_lbl = t(lang, "btn_back")
+    panel_lbl = t(lang, "btn_admin_panel")
+
     rows: list[list[str]] = [
-        ["All", "🚨 Crit", "❌ Err", "⚠️ Warn"],
-        ["Checkers", "Telegram", "DB"],
+        [dl_all_lbl],
+        [dl_50_lbl],
     ]
     bmap: dict[str, dict[str, Any]] = {
-        "All": {"action": "adm_err_list", "filter": "all", "page": 0},
-        "🚨 Crit": {"action": "adm_err_list", "filter": "critical", "page": 0},
-        "❌ Err": {"action": "adm_err_list", "filter": "error", "page": 0},
-        "⚠️ Warn": {"action": "adm_err_list", "filter": "warning", "page": 0},
-        "Checkers": {"action": "adm_err_list", "filter": "checker", "page": 0},
-        "Telegram": {"action": "adm_err_list", "filter": "telegram", "page": 0},
-        "DB": {"action": "adm_err_list", "filter": "db", "page": 0},
+        dl_all_lbl: {"action": "adm_err_download_txt", "limit": ERROR_LOGS_TXT_MAX_ENTRIES},
+        dl_50_lbl: {"action": "adm_err_download_txt", "limit": 50},
+        copy10_lbl: {"action": "adm_err_copy10", "filter": "all"},
+        back_lbl: {"action": "adm_menu"},
+        panel_lbl: {"action": "adm_menu"},
     }
 
-    for entry in entries:
-        icon = _SEVERITY_ICON.get(entry.get("severity", "ERROR"), "❌")
-        occ = int(entry.get("occurrence_count") or 1)
-        occ_tag = f" (x{occ})" if occ > 1 else ""
-        label = f"{icon} {entry['log_id']} • {entry['component']}{occ_tag}"
-        rows.append([label])
-        bmap[label] = {"action": "adm_err_view", "log_id": entry["log_id"]}
-
-    total_pages = max(1, (total + ERROR_LOGS_PER_PAGE - 1) // ERROR_LOGS_PER_PAGE)
-    if total_pages > 1:
-        nav: list[str] = []
-        if page > 0:
-            p_lbl = t(lang, "btn_prev_page")
-            nav.append(p_lbl)
-            bmap[p_lbl] = {"action": "adm_err_list", "filter": filter_key, "page": page - 1}
-        if page + 1 < total_pages:
-            n_lbl = t(lang, "btn_next_page")
-            nav.append(n_lbl)
-            bmap[n_lbl] = {"action": "adm_err_list", "filter": filter_key, "page": page + 1}
-        if nav:
-            rows.append(nav)
-        header += f"\n<i>Page {page + 1}/{total_pages}</i>"
-
-    copy10_lbl = t(lang, "btn_err_copy_last10")
     action_row = [copy10_lbl]
-    bmap[copy10_lbl] = {"action": "adm_err_copy10", "filter": filter_key}
     if is_owner:
         clr_lbl = t(lang, "btn_err_clear")
         action_row.append(clr_lbl)
         bmap[clr_lbl] = {"action": "adm_err_clear_ask"}
     rows.append(action_row)
 
-    back_lbl = t(lang, "btn_back")
-    panel_lbl = t(lang, "btn_admin_panel")
+    gemini = context.bot_data.get("gemini")
+    if gemini is not None and getattr(gemini, "enabled", False) and total > 0:
+        exp_lbl = t(lang, "btn_err_explain_bn")
+        rows.append([exp_lbl])
+        bmap[exp_lbl] = {"action": "adm_err_explain_bn"}
+
     rows.append([back_lbl, panel_lbl])
-    bmap[back_lbl] = {"action": "adm_menu"}
-    bmap[panel_lbl] = {"action": "adm_menu"}
 
     await show_screen(
         update,
@@ -1663,6 +1833,118 @@ async def _show_error_logs_list(
         lang=lang,
         state_json={"filter": filter_key, "page": page},
     )
+
+
+async def _download_error_logs_txt(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    limit: int = ERROR_LOGS_TXT_MAX_ENTRIES,
+) -> None:
+    """Generate a secret-redacted .txt error log report and send as a Telegram document to requester ONLY."""
+    user_id = update.effective_user.id
+    if not await _is_live_admin(context, user_id):
+        await show_main_menu(update, context)
+        return
+
+    db = context.bot_data["db"]
+    lang = await _get_admin_lang(db, user_id)
+
+    cooldown = float(
+        context.bot_data.get(
+            "error_txt_download_cooldown", ERROR_TXT_DOWNLOAD_COOLDOWN_SECONDS
+        )
+    )
+    last_dl = _ERROR_TXT_LAST_DOWNLOAD.get(user_id, 0.0)
+    now_mono = time.monotonic()
+    if cooldown > 0 and last_dl > 0 and (now_mono - last_dl) < cooldown:
+        rem = max(1, int(cooldown - (now_mono - last_dl) + 0.999))
+        await _show_error_logs_list(
+            update,
+            context,
+            prefix_note=t(lang, "err_download_rate_limited", seconds=rem),
+        )
+        return
+
+    capped_limit = max(1, min(int(limit), ERROR_LOGS_TXT_MAX_ENTRIES))
+    summary = await db.get_error_logs_summary()
+    entries, total = await db.list_error_logs(
+        filter_key="all", limit=capped_limit, offset=0
+    )
+    if not entries:
+        await _show_error_logs_list(
+            update, context, prefix_note=t(lang, "err_download_empty")
+        )
+        return
+
+    redactor = _get_redactor(context)
+    filename, content_bytes, included_count, truncated = format_error_logs_txt_report(
+        entries,
+        summary=summary,
+        total_in_db=total,
+        max_entries=capped_limit,
+        redactor=redactor,
+    )
+    doc_buf = io.BytesIO(content_bytes)
+    doc_buf.name = filename
+
+    await context.bot.send_document(
+        chat_id=user_id,
+        document=doc_buf,
+        filename=filename,
+        caption=t(lang, "err_download_caption", count=included_count),
+    )
+    _ERROR_TXT_LAST_DOWNLOAD[user_id] = now_mono
+    await db.log_audit(
+        user_id,
+        "download_error_logs_txt",
+        None,
+        {
+            "filename": filename,
+            "included_count": included_count,
+            "limit": capped_limit,
+            "truncated": truncated,
+        },
+    )
+    await _show_error_logs_list(
+        update,
+        context,
+        prefix_note=f"📄 Sent <code>{escape(filename)}</code> ({included_count} errors).",
+    )
+
+
+async def _admin_explain_latest_error_bn(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Explain the latest Error Log entry in simple Bengali via guarded Gemini (admin-only)."""
+    user_id = update.effective_user.id
+    if not await _is_live_admin(context, user_id):
+        await show_main_menu(update, context)
+        return
+    db = context.bot_data["db"]
+    gemini = context.bot_data.get("gemini")
+    if gemini is None or not getattr(gemini, "enabled", False):
+        await _show_error_logs_list(
+            update, context, prefix_note="ℹ️ Gemini AI advisor is OFF."
+        )
+        return
+    entries, _ = await db.list_error_logs(filter_key="all", limit=1, offset=0)
+    if not entries:
+        await _show_error_logs_list(update, context, prefix_note="ℹ️ No error logs found.")
+        return
+    latest = entries[0]
+    exp = await gemini.explain_error_log_bn(latest, admin_id=user_id)
+    if exp is None:
+        await _show_error_logs_list(
+            update, context, prefix_note="⚠️ AI explanation unavailable right now."
+        )
+        return
+    note = (
+        f"🤖 <b>{escape(exp.label_bn)}</b> (<code>{escape(latest['log_id'])}</code>)\n"
+        f"<b>সারাংশ:</b> {escape(exp.summary_bn)}\n"
+        f"<b>সম্ভাব্য কারণ:</b> {escape(exp.likely_cause_bn)}\n"
+        f"<b>করণীয়:</b> {escape(exp.suggested_check_bn)}"
+    )
+    await _show_error_logs_list(update, context, prefix_note=note)
 
 
 async def _show_error_log_detail(

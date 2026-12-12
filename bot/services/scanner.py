@@ -42,6 +42,12 @@ class ScanReport:
     defi_added: int = 0
     defi_skipped: int = 0
     defi_needs_review: int = 0
+    per_type: dict[str, dict[str, int]] = field(
+        default_factory=lambda: {
+            k: {"found": 0, "added": 0, "skipped": 0, "needs_review": 0}
+            for k in EVENT_TYPE_CATEGORY_LABEL
+        }
+    )
     duration_seconds: float = 0.0
 
     def to_audit_dict(self) -> dict[str, Any]:
@@ -58,6 +64,7 @@ class ScanReport:
             "defi_added": self.defi_added,
             "defi_skipped": self.defi_skipped,
             "defi_needs_review": self.defi_needs_review,
+            "per_type": self.per_type,
             "duration_seconds": round(self.duration_seconds, 2),
         }
 
@@ -93,6 +100,16 @@ def format_scan_summary(report: ScanReport, lang: str) -> str:
         f"found=<b>{report.defi_found}</b>, added=<b>{report.defi_added}</b>, "
         f"skipped=<b>{report.defi_skipped}</b>, needs_review=<b>{report.defi_needs_review}</b>"
     )
+    type_lines = []
+    for etype, counts in report.per_type.items():
+        if counts.get("found", 0) > 0:
+            lbl = EVENT_TYPE_CATEGORY_LABEL[etype][1 if norm == "bn" else 0]
+            type_lines.append(
+                f"  • {escape(lbl)}: found={counts['found']}, added={counts['added']}, "
+                f"skipped={counts['skipped']}, review={counts['needs_review']}"
+            )
+    if type_lines:
+        lines.append("\n<b>Per-Type Breakdown:</b>\n" + "\n".join(type_lines))
 
     if report.failed_invalid:
         lines.append(f"\n<b>{t(norm, 'scan_section_invalid')}:</b>")
@@ -263,6 +280,10 @@ class FullScanService:
                 if cand.event_type not in EVENT_TYPE_TO_SUBCATEGORY_KEY:
                     continue
                 is_defi = cand.event_type == "defi"
+                bucket = report.per_type.setdefault(
+                    cand.event_type, {"found": 0, "added": 0, "skipped": 0, "needs_review": 0}
+                )
+                bucket["found"] += 1
                 if is_defi:
                     report.defi_found += 1
                 title = (cand.detail_en.get("title") or cand.source_event_id).strip()
@@ -276,6 +297,7 @@ class FullScanService:
 
                 if existing is not None:
                     report.skipped += 1
+                    bucket["skipped"] += 1
                     if is_defi:
                         report.defi_skipped += 1
                     if existing.get("is_hidden") or existing.get("status") in (
@@ -289,6 +311,7 @@ class FullScanService:
                     cand, now_utc=now_utc, allow_ended=False, notify=True
                 )
                 if action == "created" and ev_row is not None:
+                    bucket["added"] += 1
                     if is_defi:
                         report.defi_added += 1
                     cat_en, cat_bn = EVENT_TYPE_CATEGORY_LABEL.get(
@@ -304,11 +327,13 @@ class FullScanService:
                     )
                 elif action in ("unchanged", "updated", "skipped_hidden_or_deleted"):
                     report.skipped += 1
+                    bucket["skipped"] += 1
                     if is_defi:
                         report.defi_skipped += 1
                     if action == "skipped_hidden_or_deleted":
                         report.skipped_hidden_or_deleted += 1
                 else:
+                    bucket["needs_review"] += 1
                     if is_defi:
                         report.defi_needs_review += 1
                     reason = (

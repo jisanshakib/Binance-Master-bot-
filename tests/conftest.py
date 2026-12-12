@@ -803,6 +803,7 @@ class InMemoryDatabase:
 @dataclass
 class FakeBot:
     sent_messages: list[dict[str, Any]] = field(default_factory=list)
+    sent_documents: list[dict[str, Any]] = field(default_factory=list)
     blocked_user_ids: set[int] = field(default_factory=set)
     retry_once_user_ids: set[int] = field(default_factory=set)
     chats_by_username: dict[str, Any] = field(default_factory=dict)
@@ -816,6 +817,22 @@ class FakeBot:
         msg = {"chat_id": chat_id, "text": text, **kwargs}
         self.sent_messages.append(msg)
         return msg
+
+    async def send_document(
+        self, chat_id: int, document: Any, filename: str | None = None, **kwargs: Any
+    ) -> dict[str, Any]:
+        if chat_id in self.blocked_user_ids:
+            raise Forbidden("Forbidden: bot was blocked by the user")
+        raw_bytes = document.getvalue() if hasattr(document, "getvalue") else bytes(document)
+        rec = {
+            "chat_id": chat_id,
+            "filename": filename or getattr(document, "name", "file.txt"),
+            "content": raw_bytes,
+            "text": raw_bytes.decode("utf-8", errors="replace"),
+            **kwargs,
+        }
+        self.sent_documents.append(rec)
+        return rec
 
     async def get_chat(self, chat_id: str | int) -> Any:
         key = str(chat_id).lstrip("@").lower()
