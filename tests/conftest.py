@@ -1,0 +1,919 @@
+"""Shared test fixtures: faithful in-memory DB & fake Telegram objects for acceptance tests."""
+
+from __future__ import annotations
+
+import copy
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Any
+
+from telegram.error import Forbidden, RetryAfter
+
+
+class InMemoryStore:
+    """Persisted state store simulating Supabase Postgres across worker restarts."""
+
+    def __init__(self) -> None:
+        self.users: dict[int, dict[str, Any]] = {}
+        self.admins: dict[int, dict[str, Any]] = {}
+        self.categories: list[dict[str, Any]] = [
+            {
+                "id": 1,
+                "key": "binance_internal",
+                "name_bn": "বাইন্যান্স ইন্টারনাল",
+                "name_en": "Binance Internal",
+                "sort_order": 1,
+            },
+            {
+                "id": 2,
+                "key": "binance_web3",
+                "name_bn": "বাইন্যান্স ওয়েব৩",
+                "name_en": "Binance Web3",
+                "sort_order": 2,
+            },
+            {
+                "id": 3,
+                "key": "binance_alpha",
+                "name_bn": "বাইন্যান্স আলফা",
+                "name_en": "Binance Alpha",
+                "sort_order": 3,
+            },
+        ]
+        self.subcategories: list[dict[str, Any]] = [
+            {
+                "id": 1,
+                "category_id": 1,
+                "key": "spot_trading_tournament",
+                "name_bn": "স্পট ট্রেডিং টুর্নামেন্ট",
+                "name_en": "Spot Trading Tournament",
+                "sort_order": 1,
+            },
+            {
+                "id": 2,
+                "category_id": 2,
+                "key": "defi_event",
+                "name_bn": "DeFi ইভেন্ট",
+                "name_en": "DeFi Event",
+                "sort_order": 1,
+            },
+            {
+                "id": 3,
+                "category_id": 2,
+                "key": "booster_campaign",
+                "name_bn": "বুস্টার ক্যাম্পেইন",
+                "name_en": "Booster Campaign",
+                "sort_order": 2,
+            },
+            {
+                "id": 4,
+                "category_id": 3,
+                "key": "alpha_points_events",
+                "name_bn": "আলফা পয়েন্টস ইভেন্ট",
+                "name_en": "Alpha Points Events",
+                "sort_order": 1,
+            },
+            {
+                "id": 5,
+                "category_id": 3,
+                "key": "alpha_trading_competition",
+                "name_bn": "আলফা ট্রেডিং কম্পিটিশন",
+                "name_en": "Alpha Trading Competition",
+                "sort_order": 2,
+            },
+        ]
+        self.events: dict[str, dict[str, Any]] = {}
+        self.event_details: dict[tuple[str, str], dict[str, Any]] = {}
+        self.leaderboard_snapshots: list[dict[str, Any]] = []
+        self.defi_vaults: dict[str, dict[str, Any]] = {}
+        self.defi_mints: dict[tuple[str, str, int], dict[str, Any]] = {}
+        self.notifications_log: list[dict[str, Any]] = []
+        self.audit_log: list[dict[str, Any]] = []
+        self.checker_state: dict[str, dict[str, Any]] = {}
+        self.error_logs: list[dict[str, Any]] = []
+        self.user_sessions: dict[int, dict[str, Any]] = {}
+
+
+class InMemoryDatabase:
+    """Faithful async implementation of bot.db.Database backed by InMemoryStore."""
+
+    def __init__(self, store: InMemoryStore | None = None) -> None:
+        self.store = store or InMemoryStore()
+
+    async def upsert_user(self, user_id: int, username: str | None) -> dict[str, Any]:
+        clean = username.lstrip("@") if username else None
+        now = datetime.now(timezone.utc)
+        if user_id not in self.store.users:
+            self.store.users[user_id] = {
+                "id": user_id,
+                "username": clean,
+                "language": None,
+                "notifications_on": True,
+                "is_blocked": False,
+                "created_at": now,
+                "last_seen_at": now,
+            }
+        else:
+            u = self.store.users[user_id]
+            if clean:
+                u["username"] = clean
+            u["last_seen_at"] = now
+            u["is_blocked"] = False
+        return copy.deepcopy(self.store.users[user_id])
+
+    async def get_user(self, user_id: int) -> dict[str, Any] | None:
+        u = self.store.users.get(user_id)
+        return copy.deepcopy(u) if u else None
+
+    async def get_user_by_username(self, username: str) -> dict[str, Any] | None:
+        clean = username.lstrip("@").strip().lower()
+        for u in self.store.users.values():
+            if (u.get("username") or "").lower() == clean:
+                return copy.deepcopy(u)
+        return None
+
+    async def set_user_language(self, user_id: int, language: str) -> dict[str, Any]:
+        if user_id not in self.store.users:
+            await self.upsert_user(user_id, None)
+        self.store.users[user_id]["language"] = language
+        return copy.deepcopy(self.store.users[user_id])
+
+    async def set_user_notifications(self, user_id: int, enabled: bool) -> dict[str, Any]:
+        u = self.store.users[user_id]
+        u["notifications_on"] = enabled
+        if enabled:
+            u["is_blocked"] = False
+        return copy.deepcopy(u)
+
+    async def mark_user_blocked(self, user_id: int) -> None:
+        if user_id in self.store.users:
+            self.store.users[user_id]["is_blocked"] = True
+            self.store.users[user_id]["notifications_on"] = False
+
+    async def get_notifiable_users(self) -> list[dict[str, Any]]:
+        out = []
+        for u in sorted(self.store.users.values(), key=lambda x: x["id"]):
+            if u["notifications_on"] and not u["is_blocked"]:
+                out.append(
+                    {
+                        "id": u["id"],
+                        "username": u.get("username"),
+                        "language": u.get("language") or "en",
+                    }
+                )
+        return out
+
+    async def get_user_stats(self) -> dict[str, int]:
+        us = list(self.store.users.values())
+        return {
+            "total_users": len(us),
+            "notif_on_users": sum(1 for u in us if u["notifications_on"] and not u["is_blocked"]),
+            "blocked_users": sum(1 for u in us if u["is_blocked"]),
+        }
+
+    # Admins
+    async def ensure_owner(self, owner_id: int) -> None:
+        self.store.admins[owner_id] = {
+            "user_id": owner_id,
+            "username": self.store.users.get(owner_id, {}).get("username"),
+            "role": "owner",
+            "appointed_by": owner_id,
+            "appointed_at": datetime.now(timezone.utc),
+        }
+
+    async def get_admin(self, user_id: int) -> dict[str, Any] | None:
+        a = self.store.admins.get(user_id)
+        return copy.deepcopy(a) if a else None
+
+    async def is_admin(self, user_id: int) -> bool:
+        return user_id in self.store.admins
+
+    async def is_owner(self, user_id: int) -> bool:
+        a = self.store.admins.get(user_id)
+        return a is not None and a["role"] == "owner"
+
+    async def list_admins(self) -> list[dict[str, Any]]:
+        return sorted(
+            [copy.deepcopy(a) for a in self.store.admins.values()],
+            key=lambda x: (0 if x["role"] == "owner" else 1, x["user_id"]),
+        )
+
+    async def add_admin(
+        self, actor_id: int, target_user_id: int, username: str | None
+    ) -> dict[str, Any]:
+        if not await self.is_owner(actor_id):
+            raise PermissionError("Only the owner can do that.")
+        row = {
+            "user_id": target_user_id,
+            "username": username.lstrip("@") if username else None,
+            "role": "admin",
+            "appointed_by": actor_id,
+            "appointed_at": datetime.now(timezone.utc),
+        }
+        self.store.admins[target_user_id] = row
+        return copy.deepcopy(row)
+
+    async def remove_admin(self, actor_id: int, target_user_id: int) -> bool:
+        if not await self.is_owner(actor_id):
+            raise PermissionError("Only the owner can do that.")
+        target = self.store.admins.get(target_user_id)
+        if not target:
+            return False
+        if target["role"] == "owner":
+            raise PermissionError("Cannot remove the owner.")
+        del self.store.admins[target_user_id]
+        return True
+
+    # Categories & Subcategories
+    async def list_categories(self) -> list[dict[str, Any]]:
+        return copy.deepcopy(sorted(self.store.categories, key=lambda c: c["sort_order"]))
+
+    async def get_category(self, category_id: int) -> dict[str, Any] | None:
+        for c in self.store.categories:
+            if c["id"] == category_id:
+                return copy.deepcopy(c)
+        return None
+
+    async def list_subcategories(self, category_id: int) -> list[dict[str, Any]]:
+        return copy.deepcopy(
+            sorted(
+                [s for s in self.store.subcategories if s["category_id"] == category_id],
+                key=lambda s: s["sort_order"],
+            )
+        )
+
+    async def get_subcategory(self, subcategory_id: int) -> dict[str, Any] | None:
+        for s in self.store.subcategories:
+            if s["id"] == subcategory_id:
+                cat = await self.get_category(s["category_id"])
+                out = copy.deepcopy(s)
+                if cat:
+                    out["category_key"] = cat["key"]
+                    out["category_name_bn"] = cat["name_bn"]
+                    out["category_name_en"] = cat["name_en"]
+                return out
+        return None
+
+    async def get_subcategory_by_key(self, key: str) -> dict[str, Any] | None:
+        for s in self.store.subcategories:
+            if s["key"] == key:
+                return await self.get_subcategory(s["id"])
+        return None
+
+    # Events & Details
+    async def get_event(self, event_id: str) -> dict[str, Any] | None:
+        ev = self.store.events.get(str(event_id))
+        return copy.deepcopy(ev) if ev else None
+
+    async def get_event_by_source(
+        self, source: str, source_event_id: str
+    ) -> dict[str, Any] | None:
+        for ev in self.store.events.values():
+            if ev["source"] == source and ev["source_event_id"] == source_event_id:
+                return copy.deepcopy(ev)
+        return None
+
+    async def get_event_by_official_url(
+        self, official_url: str
+    ) -> dict[str, Any] | None:
+        clean = official_url.strip().rstrip("/")
+        for ev in self.store.events.values():
+            if (ev.get("official_url") or "").strip().rstrip("/") == clean:
+                return copy.deepcopy(ev)
+        return None
+
+    async def get_event_detail(
+        self, event_id: str, language: str
+    ) -> dict[str, Any] | None:
+        det = self.store.event_details.get((str(event_id), language))
+        return copy.deepcopy(det) if det else None
+
+    async def get_event_with_detail(
+        self, event_id: str, language: str
+    ) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        ev = await self.get_event(event_id)
+        if not ev:
+            return None
+        det = await self.get_event_detail(event_id, language) or await self.get_event_detail(
+            event_id, "en" if language == "bn" else "bn"
+        )
+        if not det:
+            return None
+        return ev, det
+
+    async def list_visible_events_for_subcategory(
+        self, subcategory_id: int, language: str, now_utc: datetime | None = None
+    ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+        now_dt = now_utc or datetime.now(timezone.utc)
+        cutoff = now_dt - timedelta(days=7)
+        matched = []
+        for ev in self.store.events.values():
+            if ev["subcategory_id"] != subcategory_id:
+                continue
+            if ev["is_hidden"] or ev["needs_review"]:
+                continue
+            if ev["status"] not in ("running", "upcoming", "ended"):
+                continue
+            if ev["status"] == "ended" and ev["end_at"] < cutoff:
+                continue
+            det = await self.get_event_detail(ev["id"], language) or await self.get_event_detail(
+                ev["id"], "en"
+            )
+            if det:
+                matched.append((copy.deepcopy(ev), det))
+
+        def _sort_key(pair: tuple[dict[str, Any], dict[str, Any]]) -> Any:
+            ev = pair[0]
+            st = ev["status"]
+            if st == "running":
+                return (0, ev["end_at"].timestamp())
+            if st == "upcoming":
+                return (1, ev["start_at"].timestamp())
+            return (2, -ev["end_at"].timestamp())
+
+        matched.sort(key=_sort_key)
+        return matched
+
+    async def list_events_for_admin(
+        self, status_filter: str = "running", language: str = "en"
+    ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+        out = []
+        for ev in self.store.events.values():
+            ok = False
+            if status_filter == "running":
+                ok = ev["status"] == "running" and not ev["is_hidden"] and not ev["needs_review"]
+            elif status_filter == "upcoming":
+                ok = ev["status"] == "upcoming" and not ev["is_hidden"] and not ev["needs_review"]
+            elif status_filter == "ended":
+                ok = ev["status"] == "ended" and not ev["is_hidden"]
+            elif status_filter == "hidden":
+                ok = (ev["is_hidden"] or ev["status"] == "hidden") and ev["status"] != "deleted"
+            elif status_filter == "deleted":
+                ok = ev["status"] == "deleted"
+            elif status_filter == "review":
+                ok = ev["needs_review"] and ev["status"] != "deleted"
+            if ok:
+                det = await self.get_event_detail(ev["id"], language) or await self.get_event_detail(
+                    ev["id"], "en"
+                )
+                if det:
+                    out.append((copy.deepcopy(ev), det))
+        return out
+
+    async def count_events_by_state(self) -> dict[str, int]:
+        evs = list(self.store.events.values())
+        return {
+            "running_events": sum(
+                1 for e in evs if e["status"] == "running" and not e["is_hidden"] and not e["needs_review"]
+            ),
+            "review_events": sum(
+                1 for e in evs if e["needs_review"] and e["status"] != "deleted"
+            ),
+        }
+
+    async def list_active_events_by_type(self, event_type: str) -> list[dict[str, Any]]:
+        return [
+            copy.deepcopy(e)
+            for e in self.store.events.values()
+            if e["event_type"] == event_type
+            and e["status"] in ("running", "upcoming")
+            and not e["is_hidden"]
+            and not e["needs_review"]
+        ]
+
+    async def list_published_non_ended_events(self) -> list[dict[str, Any]]:
+        return [
+            copy.deepcopy(e)
+            for e in self.store.events.values()
+            if e["status"] in ("running", "upcoming")
+            and not e["is_hidden"]
+            and not e["needs_review"]
+        ]
+
+    async def insert_event_with_details(
+        self,
+        event_data: dict[str, Any],
+        detail_en: dict[str, Any],
+        detail_bn: dict[str, Any],
+    ) -> dict[str, Any]:
+        # Enforce UNIQUE(source, source_event_id)
+        for ev in self.store.events.values():
+            if ev["source"] == event_data["source"] and ev["source_event_id"] == event_data["source_event_id"]:
+                raise ValueError("Duplicate (source, source_event_id)")
+        ev_id = str(uuid.uuid4())
+        now = datetime.now(timezone.utc)
+        row = {
+            **copy.deepcopy(event_data),
+            "id": ev_id,
+            "created_at": now,
+            "updated_at": now,
+        }
+        self.store.events[ev_id] = row
+        for lang, det in (("en", detail_en), ("bn", detail_bn)):
+            self.store.event_details[(ev_id, lang)] = {
+                "event_id": ev_id,
+                "language": lang,
+                "title": det["title"],
+                "short_title": det["short_title"],
+                "how_to_join": det["how_to_join"],
+                "reward_text": det.get("reward_text", ""),
+                "rank_table_json": copy.deepcopy(det.get("rank_table_json") or []),
+                "extra_json": copy.deepcopy(det.get("extra_json") or {}),
+            }
+        return copy.deepcopy(row)
+
+    async def update_event_fields(
+        self, event_id: str, fields: dict[str, Any]
+    ) -> dict[str, Any]:
+        ev = self.store.events[str(event_id)]
+        ev.update(copy.deepcopy(fields))
+        ev["updated_at"] = datetime.now(timezone.utc)
+        return copy.deepcopy(ev)
+
+    async def upsert_event_detail(
+        self, event_id: str, language: str, detail: dict[str, Any]
+    ) -> dict[str, Any]:
+        ev_id = str(event_id)
+        row = {
+            "event_id": ev_id,
+            "language": language,
+            "title": detail["title"],
+            "short_title": detail["short_title"],
+            "how_to_join": detail["how_to_join"],
+            "reward_text": detail.get("reward_text", ""),
+            "rank_table_json": copy.deepcopy(detail.get("rank_table_json") or []),
+            "extra_json": copy.deepcopy(detail.get("extra_json") or {}),
+        }
+        self.store.event_details[(ev_id, language)] = row
+        if ev_id in self.store.events:
+            self.store.events[ev_id]["updated_at"] = datetime.now(timezone.utc)
+        return copy.deepcopy(row)
+
+    # Leaderboard snapshots
+    async def get_latest_leaderboard(self, event_id: str) -> dict[str, Any] | None:
+        snaps = [
+            s for s in self.store.leaderboard_snapshots if s["event_id"] == str(event_id)
+        ]
+        if not snaps:
+            return None
+        return copy.deepcopy(snaps[-1])
+
+    async def insert_leaderboard_snapshot(
+        self,
+        event_id: str,
+        snapshot_hash: str,
+        top_10: list[dict[str, Any]],
+        total_participants: int | None,
+        total_volume: Decimal | None,
+    ) -> dict[str, Any]:
+        row = {
+            "id": len(self.store.leaderboard_snapshots) + 1,
+            "event_id": str(event_id),
+            "snapshot_hash": snapshot_hash,
+            "top_10_json": copy.deepcopy(top_10),
+            "total_participants": total_participants,
+            "total_volume": total_volume,
+            "fetched_at": datetime.now(timezone.utc),
+        }
+        self.store.leaderboard_snapshots.append(row)
+        return copy.deepcopy(row)
+
+    # DeFi Vaults & Mints
+    async def upsert_defi_vault(self, vault: dict[str, Any]) -> dict[str, Any]:
+        ev_id = str(vault["event_id"])
+        existing = self.store.defi_vaults.get(ev_id)
+        row = copy.deepcopy(vault)
+        row["event_id"] = ev_id
+        row["receipt_token"] = str(row["receipt_token"]).lower()
+        if existing:
+            row["last_scanned_block"] = max(
+                int(existing.get("last_scanned_block") or 0),
+                int(row.get("last_scanned_block") or 0),
+            )
+        self.store.defi_vaults[ev_id] = row
+        return copy.deepcopy(row)
+
+    async def get_defi_vault(self, event_id: str) -> dict[str, Any] | None:
+        v = self.store.defi_vaults.get(str(event_id))
+        return copy.deepcopy(v) if v else None
+
+    async def list_active_defi_vaults(self) -> list[dict[str, Any]]:
+        out = []
+        for ev_id, v in self.store.defi_vaults.items():
+            ev = self.store.events.get(ev_id)
+            if ev and ev["status"] in ("running", "upcoming") and not ev["is_hidden"]:
+                out.append(copy.deepcopy(v))
+        return out
+
+    async def insert_defi_mints_batch(
+        self, event_id: str, mints: list[dict[str, Any]]
+    ) -> int:
+        ev_id = str(event_id)
+        inserted = 0
+        for m in mints:
+            key = (ev_id, str(m["tx_hash"]).lower(), int(m["log_index"]))
+            if key in self.store.defi_mints:
+                continue
+            self.store.defi_mints[key] = {
+                "event_id": ev_id,
+                "tx_hash": key[1],
+                "log_index": key[2],
+                "block_number": int(m["block_number"]),
+                "recipient": str(m["recipient"]).lower(),
+                "amount_raw": Decimal(str(m["amount_raw"])),
+                "first_seen_at": datetime.now(timezone.utc),
+            }
+            inserted += 1
+        return inserted
+
+    async def update_vault_last_scanned_block(
+        self, event_id: str, last_scanned_block: int
+    ) -> None:
+        v = self.store.defi_vaults[str(event_id)]
+        v["last_scanned_block"] = max(int(v.get("last_scanned_block") or 0), int(last_scanned_block))
+
+    async def get_defi_onchain_stats(self, event_id: str) -> dict[str, Any] | None:
+        vault = await self.get_defi_vault(event_id)
+        if not vault:
+            return None
+        ev_id = str(event_id)
+        decimals = int(vault["receipt_decimals"])
+        scale = Decimal(10) ** decimals
+        min_dep = Decimal(str(vault["min_deposit"]))
+        low_band = min_dep * Decimal("0.9") * scale
+        high_band = min_dep * Decimal("1.1") * scale
+
+        mints = [m for m in self.store.defi_mints.values() if m["event_id"] == ev_id]
+        recipients = {m["recipient"] for m in mints}
+        total_raw = sum((m["amount_raw"] for m in mints), Decimal("0"))
+        typical = sum(1 for m in mints if low_band <= m["amount_raw"] <= high_band)
+        est = None
+        if vault.get("share_rule") == "equal" and vault.get("prize_pool_usd") and len(recipients) > 0:
+            est = Decimal(str(vault["prize_pool_usd"])) / Decimal(len(recipients))
+
+        return {
+            "mint_events": len(mints),
+            "unique_participants": len(recipients),
+            "total_minted": total_raw / scale,
+            "typical_joins": typical,
+            "estimated_reward_per_person": est,
+            "last_scanned_block": int(vault["last_scanned_block"]),
+        }
+
+    # Notifications Log
+    async def has_notification_been_sent(
+        self, event_id: str, kind: str, dedupe_key: str
+    ) -> bool:
+        for row in self.store.notifications_log:
+            if (
+                row["event_id"] == str(event_id)
+                and row["kind"] == kind
+                and row["dedupe_key"] == dedupe_key
+            ):
+                return True
+        return False
+
+    async def log_notification(
+        self,
+        event_id: str | None,
+        kind: str,
+        dedupe_key: str | None,
+        sent_count: int,
+        failed_count: int,
+    ) -> None:
+        self.store.notifications_log.append(
+            {
+                "event_id": str(event_id) if event_id else None,
+                "kind": kind,
+                "dedupe_key": dedupe_key,
+                "sent_at": datetime.now(timezone.utc),
+                "sent_count": sent_count,
+                "failed_count": failed_count,
+            }
+        )
+
+    # Audit & Checker State
+    async def log_audit(
+        self,
+        admin_id: int,
+        action: str,
+        event_id: str | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        self.store.audit_log.append(
+            {
+                "admin_id": admin_id,
+                "action": action,
+                "event_id": str(event_id) if event_id else None,
+                "details": copy.deepcopy(details or {}),
+                "created_at": datetime.now(timezone.utc),
+            }
+        )
+
+    async def record_checker_run(
+        self, checker_name: str, success: bool, error_msg: str | None = None
+    ) -> None:
+        prev = self.store.checker_state.get(checker_name) or {}
+        now = datetime.now(timezone.utc)
+        self.store.checker_state[checker_name] = {
+            "checker_name": checker_name,
+            "last_run_at": now,
+            "last_success_at": now if success else prev.get("last_success_at"),
+            "last_error": None if success else error_msg,
+            "consecutive_failures": 0 if success else int(prev.get("consecutive_failures") or 0) + 1,
+        }
+
+    async def get_last_check_time(self) -> datetime | None:
+        if not self.store.checker_state:
+            return None
+        return max(v["last_run_at"] for v in self.store.checker_state.values())
+
+    async def list_checker_states(self) -> list[dict[str, Any]]:
+        return sorted(
+            [copy.deepcopy(v) for v in self.store.checker_state.values()],
+            key=lambda x: x["checker_name"],
+        )
+
+    # Error Logs
+    async def upsert_error_log(
+        self,
+        *,
+        log_id: str,
+        dedupe_hash: str,
+        severity: str,
+        component: str,
+        event_id: str | None,
+        event_name: str | None,
+        error_type: str,
+        error_message: str,
+        traceback_short: str,
+        bot_action: str,
+        retry_count: int = 0,
+        now_utc: datetime | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        ts = now_utc or datetime.now(timezone.utc)
+        for row in reversed(self.store.error_logs):
+            if row["dedupe_hash"] == dedupe_hash:
+                row["occurrence_count"] += 1
+                row["last_seen_at"] = ts
+                row["retry_count"] = max(row["retry_count"], int(retry_count))
+                if bot_action:
+                    row["bot_action"] = bot_action
+                if traceback_short:
+                    row["traceback_short"] = traceback_short
+                if severity == "CRITICAL" or (severity == "ERROR" and row["severity"] != "CRITICAL"):
+                    row["severity"] = severity
+                return copy.deepcopy(row), False
+
+        row = {
+            "id": len(self.store.error_logs) + 1,
+            "log_id": log_id,
+            "dedupe_hash": dedupe_hash,
+            "severity": severity,
+            "component": component,
+            "event_id": str(event_id) if event_id else None,
+            "event_name": event_name,
+            "error_type": error_type,
+            "error_message": error_message,
+            "traceback_short": traceback_short,
+            "bot_action": bot_action,
+            "retry_count": int(retry_count),
+            "occurrence_count": 1,
+            "first_seen_at": ts,
+            "last_seen_at": ts,
+        }
+        self.store.error_logs.append(row)
+        return copy.deepcopy(row), True
+
+    async def get_error_log(self, log_id: str) -> dict[str, Any] | None:
+        for row in self.store.error_logs:
+            if row["log_id"] == log_id:
+                return copy.deepcopy(row)
+        return None
+
+    async def list_error_logs(
+        self, filter_key: str = "all", limit: int = 10, offset: int = 0
+    ) -> tuple[list[dict[str, Any]], int]:
+        def _match(r: dict[str, Any]) -> bool:
+            if filter_key == "critical":
+                return r["severity"] == "CRITICAL"
+            if filter_key == "error":
+                return r["severity"] == "ERROR"
+            if filter_key == "warning":
+                return r["severity"] == "WARNING"
+            if filter_key == "checker":
+                return r["component"] in ("announcements", "alpha", "web3", "leaderboard", "onchain")
+            if filter_key == "telegram":
+                return r["component"] in ("telegram", "notify")
+            if filter_key == "db":
+                return r["component"] == "db"
+            return True
+
+        filtered = [copy.deepcopy(r) for r in self.store.error_logs if _match(r)]
+        filtered.sort(key=lambda r: (r["last_seen_at"], r["id"]), reverse=True)
+        return filtered[offset : offset + limit], len(filtered)
+
+    async def get_error_logs_summary(
+        self, now_utc: datetime | None = None
+    ) -> dict[str, Any]:
+        now_dt = now_utc or datetime.now(timezone.utc)
+        since_24h = now_dt - timedelta(hours=24)
+        rows = self.store.error_logs
+        crit_rows = [r for r in rows if r["severity"] == "CRITICAL"]
+        return {
+            "critical_24h": sum(1 for r in rows if r["severity"] == "CRITICAL" and r["last_seen_at"] >= since_24h),
+            "error_24h": sum(1 for r in rows if r["severity"] == "ERROR" and r["last_seen_at"] >= since_24h),
+            "warning_24h": sum(1 for r in rows if r["severity"] == "WARNING" and r["last_seen_at"] >= since_24h),
+            "info_24h": sum(1 for r in rows if r["severity"] == "INFO" and r["last_seen_at"] >= since_24h),
+            "last_critical_at": max((r["last_seen_at"] for r in crit_rows), default=None),
+            "total_rows": len(rows),
+            "checkers": await self.list_checker_states(),
+        }
+
+    async def clear_error_logs(self, actor_id: int) -> int:
+        if not await self.is_owner(actor_id):
+            raise PermissionError("Only the owner can do that.")
+        cnt = len(self.store.error_logs)
+        self.store.error_logs.clear()
+        return cnt
+
+    async def prune_error_logs(
+        self,
+        *,
+        now_utc: datetime | None = None,
+        info_warn_days: int = 14,
+        err_crit_days: int = 60,
+        max_rows: int = 10_000,
+    ) -> int:
+        now_dt = now_utc or datetime.now(timezone.utc)
+        iw_cutoff = now_dt - timedelta(days=info_warn_days)
+        ec_cutoff = now_dt - timedelta(days=err_crit_days)
+        before = len(self.store.error_logs)
+        kept = [
+            r
+            for r in self.store.error_logs
+            if not (
+                (r["severity"] in ("INFO", "WARNING") and r["last_seen_at"] < iw_cutoff)
+                or (r["severity"] in ("ERROR", "CRITICAL") and r["last_seen_at"] < ec_cutoff)
+            )
+        ]
+        kept.sort(key=lambda r: (r["last_seen_at"], r["id"]), reverse=True)
+        kept = kept[:max_rows]
+        self.store.error_logs = kept
+        return before - len(kept)
+
+    # Durable per-user reply keyboard sessions
+    async def save_user_session(
+        self,
+        user_id: int,
+        *,
+        screen: str,
+        language: str | None,
+        button_map: dict[str, Any],
+        keyboard_rows: list[list[str]],
+        state_json: dict[str, Any] | None = None,
+        ttl_seconds: int = 86_400,
+    ) -> dict[str, Any]:
+        now = datetime.now(timezone.utc)
+        row = {
+            "user_id": int(user_id),
+            "screen": screen,
+            "language": language,
+            "button_map": copy.deepcopy(button_map),
+            "keyboard_rows": copy.deepcopy(keyboard_rows),
+            "state_json": copy.deepcopy(state_json or {}),
+            "updated_at": now,
+            "expires_at": now + timedelta(seconds=ttl_seconds),
+        }
+        self.store.user_sessions[int(user_id)] = row
+        return copy.deepcopy(row)
+
+    async def get_user_session(self, user_id: int) -> dict[str, Any] | None:
+        row = self.store.user_sessions.get(int(user_id))
+        return copy.deepcopy(row) if row else None
+
+    async def delete_user_session(self, user_id: int) -> None:
+        self.store.user_sessions.pop(int(user_id), None)
+
+
+# ------------------------------------------------------------------
+# Lightweight Fake Telegram Harness for Handler & Broadcast Testing
+# ------------------------------------------------------------------
+@dataclass
+class FakeBot:
+    sent_messages: list[dict[str, Any]] = field(default_factory=list)
+    blocked_user_ids: set[int] = field(default_factory=set)
+    retry_once_user_ids: set[int] = field(default_factory=set)
+    chats_by_username: dict[str, Any] = field(default_factory=dict)
+
+    async def send_message(self, chat_id: int, text: str, **kwargs: Any) -> dict[str, Any]:
+        if chat_id in self.blocked_user_ids:
+            raise Forbidden("Forbidden: bot was blocked by the user")
+        if chat_id in self.retry_once_user_ids:
+            self.retry_once_user_ids.remove(chat_id)
+            raise RetryAfter(0.01)
+        msg = {"chat_id": chat_id, "text": text, **kwargs}
+        self.sent_messages.append(msg)
+        return msg
+
+    async def get_chat(self, chat_id: str | int) -> Any:
+        key = str(chat_id).lstrip("@").lower()
+        if key in self.chats_by_username:
+            return self.chats_by_username[key]
+        raise ValueError("Chat not found")
+
+
+@dataclass
+class FakeUser:
+    id: int
+    username: str | None = None
+
+
+class FakeSentMessage:
+    def __init__(self, record: dict[str, Any]) -> None:
+        self.record = record
+        self.edits: list[str] = []
+
+    async def edit_text(self, text: str, **kwargs: Any) -> None:
+        self.edits.append(text)
+        self.record["text"] = text
+
+
+class FakeMessage:
+    def __init__(self, text: str = "") -> None:
+        self.text = text
+        self.replies: list[dict[str, Any]] = []
+
+    async def reply_text(self, text: str, **kwargs: Any) -> FakeSentMessage:
+        rec = {"text": text, **kwargs}
+        self.replies.append(rec)
+        return FakeSentMessage(rec)
+
+
+class FakeCallbackQuery:
+    def __init__(self, data: str) -> None:
+        self.data = data
+        self.answered: list[dict[str, Any]] = []
+        self.edits: list[dict[str, Any]] = []
+
+    async def answer(self, text: str | None = None, show_alert: bool = False) -> None:
+        self.answered.append({"text": text, "show_alert": show_alert})
+
+    async def edit_message_text(self, text: str, **kwargs: Any) -> None:
+        self.edits.append({"text": text, **kwargs})
+
+
+class FakeUpdate:
+    def __init__(
+        self,
+        user_id: int,
+        username: str | None = None,
+        text: str | None = None,
+        callback_data: str | None = None,
+    ) -> None:
+        self.effective_user = FakeUser(id=user_id, username=username)
+        self.effective_message = FakeMessage(text or "") if text is not None else FakeMessage("")
+        self.callback_query = FakeCallbackQuery(callback_data) if callback_data else None
+
+
+class FakeContext:
+    def __init__(self, bot: FakeBot, bot_data: dict[str, Any]) -> None:
+        self.bot = bot
+        self.bot_data = bot_data
+        self.user_data: dict[str, Any] = {}
+
+
+def extract_button_texts(reply_markup: Any) -> list[str]:
+    if not reply_markup:
+        return []
+    if hasattr(reply_markup, "keyboard"):
+        out: list[str] = []
+        for row in reply_markup.keyboard:
+            for btn in row:
+                out.append(btn.text if hasattr(btn, "text") else str(btn))
+        return out
+    if hasattr(reply_markup, "inline_keyboard"):
+        return [btn.text for row in reply_markup.inline_keyboard for btn in row]
+    return []
+
+
+def extract_button_callbacks(reply_markup: Any) -> list[str | None]:
+    if not reply_markup or not hasattr(reply_markup, "inline_keyboard"):
+        return []
+    return [btn.callback_data for row in reply_markup.inline_keyboard for btn in row]
+
+
+async def tap_button(
+    user_id: int,
+    label: str,
+    ctx: FakeContext,
+    username: str | None = None,
+) -> dict[str, Any]:
+    """Simulate a user tapping a Reply Keyboard button (sends its exact label as text)."""
+    from bot.handlers import start as start_handlers
+
+    upd = FakeUpdate(user_id=user_id, username=username, text=label)
+    await start_handlers.dispatch_text_message(upd, ctx)
+    assert upd.effective_message.replies, f"No reply produced for tap '{label}'"
+    return upd.effective_message.replies[-1]

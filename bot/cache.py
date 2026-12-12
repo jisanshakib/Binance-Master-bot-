@@ -1,0 +1,192 @@
+"""In-process async TTL cache for single-worker deployment with strict invalidation (§2)."""
+
+from __future__ import annotations
+
+import copy
+import time
+from dataclasses import dataclass
+from typing import Any
+
+# Chosen TTLs (seconds) — balanced for instant UX without serving stale data:
+TTL_CATEGORIES = 3600.0      # Category & subcategory tree rarely changes; invalidated on change
+TTL_EVENT_LIST = 45.0        # Subcategory event lists (BN & EN separate); invalidated on any mutation
+TTL_EVENT_DETAIL = 45.0      # Rendered event detail (BN & EN separate); invalidated on mutation/LB/on-chain
+TTL_USER_PREFS = 300.0       # User language + notifications_on (5 min); updated immediately on change
+TTL_LEADERBOARD = 60.0       # Latest leaderboard snapshot per event; invalidated immediately on change
+TTL_ONCHAIN_STATS = 45.0     # Latest on-chain participant count per vault; invalidated on new scan
+
+# NOTE: Admin/Owner authorization is intentionally NOT cached here — always verified live from DB.
+
+
+@dataclass
+class _Entry:
+    value: Any
+    expires_at: float
+
+
+class _NamespaceCache:
+    """Bounded TTL map for a single cache namespace."""
+
+    def __init__(self, default_ttl: float, max_size: int = 1024) -> None:
+        self.default_ttl = default_ttl
+        self.max_size = max_size
+        self._data: dict[Any, _Entry] = {}
+        self.hits = 0
+        self.misses = 0
+
+    def get(self, key: Any) -> tuple[bool, Any]:
+        entry = self._data.get(key)
+        if entry is None:
+            self.misses += 1
+            return False, None
+        if time.monotonic() >= entry.expires_at:
+            del self._data[key]
+            self.misses += 1
+            return False, None
+        self.hits += 1
+        return True, copy.deepcopy(entry.value)
+
+    def set(self, key: Any, value: Any, ttl: float | None = None) -> None:
+        now = time.monotonic()
+        if len(self._data) >= self.max_size and key not in self._data:
+            # Evict expired first, otherwise evict soonest-expiring entry
+            expired = [k for k, v in self._data.items() if now >= v.expires_at]
+            for k in expired:
+                del self._data[k]
+            if len(self._data) >= self.max_size:
+                oldest_key = min(self._data.items(), key=lambda kv: kv[1].expires_at)[0]
+                del self._data[oldest_key]
+        eff_ttl = self.default_ttl if ttl is None else ttl
+        self._data[key] = _Entry(value=copy.deepcopy(value), expires_at=now + eff_ttl)
+
+    def delete(self, key: Any) -> None:
+        self._data.pop(key, None)
+
+    def delete_matching(self, predicate: Any) -> None:
+        to_del = [k for k in self._data if predicate(k)]
+        for k in to_del:
+            del self._data[k]
+
+    def clear(self) -> None:
+        self._data.clear()
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+
+class BotCache:
+    """Centralized single-worker cache with per-language keys and immediate invalidation."""
+
+    def __init__(
+        self,
+        *,
+        ttl_categories: float = TTL_CATEGORIES,
+        ttl_event_list: float = TTL_EVENT_LIST,
+        ttl_event_detail: float = TTL_EVENT_DETAIL,
+        ttl_user_prefs: float = TTL_USER_PREFS,
+        ttl_leaderboard: float = TTL_LEADERBOARD,
+        ttl_onchain: float = TTL_ONCHAIN_STATS,
+    ) -> None:
+        self.categories = _NamespaceCache(ttl_categories, max_size=64)
+        self.subcategories = _NamespaceCache(ttl_categories, max_size=128)
+        self.event_lists = _NamespaceCache(ttl_event_list, max_size=256)
+        self.event_details = _NamespaceCache(ttl_event_detail, max_size=1024)
+        self.users = _NamespaceCache(ttl_user_prefs, max_size=5000)
+        self.leaderboards = _NamespaceCache(ttl_leaderboard, max_size=256)
+        self.onchain = _NamespaceCache(ttl_onchain, max_size=256)
+        self.sessions = _NamespaceCache(120.0, max_size=5000)
+
+    # ---- Category & Subcategory helpers ----
+    def get_categories(self) -> tuple[bool, list[dict[str, Any]] | None]:
+        return self.categories.get("all")
+
+    def set_categories(self, rows: list[dict[str, Any]]) -> None:
+        self.categories.set("all", rows)
+
+    def get_subcategories(self, category_id: int) -> tuple[bool, list[dict[str, Any]] | None]:
+        return self.subcategories.get(int(category_id))
+
+    def set_subcategories(self, category_id: int, rows: list[dict[str, Any]]) -> None:
+        self.subcategories.set(int(category_id), rows)
+
+    def invalidate_categories(self) -> None:
+        self.categories.clear()
+        self.subcategories.clear()
+
+    # ---- Event list & rendered detail (strictly separate keys for BN and EN) ----
+    def get_event_list(self, subcategory_id: int, lang: str) -> tuple[bool, Any]:
+        return self.event_lists.get((int(subcategory_id), lang))
+
+    def set_event_list(self, subcategory_id: int, lang: str, items: Any) -> None:
+        self.event_lists.set((int(subcategory_id), lang), items)
+
+    def get_rendered_detail(self, event_id: str, lang: str) -> tuple[bool, dict[str, Any] | None]:
+        return self.event_details.get((str(event_id), lang))
+
+    def set_rendered_detail(self, event_id: str, lang: str, payload: dict[str, Any]) -> None:
+        self.event_details.set((str(event_id), lang), payload)
+
+    def invalidate_event(self, event_id: str, subcategory_id: int | None = None) -> None:
+        """Immediately evict BN + EN detail, leaderboard, on-chain, and event lists."""
+        ev_str = str(event_id)
+        self.event_details.delete((ev_str, "en"))
+        self.event_details.delete((ev_str, "bn"))
+        self.leaderboards.delete(ev_str)
+        self.onchain.delete(ev_str)
+        if subcategory_id is not None:
+            self.event_lists.delete((int(subcategory_id), "en"))
+            self.event_lists.delete((int(subcategory_id), "bn"))
+        else:
+            # Conservative: clear all subcategory lists so no stale list can ever be shown
+            self.event_lists.clear()
+
+    # ---- User preferences (language & notification opt-in ONLY, never admin roles) ----
+    def get_user(self, user_id: int) -> tuple[bool, dict[str, Any] | None]:
+        return self.users.get(int(user_id))
+
+    def set_user(self, user_id: int, user_row: dict[str, Any]) -> None:
+        self.users.set(int(user_id), user_row)
+
+    def invalidate_user(self, user_id: int) -> None:
+        self.users.delete(int(user_id))
+
+    # ---- Leaderboard & On-chain ----
+    def get_leaderboard(self, event_id: str) -> tuple[bool, dict[str, Any] | None]:
+        return self.leaderboards.get(str(event_id))
+
+    def set_leaderboard(self, event_id: str, snapshot: dict[str, Any] | None) -> None:
+        self.leaderboards.set(str(event_id), snapshot)
+
+    def get_onchain_stats(self, event_id: str) -> tuple[bool, dict[str, Any] | None]:
+        return self.onchain.get(str(event_id))
+
+    def set_onchain_stats(self, event_id: str, stats: dict[str, Any] | None) -> None:
+        self.onchain.set(str(event_id), stats)
+
+    # ---- Per-user reply-keyboard sessions (backed by Postgres user_sessions) ----
+    def get_session(self, user_id: int) -> tuple[bool, dict[str, Any] | None]:
+        return self.sessions.get(int(user_id))
+
+    def set_session(self, user_id: int, session: dict[str, Any]) -> None:
+        self.sessions.set(int(user_id), session)
+
+    def invalidate_session(self, user_id: int) -> None:
+        self.sessions.delete(int(user_id))
+
+    def stats(self) -> dict[str, dict[str, int]]:
+        return {
+            name: {
+                "hits": ns.hits,
+                "misses": ns.misses,
+                "entries": len(ns),
+            }
+            for name, ns in (
+                ("categories", self.categories),
+                ("subcategories", self.subcategories),
+                ("event_lists", self.event_lists),
+                ("event_details", self.event_details),
+                ("users", self.users),
+                ("leaderboards", self.leaderboards),
+                ("onchain", self.onchain),
+            )
+        }

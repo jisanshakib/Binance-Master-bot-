@@ -1,0 +1,29 @@
+# Render Blueprint — Web Service running Telegram polling + /healthz HTTP server
+# IMPORTANT: Keep numInstances: 1 (NEVER run two polling instances with the same BOT_TOKEN).
+# For zero-sleep paid hosting, you can change plan: starter (or use type: worker).
+services:
+  - type: web
+    name: binance-events-telegram-bot
+    runtime: python
+    plan: free
+    numInstances: 1
+    buildCommand: pip install -r requirements.txt
+    startCommand: python -m bot.main
+    healthCheckPath: /healthz
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.11.11"
+      - key: BOT_TOKEN
+        sync: false
+      - key: OWNER_TELEGRAM_ID
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: ETH_RPC_URL
+        sync: false
+      - key: BSC_RPC_URL
+        sync: false
+      - key: TZ
+        value: Asia/Dhaka
+      - key: LOG_LEVEL
+        value: INFO

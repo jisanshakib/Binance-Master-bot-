@@ -1,0 +1,10 @@
+python-telegram-bot==22.8
+httpx==0.28.1
+psycopg[binary]==3.3.10
+psycopg-pool==3.2.6
+APScheduler==3.10.4
+pydantic==2.14.4
+python-dotenv==1.1.0
+tzdata==2025.2
+pytest==8.3.5
+pytest-asyncio==0.26.0

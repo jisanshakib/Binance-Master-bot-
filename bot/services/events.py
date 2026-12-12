@@ -1,0 +1,848 @@
+"""Accuracy engine: validation (§0.4, §12), core-field hashing (§0.5), locking (§0.3), publish."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import re
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+from typing import Any
+
+from bot.security import is_safe_official_binance_url
+
+logger = logging.getLogger(__name__)
+
+PLACEHOLDER_RE = re.compile(r"\b(TBD|TBA|TODO|PLACEHOLDER|XXX)\b", re.IGNORECASE)
+MONEY_RE = re.compile(
+    r"^\$?\s*([0-9][0-9,]*(?:\.[0-9]+)?)\s*([A-Za-z][A-Za-z0-9._-]{0,19})\b"
+)
+AMOUNT_TOKEN_IN_TEXT_RE = re.compile(
+    r"\$?\s*([0-9][0-9,]*(?:\.[0-9]+)?)\s+([A-Za-z][A-Za-z0-9._-]{0,19})\b"
+)
+
+EVENT_TYPE_TO_SUBCATEGORY_KEY = {
+    "spot_tournament": "spot_trading_tournament",
+    "defi": "defi_event",
+    "booster": "booster_campaign",
+    "alpha_points": "alpha_points_events",
+    "alpha_trading": "alpha_trading_competition",
+}
+
+
+def is_official_binance_url(url: str | None) -> bool:
+    """Only https:// official Binance domains (binance.com, web3.binance.com, *.binance.com)."""
+    return is_safe_official_binance_url(url)
+
+
+def parse_money_amount_and_token(text: str | None) -> tuple[Decimal | None, str | None]:
+    """Parse '400 BNB' or '1,000,000 STRN' or '$50,000 BNB' -> (Decimal, token)."""
+    if not text:
+        return None, None
+    cleaned = text.strip()
+    m = MONEY_RE.match(cleaned)
+    if not m:
+        m = AMOUNT_TOKEN_IN_TEXT_RE.search(cleaned)
+    if not m:
+        return None, None
+    try:
+        amount = Decimal(m.group(1).replace(",", ""))
+    except InvalidOperation:
+        return None, None
+    token = m.group(2).strip().upper()
+    return amount, token
+
+
+def compute_status_from_dates(
+    start_at: datetime, end_at: datetime, now_utc: datetime | None = None
+) -> str:
+    now_dt = now_utc or datetime.now(timezone.utc)
+    if start_at.tzinfo is None:
+        start_at = start_at.replace(tzinfo=timezone.utc)
+    if end_at.tzinfo is None:
+        end_at = end_at.replace(tzinfo=timezone.utc)
+    if now_dt < start_at:
+        return "upcoming"
+    if now_dt < end_at:
+        return "running"
+    return "ended"
+
+
+def compute_core_hash(
+    title_en: str,
+    start_at: datetime,
+    end_at: datetime,
+    prize_pool_text: str,
+    pairs_or_token: Any,
+) -> str:
+    """SHA256 of canonical core fields (§0.5)."""
+    s_utc = start_at.astimezone(timezone.utc) if start_at.tzinfo else start_at.replace(tzinfo=timezone.utc)
+    e_utc = end_at.astimezone(timezone.utc) if end_at.tzinfo else end_at.replace(tzinfo=timezone.utc)
+    if isinstance(pairs_or_token, list):
+        norm_pt = sorted(str(x).strip().upper() for x in pairs_or_token)
+    else:
+        norm_pt = str(pairs_or_token or "").strip().upper()
+    payload = {
+        "title_en": title_en.strip(),
+        "start_at": s_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "end_at": e_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "prize_pool_text": prize_pool_text.strip(),
+        "pairs_or_token": norm_pt,
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def sum_rank_table_rewards(
+    rank_table: list[dict[str, Any]],
+    expected_token: str | None = None,
+    sprint_rounds: list[dict[str, Any]] | None = None,
+) -> tuple[Decimal, list[str]]:
+    """Sum numeric rewards across rank table rows + optional sprint rounds (§0.4).
+
+    Returns (total_sum, list_of_errors).
+    """
+    total = Decimal("0")
+    errors: list[str] = []
+    exp_tok = expected_token.upper() if expected_token else None
+
+    for idx, row in enumerate(rank_table, start=1):
+        row_amount: Decimal | None = None
+        row_token: str | None = None
+        if row.get("amount") is not None:
+            try:
+                row_amount = Decimal(str(row["amount"]))
+            except InvalidOperation:
+                errors.append(f"Rank row {idx} has invalid numeric amount")
+                continue
+            row_token = (row.get("token") or exp_tok or "").upper() or None
+        else:
+            row_amount, row_token = parse_money_amount_and_token(str(row.get("reward", "")))
+        if row_amount is None:
+            errors.append(f"Rank row {idx} ('{row.get('rank_range', '')}') is missing a numeric reward")
+            continue
+        if exp_tok and row_token and row_token != exp_tok:
+            errors.append(
+                f"Rank row {idx} uses token '{row_token}' instead of prize token '{exp_tok}'"
+            )
+            continue
+        total += row_amount
+
+    for idx, sr in enumerate(sprint_rounds or [], start=1):
+        sr_amount: Decimal | None = None
+        sr_token: str | None = None
+        if sr.get("amount") is not None:
+            try:
+                sr_amount = Decimal(str(sr["amount"]))
+            except InvalidOperation:
+                errors.append(f"Sprint round {idx} has invalid amount")
+                continue
+            sr_token = (sr.get("token") or exp_tok or "").upper() or None
+        else:
+            sr_amount, sr_token = parse_money_amount_and_token(str(sr.get("reward", "")))
+        if sr_amount is not None:
+            if exp_tok and sr_token and sr_token != exp_tok:
+                errors.append(
+                    f"Sprint round {idx} uses token '{sr_token}' instead of '{exp_tok}'"
+                )
+                continue
+            total += sr_amount
+
+    return total, errors
+
+
+def calculate_equal_tier_payout(
+    pool_amount: Decimal | str, participants_in_tier: int
+) -> Decimal:
+    """Compute exact per-winner payout for an equal-split tier (§4A, §4B)."""
+    if participants_in_tier <= 0:
+        raise ValueError("participants_in_tier must be positive")
+    pool = pool_amount if isinstance(pool_amount, Decimal) else Decimal(str(pool_amount))
+    if pool < 0:
+        raise ValueError("pool_amount cannot be negative")
+    return pool / Decimal(participants_in_tier)
+
+
+def calculate_proportional_payout(
+    user_volume: Decimal | str,
+    total_eligible_volume: Decimal | str,
+    pool_amount: Decimal | str,
+    cap_per_user: Decimal | str | None = None,
+) -> Decimal:
+    """Compute exact proportional pool share with optional per-user cap (§4A).
+
+    Formula: min((user_volume / total_eligible_volume) * pool_amount, cap_per_user)
+    """
+    u_vol = user_volume if isinstance(user_volume, Decimal) else Decimal(str(user_volume))
+    t_vol = (
+        total_eligible_volume
+        if isinstance(total_eligible_volume, Decimal)
+        else Decimal(str(total_eligible_volume))
+    )
+    pool = pool_amount if isinstance(pool_amount, Decimal) else Decimal(str(pool_amount))
+    if u_vol <= 0 or t_vol <= 0 or pool <= 0:
+        return Decimal("0")
+    share = (u_vol / t_vol) * pool
+    if cap_per_user is not None:
+        cap = cap_per_user if isinstance(cap_per_user, Decimal) else Decimal(str(cap_per_user))
+        if share > cap:
+            return cap
+    return share
+
+
+def calculate_alpha_effective_volume(
+    daily_volumes: list[tuple[Decimal | str, Decimal | str]],
+    *,
+    rising_trader_boost: Decimal | str = Decimal("0"),
+    rising_trader_cap: Decimal | str = Decimal("0"),
+) -> Decimal:
+    """Compute Alpha Trading Competition total Effective Trading Volume (§4B).
+
+    Matches official Binance STRN formula:
+      Daily Effective Volume = Actual * EarlyBirdMultiplier
+                               + min(Actual, RemainingRisingCap) * RisingTraderBoost
+    """
+    boost = (
+        rising_trader_boost
+        if isinstance(rising_trader_boost, Decimal)
+        else Decimal(str(rising_trader_boost))
+    )
+    remaining_cap = (
+        rising_trader_cap
+        if isinstance(rising_trader_cap, Decimal)
+        else Decimal(str(rising_trader_cap))
+    )
+    total = Decimal("0")
+    for raw_vol, raw_mult in daily_volumes:
+        vol = raw_vol if isinstance(raw_vol, Decimal) else Decimal(str(raw_vol))
+        mult = raw_mult if isinstance(raw_mult, Decimal) else Decimal(str(raw_mult))
+        if vol <= 0:
+            continue
+        day_eff = vol * mult
+        if boost > 0 and remaining_cap > 0:
+            boosted_vol = min(vol, remaining_cap)
+            day_eff += boosted_vol * boost
+            remaining_cap -= boosted_vol
+        total += day_eff
+    return total
+
+
+@dataclass
+class EventCandidate:
+    """Normalized event payload produced by any checker or manual wizard."""
+
+    source: str
+    source_event_id: str
+    event_type: str
+    start_at: datetime
+    end_at: datetime
+    prize_pool_text: str
+    official_url: str
+    detail_en: dict[str, Any]
+    detail_bn: dict[str, Any] | None = None
+    prize_pool_amount: Decimal | None = None
+    prize_token: str | None = None
+    is_manual: bool = False
+    leaderboard_url: str | None = None
+    defi_vault: dict[str, Any] | None = None
+
+
+@dataclass
+class ValidationResult:
+    ok: bool
+    errors: list[str] = field(default_factory=list)
+
+
+def validate_event_candidate(
+    candidate: EventCandidate,
+    now_utc: datetime | None = None,
+    allow_ended: bool = False,
+) -> ValidationResult:
+    """Pre-publish checklist (§0.4, §12). Must pass ALL checks before publishing."""
+    errors: list[str] = []
+
+    # 1. Official Binance link
+    if not is_official_binance_url(candidate.official_url):
+        errors.append(
+            "Official Binance link must start with https://www.binance.com/ or https://web3.binance.com/"
+        )
+
+    # 2. Bilingual titles
+    title_en = (candidate.detail_en.get("title") or "").strip()
+    if not title_en:
+        errors.append("English title is required")
+    detail_bn = candidate.detail_bn or {}
+    title_bn = (detail_bn.get("title") or "").strip()
+    if not title_bn:
+        errors.append("Bengali title is required (or English title marked translation pending)")
+
+    # 3. Dates: start < end, UTC valid
+    if candidate.start_at is None or candidate.end_at is None:
+        errors.append("Start and end timestamps are required")
+    else:
+        s_utc = (
+            candidate.start_at.astimezone(timezone.utc)
+            if candidate.start_at.tzinfo
+            else candidate.start_at.replace(tzinfo=timezone.utc)
+        )
+        e_utc = (
+            candidate.end_at.astimezone(timezone.utc)
+            if candidate.end_at.tzinfo
+            else candidate.end_at.replace(tzinfo=timezone.utc)
+        )
+        if s_utc >= e_utc:
+            errors.append("Start date/time must be strictly before End date/time")
+        now_dt = now_utc or datetime.now(timezone.utc)
+        if not allow_ended and e_utc <= now_dt:
+            errors.append("Event end date/time is already in the past")
+
+    # 4. Prize pool amount + token symbol (§0.4)
+    pool_text = (candidate.prize_pool_text or "").strip()
+    if not pool_text:
+        errors.append("Prize pool text is required")
+    parsed_amt, parsed_tok = parse_money_amount_and_token(pool_text)
+    amt = candidate.prize_pool_amount if candidate.prize_pool_amount is not None else parsed_amt
+    tok = (candidate.prize_token or parsed_tok or "").strip().upper() or None
+    if amt is None or amt <= 0:
+        errors.append("Prize pool must include a positive numeric amount")
+    if not tok:
+        errors.append("Prize pool must include a token symbol (e.g. '400 BNB')")
+    elif parsed_tok and parsed_tok != tok:
+        errors.append(
+            f"Prize pool token mismatch: text has '{parsed_tok}' vs prize_token '{tok}'"
+        )
+
+    # 5. Placeholder / TBD check (§12)
+    extra_en = candidate.detail_en.get("extra_json") or {}
+    check_texts = [title_en, title_bn, pool_text, candidate.detail_en.get("how_to_join") or ""]
+    for txt in check_texts:
+        if txt and PLACEHOLDER_RE.search(txt):
+            errors.append(f"Placeholder / TBD text detected in '{txt[:40]}'")
+
+    # 6. Type-specific required fields & rank-table reconciliation (§0.4, §12)
+    etype = candidate.event_type
+    if etype == "spot_tournament":
+        pairs = extra_en.get("pairs")
+        if not pairs or (isinstance(pairs, list) and len(pairs) == 0):
+            errors.append("Spot tournament requires eligible trading pairs")
+        if not extra_en.get("min_volume"):
+            errors.append("Spot tournament requires minimum volume")
+        rank_table = candidate.detail_en.get("rank_table_json") or []
+        is_team = extra_en.get("variant") == "team"
+        if not is_team:
+            if not rank_table:
+                errors.append("Spot tournament requires a rank table")
+            elif amt is not None:
+                sprint_rounds = extra_en.get("sprint_rounds") or []
+                total_sum, sum_errors = sum_rank_table_rewards(
+                    rank_table, expected_token=tok, sprint_rounds=sprint_rounds
+                )
+                errors.extend(sum_errors)
+                if not sum_errors and abs(total_sum - amt) > Decimal("0.01"):
+                    errors.append(
+                        f"Rank table sum ({total_sum} {tok or ''}) does not reconcile "
+                        f"with stated prize pool ({amt} {tok or ''})"
+                    )
+    elif etype == "alpha_trading":
+        if not extra_en.get("rounds") and not extra_en.get("rounds_schedule"):
+            errors.append("Alpha Trading requires rounds information")
+        if not extra_en.get("pool_per_round"):
+            errors.append("Alpha Trading requires pool_per_round")
+        if not extra_en.get("per_winner"):
+            errors.append("Alpha Trading requires per_winner reward")
+    elif etype == "alpha_points":
+        if extra_en.get("threshold") is None or str(extra_en.get("threshold")).strip() == "":
+            errors.append("Alpha Points event requires threshold")
+        if extra_en.get("cost_points") is None or str(extra_en.get("cost_points")).strip() == "":
+            errors.append("Alpha Points event requires cost in points")
+    elif etype == "defi":
+        if not extra_en.get("deposit_token"):
+            errors.append("DeFi event requires deposit_token")
+        if not extra_en.get("min_deposit"):
+            errors.append("DeFi event requires min_deposit")
+        if not extra_en.get("lock_period") and not extra_en.get("redemption_rules"):
+            errors.append("DeFi event requires lock/redemption period")
+    elif etype == "booster":
+        quests = extra_en.get("quests") or []
+        if not isinstance(quests, list) or len(quests) < 1:
+            errors.append("Booster campaign requires at least 1 quest")
+    else:
+        errors.append(f"Unsupported event_type: {etype}")
+
+    return ValidationResult(ok=len(errors) == 0, errors=errors)
+
+
+class EventService:
+    """Orchestrates event deduplication, validation, field-locking, cache invalidation, and publish."""
+
+    def __init__(
+        self,
+        db: Any,
+        notifier: Any | None = None,
+        cache: Any | None = None,
+        error_log: Any | None = None,
+    ) -> None:
+        self.db = db
+        self.notifier = notifier
+        self.cache = cache
+        self.error_log = error_log
+        self._ingest_locks: dict[str, asyncio.Lock] = {}
+
+    def _get_ingest_lock(self, key: str) -> asyncio.Lock:
+        lock = self._ingest_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._ingest_locks[key] = lock
+        return lock
+
+    def _invalidate_event_cache(
+        self, event_id: str, subcategory_id: int | None = None
+    ) -> None:
+        if self.cache is not None:
+            self.cache.invalidate_event(str(event_id), subcategory_id)
+
+    def _prepare_bn_detail(self, candidate: EventCandidate) -> dict[str, Any]:
+        """Never machine-translate facts (§12): if BN missing, copy EN & mark translation_pending."""
+        if candidate.detail_bn and (candidate.detail_bn.get("title") or "").strip():
+            return candidate.detail_bn
+        en = candidate.detail_en
+        extra = dict(en.get("extra_json") or {})
+        extra["bn_translation_pending"] = True
+        return {
+            "title": en["title"],
+            "short_title": en.get("short_title") or en["title"][:28],
+            "how_to_join": en.get("how_to_join") or "",
+            "reward_text": en.get("reward_text") or "",
+            "rank_table_json": list(en.get("rank_table_json") or []),
+            "extra_json": extra,
+        }
+
+    def _is_locked(self, locked_fields: list[str], key: str, lang: str | None = None) -> bool:
+        if key in locked_fields:
+            return True
+        if lang and f"{lang}.{key}" in locked_fields:
+            return True
+        return False
+
+    async def ingest_candidate(
+        self,
+        candidate: EventCandidate,
+        now_utc: datetime | None = None,
+        allow_ended: bool = False,
+        notify: bool = True,
+    ) -> tuple[dict[str, Any] | None, str]:
+        """Process a parsed event candidate through the full accuracy pipeline (§5.3).
+
+        Returns (event_row, action) where action is one of:
+        'created', 'updated', 'unchanged', 'needs_review', 'rejected_keep_old'.
+        """
+        lock_key = f"{candidate.source}:{candidate.source_event_id}"
+        async with self._get_ingest_lock(lock_key):
+            return await self._ingest_candidate_locked(
+                candidate, now_utc=now_utc, allow_ended=allow_ended, notify=notify
+            )
+
+    async def _ingest_candidate_locked(
+        self,
+        candidate: EventCandidate,
+        now_utc: datetime | None = None,
+        allow_ended: bool = False,
+        notify: bool = True,
+    ) -> tuple[dict[str, Any] | None, str]:
+        detail_bn = self._prepare_bn_detail(candidate)
+        candidate_with_bn = EventCandidate(
+            source=candidate.source,
+            source_event_id=candidate.source_event_id,
+            event_type=candidate.event_type,
+            start_at=candidate.start_at,
+            end_at=candidate.end_at,
+            prize_pool_text=candidate.prize_pool_text,
+            prize_pool_amount=candidate.prize_pool_amount,
+            prize_token=candidate.prize_token,
+            official_url=candidate.official_url,
+            detail_en=candidate.detail_en,
+            detail_bn=detail_bn,
+            is_manual=candidate.is_manual,
+            leaderboard_url=candidate.leaderboard_url,
+            defi_vault=candidate.defi_vault,
+        )
+
+        # Infer amount + token if not explicitly populated
+        parsed_amt, parsed_tok = parse_money_amount_and_token(candidate_with_bn.prize_pool_text)
+        if candidate_with_bn.prize_pool_amount is None:
+            candidate_with_bn.prize_pool_amount = parsed_amt
+        if not candidate_with_bn.prize_token:
+            candidate_with_bn.prize_token = parsed_tok
+
+        validation = validate_event_candidate(
+            candidate_with_bn, now_utc=now_utc, allow_ended=allow_ended
+        )
+
+        subcat_key = EVENT_TYPE_TO_SUBCATEGORY_KEY.get(candidate_with_bn.event_type)
+        subcat = await self.db.get_subcategory_by_key(subcat_key) if subcat_key else None
+        if not subcat:
+            logger.error("Unknown subcategory for event_type=%s", candidate_with_bn.event_type)
+            return None, "rejected_keep_old"
+
+        extra_en = candidate_with_bn.detail_en.get("extra_json") or {}
+        pairs_or_token = (
+            extra_en.get("pairs")
+            or extra_en.get("token")
+            or extra_en.get("deposit_token")
+            or candidate_with_bn.prize_token
+            or ""
+        )
+        core_hash = compute_core_hash(
+            candidate_with_bn.detail_en.get("title") or "",
+            candidate_with_bn.start_at,
+            candidate_with_bn.end_at,
+            candidate_with_bn.prize_pool_text,
+            pairs_or_token,
+        )
+
+        existing = await self.db.get_event_by_source(
+            candidate_with_bn.source, candidate_with_bn.source_event_id
+        )
+        if existing is None and hasattr(self.db, "get_event_by_official_url"):
+            existing = await self.db.get_event_by_official_url(
+                candidate_with_bn.official_url
+            )
+
+        # Never resurrect or mutate a hidden or deleted event from auto-checkers/scans (§4)
+        if (
+            existing is not None
+            and not candidate_with_bn.is_manual
+            and (
+                existing.get("is_hidden")
+                or existing.get("status") in ("hidden", "deleted")
+            )
+        ):
+            logger.info(
+                "Skipping hidden/deleted event_id=%s (status=%s is_hidden=%s)",
+                existing["id"],
+                existing.get("status"),
+                existing.get("is_hidden"),
+            )
+            return existing, "skipped_hidden_or_deleted"
+
+        # Validation failure handling (§0.4, §0.6, §5.3, §12)
+        if not validation.ok:
+            reason = "; ".join(validation.errors)
+            logger.error(
+                "Event validation failed (source=%s id=%s): %s",
+                candidate_with_bn.source,
+                candidate_with_bn.source_event_id,
+                reason,
+            )
+            if self.error_log is not None:
+                comp = (
+                    "wizard"
+                    if candidate_with_bn.is_manual
+                    else "alpha"
+                    if "alpha" in candidate_with_bn.source
+                    else "web3"
+                    if "web3" in candidate_with_bn.source
+                    else "announcements"
+                )
+                await self.error_log.log(
+                    severity="WARNING",
+                    component=comp,
+                    error_type="ValidationError",
+                    message=f"Rejected event candidate ({candidate_with_bn.source_event_id}): {reason}",
+                    event_id=str(existing["id"]) if existing else None,
+                    event_name=(candidate_with_bn.detail_en.get("title") or candidate_with_bn.source_event_id),
+                    bot_action="kept last good version" if existing else "flagged needs_review (not published)",
+                )
+            if existing is not None:
+                # Keep the last good version live; do NOT overwrite it with broken data!
+                logger.warning(
+                    "Keeping existing live event_id=%s unchanged after parse/validation error",
+                    existing["id"],
+                )
+                return existing, "rejected_keep_old"
+
+            # New broken event: save as needs_review (NEVER published, NEVER notified)
+            status = (
+                compute_status_from_dates(
+                    candidate_with_bn.start_at, candidate_with_bn.end_at, now_utc
+                )
+                if candidate_with_bn.start_at < candidate_with_bn.end_at
+                else "upcoming"
+            )
+            event_row = await self.db.insert_event_with_details(
+                {
+                    "source": candidate_with_bn.source,
+                    "source_event_id": candidate_with_bn.source_event_id,
+                    "subcategory_id": subcat["id"],
+                    "event_type": candidate_with_bn.event_type,
+                    "status": status,
+                    "is_hidden": False,
+                    "is_manual": candidate_with_bn.is_manual,
+                    "start_at": candidate_with_bn.start_at,
+                    "end_at": candidate_with_bn.end_at,
+                    "prize_pool_text": candidate_with_bn.prize_pool_text,
+                    "prize_pool_amount": candidate_with_bn.prize_pool_amount,
+                    "prize_token": candidate_with_bn.prize_token,
+                    "official_url": candidate_with_bn.official_url,
+                    "source_hash": core_hash,
+                    "locked_fields": [],
+                    "needs_review": True,
+                    "review_reason": reason,
+                    "notify_on_change": False,
+                    "leaderboard_url": candidate_with_bn.leaderboard_url,
+                },
+                candidate_with_bn.detail_en,
+                detail_bn,
+            )
+            return event_row, "needs_review"
+
+        # Dedup check (§0.5)
+        if existing is not None:
+            if existing.get("source_hash") == core_hash and not existing.get("needs_review"):
+                # Still refresh dynamic non-core extra fields (e.g. current_threshold, apy) if unlocked
+                await self._merge_unlocked_details(existing, candidate_with_bn.detail_en, detail_bn)
+                return existing, "unchanged"
+
+            # Merge only UNLOCKED fields (§0.3)
+            locked = list(existing.get("locked_fields") or [])
+            event_updates: dict[str, Any] = {"source_hash": core_hash}
+            if not self._is_locked(locked, "start_at"):
+                event_updates["start_at"] = candidate_with_bn.start_at
+            if not self._is_locked(locked, "end_at"):
+                event_updates["end_at"] = candidate_with_bn.end_at
+            if not self._is_locked(locked, "prize_pool"):
+                event_updates["prize_pool_text"] = candidate_with_bn.prize_pool_text
+                event_updates["prize_pool_amount"] = candidate_with_bn.prize_pool_amount
+                event_updates["prize_token"] = candidate_with_bn.prize_token
+            if not self._is_locked(locked, "official_url"):
+                event_updates["official_url"] = candidate_with_bn.official_url
+            if candidate_with_bn.leaderboard_url and not self._is_locked(locked, "leaderboard_url"):
+                event_updates["leaderboard_url"] = candidate_with_bn.leaderboard_url
+
+            if existing["status"] not in ("hidden", "deleted"):
+                eff_start = event_updates.get("start_at", existing["start_at"])
+                eff_end = event_updates.get("end_at", existing["end_at"])
+                event_updates["status"] = compute_status_from_dates(eff_start, eff_end, now_utc)
+
+            updated = await self.db.update_event_fields(existing["id"], event_updates)
+            await self._merge_unlocked_details(updated, candidate_with_bn.detail_en, detail_bn)
+            self._invalidate_event_cache(updated["id"], updated.get("subcategory_id"))
+
+            if candidate_with_bn.defi_vault:
+                await self.db.upsert_defi_vault(
+                    {**candidate_with_bn.defi_vault, "event_id": updated["id"]}
+                )
+
+            # Silent detail update unless admin marked notify_on_change (§5.3)
+            if notify and self.notifier and updated.get("notify_on_change"):
+                await self.notifier.notify_new_event(updated)
+            return updated, "updated"
+
+        # Insert brand new validated event
+        status = compute_status_from_dates(
+            candidate_with_bn.start_at, candidate_with_bn.end_at, now_utc
+        )
+        locked_init = (
+            [
+                "start_at",
+                "end_at",
+                "prize_pool",
+                "official_url",
+                "bn.title",
+                "en.title",
+                "bn.how_to_join",
+                "en.how_to_join",
+                "bn.rank_table",
+                "en.rank_table",
+            ]
+            if candidate_with_bn.is_manual
+            else []
+        )
+        created = await self.db.insert_event_with_details(
+            {
+                "source": candidate_with_bn.source,
+                "source_event_id": candidate_with_bn.source_event_id,
+                "subcategory_id": subcat["id"],
+                "event_type": candidate_with_bn.event_type,
+                "status": status,
+                "is_hidden": False,
+                "is_manual": candidate_with_bn.is_manual,
+                "start_at": candidate_with_bn.start_at,
+                "end_at": candidate_with_bn.end_at,
+                "prize_pool_text": candidate_with_bn.prize_pool_text,
+                "prize_pool_amount": candidate_with_bn.prize_pool_amount,
+                "prize_token": candidate_with_bn.prize_token,
+                "official_url": candidate_with_bn.official_url,
+                "source_hash": core_hash,
+                "locked_fields": locked_init,
+                "needs_review": False,
+                "review_reason": None,
+                "notify_on_change": False,
+                "leaderboard_url": candidate_with_bn.leaderboard_url,
+            },
+            candidate_with_bn.detail_en,
+            detail_bn,
+        )
+
+        if candidate_with_bn.defi_vault:
+            await self.db.upsert_defi_vault(
+                {**candidate_with_bn.defi_vault, "event_id": created["id"]}
+            )
+
+        self._invalidate_event_cache(created["id"], created.get("subcategory_id"))
+
+        if notify and self.notifier and status in ("running", "upcoming"):
+            await self.notifier.notify_new_event(created)
+        return created, "created"
+
+    async def _merge_unlocked_details(
+        self,
+        event: dict[str, Any],
+        incoming_en: dict[str, Any],
+        incoming_bn: dict[str, Any],
+    ) -> None:
+        locked = list(event.get("locked_fields") or [])
+        for lang, inc in (("en", incoming_en), ("bn", incoming_bn)):
+            cur = await self.db.get_event_detail(event["id"], lang)
+            if cur is None:
+                await self.db.upsert_event_detail(event["id"], lang, inc)
+                continue
+
+            merged = dict(cur)
+            for field_name in ("title", "short_title", "how_to_join", "reward_text"):
+                if not self._is_locked(locked, field_name, lang):
+                    merged[field_name] = inc.get(field_name, cur.get(field_name, ""))
+
+            if not self._is_locked(locked, "rank_table", lang):
+                merged["rank_table_json"] = inc.get("rank_table_json") or cur.get(
+                    "rank_table_json", []
+                )
+
+            cur_extra = dict(cur.get("extra_json") or {})
+            inc_extra = dict(inc.get("extra_json") or {})
+            for k, v in inc_extra.items():
+                if not self._is_locked(locked, f"extra.{k}", lang) and not self._is_locked(
+                    locked, k, lang
+                ):
+                    cur_extra[k] = v
+            merged["extra_json"] = cur_extra
+            await self.db.upsert_event_detail(event["id"], lang, merged)
+
+    async def admin_edit_field(
+        self,
+        admin_id: int,
+        event_id: str,
+        field_name: str,
+        language: str | None,
+        new_value: Any,
+    ) -> tuple[bool, str]:
+        """Admin edits a field for ONE language (or shared field), locks it, and logs audit (§0.3, §11.5)."""
+        event = await self.db.get_event(event_id)
+        if not event:
+            return False, "Event not found."
+
+        locked = list(event.get("locked_fields") or [])
+
+        # Shared event-level fields
+        if field_name in ("start_at", "end_at", "prize_pool", "official_url"):
+            old_val = event.get(
+                "prize_pool_text" if field_name == "prize_pool" else field_name
+            )
+            updates: dict[str, Any] = {}
+            if field_name == "prize_pool":
+                amt, tok = parse_money_amount_and_token(str(new_value))
+                if amt is None or not tok:
+                    return False, "Prize pool must include amount and token symbol (e.g. '400 BNB')."
+                updates["prize_pool_text"] = str(new_value).strip()
+                updates["prize_pool_amount"] = amt
+                updates["prize_token"] = tok
+            elif field_name == "official_url":
+                if not is_official_binance_url(str(new_value)):
+                    return (
+                        False,
+                        "Official link must start with https://www.binance.com/ or https://web3.binance.com/",
+                    )
+                updates["official_url"] = str(new_value).strip()
+            elif field_name in ("start_at", "end_at"):
+                if not isinstance(new_value, datetime):
+                    return False, "Invalid datetime."
+                other = event["end_at"] if field_name == "start_at" else event["start_at"]
+                if field_name == "start_at" and new_value >= other:
+                    return False, "Start date must be before end date."
+                if field_name == "end_at" and new_value <= other:
+                    return False, "End date must be after start date."
+                updates[field_name] = new_value
+                if event.get("status") not in ("hidden", "deleted"):
+                    eff_start = new_value if field_name == "start_at" else event["start_at"]
+                    eff_end = new_value if field_name == "end_at" else event["end_at"]
+                    updates["status"] = compute_status_from_dates(eff_start, eff_end)
+
+            if field_name not in locked:
+                locked.append(field_name)
+            updates["locked_fields"] = locked
+            await self.db.update_event_fields(event_id, updates)
+            self._invalidate_event_cache(event_id, event.get("subcategory_id"))
+            await self.db.log_audit(
+                admin_id,
+                "edit_field",
+                event_id,
+                {"field": field_name, "old": str(old_val), "new": str(new_value)},
+            )
+            return True, "OK"
+
+        # Language-specific fields (§11.5: saves to THAT language only!)
+        lang = "bn" if language == "bn" else "en"
+        detail = await self.db.get_event_detail(event_id, lang)
+        if not detail:
+            return False, f"Detail row for language '{lang}' not found."
+
+        old_val: Any = None
+        updated_detail = dict(detail)
+        lock_key = f"{lang}.{field_name}"
+
+        if field_name in ("title", "short_title", "how_to_join", "reward_text"):
+            old_val = detail.get(field_name)
+            updated_detail[field_name] = str(new_value).strip()
+        elif field_name == "rank_table":
+            # Must re-validate sum against prize pool (§0.4, §11.5)
+            rows = new_value if isinstance(new_value, list) else []
+            extra = detail.get("extra_json") or {}
+            total_sum, sum_errors = sum_rank_table_rewards(
+                rows,
+                expected_token=event.get("prize_token"),
+                sprint_rounds=extra.get("sprint_rounds") or [],
+            )
+            expected_amt = event.get("prize_pool_amount")
+            if sum_errors:
+                return False, "; ".join(sum_errors)
+            if expected_amt is not None and abs(total_sum - Decimal(str(expected_amt))) > Decimal("0.01"):
+                return (
+                    False,
+                    f"Rank table sum ({total_sum} {event.get('prize_token') or ''}) "
+                    f"does not match stated prize pool ({expected_amt} {event.get('prize_token') or ''}).",
+                )
+            old_val = detail.get("rank_table_json")
+            updated_detail["rank_table_json"] = rows
+        else:
+            # Extra field (e.g. pairs, min_volume, threshold, apy, quests, lock_period)
+            extra = dict(detail.get("extra_json") or {})
+            old_val = extra.get(field_name)
+            extra[field_name] = new_value
+            updated_detail["extra_json"] = extra
+            lock_key = f"{lang}.extra.{field_name}"
+
+        await self.db.upsert_event_detail(event_id, lang, updated_detail)
+        if lock_key not in locked:
+            locked.append(lock_key)
+            await self.db.update_event_fields(event_id, {"locked_fields": locked})
+        self._invalidate_event_cache(event_id, event.get("subcategory_id"))
+        await self.db.log_audit(
+            admin_id,
+            "edit_field",
+            event_id,
+            {"field": field_name, "language": lang, "old": old_val, "new": new_value},
+        )
+        return True, "OK"

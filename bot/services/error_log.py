@@ -1,0 +1,371 @@
+"""Admin-only secret-redacted Error Log service, deduping, retention, and Copy-for-Muse formatters."""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import os
+import re
+import traceback
+from datetime import datetime, timezone
+from typing import Any, Iterable
+
+from telegram import Bot
+from telegram.constants import ParseMode
+
+from bot.config import SecretRedactingFilter
+from bot.formatting import DHAKA_TZ, ensure_utc, escape
+from bot.ui import build_reply_keyboard, load_user_session
+
+logger = logging.getLogger(__name__)
+
+VALID_SEVERITIES = ("INFO", "WARNING", "ERROR", "CRITICAL")
+VALID_COMPONENTS = (
+    "announcements",
+    "alpha",
+    "web3",
+    "leaderboard",
+    "onchain",
+    "notify",
+    "telegram",
+    "db",
+    "admin",
+    "wizard",
+    "cache",
+    "health",
+    "main",
+)
+
+# Generic secret patterns redacted in addition to exact configured secrets
+_EXTRA_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    # Postgres / URI credentials: postgres://user:pass@host -> postgres://user:[REDACTED]@host
+    (
+        re.compile(r"(postgres(?:ql)?://[^:\s/@]+:)([^@\s]+)(@)", re.IGNORECASE),
+        r"\1[REDACTED]\3",
+    ),
+    # Alchemy/Infura RPC URL keys: /v2/<key> or /v3/<key>
+    (
+        re.compile(r"(/(?:v2|v3)/)([A-Za-z0-9_-]{12,})"),
+        r"\1[REDACTED_RPC_KEY]",
+    ),
+    # Bearer tokens
+    (
+        re.compile(r"(Bearer\s+)[A-Za-z0-9._-]{12,}", re.IGNORECASE),
+        r"\1[REDACTED]",
+    ),
+    # Key/value secret assignments: password=..., secret=..., token=..., api_key=..., apikey=...
+    (
+        re.compile(
+            r"(\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|bot[_-]?token|private[_-]?key|seed[_-]?phrase|token)\s*[=:]\s*)([^\s,;\"'&]+)",
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED]",
+    ),
+)
+
+
+class ErrorSecretRedactor:
+    """Reuses SecretRedactingFilter + generic secret/password/RPC regex patterns."""
+
+    def __init__(self, secrets: Iterable[str] = ()) -> None:
+        self._filter = SecretRedactingFilter(secrets)
+
+    def redact(self, text: str | None) -> str:
+        if not text:
+            return ""
+        out = self._filter._redact(str(text))
+        for pat, repl in _EXTRA_SECRET_PATTERNS:
+            out = pat.sub(repl, out)
+        return out
+
+
+def format_short_traceback(
+    exc: BaseException | None,
+    *,
+    max_frames: int = 4,
+    redactor: ErrorSecretRedactor | None = None,
+) -> str:
+    """Return last few traceback frames as 'file.py:line in func' (never full raw dump)."""
+    if exc is None or exc.__traceback__ is None:
+        return "-"
+    frames = traceback.extract_tb(exc.__traceback__)
+    if not frames:
+        return "-"
+    tail = frames[-max_frames:]
+    parts = [f"{os.path.basename(f.filename)}:{f.lineno} in {f.name}" for f in tail]
+    joined = " -> ".join(parts)
+    return redactor.redact(joined) if redactor else joined
+
+
+def compute_error_dedupe_hash(
+    component: str, error_type: str, redacted_message: str
+) -> str:
+    """Dedupe key for identical repeating errors: component + error_type + normalized message."""
+    norm_msg = re.sub(r"\s+", " ", redacted_message.strip())[:300]
+    raw = f"{component}|{error_type.strip()}|{norm_msg}".encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def format_copy_for_muse(
+    entry: dict[str, Any],
+    redactor: ErrorSecretRedactor | None = None,
+) -> str:
+    """Exact plain-text Copy-for-Muse format (never leaks secrets)."""
+    red = redactor or ErrorSecretRedactor()
+    ts = entry.get("last_seen_at") or entry.get("first_seen_at") or datetime.now(timezone.utc)
+    utc_dt = ensure_utc(ts)
+    dhaka_dt = utc_dt.astimezone(DHAKA_TZ)
+
+    log_id = red.redact(str(entry.get("log_id") or "-"))
+    severity = str(entry.get("severity") or "ERROR")
+    component = str(entry.get("component") or "main")
+
+    ev_name = red.redact(str(entry.get("event_name") or "")).strip()
+    ev_id = str(entry.get("event_id") or "").strip()
+    if ev_name and ev_id:
+        event_line = f"{ev_name} ({ev_id})"
+    elif ev_name:
+        event_line = ev_name
+    elif ev_id:
+        event_line = ev_id
+    else:
+        event_line = "-"
+
+    err_type = red.redact(str(entry.get("error_type") or "Error"))
+    err_msg = red.redact(str(entry.get("error_message") or "-"))
+    tb = red.redact(str(entry.get("traceback_short") or "-")) or "-"
+    action = red.redact(str(entry.get("bot_action") or "-")) or "-"
+    occ = int(entry.get("occurrence_count") or 1)
+    retries = int(entry.get("retry_count") or 0)
+    if retries > 0 and f"retried {retries}" not in action.lower():
+        action = f"{action} (retries: {retries})"
+    if occ > 1:
+        action = f"{action} (seen {occ} times)"
+
+    return (
+        "--- BOT ERROR REPORT ---\n"
+        f"Log ID: {log_id}\n"
+        f"Time (Dhaka): {dhaka_dt.strftime('%Y-%m-%d %H:%M:%S')}\n"
+        f"Time (UTC): {utc_dt.strftime('%Y-%m-%d %H:%M:%S')}\n"
+        f"Severity: {severity}\n"
+        f"Component: {component}\n"
+        f"Event: {event_line}\n"
+        f"Error: {err_type}: {err_msg}\n"
+        f"Traceback: {tb}\n"
+        f"Bot action: {action}\n"
+        "--- END ---"
+    )
+
+
+def format_copy_last_10(
+    entries: list[dict[str, Any]],
+    redactor: ErrorSecretRedactor | None = None,
+    max_chunk_len: int = 3900,
+) -> list[str]:
+    """Pack formatted Copy-for-Muse entries into Telegram-safe messages without splitting an entry."""
+    if not entries:
+        return []
+    blocks = [format_copy_for_muse(e, redactor=redactor) for e in entries[:10]]
+    chunks: list[str] = []
+    current = ""
+    for block in blocks:
+        if len(block) > max_chunk_len:
+            # Trim only error_message/traceback tail if a single entry somehow exceeds Telegram max
+            # while NEVER truncating Log ID / Severity / Component header lines
+            lines = block.splitlines()
+            trimmed: list[str] = []
+            running = 0
+            for ln in lines:
+                if ln.startswith(("Error:", "Traceback:")) and len(ln) > 1200:
+                    ln = ln[:1190] + "..."
+                if running + len(ln) + 1 <= max_chunk_len - 20:
+                    trimmed.append(ln)
+                    running += len(ln) + 1
+            if not trimmed or trimmed[-1] != "--- END ---":
+                trimmed.append("--- END ---")
+            block = "\n".join(trimmed)
+
+        candidate = f"{current}\n\n{block}" if current else block
+        if len(candidate) <= max_chunk_len:
+            current = candidate
+        else:
+            if current:
+                chunks.append(current)
+            current = block
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+class ErrorLogService:
+    """Central admin-only error logger: secret redaction, DB dedup, stdout fallback, owner CRITICAL alert."""
+
+    def __init__(
+        self,
+        db: Any,
+        *,
+        bot: Bot | None = None,
+        owner_telegram_id: int | None = None,
+        secrets: Iterable[str] = (),
+        info_warn_retention_days: int = 14,
+        err_crit_retention_days: int = 60,
+        max_rows: int = 10_000,
+    ) -> None:
+        self.db = db
+        self.bot = bot
+        self.owner_telegram_id = owner_telegram_id
+        self.redactor = ErrorSecretRedactor(secrets)
+        self.info_warn_retention_days = info_warn_retention_days
+        self.err_crit_retention_days = err_crit_retention_days
+        self.max_rows = max_rows
+        self._daily_seq: dict[str, int] = {}
+
+    def _next_log_id(self, now_utc: datetime) -> str:
+        day = now_utc.strftime("%Y%m%d")
+        seq = self._daily_seq.get(day, 0) + 1
+        self._daily_seq[day] = seq
+        # Keep only recent days in memory
+        if len(self._daily_seq) > 7:
+            oldest = min(self._daily_seq.keys())
+            del self._daily_seq[oldest]
+        return f"ERR-{day}-{seq:04d}"
+
+    async def log(
+        self,
+        *,
+        severity: str,
+        component: str,
+        error_type: str,
+        message: str,
+        exc: BaseException | None = None,
+        event_id: str | None = None,
+        event_name: str | None = None,
+        bot_action: str = "logged",
+        retry_count: int = 0,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        """Persist a redacted, deduplicated error entry and alert owner on CRITICAL."""
+        sev = severity.upper().strip()
+        if sev not in VALID_SEVERITIES:
+            sev = "ERROR"
+        comp = component.lower().strip()
+        if comp not in VALID_COMPONENTS:
+            comp = "main"
+
+        ts = now_utc or datetime.now(timezone.utc)
+        red_type = self.redactor.redact(error_type)[:120] or "Error"
+        red_msg = self.redactor.redact(message)[:1500] or "-"
+        red_tb = format_short_traceback(exc, redactor=self.redactor)[:1200]
+        red_action = self.redactor.redact(bot_action)[:300] or "logged"
+        red_event_name = self.redactor.redact(event_name)[:200] if event_name else None
+
+        # Always emit redacted line to stdout for Render/Railway logs
+        py_lvl = getattr(logging, sev, logging.ERROR)
+        logger.log(
+            py_lvl,
+            "[%s] %s: %s | event=%s | action=%s | tb=%s",
+            comp,
+            red_type,
+            red_msg,
+            event_id or "-",
+            red_action,
+            red_tb,
+        )
+
+        dedupe_hash = compute_error_dedupe_hash(comp, red_type, red_msg)
+        log_id = self._next_log_id(ts)
+
+        # Write to DB; if DB fails, NEVER crash the bot — fall back to redacted stdout
+        row: dict[str, Any] | None = None
+        is_new = True
+        try:
+            row, is_new = await self.db.upsert_error_log(
+                log_id=log_id,
+                dedupe_hash=dedupe_hash,
+                severity=sev,
+                component=comp,
+                event_id=event_id,
+                event_name=red_event_name,
+                error_type=red_type,
+                error_message=red_msg,
+                traceback_short=red_tb,
+                bot_action=red_action,
+                retry_count=retry_count,
+                now_utc=ts,
+            )
+        except Exception as db_exc:  # noqa: BLE001
+            safe_db_err = self.redactor.redact(str(db_exc))
+            logger.error(
+                "ErrorLogService DB write failed (falling back to stdout): %s",
+                safe_db_err,
+            )
+            row = {
+                "log_id": log_id,
+                "severity": sev,
+                "component": comp,
+                "event_id": event_id,
+                "event_name": red_event_name,
+                "error_type": red_type,
+                "error_message": red_msg,
+                "traceback_short": red_tb,
+                "bot_action": red_action,
+                "retry_count": retry_count,
+                "occurrence_count": 1,
+                "first_seen_at": ts,
+                "last_seen_at": ts,
+            }
+
+        # CRITICAL errors notify ONLY the owner immediately (never all users, never warnings)
+        if sev == "CRITICAL" and is_new and self.bot is not None and self.owner_telegram_id:
+            await self._notify_owner_critical(row)
+
+        return row
+
+    async def _notify_owner_critical(self, entry: dict[str, Any]) -> None:
+        try:
+            one_line = entry["error_message"].splitlines()[0][:180]
+            text = (
+                "🚨 <b>CRITICAL BOT ERROR</b>\n\n"
+                f"<b>Log ID:</b> <code>{escape(str(entry['log_id']))}</code>\n"
+                f"<b>Component:</b> <code>{escape(str(entry['component']))}</code>\n"
+                f"<b>Error:</b> {escape(str(entry['error_type']))}: {escape(one_line)}\n\n"
+                "Open /admin → 🧾 Error Logs to inspect or copy for Muse."
+            )
+            # Preserve owner's current reply keyboard if active (ZERO inline buttons!)
+            kb = None
+            try:
+                session = await load_user_session(self.db, int(self.owner_telegram_id))
+                if session and session.get("keyboard_rows"):
+                    kb = build_reply_keyboard(session["keyboard_rows"])
+            except Exception:  # noqa: BLE001
+                kb = None
+            await self.bot.send_message(
+                chat_id=self.owner_telegram_id,
+                text=text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb,
+                disable_web_page_preview=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "Failed sending CRITICAL alert to owner: %s",
+                self.redactor.redact(str(exc)),
+            )
+
+    async def prune_old_logs(self, now_utc: datetime | None = None) -> int:
+        try:
+            deleted = await self.db.prune_error_logs(
+                now_utc=now_utc,
+                info_warn_days=self.info_warn_retention_days,
+                err_crit_days=self.err_crit_retention_days,
+                max_rows=self.max_rows,
+            )
+            if deleted:
+                logger.info("Pruned %d expired/overflow error_logs rows", deleted)
+            return deleted
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "Error log retention prune failed: %s",
+                self.redactor.redact(str(exc)),
+            )
+            return 0

@@ -1,0 +1,284 @@
+"""Lightweight stdlib asyncio HTTP health server for Render/Railway keep-awake & monitoring."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import time
+from datetime import datetime, timezone
+from typing import Any
+
+from bot.formatting import ensure_utc
+
+logger = logging.getLogger(__name__)
+
+APP_VERSION = "1.0.0"
+SERVICE_NAME = "binance-events-bot"
+HEALTH_PATHS = frozenset({"/healthz", "/health", "/"})
+DEFAULT_HEALTH_CACHE_TTL = 30.0
+MAX_REQUEST_BYTES = 4096
+READ_TIMEOUT_SECONDS = 5.0
+
+
+def _iso_utc(dt: datetime | None) -> str | None:
+    if dt is None:
+        return None
+    return ensure_utc(dt).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def get_health_port() -> int:
+    raw = os.environ.get("PORT", "10000").strip()
+    try:
+        port = int(raw)
+        if 0 <= port <= 65535:
+            return port
+    except ValueError:
+        pass
+    return 10000
+
+
+class HealthState:
+    """In-memory cached health snapshot (refreshes DB/checker state at most once per TTL)."""
+
+    def __init__(
+        self,
+        *,
+        db: Any | None = None,
+        cache_ttl_seconds: float = DEFAULT_HEALTH_CACHE_TTL,
+        version: str = APP_VERSION,
+    ) -> None:
+        self.db = db
+        self.cache_ttl_seconds = cache_ttl_seconds
+        self.version = version
+        self._started_monotonic = time.monotonic()
+        self.bot_polling: bool = False
+        self._db_status: str = "unknown"  # "ok" | "error" | "unknown"
+        self._checkers: dict[str, dict[str, str | None]] = {}
+        self._last_refresh_monotonic: float = 0.0
+        self._refresh_lock = asyncio.Lock()
+
+    def set_bot_polling(self, running: bool) -> None:
+        self.bot_polling = bool(running)
+
+    def set_db(self, db: Any | None) -> None:
+        self.db = db
+
+    def set_database_status(self, status: str) -> None:
+        if status in ("ok", "error", "unknown"):
+            self._db_status = status
+
+    async def refresh_if_stale(self, *, force: bool = False) -> None:
+        """Read checker_state from DB at most once per TTL (never calls Binance/RPC)."""
+        now = time.monotonic()
+        if not force and self._last_refresh_monotonic > 0:
+            if (now - self._last_refresh_monotonic) < self.cache_ttl_seconds:
+                return
+
+        if self.db is None:
+            return
+
+        async with self._refresh_lock:
+            now = time.monotonic()
+            if not force and self._last_refresh_monotonic > 0:
+                if (now - self._last_refresh_monotonic) < self.cache_ttl_seconds:
+                    return
+            try:
+                rows = await self.db.list_checker_states()
+                self._db_status = "ok"
+                parsed: dict[str, dict[str, str | None]] = {}
+                for row in rows:
+                    name = str(row.get("checker_name") or "").strip()
+                    if not name:
+                        continue
+                    has_err = bool(row.get("last_error"))
+                    last_run = row.get("last_run_at")
+                    last_ok = row.get("last_success_at")
+                    parsed[name] = {
+                        "last_success_utc": _iso_utc(last_ok),
+                        "last_error_utc": _iso_utc(last_run) if has_err else None,
+                    }
+                self._checkers = parsed
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Health state DB refresh failed: %s", type(exc).__name__)
+                self._db_status = "error"
+            finally:
+                self._last_refresh_monotonic = time.monotonic()
+
+    def build_payload(self) -> dict[str, Any]:
+        """Build public secret-free JSON health payload."""
+        now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        uptime = int(max(0, time.monotonic() - self._started_monotonic))
+
+        any_checker_error = any(
+            info.get("last_error_utc") is not None
+            for info in self._checkers.values()
+        )
+        is_degraded = (
+            (not self.bot_polling)
+            or (self._db_status == "error")
+            or any_checker_error
+        )
+
+        return {
+            "status": "degraded" if is_degraded else "ok",
+            "service": SERVICE_NAME,
+            "uptime_seconds": uptime,
+            "time_utc": now_utc,
+            "bot_polling": self.bot_polling,
+            "database": self._db_status,
+            "checkers": dict(self._checkers),
+            "version": self.version,
+        }
+
+
+class HealthServer:
+    """Tiny asyncio HTTP server serving GET/HEAD on /healthz, /health, / only."""
+
+    def __init__(
+        self,
+        state: HealthState,
+        *,
+        host: str = "0.0.0.0",
+        port: int | None = None,
+    ) -> None:
+        self.state = state
+        self.host = host
+        self.port = get_health_port() if port is None else int(port)
+        self._server: asyncio.AbstractServer | None = None
+        self.bound_port: int | None = None
+
+    @property
+    def is_running(self) -> bool:
+        return self._server is not None and self._server.is_serving()
+
+    async def start(self) -> int:
+        """Bind and start serving; returns the actual bound port."""
+        self._server = await asyncio.start_server(
+            self._handle_connection,
+            host=self.host,
+            port=self.port,
+        )
+        sockets = self._server.sockets or []
+        self.bound_port = sockets[0].getsockname()[1] if sockets else self.port
+        logger.info(
+            "Health HTTP server listening on %s:%d (paths: /healthz, /health, /)",
+            self.host,
+            self.bound_port,
+        )
+        return self.bound_port
+
+    async def stop(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            try:
+                await asyncio.wait_for(self._server.wait_closed(), timeout=5.0)
+            except asyncio.TimeoutError:
+                pass
+            self._server = None
+            logger.info("Health HTTP server stopped cleanly")
+
+    async def _handle_connection(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        try:
+            raw = await asyncio.wait_for(
+                reader.readuntil(b"\r\n\r\n"),
+                timeout=READ_TIMEOUT_SECONDS,
+            )
+            if len(raw) > MAX_REQUEST_BYTES:
+                await self._write_response(
+                    writer, 413, "Payload Too Large", b'{"error":"payload_too_large"}', head=False
+                )
+                return
+        except asyncio.LimitOverrunError:
+            await self._write_response(
+                writer, 431, "Request Header Fields Too Large", b'{"error":"headers_too_large"}', head=False
+            )
+            return
+        except (asyncio.IncompleteReadError, asyncio.TimeoutError, ConnectionError):
+            await self._close_writer(writer)
+            return
+
+        try:
+            first_line = raw.split(b"\r\n", 1)[0].decode("ascii", errors="replace").strip()
+            parts = first_line.split(" ")
+            if len(parts) < 2:
+                await self._write_response(
+                    writer, 400, "Bad Request", b'{"error":"bad_request"}', head=False
+                )
+                return
+
+            method = parts[0].upper()
+            target = parts[1]
+            path = target.split("?", 1)[0]
+
+            if path not in HEALTH_PATHS:
+                await self._write_response(
+                    writer,
+                    404,
+                    "Not Found",
+                    b'{"error":"not_found"}',
+                    head=(method == "HEAD"),
+                )
+                return
+
+            if method not in ("GET", "HEAD"):
+                await self._write_response(
+                    writer,
+                    405,
+                    "Method Not Allowed",
+                    b'{"error":"method_not_allowed"}',
+                    head=False,
+                    extra_headers={"Allow": "GET, HEAD"},
+                )
+                return
+
+            await self.state.refresh_if_stale()
+            body = json.dumps(self.state.build_payload(), separators=(",", ":")).encode("utf-8")
+            await self._write_response(
+                writer, 200, "OK", body, head=(method == "HEAD")
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Health request error: %s", type(exc).__name__)
+            await self._write_response(
+                writer, 500, "Internal Server Error", b'{"error":"internal_error"}', head=False
+            )
+        finally:
+            await self._close_writer(writer)
+
+    async def _write_response(
+        self,
+        writer: asyncio.StreamWriter,
+        status_code: int,
+        reason: str,
+        body: bytes,
+        *,
+        head: bool,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        headers = [
+            f"HTTP/1.1 {status_code} {reason}",
+            "Content-Type: application/json; charset=utf-8",
+            f"Content-Length: {len(body)}",
+            "Cache-Control: no-store",
+            "Connection: close",
+        ]
+        if extra_headers:
+            for k, v in extra_headers.items():
+                headers.append(f"{k}: {v}")
+        header_blob = ("\r\n".join(headers) + "\r\n\r\n").encode("ascii")
+        writer.write(header_blob)
+        if not head:
+            writer.write(body)
+        await writer.drain()
+
+    async def _close_writer(self, writer: asyncio.StreamWriter) -> None:
+        try:
+            writer.close()
+            await writer.wait_closed()
+        except Exception:  # noqa: BLE001
+            pass

@@ -1,0 +1,904 @@
+"""All Bengali (bn) and English (en) user-facing strings in one place."""
+
+from __future__ import annotations
+
+from typing import Any
+
+LANG_PROMPT = "Choose your language / আপনার ভাষা বেছে নিন"
+BTN_LANG_BN = "বাংলা"
+BTN_LANG_EN = "English"
+
+STRINGS: dict[str, dict[str, str]] = {
+    "en": {
+        # Navigation & Main Menu
+        "main_menu_title": (
+            "📊 <b>Binance Events Tracker</b>\n"
+            "Select a category below to browse verified Binance events:"
+        ),
+        "btn_main_menu": "🏠 Main Menu",
+        "btn_back": "⬅️ Back",
+        "btn_back_to_list": "⬅️ Back to list",
+        "btn_refresh": "🔄 Refresh",
+        "btn_official_link": "📢 Official Page",
+        "btn_leaderboard": "🏆 Leaderboard",
+        "btn_settings": "⚙️ Profile / Settings",
+        "btn_cancel": "❌ Cancel",
+        "btn_confirm": "✅ Yes",
+        "btn_no": "❌ No",
+        "btn_yes_delete": "✅ Yes",
+        "btn_publish": "✅ Yes",
+        "btn_edit_step": "✏️ Edit a step",
+        "btn_open_event": "🔎 View Full Details",
+        "official_link_reply": "📢 <b>Official Binance Page:</b>\n{url}",
+        "text_fallback_note": "Use the menu buttons below to browse Binance events:",
+        # Categories & Subcategories
+        "cat_binance_internal": "🏦 Binance Internal",
+        "cat_binance_web3": "🌐 Binance Web3",
+        "cat_binance_alpha": "⚡ Binance Alpha",
+        "choose_subcategory": "<b>{category}</b>\nChoose a sub-category:",
+        "event_list_header": (
+            "<b>{subcategory}</b>\n"
+            "Tap an event for full verified details.\n"
+            "<i>Running events are listed first (soonest ending first).</i>"
+        ),
+        "no_events": (
+            "<b>{subcategory}</b>\n\n"
+            "No active or recent events right now. Tap 🔄 Refresh to check again."
+        ),
+        "refreshed_toast": "Refreshed!",
+        "event_not_found": "This event is no longer available.",
+        # Status labels
+        "status_running": "🟢 Running",
+        "status_upcoming": "🟡 Upcoming",
+        "status_ended": "⚪ Ended",
+        "status_hidden": "👁️ Hidden",
+        "status_deleted": "🗑️ Deleted",
+        "status_needs_review": "⚠️ Needs Review",
+        "ended_prefix": "Ended",
+        "ends_label": "Ends",
+        "starts_label": "Starts",
+        # Shared labels & disclaimers
+        "not_published": "Not published",
+        "translation_pending": "Translation pending",
+        "label_season": "Season",
+        "label_status": "Status",
+        "label_period": "Period",
+        "label_pairs": "Eligible Pairs",
+        "label_min_volume": "Minimum Volume",
+        "label_who_can_join": "Who Can Join",
+        "label_how_to_join": "How to Join",
+        "label_prize_pool": "Prize Pool",
+        "label_main_ranks": "Main Rank Table",
+        "label_sprint_rounds": "Sprint Rounds",
+        "label_proportional_formula": "Proportional Pool Formula",
+        "label_leaderboard_top10": "Live Leaderboard (Top 10)",
+        "label_total_participants": "Total Eligible Participants",
+        "label_total_volume": "Total Volume",
+        "label_distribution": "Reward Distribution & Expiry",
+        "label_official_source": "Official Binance Source",
+        "label_last_updated": "Last Updated",
+        "leaderboard_not_published_yet": "Leaderboard not published yet",
+        "leaderboard_not_published_by_binance": "Leaderboard not published by Binance",
+        # Team Tournament labels (§4A)
+        "label_team_pool": "Dynamic Prize Pool",
+        "label_team_split": "Team Reward Split",
+        "label_volume_multipliers": "Volume Weighting",
+        # Alpha Trading labels (§4B)
+        "label_token": "Token",
+        "label_round": "Round",
+        "label_where_to_trade": "Where to Trade",
+        "label_what_counts": "What Counts",
+        "label_early_bird": "Early Bird Boost Multipliers",
+        "label_rising_trader": "Rising Trader Boost",
+        "label_pool_per_round": "Prize Pool per Round",
+        "label_per_winner": "Reward per Winner",
+        "label_winners_count": "Winners Count",
+        "label_claim_info": "Claim Method & Deadline",
+        "alpha_trading_cutoff_warning": (
+            "⚠️ <b>Important:</b> Binance does NOT publish the Top 2,000 cutoff "
+            "volume. This bot cannot tell you the exact volume needed and will "
+            "never present an estimated cutoff as a fact."
+        ),
+        # Alpha Points labels (§4C)
+        "label_event_kind": "Type",
+        "label_threshold": "Phase 1 Threshold",
+        "label_current_threshold": "Current Live Threshold",
+        "label_cost_points": "Cost to Claim",
+        "label_allocation": "Allocation per Claim",
+        "label_confirm_window": "Confirm Window",
+        "label_threshold_drop": "Threshold Drop Rule",
+        "label_claim_window": "Claim Window",
+        "label_remaining_pool": "Remaining Pool",
+        "label_how_to_claim": "How to Claim",
+        "alpha_points_explainer_title": "What are Alpha Points?",
+        "alpha_points_explainer": (
+            "Daily snapshot at 23:59:59 UTC (rolling 15-day window). "
+            "Balance points: $100–999 = 1/day, $1k–9.9k = 2/day, $10k–99.9k = 3/day, "
+            "$100k+ = 4/day. Volume points (Alpha purchases only; requires ≥$100 balance): "
+            "$2 = 1 pt, doubling adds +1 pt ($1,024 = 10 pts). Points are spent only when "
+            "you confirm a claim (typically 15 pts)."
+        ),
+        # DeFi Event labels (§4D)
+        "label_vault_name": "Vault",
+        "label_protocol": "Protocol",
+        "label_deposit_token": "Deposit Token",
+        "label_min_deposit": "Minimum Deposit",
+        "label_apy": "APY (estimated, changes)",
+        "label_reward_sharing": "Reward Pool & Sharing",
+        "label_hold_lock": "Hold / Lock Period",
+        "label_redemption": "⚠️ Redemption Rules & Wait Time",
+        "label_receipt_token": "Receipt Token",
+        "label_participants": "Participants",
+        "label_total_deposited": "Total Deposited (On-Chain)",
+        "label_est_reward_per_user": "Estimated Reward / Participant",
+        "label_how_to_subscribe": "How to Subscribe",
+        "onchain_estimate_label": "On-chain estimate, not Binance's official number",
+        "onchain_not_available": "Participant count not available yet",
+        "defi_caveats": (
+            "ℹ️ On-chain estimate, not Binance's official number. Direct depositors "
+            "are also counted; one user with multiple wallets is counted multiple times; "
+            "exits cannot be subtracted from burn logs."
+        ),
+        "defi_risk_warning": (
+            "⚠️ <b>Risk Warning:</b> Principal is NOT protected. Losses are possible "
+            "(market, credit, liquidity, and smart-contract risk). Read redemption lock "
+            "terms carefully before subscribing."
+        ),
+        # Booster Campaign labels (§4E)
+        "label_project": "Project",
+        "label_campaign_stages": "Campaign Weeks / Stages",
+        "label_alpha_threshold_join": "Alpha Points Threshold",
+        "label_quests": "Quests & Verification",
+        "label_vesting": "Vesting / Lock-up Schedule",
+        "label_unlock_date": "Unlock Date",
+        "label_tge_date": "TGE Date",
+        "booster_unlock_unknown": "Not announced yet — decided by the project",
+        "booster_claim_warning": (
+            "⚠️ Rewards stay LOCKED until the project unlocks them. After each weekly "
+            "lock-up ends, you must CLAIM MANUALLY in Binance Wallet (Discover > Booster "
+            "or Rewards). Claiming is on-chain and may require a small amount of BNB for gas. "
+            "This bot does NOT track your personal quest completion."
+        ),
+        # Settings & About
+        "settings_title": (
+            "⚙️ <b>Profile / Settings</b>\n\n"
+            "Language: <b>English</b>\n"
+            "Notifications: <b>{notif_state}</b>"
+        ),
+        "notif_on": "ON 🔔",
+        "notif_off": "OFF 🔕",
+        "btn_change_lang": "🌐 Language: বাংলা / English",
+        "btn_toggle_notif": "🔔 Notifications: {notif_state}",
+        "btn_about": "ℹ️ About / Disclaimer",
+        "about_text": (
+            "ℹ️ <b>About / Disclaimer</b>\n\n"
+            "• This bot reads official Binance pages and public on-chain blockchain data.\n"
+            "• This is <b>NOT</b> an official Binance bot.\n"
+            "• Participant counts for DeFi events are <b>on-chain estimates, not Binance's "
+            "official numbers</b>.\n"
+            "• This bot is read-only. It will NEVER ask for your seed phrase, private key, "
+            "wallet login, or Binance password.\n"
+            "• Always verify details on the official Binance link before joining any event."
+        ),
+        # Notifications (§2.6, Reply Keyboard §4)
+        "notif_new_event": (
+            "🆕 <b>New Binance Event Detected!</b>\n\n"
+            "<b>{title}</b>\n"
+            "📂 Category: {category}\n"
+            "🎁 Prize Pool: {prize_pool}\n"
+            "⏰ Ends: {end_time}\n"
+            "📢 Official link: {official_url}\n\n"
+            "Open this category from your menu to view full details."
+        ),
+        "notif_leaderboard": (
+            "🏆 <b>Leaderboard Updated!</b>\n\n"
+            "<b>{title}</b> leaderboard updated — {summary}\n"
+            "📢 Official link: {official_url}\n"
+            "Open this event from your menu to see the full leaderboard."
+        ),
+        "notif_ending_soon": (
+            "⏳ <b>Event Ending in ~24 Hours!</b>\n\n"
+            "<b>{title}</b>\n"
+            "🎁 Prize Pool: {prize_pool}\n"
+            "⏰ Ends: {end_time}\n"
+            "📢 Official link: {official_url}\n\n"
+            "Open this event from your menu for full details."
+        ),
+        "notif_ended": (
+            "🏁 <b>Event Ended</b>\n\n"
+            "<b>{title}</b> has ended.\n"
+            "{final_summary}\n"
+            "📢 Official link: {official_url}\n"
+            "Open this event from your menu to view details."
+        ),
+        # Admin Panel (§11)
+        "admin_only_owner": "Only the owner can do that.",
+        "admin_menu_title": "🛠️ <b>Admin Panel</b>\nRole: <b>{role}</b>\nSelect an action:",
+        "btn_admin_all_events": "📋 All Events",
+        "btn_admin_needs_review": "⚠️ Needs Review ({count})",
+        "btn_admin_manual_add": "➕ Add Event Manually",
+        "btn_admin_manage_admins": "👥 Manage Admins",
+        "btn_admin_stats": "📊 Stats",
+        "btn_owner_scan_all": "🔍 Check All Events & Add",
+        "btn_admin_error_logs": "🧾 Error Logs",
+        "generic_user_error": "Something went wrong while processing your request. Please try again in a moment.",
+        "err_logs_header": (
+            "🧾 <b>Error Logs</b> (Filter: <b>{filter}</b>)\n\n"
+            "<b>Last 24h:</b> 🚨 Critical: <b>{crit}</b> | ❌ Error: <b>{err}</b> | "
+            "⚠️ Warning: <b>{warn}</b> | ℹ️ Info: <b>{info}</b>\n"
+            "<b>Last Critical:</b> {last_crit}\n"
+            "{checkers_block}\n"
+            "Total matching entries: <b>{total}</b>"
+        ),
+        "err_logs_empty": "No error log entries match this filter.",
+        "err_logs_not_found": "Error log entry not found.",
+        "btn_err_copy_muse": "📋 Copy for Muse",
+        "btn_err_copy_last10": "📋 Copy last 10 errors",
+        "btn_err_clear": "🗑 Clear logs",
+        "btn_err_yes_clear": "✅ Yes",
+        "err_clear_confirm": "Clear ALL error logs from the database? This cannot be undone.",
+        "err_cleared_ok": "🗑 Cleared <b>{count}</b> error log entries.",
+        "rate_limited_toast": "Please wait a moment before tapping again.",
+        "invalid_callback_toast": "This button is outdated or invalid.",
+        "btn_prev_page": "◀️ Previous",
+        "btn_next_page": "Next ▶️",
+        "scan_progress_start": "🔍 <b>Full Scan Started</b>\nChecking Spot, Web3 (DeFi + Booster), and Alpha sources…",
+        "scan_progress_validating": "🔍 <b>Full Scan in Progress</b>\nValidating discovered events & deduplicating…",
+        "scan_progress_live": "🔍 <b>Full Scan in Progress</b>\nUpdating Spot leaderboards & on-chain DeFi counts…",
+        "scan_already_running": "⏳ A full scan is already running. Please wait for it to finish.",
+        "scan_cooldown": "⏳ Please wait {seconds}s before running another full scan.",
+        "scan_summary_header": (
+            "✅ <b>Owner Full Scan Complete</b> ({duration})\n\n"
+            "• Found: <b>{found}</b>\n"
+            "• Already in bot / skipped: <b>{skipped}</b>\n"
+            "• Newly added: <b>{added}</b>\n"
+            "• Failed / invalid: <b>{invalid}</b>"
+        ),
+        "scan_section_added": "Newly Added Events",
+        "scan_section_invalid": "Flagged / Invalid Events",
+        "scan_section_source_errors": "Failed Sources",
+        "scan_source_error_note": "Existing events were kept untouched. Failed sources are reported above instead of claiming zero events.",
+        "admin_events_filter": "📋 <b>Manage Events</b>\nFilter by status:",
+        "btn_filter_running": "🟢 Running",
+        "btn_filter_upcoming": "🟡 Upcoming",
+        "btn_filter_hidden": "👁️ Hidden",
+        "btn_filter_ended": "⚪ Ended",
+        "btn_filter_deleted": "🗑️ Deleted",
+        "btn_filter_review": "⚠️ Needs Review",
+        "admin_event_actions": (
+            "🛠️ <b>Admin Event Controls</b>\n\n"
+            "<b>{title}</b>\n"
+            "Type: <code>{event_type}</code> | Status: <b>{status}</b>\n"
+            "Hidden: <b>{is_hidden}</b> | Needs Review: <b>{needs_review}</b>\n"
+            "Locked fields: {locked}"
+        ),
+        "btn_admin_edit": "✏️ Edit Details",
+        "btn_admin_hide": "👁️ Hide",
+        "btn_admin_unhide": "👁️ Unhide",
+        "btn_admin_delete": "🗑️ Delete",
+        "btn_admin_restore": "♻️ Restore",
+        "btn_admin_refresh_now": "🔄 Refresh Now",
+        "btn_admin_approve_publish": "✅ Approve & Publish",
+        "admin_confirm_delete": "Delete this event? Users will no longer see it.",
+        "admin_deleted_ok": "🗑️ Event deleted (kept in DB for audit).",
+        "admin_restored_ok": "♻️ Event restored.",
+        "admin_hidden_ok": "👁️ Event hidden from users.",
+        "admin_unhidden_ok": "👁️ Event is now visible to users again.",
+        "admin_approved_ok": "✅ Event approved and published!",
+        "admin_stats_text": (
+            "📊 <b>Bot Stats</b>\n\n"
+            "👥 Total users: <b>{total_users}</b>\n"
+            "🔔 Notifications ON: <b>{notif_on_users}</b>\n"
+            "🚫 Blocked users: <b>{blocked_users}</b>\n"
+            "🟢 Running events: <b>{running_events}</b>\n"
+            "⚠️ Needs review: <b>{review_events}</b>\n"
+            "⏱️ Last check: <b>{last_check}</b>"
+        ),
+        # Manage Admins (§11.2)
+        "admin_manage_title": "👥 <b>Manage Admins</b>\nCurrent admins:",
+        "btn_add_admin": "➕ Add Admin",
+        "btn_remove_admin": "❌ Remove {label}",
+        "admin_ask_target": (
+            "Send the username (<code>@username</code>) OR the numeric Telegram user ID "
+            "of the new admin.\nSend /cancel to abort."
+        ),
+        "admin_username_not_started": (
+            "That user has not started the bot yet. Ask them to press /start first, "
+            "then send their numeric User ID instead."
+        ),
+        "admin_invalid_target": "Invalid input. Send @username or a numeric Telegram User ID.",
+        "admin_confirm_appoint": (
+            "Appoint this user as Admin?\n"
+            "User ID: <code>{user_id}</code>\n"
+            "Username: {username}"
+        ),
+        "admin_appointed_ok": "✅ User <code>{user_id}</code> is now an admin.",
+        "admin_appointed_notice": "You are now an admin of this bot.",
+        "admin_removed_ok": "✅ Admin <code>{user_id}</code> removed.",
+        "admin_cannot_remove_owner": "Cannot remove the owner.",
+        # Edit Details (§11.5)
+        "admin_edit_pick_field": (
+            "✏️ <b>Edit Event Details</b>\n"
+            "Fields marked 🔒 are locked against auto-checker overwrites.\n"
+            "Choose a field to edit:"
+        ),
+        "admin_edit_pick_lang": "Choose language to edit for <b>{field}</b>:",
+        "admin_edit_send_value": (
+            "Send the new value for <b>{field}</b> ({lang_label}).\n"
+            "{hint}\n"
+            "Send /cancel to abort."
+        ),
+        "admin_edit_saved": "✅ Saved and locked <b>{field}</b> ({lang_label}) 🔒.",
+        "admin_rank_sum_error": (
+            "❌ Refused: rank table rewards sum to <b>{actual}</b>, which does not match "
+            "the stated prize pool <b>{expected}</b>. Please fix the amounts and resend."
+        ),
+        # Manual Add Wizard (§11.6)
+        "wiz_cancelled": "❌ Cancelled.",
+        "wiz_step_1": "➕ <b>Add Event (Step 1/13)</b>\nChoose Category:",
+        "wiz_step_2": "➕ <b>Add Event (Step 2/13)</b>\nChoose Sub-category:",
+        "wiz_step_3": "➕ <b>Add Event (Step 3/13)</b>\nChoose Event Type:",
+        "wiz_step_4": (
+            "➕ <b>Add Event (Step 4/13)</b>\n"
+            "Enter the <b>Title in Bengali</b>:\n"
+            "Example: <code>স্পট ট্রেডিং টুর্নামেন্ট সিজন ১৬</code>"
+        ),
+        "wiz_step_5": (
+            "➕ <b>Add Event (Step 5/13)</b>\n"
+            "Enter the <b>Title in English</b>:\n"
+            "Example: <code>Spot Trading Tournament Season 16</code>"
+        ),
+        "wiz_step_6": (
+            "➕ <b>Add Event (Step 6/13)</b>\n"
+            "Enter <b>Start date/time (UTC)</b>:\n"
+            "Format: <code>YYYY-MM-DD HH:MM UTC</code>\n"
+            "Example: <code>2026-12-10 10:00 UTC</code>"
+        ),
+        "wiz_step_7": (
+            "➕ <b>Add Event (Step 7/13)</b>\n"
+            "Enter <b>End date/time (UTC)</b> (must be after start):\n"
+            "Format: <code>YYYY-MM-DD HH:MM UTC</code>\n"
+            "Example: <code>2026-12-17 10:00 UTC</code>"
+        ),
+        "wiz_step_8": (
+            "➕ <b>Add Event (Step 8/13)</b>\n"
+            "Enter <b>Prize Pool</b> (amount + token symbol):\n"
+            "Example: <code>400 BNB</code> or <code>1,000,000 STRN</code>"
+        ),
+        "wiz_step_9_spot": (
+            "➕ <b>Add Event (Step 9/13 — Spot Details)</b>\n"
+            "Send Spot fields in this format (one per line):\n"
+            "<code>pairs: ETH/USDC, SIGN/USDT\n"
+            "min_volume: 500 USD\n"
+            "ranks:\n"
+            "1st | 4 BNB\n"
+            "2nd | 3.2 BNB\n"
+            "3rd-1000th | 392.8 BNB</code>\n"
+            "<i>Note: rank rewards must sum to the prize pool!</i>"
+        ),
+        "wiz_step_9_alpha_trading": (
+            "➕ <b>Add Event (Step 9/13 — Alpha Trading Details)</b>\n"
+            "Send fields (one per line):\n"
+            "<code>token: STRN\n"
+            "rounds: 2\n"
+            "pool_per_round: 1,000,000 STRN\n"
+            "per_winner: 500 STRN\n"
+            "winners_count: 2000\n"
+            "early_bird: Day 1-2: 2.0x, Day 3-4: 1.8x, Day 5: 1.5x, Day 6: 1.3x, Day 7: 1.0x</code>"
+        ),
+        "wiz_step_9_alpha_points": (
+            "➕ <b>Add Event (Step 9/13 — Alpha Points Details)</b>\n"
+            "Send fields (one per line):\n"
+            "<code>token: CYS\n"
+            "event_kind: Airdrop\n"
+            "threshold: 245\n"
+            "cost_points: 15\n"
+            "allocation: 60 CYS\n"
+            "drop_rule: -5 points every 5 minutes</code>"
+        ),
+        "wiz_step_9_defi": (
+            "➕ <b>Add Event (Step 9/13 — DeFi Details)</b>\n"
+            "Send fields (one per line):\n"
+            "<code>vault_name: Plume nFXCF\n"
+            "protocol: Plume / Nest\n"
+            "deposit_token: USDC\n"
+            "min_deposit: 100 USDC\n"
+            "apy: ~10% APY\n"
+            "lock_period: 60 days\n"
+            "redemption: Monthly; 45-90 days (instant 0.15% fee)</code>"
+        ),
+        "wiz_step_9_booster": (
+            "➕ <b>Add Event (Step 9/13 — Booster Details)</b>\n"
+            "Send project info first:\n"
+            "<code>project: Project Name\n"
+            "token: TKN\n"
+            "threshold: 61 Alpha Points (checked, not spent)\n"
+            "vesting: Locked until project unlock</code>\n"
+            "Then send each quest in a separate message, and send /done when finished."
+        ),
+        "wiz_step_9_booster_quests": (
+            "Send a quest (e.g. <code>Swap $50 on BNB Chain — verified on-chain</code>), "
+            "or send /done when finished (at least 1 quest required)."
+        ),
+        "wiz_step_10": (
+            "➕ <b>Add Event (Step 10/13)</b>\n"
+            "Enter <b>How to Join in Bengali</b> (numbered steps):\n"
+            "Example:\n<code>১. ল্যান্ডিং পেজে [Join Now] ক্লিক করুন\n২. যোগ্য পেয়ারে ট্রেড করুন</code>"
+        ),
+        "wiz_step_11": (
+            "➕ <b>Add Event (Step 11/13)</b>\n"
+            "Enter <b>How to Join in English</b> (numbered steps):\n"
+            "Example:\n<code>1. Click [Join Now] on the event page\n2. Trade eligible pairs</code>"
+        ),
+        "wiz_step_12": (
+            "➕ <b>Add Event (Step 12/13)</b>\n"
+            "Enter the <b>Official Binance Link</b>:\n"
+            "Must start with <code>https://www.binance.com/</code> or <code>https://web3.binance.com/</code>."
+        ),
+        "wiz_step_13_preview": (
+            "➕ <b>Preview (Step 13/13 — {lang_label})</b>\n"
+            "Check everything carefully before publishing:\n\n{preview}"
+        ),
+        "wiz_btn_preview_en": "🇬🇧 Preview English",
+        "wiz_btn_preview_bn": "🇧🇩 Preview Bengali",
+        "wiz_bad_date": "Invalid date format. Use <code>YYYY-MM-DD HH:MM UTC</code> (e.g. <code>2026-12-10 10:00 UTC</code>).",
+        "wiz_end_before_start": "End date/time must be AFTER the start date/time. Please try again.",
+        "wiz_bad_pool": "Please include BOTH amount and token symbol (e.g. <code>400 BNB</code>).",
+        "wiz_bad_url": "Invalid link. Must start with <code>https://www.binance.com/</code> or <code>https://web3.binance.com/</code>.",
+        "wiz_need_quest": "Please add at least 1 quest before sending /done.",
+        "wiz_published": "✅ Manual event published and users notified!",
+        "wiz_validation_failed": "❌ Validation failed:\n{errors}",
+    },
+    "bn": {
+        # Navigation & Main Menu
+        "main_menu_title": (
+            "📊 <b>বাইন্যান্স ইভেন্ট ট্র্যাকার</b>\n"
+            "যাচাইকৃত বাইন্যান্স ইভেন্ট দেখতে নিচের যেকোনো ক্যাটাগরি বেছে নিন:"
+        ),
+        "btn_main_menu": "🏠 মূল মেনু",
+        "btn_back": "⬅️ পেছনে",
+        "btn_back_to_list": "⬅️ তালিকায় ফিরুন",
+        "btn_refresh": "🔄 রিফ্রেশ",
+        "btn_official_link": "📢 অফিসিয়াল পেজ",
+        "btn_leaderboard": "🏆 লিডারবোর্ড",
+        "btn_settings": "⚙️ প্রোফাইল / সেটিংস",
+        "btn_cancel": "❌ বাতিল",
+        "btn_confirm": "✅ হ্যাঁ",
+        "btn_no": "❌ না",
+        "btn_yes_delete": "✅ হ্যাঁ",
+        "btn_publish": "✅ হ্যাঁ",
+        "btn_edit_step": "✏️ ধাপ এডিট করুন",
+        "btn_open_event": "🔎 বিস্তারিত দেখুন",
+        "official_link_reply": "📢 <b>অফিসিয়াল বাইন্যান্স পেজ:</b>\n{url}",
+        "text_fallback_note": "ইভেন্ট দেখতে নিচের মেনু বাটনগুলো ব্যবহার করুন:",
+        # Categories & Subcategories
+        "cat_binance_internal": "🏦 বাইন্যান্স ইন্টারনাল",
+        "cat_binance_web3": "🌐 বাইন্যান্স ওয়েব৩",
+        "cat_binance_alpha": "⚡ বাইন্যান্স আলফা",
+        "choose_subcategory": "<b>{category}</b>\nসাব-ক্যাটাগরি বেছে নিন:",
+        "event_list_header": (
+            "<b>{subcategory}</b>\n"
+            "বিস্তারিত দেখতে যেকোনো ইভেন্টে ট্যাপ করুন।\n"
+            "<i>চলমান ইভেন্টগুলো আগে দেখানো হয়েছে (যা আগে শেষ হবে তা শীর্ষে)।</i>"
+        ),
+        "no_events": (
+            "<b>{subcategory}</b>\n\n"
+            "এই মুহূর্তে কোনো চলমান বা সাম্প্রতিক ইভেন্ট নেই। আবার দেখতে 🔄 রিফ্রেশ চাপুন।"
+        ),
+        "refreshed_toast": "রিফ্রেশ সম্পন্ন!",
+        "event_not_found": "এই ইভেন্টটি এখন আর উপলব্ধ নেই।",
+        # Status labels
+        "status_running": "🟢 চলমান",
+        "status_upcoming": "🟡 আসন্ন",
+        "status_ended": "⚪ শেষ হয়েছে",
+        "status_hidden": "👁️ লুকানো",
+        "status_deleted": "🗑️ ডিলিটেড",
+        "status_needs_review": "⚠️ রিভিউ প্রয়োজন",
+        "ended_prefix": "শেষ",
+        "ends_label": "শেষ",
+        "starts_label": "শুরু",
+        # Shared labels & disclaimers
+        "not_published": "প্রকাশ করা হয়নি",
+        "translation_pending": "অনুবাদ অপেক্ষমাণ",
+        "label_season": "সিজন",
+        "label_status": "স্ট্যাটাস",
+        "label_period": "সময়কাল",
+        "label_pairs": "যোগ্য ট্রেডিং পেয়ার",
+        "label_min_volume": "সর্বনিম্ন ভলিউম",
+        "label_who_can_join": "কারা অংশ নিতে পারবে",
+        "label_how_to_join": "কীভাবে অংশ নেবেন",
+        "label_prize_pool": "প্রাইজ পুল",
+        "label_main_ranks": "মূল র‍্যাংক টেবিল",
+        "label_sprint_rounds": "স্প্রিন্ট রাউন্ড",
+        "label_proportional_formula": "প্রপোরশনাল পুল হিসাব",
+        "label_leaderboard_top10": "লাইভ লিডারবোর্ড (শীর্ষ ১০)",
+        "label_total_participants": "মোট যোগ্য অংশগ্রহণকারী",
+        "label_total_volume": "মোট ভলিউম",
+        "label_distribution": "রিওয়ার্ড বিতরণ ও মেয়াদ",
+        "label_official_source": "অফিসিয়াল বাইন্যান্স সূত্র",
+        "label_last_updated": "সর্বশেষ আপডেট",
+        "leaderboard_not_published_yet": "লিডারবোর্ড এখনো প্রকাশিত হয়নি",
+        "leaderboard_not_published_by_binance": "বাইন্যান্স লিডারবোর্ড প্রকাশ করেনি",
+        # Team Tournament labels
+        "label_team_pool": "ডায়নামিক প্রাইজ পুল",
+        "label_team_split": "টিম রিওয়ার্ড বিভাজন",
+        "label_volume_multipliers": "ভলিউম ওয়েটিং",
+        # Alpha Trading labels
+        "label_token": "টোকেন",
+        "label_round": "রাউন্ড",
+        "label_where_to_trade": "কোথায় ট্রেড করবেন",
+        "label_what_counts": "কী গণনা হবে",
+        "label_early_bird": "আর্লি বার্ড বুস্ট মাল্টিপ্লায়ার",
+        "label_rising_trader": "রাইজিং ট্রেডার বুস্ট",
+        "label_pool_per_round": "প্রতি রাউন্ডের প্রাইজ পুল",
+        "label_per_winner": "প্রতি বিজয়ীর রিওয়ার্ড",
+        "label_winners_count": "বিজয়ীর সংখ্যা",
+        "label_claim_info": "ক্লেইম পদ্ধতি ও সময়সীমা",
+        "alpha_trading_cutoff_warning": (
+            "⚠️ <b>সতর্কতা:</b> বাইন্যান্স শীর্ষ ২,০০০ কাটঅফ ভলিউম প্রকাশ করে না। "
+            "এই বট সঠিক কত ভলিউম লাগবে তা বলতে পারে না এবং কোনো অনুমানকে তথ্য হিসেবে দেখাবে না।"
+        ),
+        # Alpha Points labels
+        "label_event_kind": "ধরন",
+        "label_threshold": "ফেজ ১ থ্রেশহোল্ড",
+        "label_current_threshold": "বর্তমান লাইভ থ্রেশহোল্ড",
+        "label_cost_points": "ক্লেইম খরচ (পয়েন্ট)",
+        "label_allocation": "প্রতি ক্লেইমে বরাদ্দ",
+        "label_confirm_window": "কনফার্ম সময়সীমা",
+        "label_threshold_drop": "থ্রেশহোল্ড কমার নিয়ম",
+        "label_claim_window": "ক্লেইম সময়কাল",
+        "label_remaining_pool": "অবশিষ্ট পুল",
+        "label_how_to_claim": "কীভাবে ক্লেইম করবেন",
+        "alpha_points_explainer_title": "আলফা পয়েন্টস কী?",
+        "alpha_points_explainer": (
+            "প্রতিদিন ২৩:৫৯:৫৯ UTC-তে স্ন্যাপশট নেওয়া হয় (রোলিং ১৫ দিনের উইন্ডো)। "
+            "ব্যালেন্স পয়েন্ট: $100–999 = ১/দিন, $1k–9.9k = ২/দিন, $10k–99.9k = ৩/দিন, "
+            "$100k+ = ৪/দিন। ভলিউম পয়েন্ট (শুধু আলফা ক্রয়; ব্যালেন্স ≥$100 হতে হবে): "
+            "$2 = ১ পয়েন্ট, দ্বিগুণ হলে +১ পয়েন্ট ($1,024 = ১০ পয়েন্ট)। ক্লেইম কনফার্ম করলেই "
+            "পয়েন্ট কাটা হয় (সাধারণত ১৫ পয়েন্ট)।"
+        ),
+        # DeFi Event labels
+        "label_vault_name": "ভল্ট",
+        "label_protocol": "প্রোটোকল",
+        "label_deposit_token": "ডিপোজিট টোকেন",
+        "label_min_deposit": "সর্বনিম্ন ডিপোজিট",
+        "label_apy": "APY (আনুমানিক, পরিবর্তনশীল)",
+        "label_reward_sharing": "রিওয়ার্ড পুল ও বণ্টন",
+        "label_hold_lock": "হোল্ড / লক সময়কাল",
+        "label_redemption": "⚠️ রিডেম্পশন নিয়ম ও সময়",
+        "label_receipt_token": "রিসিপ্ট টোকেন",
+        "label_participants": "অংশগ্রহণকারী",
+        "label_total_deposited": "মোট ডিপোজিট (অন-চেইন)",
+        "label_est_reward_per_user": "আনুমানিক রিওয়ার্ড / অংশগ্রহণকারী",
+        "label_how_to_subscribe": "কীভাবে সাবস্ক্রাইব করবেন",
+        "onchain_estimate_label": "অন-চেইন অনুমান, বাইন্যান্সের অফিসিয়াল সংখ্যা নয়",
+        "onchain_not_available": "অংশগ্রহণকারীর সংখ্যা এখনো উপলব্ধ নয়",
+        "defi_caveats": (
+            "ℹ️ অন-চেইন অনুমান, বাইন্যান্সের অফিসিয়াল সংখ্যা নয়। সরাসরি ডিপোজিটররাও "
+            "গণনায় থাকে; একজন ব্যবহারকারীর একাধিক ওয়ালেট আলাদাভাবে গণনা হয়; বার্ন লগ থেকে "
+            "বের হয়ে যাওয়া ব্যবহারকারী বাদ দেওয়া সম্ভব নয়।"
+        ),
+        "defi_risk_warning": (
+            "⚠️ <b>ঝুঁকি সতর্কতা:</b> মূলধন (Principal) সুরক্ষিত নয়। ক্ষতি হতে পারে "
+            "(মার্কেট, ক্রেডিট, লিকুইডিটি এবং স্মার্ট-কন্ট্রাক্ট ঝুঁকি)। সাবস্ক্রাইব করার আগে "
+            "লক ও রিডেম্পশন শর্তাবলি ভালোভাবে পড়ুন।"
+        ),
+        # Booster Campaign labels
+        "label_project": "প্রজেক্ট",
+        "label_campaign_stages": "ক্যাম্পেইন সপ্তাহ / ধাপ",
+        "label_alpha_threshold_join": "আলফা পয়েন্টস থ্রেশহোল্ড",
+        "label_quests": "কোয়েস্ট ও যাচাইকরণ",
+        "label_vesting": "ভেস্টিং / লক-আপ সময়সূচি",
+        "label_unlock_date": "আনলক তারিখ",
+        "label_tge_date": "TGE তারিখ",
+        "booster_unlock_unknown": "এখনো ঘোষিত হয়নি — প্রজেক্ট সিদ্ধান্ত নেবে",
+        "booster_claim_warning": (
+            "⚠️ প্রজেক্ট আনলক না করা পর্যন্ত রিওয়ার্ড লক থাকে। প্রতি সপ্তাহের লক-আপ শেষে "
+            "বাইন্যান্স ওয়ালেটে (Discover > Booster বা Rewards) নিজে ম্যানুয়ালি ক্লেইম করতে হবে। "
+            "ক্লেইম অন-চেইন প্রক্রিয়া, তাই গ্যাসের জন্য অল্প BNB লাগতে পারে। "
+            "এই বট আপনার ব্যক্তিগত কোয়েস্ট অগ্রগতি ট্র্যাক করে না।"
+        ),
+        # Settings & About
+        "settings_title": (
+            "⚙️ <b>প্রোফাইল / সেটিংস</b>\n\n"
+            "ভাষা: <b>বাংলা</b>\n"
+            "নোটিফিকেশন: <b>{notif_state}</b>"
+        ),
+        "notif_on": "চালু 🔔",
+        "notif_off": "বন্ধ 🔕",
+        "btn_change_lang": "🌐 ভাষা: বাংলা / English",
+        "btn_toggle_notif": "🔔 নোটিফিকেশন: {notif_state}",
+        "btn_about": "ℹ️ আমাদের সম্পর্কে / ডিসক্লেইমার",
+        "about_text": (
+            "ℹ️ <b>আমাদের সম্পর্কে / ডিসক্লেইমার</b>\n\n"
+            "• এই বট অফিসিয়াল বাইন্যান্স পেজ এবং পাবলিক অন-চেইন ব্লকচেইন ডেটা পড়ে।\n"
+            "• এটি বাইন্যান্সের অফিসিয়াল বট <b>নয়</b>।\n"
+            "• DeFi ইভেন্টের অংশগ্রহণকারীর সংখ্যা <b>অন-চেইন অনুমান, বাইন্যান্সের অফিসিয়াল "
+            "সংখ্যা নয়</b>।\n"
+            "• এটি শুধুমাত্র তথ্য দেখানোর (read-only) বট। কখনোই সিড ফ্রেজ, প্রাইভেট কি, "
+            "ওয়ালেট লগইন বা বাইন্যান্স পাসওয়ার্ড চাইবে না।\n"
+            "• অংশগ্রহণের আগে অবশ্যই অফিসিয়াল বাইন্যান্স লিংকে গিয়ে নিজে যাচাই করুন।"
+        ),
+        # Notifications
+        "notif_new_event": (
+            "🆕 <b>নতুন বাইন্যান্স ইভেন্ট এসেছে!</b>\n\n"
+            "<b>{title}</b>\n"
+            "📂 ক্যাটাগরি: {category}\n"
+            "🎁 প্রাইজ পুল: {prize_pool}\n"
+            "⏰ শেষ: {end_time}\n"
+            "📢 অফিসিয়াল লিংক: {official_url}\n\n"
+            "বিস্তারিত দেখতে আপনার মেনু থেকে এই ক্যাটাগরি খুলুন।"
+        ),
+        "notif_leaderboard": (
+            "🏆 <b>লিডারবোর্ড আপডেট হয়েছে!</b>\n\n"
+            "<b>{title}</b> লিডারবোর্ড আপডেট হয়েছে — {summary}\n"
+            "📢 অফিসিয়াল লিংক: {official_url}\n"
+            "সম্পূর্ণ লিডারবোর্ড দেখতে আপনার মেনু থেকে এই ইভেন্ট খুলুন।"
+        ),
+        "notif_ending_soon": (
+            "⏳ <b>ইভেন্ট প্রায় ২৪ ঘণ্টায় শেষ হচ্ছে!</b>\n\n"
+            "<b>{title}</b>\n"
+            "🎁 প্রাইজ পুল: {prize_pool}\n"
+            "⏰ শেষ: {end_time}\n"
+            "📢 অফিসিয়াল লিংক: {official_url}\n\n"
+            "বিস্তারিত দেখতে আপনার মেনু থেকে ইভেন্টটি খুলুন।"
+        ),
+        "notif_ended": (
+            "🏁 <b>ইভেন্ট শেষ হয়েছে</b>\n\n"
+            "<b>{title}</b> শেষ হয়েছে।\n"
+            "{final_summary}\n"
+            "📢 অফিসিয়াল লিংক: {official_url}\n"
+            "বিস্তারিত দেখতে আপনার মেনু থেকে ইভেন্টটি খুলুন।"
+        ),
+        # Admin Panel
+        "admin_only_owner": "Only the owner can do that.",
+        "admin_menu_title": "🛠️ <b>অ্যাডমিন প্যানেল</b>\nরোল: <b>{role}</b>\nএকটি অপশন বেছে নিন:",
+        "btn_admin_all_events": "📋 সব ইভেন্ট",
+        "btn_admin_needs_review": "⚠️ রিভিউ প্রয়োজন ({count})",
+        "btn_admin_manual_add": "➕ ম্যানুয়ালি ইভেন্ট যোগ করুন",
+        "btn_admin_manage_admins": "👥 অ্যাডমিন পরিচালনা",
+        "btn_admin_stats": "📊 পরিসংখ্যান",
+        "btn_owner_scan_all": "🔍 সব ইভেন্ট চেক করে যোগ করো",
+        "btn_admin_error_logs": "🧾 এরর লগ",
+        "generic_user_error": "দুঃখিত, আপনার অনুরোধ প্রসেস করতে সাময়িক সমস্যা হয়েছে। একটু পরে আবার চেষ্টা করুন।",
+        "err_logs_header": (
+            "🧾 <b>এরর লগ</b> (ফিল্টার: <b>{filter}</b>)\n\n"
+            "<b>গত ২৪ ঘণ্টা:</b> 🚨 Critical: <b>{crit}</b> | ❌ Error: <b>{err}</b> | "
+            "⚠️ Warning: <b>{warn}</b> | ℹ️ Info: <b>{info}</b>\n"
+            "<b>সর্বশেষ Critical:</b> {last_crit}\n"
+            "{checkers_block}\n"
+            "মোট এন্ট্রি: <b>{total}</b>"
+        ),
+        "err_logs_empty": "এই ফিল্টারে কোনো এরর লগ নেই।",
+        "err_logs_not_found": "এরর লগ এন্ট্রি পাওয়া যায়নি।",
+        "btn_err_copy_muse": "📋 Copy for Muse",
+        "btn_err_copy_last10": "📋 শেষ ১০টি এরর কপি",
+        "btn_err_clear": "🗑 লগ ক্লিয়ার করুন",
+        "btn_err_yes_clear": "✅ হ্যাঁ",
+        "err_clear_confirm": "ডাটাবেস থেকে সব এরর লগ মুছে ফেলবেন? এটি আর ফেরানো যাবে না।",
+        "err_cleared_ok": "🗑 মোট <b>{count}</b> টি এরর লগ মুছে ফেলা হয়েছে।",
+        "rate_limited_toast": "অনুগ্রহ করে একটু অপেক্ষা করে আবার চাপুন।",
+        "invalid_callback_toast": "এই বাটনটি পুরানো বা অবৈধ।",
+        "btn_prev_page": "◀️ আগের",
+        "btn_next_page": "পরের ▶️",
+        "scan_progress_start": "🔍 <b>সম্পূর্ণ স্ক্যান শুরু হয়েছে</b>\nস্পট, ওয়েব৩ (DeFi + বুস্টার) এবং আলফা সূত্র চেক করা হচ্ছে…",
+        "scan_progress_validating": "🔍 <b>সম্পূর্ণ স্ক্যান চলছে</b>\nইভেন্টগুলো যাচাই ও ডুপ্লিকেট চেক করা হচ্ছে…",
+        "scan_progress_live": "🔍 <b>সম্পূর্ণ স্ক্যান চলছে</b>\nস্পট লিডারবোর্ড ও অন-চেইন DeFi ডেটা আপডেট করা হচ্ছে…",
+        "scan_already_running": "⏳ একটি সম্পূর্ণ স্ক্যান ইতিমধ্যেই চলছে। শেষ হওয়া পর্যন্ত অপেক্ষা করুন।",
+        "scan_cooldown": "⏳ আরেকটি সম্পূর্ণ স্ক্যান চালানোর আগে {seconds} সেকেন্ড অপেক্ষা করুন।",
+        "scan_summary_header": (
+            "✅ <b>ওনার ফুল স্ক্যান সম্পন্ন</b> ({duration})\n\n"
+            "• পাওয়া গেছে: <b>{found}</b>\n"
+            "• ইতিমধ্যেই আছে / স্কিপড: <b>{skipped}</b>\n"
+            "• নতুন যোগ হয়েছে: <b>{added}</b>\n"
+            "• ব্যর্থ / অবৈধ: <b>{invalid}</b>"
+        ),
+        "scan_section_added": "নতুন যোগ হওয়া ইভেন্ট",
+        "scan_section_invalid": "অবৈধ / রিভিউ প্রয়োজন",
+        "scan_section_source_errors": "ব্যর্থ সূত্রসমূহ",
+        "scan_source_error_note": "আগের কোনো ইভেন্ট মুছে ফেলা হয়নি। ব্যর্থ সূত্রগুলো উপরে জানানো হয়েছে।",
+        "admin_events_filter": "📋 <b>ইভেন্ট পরিচালনা</b>\nস্ট্যাটাস অনুযায়ী ফিল্টার করুন:",
+        "btn_filter_running": "🟢 চলমান",
+        "btn_filter_upcoming": "🟡 আসন্ন",
+        "btn_filter_hidden": "👁️ লুকানো",
+        "btn_filter_ended": "⚪ শেষ",
+        "btn_filter_deleted": "🗑️ ডিলিটেড",
+        "btn_filter_review": "⚠️ রিভিউ প্রয়োজন",
+        "admin_event_actions": (
+            "🛠️ <b>অ্যাডমিন ইভেন্ট নিয়ন্ত্রণ</b>\n\n"
+            "<b>{title}</b>\n"
+            "ধরন: <code>{event_type}</code> | স্ট্যাটাস: <b>{status}</b>\n"
+            "লুকানো: <b>{is_hidden}</b> | রিভিউ: <b>{needs_review}</b>\n"
+            "লক করা ফিল্ড: {locked}"
+        ),
+        "btn_admin_edit": "✏️ বিস্তারিত এডিট",
+        "btn_admin_hide": "👁️ লুকান",
+        "btn_admin_unhide": "👁️ দেখান",
+        "btn_admin_delete": "🗑️ ডিলিট",
+        "btn_admin_restore": "♻️ পুনরুদ্ধার",
+        "btn_admin_refresh_now": "🔄 এখনই রিফ্রেশ",
+        "btn_admin_approve_publish": "✅ অনুমোদন ও পাবলিশ",
+        "admin_confirm_delete": "এই ইভেন্টটি ডিলিট করবেন? ব্যবহারকারীরা আর দেখতে পাবে না।",
+        "admin_deleted_ok": "🗑️ ইভেন্ট ডিলিট করা হয়েছে (অডিটের জন্য DB-তে সংরক্ষিত)।",
+        "admin_restored_ok": "♻️ ইভেন্ট পুনরুদ্ধার করা হয়েছে।",
+        "admin_hidden_ok": "👁️ ইভেন্ট ব্যবহারকারীদের কাছ থেকে লুকানো হয়েছে।",
+        "admin_unhidden_ok": "👁️ ইভেন্ট আবার ব্যবহারকারীদের জন্য দৃশ্যমান।",
+        "admin_approved_ok": "✅ ইভেন্ট অনুমোদন ও পাবলিশ করা হয়েছে!",
+        "admin_stats_text": (
+            "📊 <b>বট পরিসংখ্যান</b>\n\n"
+            "👥 মোট ব্যবহারকারী: <b>{total_users}</b>\n"
+            "🔔 নোটিফিকেশন চালু: <b>{notif_on_users}</b>\n"
+            "🚫 ব্লকড ব্যবহারকারী: <b>{blocked_users}</b>\n"
+            "🟢 চলমান ইভেন্ট: <b>{running_events}</b>\n"
+            "⚠️ রিভিউ প্রয়োজন: <b>{review_events}</b>\n"
+            "⏱️ সর্বশেষ চেক: <b>{last_check}</b>"
+        ),
+        # Manage Admins
+        "admin_manage_title": "👥 <b>অ্যাডমিন পরিচালনা</b>\nবর্তমান অ্যাডমিনরা:",
+        "btn_add_admin": "➕ অ্যাডমিন যোগ করুন",
+        "btn_remove_admin": "❌ সরান {label}",
+        "admin_ask_target": (
+            "নতুন অ্যাডমিনের ইউজারনেম (<code>@username</code>) অথবা নিউমেরিক টেলিগ্রাম "
+            "User ID পাঠান।\nবাতিল করতে /cancel পাঠান।"
+        ),
+        "admin_username_not_started": (
+            "এই ব্যবহারকারী এখনো বটটি স্টার্ট করেননি। প্রথমে তাকে /start চাপতে বলুন, "
+            "অথবা তার নিউমেরিক User ID পাঠান।"
+        ),
+        "admin_invalid_target": "অবৈধ ইনপুট। @username অথবা নিউমেরিক Telegram User ID পাঠান।",
+        "admin_confirm_appoint": (
+            "এই ব্যবহারকারীকে অ্যাডমিন হিসেবে নিয়োগ দেবেন?\n"
+            "User ID: <code>{user_id}</code>\n"
+            "Username: {username}"
+        ),
+        "admin_appointed_ok": "✅ ব্যবহারকারী <code>{user_id}</code> এখন অ্যাডমিন।",
+        "admin_appointed_notice": "আপনি এখন এই বটের অ্যাডমিন। (You are now an admin of this bot.)",
+        "admin_removed_ok": "✅ অ্যাডমিন <code>{user_id}</code> সরানো হয়েছে।",
+        "admin_cannot_remove_owner": "ওনারকে সরানো যাবে না।",
+        # Edit Details
+        "admin_edit_pick_field": (
+            "✏️ <b>ইভেন্ট এডিট</b>\n"
+            "🔒 চিহ্নিত ফিল্ডগুলো অটো-চেকার পরিবর্তন করবে না।\n"
+            "এডিট করার জন্য একটি ফিল্ড বেছে নিন:"
+        ),
+        "admin_edit_pick_lang": "<b>{field}</b> এডিট করার ভাষা বেছে নিন:",
+        "admin_edit_send_value": (
+            "<b>{field}</b> ({lang_label})-এর নতুন মান পাঠান।\n"
+            "{hint}\n"
+            "বাতিল করতে /cancel পাঠান।"
+        ),
+        "admin_edit_saved": "✅ সংরক্ষিত এবং লক করা হয়েছে: <b>{field}</b> ({lang_label}) 🔒।",
+        "admin_rank_sum_error": (
+            "❌ প্রত্যাখ্যাত: র‍্যাংক টেবিলের যোগফল <b>{actual}</b>, যা ঘোষিত প্রাইজ পুল "
+            "<b>{expected}</b>-এর সাথে মিলছে না। ঠিক করে আবার পাঠান।"
+        ),
+        # Manual Add Wizard
+        "wiz_cancelled": "❌ বাতিল করা হয়েছে।",
+        "wiz_step_1": "➕ <b>ইভেন্ট যোগ করুন (ধাপ ১/১৩)</b>\nক্যাটাগরি বেছে নিন:",
+        "wiz_step_2": "➕ <b>ইভেন্ট যোগ করুন (ধাপ ২/১৩)</b>\nসাব-ক্যাটাগরি বেছে নিন:",
+        "wiz_step_3": "➕ <b>ইভেন্ট যোগ করুন (ধাপ ৩/১৩)</b>\nইভেন্টের ধরন বেছে নিন:",
+        "wiz_step_4": (
+            "➕ <b>ইভেন্ট যোগ করুন (ধাপ ৪/১৩)</b>\n"
+            "<b>বাংলায় শিরোনাম</b> লিখুন:\n"
+            "উদাহরণ: <code>স্পট ট্রেডিং টুর্নামেন্ট সিজন ১৬</code>"
+        ),
+        "wiz_step_5": (
+            "➕ <b>ইভেন্ট যোগ করুন (ধাপ ৫/১৩)</b>\n"
+            "<b>ইংরেজিতে শিরোনাম</b> লিখুন:\n"
+            "উদাহরণ: <code>Spot Trading Tournament Season 16</code>"
+        ),
+        "wiz_step_6": (
+            "➕ <b>ইভেন্ট যোগ করুন (ধাপ ৬/১৩)</b>\n"
+            "<b>শুরুর তারিখ ও সময় (UTC)</b> লিখুন:\n"
+            "ফরম্যাট: <code>YYYY-MM-DD HH:MM UTC</code>\n"
+            "উদাহরণ: <code>2026-12-10 10:00 UTC</code>"
+        ),
+        "wiz_step_7": (
+            "➕ <b>ইভেন্ট যোগ করুন (ধাপ ৭/১৩)</b>\n"
+            "<b>শেষের তারিখ ও সময় (UTC)</b> লিখুন (শুরুর পরের হতে হবে):\n"
+            "ফরম্যাট: <code>YYYY-MM-DD HH:MM UTC</code>\n"
+            "উদাহরণ: <code>2026-12-17 10:00 UTC</code>"
+        ),
+        "wiz_step_8": (
+            "➕ <b>ইভেন্ট যোগ করুন (ধাপ ৮/১৩)</b>\n"
+            "<b>প্রাইজ পুল</b> লিখুন (পরিমাণ + টোকেন সিম্বল):\n"
+            "উদাহরণ: <code>400 BNB</code> বা <code>1,000,000 STRN</code>"
+        ),
+        "wiz_step_9_spot": (
+            "➕ <b>ইভেন্ট যোগ করুন (ধাপ ৯/১৩ — স্পট তথ্য)</b>\n"
+            "প্রতি লাইনে তথ্য পাঠান:\n"
+            "<code>pairs: ETH/USDC, SIGN/USDT\n"
+            "min_volume: 500 USD\n"
+            "ranks:\n"
+            "1st | 4 BNB\n"
+            "2nd | 3.2 BNB\n"
+            "3rd-1000th | 392.8 BNB</code>\n"
+            "<i>র‍্যাংক রিওয়ার্ডের যোগফল অবশ্যই প্রাইজ পুলের সমান হতে হবে।</i>"
+        ),
+        "wiz_step_9_alpha_trading": (
+            "➕ <b>ইভেন্ট যোগ করুন (ধাপ ৯/১৩ — আলফা ট্রেডিং তথ্য)</b>\n"
+            "প্রতি লাইনে তথ্য পাঠান:\n"
+            "<code>token: STRN\n"
+            "rounds: 2\n"
+            "pool_per_round: 1,000,000 STRN\n"
+            "per_winner: 500 STRN\n"
+            "winners_count: 2000\n"
+            "early_bird: Day 1-2: 2.0x, Day 3-4: 1.8x, Day 5: 1.5x, Day 6: 1.3x, Day 7: 1.0x</code>"
+        ),
+        "wiz_step_9_alpha_points": (
+            "➕ <b>ইভেন্ট যোগ করুন (ধাপ ৯/১৩ — আলফা পয়েন্টস তথ্য)</b>\n"
+            "প্রতি লাইনে তথ্য পাঠান:\n"
+            "<code>token: CYS\n"
+            "event_kind: Airdrop\n"
+            "threshold: 245\n"
+            "cost_points: 15\n"
+            "allocation: 60 CYS\n"
+            "drop_rule: -5 points every 5 minutes</code>"
+        ),
+        "wiz_step_9_defi": (
+            "➕ <b>ইভেন্ট যোগ করুন (ধাপ ৯/১৩ — DeFi তথ্য)</b>\n"
+            "প্রতি লাইনে তথ্য পাঠান:\n"
+            "<code>vault_name: Plume nFXCF\n"
+            "protocol: Plume / Nest\n"
+            "deposit_token: USDC\n"
+            "min_deposit: 100 USDC\n"
+            "apy: ~10% APY\n"
+            "lock_period: 60 days\n"
+            "redemption: Monthly; 45-90 days (instant 0.15% fee)</code>"
+        ),
+        "wiz_step_9_booster": (
+            "➕ <b>ইভেন্ট যোগ করুন (ধাপ ৯/১৩ — বুস্টার তথ্য)</b>\n"
+            "আগে প্রজেক্টের তথ্য পাঠান:\n"
+            "<code>project: Project Name\n"
+            "token: TKN\n"
+            "threshold: 61 Alpha Points (checked, not spent)\n"
+            "vesting: Locked until project unlock</code>\n"
+            "এরপর প্রতিটি কোয়েস্ট আলাদা মেসেজে পাঠান এবং শেষ হলে /done পাঠান।"
+        ),
+        "wiz_step_9_booster_quests": (
+            "একটি কোয়েস্ট পাঠান (যেমন: <code>Swap $50 on BNB Chain — verified on-chain</code>), "
+            "অথবা শেষ হলে /done পাঠান (কমপক্ষে ১টি কোয়েস্ট আবশ্যক)।"
+        ),
+        "wiz_step_10": (
+            "➕ <b>ইভেন্ট যোগ করুন (ধাপ ১০/১৩)</b>\n"
+            "<b>বাংলায় কীভাবে অংশ নেবেন</b> লিখুন (ধাপ আকারে):\n"
+            "উদাহরণ:\n<code>১. ইভেন্ট পেজে [Join Now] ক্লিক করুন\n২. যোগ্য পেয়ারে ট্রেড করুন</code>"
+        ),
+        "wiz_step_11": (
+            "➕ <b>ইভেন্ট যোগ করুন (ধাপ ১১/১৩)</b>\n"
+            "<b>ইংরেজিতে কীভাবে অংশ নেবেন</b> লিখুন:\n"
+            "উদাহরণ:\n<code>1. Click [Join Now] on the event page\n2. Trade eligible pairs</code>"
+        ),
+        "wiz_step_12": (
+            "➕ <b>ইভেন্ট যোগ করুন (ধাপ ১২/১৩)</b>\n"
+            "<b>অফিসিয়াল বাইন্যান্স লিংক</b> দিন:\n"
+            "অবশ্যই <code>https://www.binance.com/</code> অথবা <code>https://web3.binance.com/</code> দিয়ে শুরু হতে হবে।"
+        ),
+        "wiz_step_13_preview": (
+            "➕ <b>প্রিভিউ (ধাপ ১৩/১৩ — {lang_label})</b>\n"
+            "পাবলিশ করার আগে সবকিছু যাচাই করুন:\n\n{preview}"
+        ),
+        "wiz_btn_preview_en": "🇬🇧 ইংরেজি প্রিভিউ",
+        "wiz_btn_preview_bn": "🇧🇩 বাংলা প্রিভিউ",
+        "wiz_bad_date": "তারিখের ফরম্যাট সঠিক নয়। <code>YYYY-MM-DD HH:MM UTC</code> ব্যবহার করুন (যেমন <code>2026-12-10 10:00 UTC</code>)।",
+        "wiz_end_before_start": "শেষের সময় অবশ্যই শুরুর সময়ের পরে হতে হবে। আবার চেষ্টা করুন।",
+        "wiz_bad_pool": "পরিমাণ এবং টোকেন সিম্বল উভয়ই লিখুন (যেমন <code>400 BNB</code>)।",
+        "wiz_bad_url": "অবৈধ লিংক। অবশ্যই <code>https://www.binance.com/</code> বা <code>https://web3.binance.com/</code> দিয়ে শুরু হতে হবে।",
+        "wiz_need_quest": "/done পাঠানোর আগে কমপক্ষে ১টি কোয়েস্ট যোগ করুন।",
+        "wiz_published": "✅ ম্যানুয়াল ইভেন্ট পাবলিশ হয়েছে এবং ব্যবহারকারীদের জানানো হয়েছে!",
+        "wiz_validation_failed": "❌ যাচাই ব্যর্থ হয়েছে:\n{errors}",
+    },
+}
+
+
+def normalize_lang(lang: str | None) -> str:
+    return "bn" if lang == "bn" else "en"
+
+
+def t(lang: str | None, key: str, **kwargs: Any) -> str:
+    """Lookup localized string by language ('bn' or 'en') and format kwargs."""
+    norm = normalize_lang(lang)
+    template = STRINGS[norm].get(key) or STRINGS["en"].get(key, key)
+    if kwargs:
+        return template.format(**kwargs)
+    return template

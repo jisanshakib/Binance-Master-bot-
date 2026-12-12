@@ -1,0 +1,1260 @@
+"""Supabase PostgreSQL async database pool and data access layer (psycopg v3)."""
+
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+from uuid import UUID
+
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+from psycopg_pool import AsyncConnectionPool
+
+logger = logging.getLogger(__name__)
+
+
+def _to_uuid_str(value: str | UUID | None) -> str | None:
+    if value is None:
+        return None
+    return str(value)
+
+
+class Database:
+    """Single-process small async connection pool to Supabase DIRECT Postgres."""
+
+    def __init__(
+        self,
+        database_url: str,
+        min_size: int = 1,
+        max_size: int = 5,
+        statement_timeout_ms: int = 30_000,
+    ) -> None:
+        self._database_url = database_url
+        self._min_size = min_size
+        self._max_size = max_size
+        self._statement_timeout_ms = statement_timeout_ms
+        self._pool: AsyncConnectionPool | None = None
+
+    async def open(self) -> None:
+        if self._pool is not None:
+            return
+        options = f"-c statement_timeout={self._statement_timeout_ms} -c timezone=UTC"
+        self._pool = AsyncConnectionPool(
+            conninfo=self._database_url,
+            min_size=self._min_size,
+            max_size=self._max_size,
+            kwargs={"row_factory": dict_row, "options": options},
+            open=False,
+        )
+        await self._pool.open(wait=True, timeout=30.0)
+        logger.info(
+            "Database pool opened (min=%d, max=%d, statement_timeout=%dms)",
+            self._min_size,
+            self._max_size,
+            self._statement_timeout_ms,
+        )
+
+    async def close(self) -> None:
+        if self._pool is not None:
+            await self._pool.close()
+            self._pool = None
+            logger.info("Database pool closed")
+
+    @property
+    def pool(self) -> AsyncConnectionPool:
+        if self._pool is None:
+            raise RuntimeError("Database pool is not open")
+        return self._pool
+
+    async def apply_schema(self, schema_path: Path | None = None) -> None:
+        """Execute db/schema.sql idempotently (safe on startup)."""
+        path = schema_path or Path(__file__).resolve().parent.parent / "db" / "schema.sql"
+        sql = path.read_text(encoding="utf-8")
+        async with self.pool.connection() as conn:
+            await conn.execute(sql)
+            await conn.commit()
+
+    # ------------------------------------------------------------------
+    # Users
+    # ------------------------------------------------------------------
+    async def upsert_user(self, user_id: int, username: str | None) -> dict[str, Any]:
+        clean_username = username.lstrip("@") if username else None
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                """
+                INSERT INTO users (id, username, last_seen_at)
+                VALUES (%s, %s, now())
+                ON CONFLICT (id) DO UPDATE
+                SET username = COALESCE(EXCLUDED.username, users.username),
+                    last_seen_at = now(),
+                    is_blocked = false
+                RETURNING *
+                """,
+                (user_id, clean_username),
+            )
+            row = await cur.fetchone()
+            await conn.commit()
+            return dict(row)
+
+    async def get_user(self, user_id: int) -> dict[str, Any] | None:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute("SELECT * FROM users WHERE id = %s", (user_id,))
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def get_user_by_username(self, username: str) -> dict[str, Any] | None:
+        clean = username.lstrip("@").strip().lower()
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM users WHERE lower(username) = %s LIMIT 1", (clean,)
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def set_user_language(self, user_id: int, language: str) -> dict[str, Any]:
+        if language not in ("bn", "en"):
+            raise ValueError("language must be 'bn' or 'en'")
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                """
+                INSERT INTO users (id, language, last_seen_at)
+                VALUES (%s, %s, now())
+                ON CONFLICT (id) DO UPDATE
+                SET language = EXCLUDED.language,
+                    last_seen_at = now()
+                RETURNING *
+                """,
+                (user_id, language),
+            )
+            row = await cur.fetchone()
+            await conn.commit()
+            return dict(row)
+
+    async def set_user_notifications(self, user_id: int, enabled: bool) -> dict[str, Any]:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                """
+                UPDATE users
+                SET notifications_on = %s,
+                    is_blocked = CASE WHEN %s THEN false ELSE is_blocked END,
+                    last_seen_at = now()
+                WHERE id = %s
+                RETURNING *
+                """,
+                (enabled, enabled, user_id),
+            )
+            row = await cur.fetchone()
+            await conn.commit()
+            return dict(row)
+
+    async def mark_user_blocked(self, user_id: int) -> None:
+        async with self.pool.connection() as conn:
+            await conn.execute(
+                """
+                UPDATE users
+                SET is_blocked = true, notifications_on = false
+                WHERE id = %s
+                """,
+                (user_id,),
+            )
+            await conn.commit()
+
+    async def get_notifiable_users(self) -> list[dict[str, Any]]:
+        """Users who started the bot, have notifications ON, and have not blocked it."""
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                """
+                SELECT id, username, COALESCE(language, 'en') AS language
+                FROM users
+                WHERE notifications_on = true AND is_blocked = false
+                ORDER BY id
+                """
+            )
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def get_user_stats(self) -> dict[str, int]:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                """
+                SELECT
+                    COUNT(*)::int AS total_users,
+                    COUNT(*) FILTER (WHERE notifications_on = true AND is_blocked = false)::int AS notif_on_users,
+                    COUNT(*) FILTER (WHERE is_blocked = true)::int AS blocked_users
+                FROM users
+                """
+            )
+            row = await cur.fetchone()
+            return dict(row)
+
+    # ------------------------------------------------------------------
+    # Admins (§11)
+    # ------------------------------------------------------------------
+    async def ensure_owner(self, owner_id: int) -> None:
+        async with self.pool.connection() as conn:
+            await conn.execute(
+                """
+                INSERT INTO admins (user_id, role, appointed_by, appointed_at)
+                VALUES (%s, 'owner', %s, now())
+                ON CONFLICT (user_id) DO UPDATE
+                SET role = 'owner'
+                """,
+                (owner_id, owner_id),
+            )
+            await conn.commit()
+
+    async def get_admin(self, user_id: int) -> dict[str, Any] | None:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM admins WHERE user_id = %s", (user_id,)
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def is_admin(self, user_id: int) -> bool:
+        return (await self.get_admin(user_id)) is not None
+
+    async def is_owner(self, user_id: int) -> bool:
+        admin = await self.get_admin(user_id)
+        return admin is not None and admin.get("role") == "owner"
+
+    async def list_admins(self) -> list[dict[str, Any]]:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM admins ORDER BY CASE WHEN role = 'owner' THEN 0 ELSE 1 END, appointed_at"
+            )
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def add_admin(
+        self, actor_id: int, target_user_id: int, username: str | None
+    ) -> dict[str, Any]:
+        if not await self.is_owner(actor_id):
+            raise PermissionError("Only the owner can do that.")
+        clean_username = username.lstrip("@") if username else None
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                """
+                INSERT INTO admins (user_id, username, role, appointed_by, appointed_at)
+                VALUES (%s, %s, 'admin', %s, now())
+                ON CONFLICT (user_id) DO UPDATE
+                SET username = COALESCE(EXCLUDED.username, admins.username)
+                RETURNING *
+                """,
+                (target_user_id, clean_username, actor_id),
+            )
+            row = await cur.fetchone()
+            await conn.commit()
+            return dict(row)
+
+    async def remove_admin(self, actor_id: int, target_user_id: int) -> bool:
+        if not await self.is_owner(actor_id):
+            raise PermissionError("Only the owner can do that.")
+        target = await self.get_admin(target_user_id)
+        if not target:
+            return False
+        if target["role"] == "owner":
+            raise PermissionError("Cannot remove the owner.")
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "DELETE FROM admins WHERE user_id = %s AND role != 'owner'",
+                (target_user_id,),
+            )
+            await conn.commit()
+            return cur.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # Categories & Sub-categories (§3)
+    # ------------------------------------------------------------------
+    async def list_categories(self) -> list[dict[str, Any]]:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute("SELECT * FROM categories ORDER BY sort_order, id")
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def get_category(self, category_id: int) -> dict[str, Any] | None:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute("SELECT * FROM categories WHERE id = %s", (category_id,))
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def list_subcategories(self, category_id: int) -> list[dict[str, Any]]:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM subcategories WHERE category_id = %s ORDER BY sort_order, id",
+                (category_id,),
+            )
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def get_subcategory(self, subcategory_id: int) -> dict[str, Any] | None:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                """
+                SELECT s.*, c.key AS category_key, c.name_bn AS category_name_bn, c.name_en AS category_name_en
+                FROM subcategories s
+                JOIN categories c ON c.id = s.category_id
+                WHERE s.id = %s
+                """,
+                (subcategory_id,),
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def get_subcategory_by_key(self, key: str) -> dict[str, Any] | None:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                """
+                SELECT s.*, c.key AS category_key, c.name_bn AS category_name_bn, c.name_en AS category_name_en
+                FROM subcategories s
+                JOIN categories c ON c.id = s.category_id
+                WHERE s.key = %s
+                """,
+                (key,),
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    # ------------------------------------------------------------------
+    # Events & Event Details
+    # ------------------------------------------------------------------
+    async def get_event(self, event_id: str | UUID) -> dict[str, Any] | None:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM events WHERE id = %s::uuid", (_to_uuid_str(event_id),)
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def get_event_by_source(
+        self, source: str, source_event_id: str
+    ) -> dict[str, Any] | None:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM events WHERE source = %s AND source_event_id = %s",
+                (source, source_event_id),
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def get_event_by_official_url(
+        self, official_url: str
+    ) -> dict[str, Any] | None:
+        clean = official_url.strip().rstrip("/")
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM events WHERE rtrim(official_url, '/') = %s LIMIT 1",
+                (clean,),
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def get_event_detail(
+        self, event_id: str | UUID, language: str
+    ) -> dict[str, Any] | None:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM event_details WHERE event_id = %s::uuid AND language = %s",
+                (_to_uuid_str(event_id), language),
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def get_event_with_detail(
+        self, event_id: str | UUID, language: str
+    ) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        event = await self.get_event(event_id)
+        if not event:
+            return None
+        detail = await self.get_event_detail(event_id, language)
+        if not detail:
+            fallback = "en" if language == "bn" else "bn"
+            detail = await self.get_event_detail(event_id, fallback)
+        if not detail:
+            return None
+        return event, detail
+
+    async def list_visible_events_for_subcategory(
+        self,
+        subcategory_id: int,
+        language: str,
+        now_utc: datetime | None = None,
+    ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+        """Return events for users (§2.3):
+        - Exclude hidden, deleted, and needs_review
+        - Ended events kept for 7 days then hidden from list
+        - Sorted: Running (end_at ASC), Upcoming (start_at ASC), Ended (end_at DESC)
+        """
+        now_dt = now_utc or datetime.now(timezone.utc)
+        ended_cutoff = now_dt - timedelta(days=7)
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                """
+                SELECT e.*,
+                       COALESCE(d_req.title, d_en.title) AS d_title,
+                       COALESCE(d_req.short_title, d_en.short_title) AS d_short_title,
+                       COALESCE(d_req.how_to_join, d_en.how_to_join) AS d_how_to_join,
+                       COALESCE(d_req.reward_text, d_en.reward_text) AS d_reward_text,
+                       COALESCE(d_req.rank_table_json, d_en.rank_table_json) AS d_rank_table_json,
+                       COALESCE(d_req.extra_json, d_en.extra_json) AS d_extra_json
+                FROM events e
+                LEFT JOIN event_details d_req
+                    ON d_req.event_id = e.id AND d_req.language = %s
+                LEFT JOIN event_details d_en
+                    ON d_en.event_id = e.id AND d_en.language = 'en'
+                WHERE e.subcategory_id = %s
+                  AND e.is_hidden = false
+                  AND e.needs_review = false
+                  AND e.status IN ('running', 'upcoming', 'ended')
+                  AND (e.status != 'ended' OR e.end_at >= %s)
+                ORDER BY
+                    CASE e.status
+                        WHEN 'running' THEN 0
+                        WHEN 'upcoming' THEN 1
+                        WHEN 'ended' THEN 2
+                        ELSE 3
+                    END,
+                    CASE WHEN e.status = 'running' THEN e.end_at END ASC,
+                    CASE WHEN e.status = 'upcoming' THEN e.start_at END ASC,
+                    CASE WHEN e.status = 'ended' THEN e.end_at END DESC
+                """,
+                (language, subcategory_id, ended_cutoff),
+            )
+            results: list[tuple[dict[str, Any], dict[str, Any]]] = []
+            for row in await cur.fetchall():
+                detail = {
+                    "event_id": row["id"],
+                    "language": language,
+                    "title": row.pop("d_title") or "",
+                    "short_title": row.pop("d_short_title") or "",
+                    "how_to_join": row.pop("d_how_to_join") or "",
+                    "reward_text": row.pop("d_reward_text") or "",
+                    "rank_table_json": row.pop("d_rank_table_json") or [],
+                    "extra_json": row.pop("d_extra_json") or {},
+                }
+                results.append((dict(row), detail))
+            return results
+
+    async def list_events_for_admin(
+        self, status_filter: str = "running", language: str = "en"
+    ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+        where_clause = {
+            "running": "e.status = 'running' AND e.is_hidden = false AND e.needs_review = false",
+            "upcoming": "e.status = 'upcoming' AND e.is_hidden = false AND e.needs_review = false",
+            "ended": "e.status = 'ended' AND e.is_hidden = false",
+            "hidden": "(e.is_hidden = true OR e.status = 'hidden') AND e.status != 'deleted'",
+            "deleted": "e.status = 'deleted'",
+            "review": "e.needs_review = true AND e.status != 'deleted'",
+        }.get(status_filter, "e.status != 'deleted'")
+
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                f"""
+                SELECT e.*,
+                       COALESCE(d_req.title, d_en.title) AS d_title,
+                       COALESCE(d_req.short_title, d_en.short_title) AS d_short_title,
+                       COALESCE(d_req.how_to_join, d_en.how_to_join) AS d_how_to_join,
+                       COALESCE(d_req.reward_text, d_en.reward_text) AS d_reward_text,
+                       COALESCE(d_req.rank_table_json, d_en.rank_table_json) AS d_rank_table_json,
+                       COALESCE(d_req.extra_json, d_en.extra_json) AS d_extra_json
+                FROM events e
+                LEFT JOIN event_details d_req
+                    ON d_req.event_id = e.id AND d_req.language = %s
+                LEFT JOIN event_details d_en
+                    ON d_en.event_id = e.id AND d_en.language = 'en'
+                WHERE {where_clause}
+                ORDER BY e.updated_at DESC
+                LIMIT 50
+                """,
+                (language,),
+            )
+            results: list[tuple[dict[str, Any], dict[str, Any]]] = []
+            for row in await cur.fetchall():
+                detail = {
+                    "event_id": row["id"],
+                    "language": language,
+                    "title": row.pop("d_title") or "",
+                    "short_title": row.pop("d_short_title") or "",
+                    "how_to_join": row.pop("d_how_to_join") or "",
+                    "reward_text": row.pop("d_reward_text") or "",
+                    "rank_table_json": row.pop("d_rank_table_json") or [],
+                    "extra_json": row.pop("d_extra_json") or {},
+                }
+                results.append((dict(row), detail))
+            return results
+
+    async def count_events_by_state(self) -> dict[str, int]:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                """
+                SELECT
+                    COUNT(*) FILTER (WHERE status = 'running' AND is_hidden = false AND needs_review = false)::int AS running_events,
+                    COUNT(*) FILTER (WHERE needs_review = true AND status != 'deleted')::int AS review_events
+                FROM events
+                """
+            )
+            return dict(await cur.fetchone())
+
+    async def list_active_events_by_type(self, event_type: str) -> list[dict[str, Any]]:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                """
+                SELECT * FROM events
+                WHERE event_type = %s
+                  AND status IN ('running', 'upcoming')
+                  AND is_hidden = false
+                  AND needs_review = false
+                ORDER BY end_at ASC
+                """,
+                (event_type,),
+            )
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def list_published_non_ended_events(self) -> list[dict[str, Any]]:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                """
+                SELECT * FROM events
+                WHERE status IN ('running', 'upcoming')
+                  AND is_hidden = false
+                  AND needs_review = false
+                ORDER BY end_at ASC
+                """
+            )
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def insert_event_with_details(
+        self,
+        event_data: dict[str, Any],
+        detail_en: dict[str, Any],
+        detail_bn: dict[str, Any],
+    ) -> dict[str, Any]:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                """
+                INSERT INTO events (
+                    source, source_event_id, subcategory_id, event_type, status,
+                    is_hidden, is_manual, start_at, end_at,
+                    prize_pool_text, prize_pool_amount, prize_token,
+                    official_url, source_hash, locked_fields,
+                    needs_review, review_reason, notify_on_change, leaderboard_url,
+                    created_at, updated_at
+                )
+                VALUES (
+                    %(source)s, %(source_event_id)s, %(subcategory_id)s, %(event_type)s, %(status)s,
+                    %(is_hidden)s, %(is_manual)s, %(start_at)s, %(end_at)s,
+                    %(prize_pool_text)s, %(prize_pool_amount)s, %(prize_token)s,
+                    %(official_url)s, %(source_hash)s, %(locked_fields)s,
+                    %(needs_review)s, %(review_reason)s, %(notify_on_change)s, %(leaderboard_url)s,
+                    now(), now()
+                )
+                RETURNING *
+                """,
+                {
+                    **event_data,
+                    "locked_fields": Jsonb(event_data.get("locked_fields") or []),
+                },
+            )
+            event = dict(await cur.fetchone())
+            for lang, det in (("en", detail_en), ("bn", detail_bn)):
+                await conn.execute(
+                    """
+                    INSERT INTO event_details (
+                        event_id, language, title, short_title,
+                        how_to_join, reward_text, rank_table_json, extra_json
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        event["id"],
+                        lang,
+                        det["title"],
+                        det["short_title"],
+                        det["how_to_join"],
+                        det.get("reward_text", ""),
+                        Jsonb(det.get("rank_table_json") or []),
+                        Jsonb(det.get("extra_json") or {}),
+                    ),
+                )
+            await conn.commit()
+            return event
+
+    ALLOWED_EVENT_UPDATE_COLUMNS = frozenset(
+        {
+            "subcategory_id",
+            "status",
+            "is_hidden",
+            "start_at",
+            "end_at",
+            "prize_pool_text",
+            "prize_pool_amount",
+            "prize_token",
+            "official_url",
+            "source_hash",
+            "locked_fields",
+            "needs_review",
+            "review_reason",
+            "notify_on_change",
+            "leaderboard_url",
+        }
+    )
+
+    async def update_event_fields(
+        self,
+        event_id: str | UUID,
+        fields: dict[str, Any],
+    ) -> dict[str, Any]:
+        if not fields:
+            ev = await self.get_event(event_id)
+            if not ev:
+                raise KeyError(f"Event {event_id} not found")
+            return ev
+        unknown = set(fields.keys()) - self.ALLOWED_EVENT_UPDATE_COLUMNS
+        if unknown:
+            raise ValueError(f"Disallowed column(s) in update_event_fields: {sorted(unknown)}")
+        set_clauses: list[str] = []
+        values: list[Any] = []
+        for col, val in fields.items():
+            if col == "locked_fields":
+                val = Jsonb(val)
+            set_clauses.append(f"{col} = %s")
+            values.append(val)
+        set_clauses.append("updated_at = now()")
+        values.append(_to_uuid_str(event_id))
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                f"UPDATE events SET {', '.join(set_clauses)} WHERE id = %s::uuid RETURNING *",
+                values,
+            )
+            row = await cur.fetchone()
+            await conn.commit()
+            return dict(row)
+
+    async def upsert_event_detail(
+        self,
+        event_id: str | UUID,
+        language: str,
+        detail: dict[str, Any],
+    ) -> dict[str, Any]:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                """
+                INSERT INTO event_details (
+                    event_id, language, title, short_title,
+                    how_to_join, reward_text, rank_table_json, extra_json
+                )
+                VALUES (%s::uuid, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (event_id, language) DO UPDATE
+                SET title = EXCLUDED.title,
+                    short_title = EXCLUDED.short_title,
+                    how_to_join = EXCLUDED.how_to_join,
+                    reward_text = EXCLUDED.reward_text,
+                    rank_table_json = EXCLUDED.rank_table_json,
+                    extra_json = EXCLUDED.extra_json
+                RETURNING *
+                """,
+                (
+                    _to_uuid_str(event_id),
+                    language,
+                    detail["title"],
+                    detail["short_title"],
+                    detail["how_to_join"],
+                    detail.get("reward_text", ""),
+                    Jsonb(detail.get("rank_table_json") or []),
+                    Jsonb(detail.get("extra_json") or {}),
+                ),
+            )
+            row = await cur.fetchone()
+            await conn.execute(
+                "UPDATE events SET updated_at = now() WHERE id = %s::uuid",
+                (_to_uuid_str(event_id),),
+            )
+            await conn.commit()
+            return dict(row)
+
+    # ------------------------------------------------------------------
+    # Leaderboard Snapshots (§6)
+    # ------------------------------------------------------------------
+    async def get_latest_leaderboard(self, event_id: str | UUID) -> dict[str, Any] | None:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                """
+                SELECT * FROM leaderboard_snapshots
+                WHERE event_id = %s::uuid
+                ORDER BY fetched_at DESC, id DESC
+                LIMIT 1
+                """,
+                (_to_uuid_str(event_id),),
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def insert_leaderboard_snapshot(
+        self,
+        event_id: str | UUID,
+        snapshot_hash: str,
+        top_10: list[dict[str, Any]],
+        total_participants: int | None,
+        total_volume: Decimal | None,
+    ) -> dict[str, Any]:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                """
+                INSERT INTO leaderboard_snapshots (
+                    event_id, snapshot_hash, top_10_json,
+                    total_participants, total_volume, fetched_at
+                )
+                VALUES (%s::uuid, %s, %s, %s, %s, now())
+                RETURNING *
+                """,
+                (
+                    _to_uuid_str(event_id),
+                    snapshot_hash,
+                    Jsonb(top_10),
+                    total_participants,
+                    total_volume,
+                ),
+            )
+            row = await cur.fetchone()
+            await conn.execute(
+                "UPDATE events SET updated_at = now() WHERE id = %s::uuid",
+                (_to_uuid_str(event_id),),
+            )
+            await conn.commit()
+            return dict(row)
+
+    # ------------------------------------------------------------------
+    # DeFi Vaults & Mints (§7)
+    # ------------------------------------------------------------------
+    async def upsert_defi_vault(self, vault: dict[str, Any]) -> dict[str, Any]:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                """
+                INSERT INTO defi_vaults (
+                    event_id, chain_id, receipt_token, receipt_decimals,
+                    deposit_token, min_deposit, start_block, last_scanned_block,
+                    prize_pool_usd, share_rule
+                )
+                VALUES (
+                    %(event_id)s::uuid, %(chain_id)s, lower(%(receipt_token)s), %(receipt_decimals)s,
+                    %(deposit_token)s, %(min_deposit)s, %(start_block)s, %(last_scanned_block)s,
+                    %(prize_pool_usd)s, %(share_rule)s
+                )
+                ON CONFLICT (event_id) DO UPDATE
+                SET chain_id = EXCLUDED.chain_id,
+                    receipt_token = EXCLUDED.receipt_token,
+                    receipt_decimals = EXCLUDED.receipt_decimals,
+                    deposit_token = EXCLUDED.deposit_token,
+                    min_deposit = EXCLUDED.min_deposit,
+                    start_block = EXCLUDED.start_block,
+                    prize_pool_usd = EXCLUDED.prize_pool_usd,
+                    share_rule = EXCLUDED.share_rule
+                RETURNING *
+                """,
+                {**vault, "event_id": _to_uuid_str(vault["event_id"])},
+            )
+            row = await cur.fetchone()
+            await conn.commit()
+            return dict(row)
+
+    async def get_defi_vault(self, event_id: str | UUID) -> dict[str, Any] | None:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM defi_vaults WHERE event_id = %s::uuid",
+                (_to_uuid_str(event_id),),
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def list_active_defi_vaults(self) -> list[dict[str, Any]]:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                """
+                SELECT v.*
+                FROM defi_vaults v
+                JOIN events e ON e.id = v.event_id
+                WHERE e.status IN ('running', 'upcoming')
+                  AND e.is_hidden = false
+                  AND e.status != 'deleted'
+                """
+            )
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def insert_defi_mints_batch(
+        self, event_id: str | UUID, mints: list[dict[str, Any]]
+    ) -> int:
+        """Insert mint events deduplicated by (event_id, tx_hash, log_index)."""
+        if not mints:
+            return 0
+        ev_str = _to_uuid_str(event_id)
+        inserted = 0
+        async with self.pool.connection() as conn:
+            async with conn.cursor() as cur:
+                for m in mints:
+                    await cur.execute(
+                        """
+                        INSERT INTO defi_mints (
+                            event_id, tx_hash, log_index, block_number,
+                            recipient, amount_raw, first_seen_at
+                        )
+                        VALUES (%s::uuid, lower(%s), %s, %s, lower(%s), %s, now())
+                        ON CONFLICT (event_id, tx_hash, log_index) DO NOTHING
+                        """,
+                        (
+                            ev_str,
+                            m["tx_hash"],
+                            int(m["log_index"]),
+                            int(m["block_number"]),
+                            m["recipient"],
+                            Decimal(str(m["amount_raw"])),
+                        ),
+                    )
+                    inserted += cur.rowcount
+            await conn.commit()
+        return inserted
+
+    async def update_vault_last_scanned_block(
+        self, event_id: str | UUID, last_scanned_block: int
+    ) -> None:
+        async with self.pool.connection() as conn:
+            await conn.execute(
+                """
+                UPDATE defi_vaults
+                SET last_scanned_block = GREATEST(last_scanned_block, %s)
+                WHERE event_id = %s::uuid
+                """,
+                (last_scanned_block, _to_uuid_str(event_id)),
+            )
+            await conn.execute(
+                "UPDATE events SET updated_at = now() WHERE id = %s::uuid",
+                (_to_uuid_str(event_id),),
+            )
+            await conn.commit()
+
+    async def get_defi_onchain_stats(self, event_id: str | UUID) -> dict[str, Any] | None:
+        vault = await self.get_defi_vault(event_id)
+        if not vault:
+            return None
+        decimals = int(vault["receipt_decimals"])
+        scale = Decimal(10) ** decimals
+        min_dep = Decimal(str(vault["min_deposit"]))
+        low_band = min_dep * Decimal("0.9") * scale
+        high_band = min_dep * Decimal("1.1") * scale
+
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                """
+                SELECT
+                    COUNT(*)::bigint AS mint_events,
+                    COUNT(DISTINCT recipient)::bigint AS unique_participants,
+                    COALESCE(SUM(amount_raw), 0)::numeric AS total_raw,
+                    COUNT(*) FILTER (WHERE amount_raw BETWEEN %s AND %s)::bigint AS typical_joins
+                FROM defi_mints
+                WHERE event_id = %s::uuid
+                """,
+                (low_band, high_band, _to_uuid_str(event_id)),
+            )
+            row = dict(await cur.fetchone())
+
+        total_minted = Decimal(str(row["total_raw"])) / scale
+        unique_participants = int(row["unique_participants"])
+        est_reward: Decimal | None = None
+        if (
+            vault.get("share_rule") == "equal"
+            and vault.get("prize_pool_usd") is not None
+            and unique_participants > 0
+        ):
+            est_reward = Decimal(str(vault["prize_pool_usd"])) / Decimal(unique_participants)
+
+        return {
+            "mint_events": int(row["mint_events"]),
+            "unique_participants": unique_participants,
+            "total_minted": total_minted,
+            "typical_joins": int(row["typical_joins"]),
+            "estimated_reward_per_person": est_reward,
+            "last_scanned_block": int(vault["last_scanned_block"]),
+        }
+
+    # ------------------------------------------------------------------
+    # Notifications Log & Deduplication
+    # ------------------------------------------------------------------
+    async def has_notification_been_sent(
+        self, event_id: str | UUID, kind: str, dedupe_key: str
+    ) -> bool:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                """
+                SELECT 1 FROM notifications_log
+                WHERE event_id = %s::uuid AND kind = %s AND dedupe_key = %s
+                LIMIT 1
+                """,
+                (_to_uuid_str(event_id), kind, dedupe_key),
+            )
+            return (await cur.fetchone()) is not None
+
+    async def log_notification(
+        self,
+        event_id: str | UUID | None,
+        kind: str,
+        dedupe_key: str | None,
+        sent_count: int,
+        failed_count: int,
+    ) -> None:
+        async with self.pool.connection() as conn:
+            await conn.execute(
+                """
+                INSERT INTO notifications_log (
+                    event_id, kind, dedupe_key, sent_at, sent_count, failed_count
+                )
+                VALUES (%s::uuid, %s, %s, now(), %s, %s)
+                ON CONFLICT DO NOTHING
+                """,
+                (_to_uuid_str(event_id), kind, dedupe_key, sent_count, failed_count),
+            )
+            await conn.commit()
+
+    # ------------------------------------------------------------------
+    # Audit Log & Checker State
+    # ------------------------------------------------------------------
+    async def log_audit(
+        self,
+        admin_id: int,
+        action: str,
+        event_id: str | UUID | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        async with self.pool.connection() as conn:
+            await conn.execute(
+                """
+                INSERT INTO audit_log (admin_id, action, event_id, details, created_at)
+                VALUES (%s, %s, %s::uuid, %s, now())
+                """,
+                (admin_id, action, _to_uuid_str(event_id), Jsonb(details or {})),
+            )
+            await conn.commit()
+
+    async def record_checker_run(
+        self, checker_name: str, success: bool, error_msg: str | None = None
+    ) -> None:
+        async with self.pool.connection() as conn:
+            await conn.execute(
+                """
+                INSERT INTO checker_state (
+                    checker_name, last_run_at, last_success_at, last_error, consecutive_failures
+                )
+                VALUES (
+                    %s, now(),
+                    CASE WHEN %s THEN now() ELSE NULL END,
+                    %s,
+                    CASE WHEN %s THEN 0 ELSE 1 END
+                )
+                ON CONFLICT (checker_name) DO UPDATE
+                SET last_run_at = now(),
+                    last_success_at = CASE WHEN %s THEN now() ELSE checker_state.last_success_at END,
+                    last_error = CASE WHEN %s THEN NULL ELSE %s END,
+                    consecutive_failures = CASE WHEN %s THEN 0 ELSE checker_state.consecutive_failures + 1 END
+                """,
+                (
+                    checker_name,
+                    success,
+                    error_msg,
+                    success,
+                    success,
+                    success,
+                    error_msg,
+                    success,
+                ),
+            )
+            await conn.commit()
+
+    async def get_last_check_time(self) -> datetime | None:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT MAX(last_run_at) AS last_run FROM checker_state"
+            )
+            row = await cur.fetchone()
+            return row["last_run"] if row else None
+
+    async def list_checker_states(self) -> list[dict[str, Any]]:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM checker_state ORDER BY checker_name"
+            )
+            return [dict(r) for r in await cur.fetchall()]
+
+    # ------------------------------------------------------------------
+    # Admin-Only Error Logs (deduped, paginated, retention-pruned)
+    # ------------------------------------------------------------------
+    async def upsert_error_log(
+        self,
+        *,
+        log_id: str,
+        dedupe_hash: str,
+        severity: str,
+        component: str,
+        event_id: str | UUID | None,
+        event_name: str | None,
+        error_type: str,
+        error_message: str,
+        traceback_short: str,
+        bot_action: str,
+        retry_count: int = 0,
+        now_utc: datetime | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        """Insert new error log OR increment occurrence_count on existing dedupe_hash.
+
+        Returns (row_dict, is_new).
+        """
+        ts = now_utc or datetime.now(timezone.utc)
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                """
+                SELECT * FROM error_logs
+                WHERE dedupe_hash = %s
+                ORDER BY last_seen_at DESC, id DESC
+                LIMIT 1
+                """,
+                (dedupe_hash,),
+            )
+            existing = await cur.fetchone()
+            if existing is not None:
+                cur2 = await conn.execute(
+                    """
+                    UPDATE error_logs
+                    SET occurrence_count = occurrence_count + 1,
+                        last_seen_at = %s,
+                        retry_count = GREATEST(retry_count, %s),
+                        bot_action = CASE WHEN %s != '' THEN %s ELSE bot_action END,
+                        traceback_short = CASE WHEN %s != '' THEN %s ELSE traceback_short END,
+                        severity = CASE
+                            WHEN %s = 'CRITICAL' THEN 'CRITICAL'
+                            WHEN severity = 'CRITICAL' THEN 'CRITICAL'
+                            WHEN %s = 'ERROR' THEN 'ERROR'
+                            ELSE severity
+                        END
+                    WHERE id = %s
+                    RETURNING *
+                    """,
+                    (
+                        ts,
+                        int(retry_count),
+                        bot_action,
+                        bot_action,
+                        traceback_short,
+                        traceback_short,
+                        severity,
+                        severity,
+                        existing["id"],
+                    ),
+                )
+                updated = dict(await cur2.fetchone())
+                await conn.commit()
+                return updated, False
+
+            cur3 = await conn.execute(
+                """
+                INSERT INTO error_logs (
+                    log_id, dedupe_hash, severity, component,
+                    event_id, event_name, error_type, error_message,
+                    traceback_short, bot_action, retry_count,
+                    occurrence_count, first_seen_at, last_seen_at
+                )
+                VALUES (
+                    %s, %s, %s, %s,
+                    %s::uuid, %s, %s, %s,
+                    %s, %s, %s,
+                    1, %s, %s
+                )
+                RETURNING *
+                """,
+                (
+                    log_id,
+                    dedupe_hash,
+                    severity,
+                    component,
+                    _to_uuid_str(event_id),
+                    event_name,
+                    error_type,
+                    error_message,
+                    traceback_short,
+                    bot_action,
+                    int(retry_count),
+                    ts,
+                    ts,
+                ),
+            )
+            created = dict(await cur3.fetchone())
+            await conn.commit()
+            return created, True
+
+    async def get_error_log(self, log_id: str) -> dict[str, Any] | None:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM error_logs WHERE log_id = %s LIMIT 1", (log_id,)
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def list_error_logs(
+        self,
+        filter_key: str = "all",
+        limit: int = 10,
+        offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        where_sql = {
+            "all": "TRUE",
+            "critical": "severity = 'CRITICAL'",
+            "error": "severity = 'ERROR'",
+            "warning": "severity = 'WARNING'",
+            "checker": "component IN ('announcements', 'alpha', 'web3', 'leaderboard', 'onchain')",
+            "telegram": "component IN ('telegram', 'notify')",
+            "db": "component = 'db'",
+        }.get(filter_key, "TRUE")
+
+        async with self.pool.connection() as conn:
+            c_cur = await conn.execute(
+                f"SELECT COUNT(*)::int AS cnt FROM error_logs WHERE {where_sql}"
+            )
+            total = int((await c_cur.fetchone())["cnt"])
+            cur = await conn.execute(
+                f"""
+                SELECT * FROM error_logs
+                WHERE {where_sql}
+                ORDER BY last_seen_at DESC, id DESC
+                LIMIT %s OFFSET %s
+                """,
+                (int(limit), int(offset)),
+            )
+            return [dict(r) for r in await cur.fetchall()], total
+
+    async def get_error_logs_summary(
+        self, now_utc: datetime | None = None
+    ) -> dict[str, Any]:
+        now_dt = now_utc or datetime.now(timezone.utc)
+        since_24h = now_dt - timedelta(hours=24)
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                """
+                SELECT
+                    COUNT(*) FILTER (WHERE severity = 'CRITICAL' AND last_seen_at >= %s)::int AS critical_24h,
+                    COUNT(*) FILTER (WHERE severity = 'ERROR' AND last_seen_at >= %s)::int AS error_24h,
+                    COUNT(*) FILTER (WHERE severity = 'WARNING' AND last_seen_at >= %s)::int AS warning_24h,
+                    COUNT(*) FILTER (WHERE severity = 'INFO' AND last_seen_at >= %s)::int AS info_24h,
+                    MAX(last_seen_at) FILTER (WHERE severity = 'CRITICAL') AS last_critical_at,
+                    COUNT(*)::int AS total_rows
+                FROM error_logs
+                """,
+                (since_24h, since_24h, since_24h, since_24h),
+            )
+            summary = dict(await cur.fetchone())
+        summary["checkers"] = await self.list_checker_states()
+        return summary
+
+    async def clear_error_logs(self, actor_id: int) -> int:
+        if not await self.is_owner(actor_id):
+            raise PermissionError("Only the owner can do that.")
+        async with self.pool.connection() as conn:
+            cur = await conn.execute("DELETE FROM error_logs")
+            await conn.commit()
+            return cur.rowcount
+
+    async def prune_error_logs(
+        self,
+        *,
+        now_utc: datetime | None = None,
+        info_warn_days: int = 14,
+        err_crit_days: int = 60,
+        max_rows: int = 10_000,
+    ) -> int:
+        now_dt = now_utc or datetime.now(timezone.utc)
+        iw_cutoff = now_dt - timedelta(days=info_warn_days)
+        ec_cutoff = now_dt - timedelta(days=err_crit_days)
+        deleted = 0
+        async with self.pool.connection() as conn:
+            cur1 = await conn.execute(
+                """
+                DELETE FROM error_logs
+                WHERE (severity IN ('INFO', 'WARNING') AND last_seen_at < %s)
+                   OR (severity IN ('ERROR', 'CRITICAL') AND last_seen_at < %s)
+                """,
+                (iw_cutoff, ec_cutoff),
+            )
+            deleted += cur1.rowcount
+            cur2 = await conn.execute(
+                """
+                DELETE FROM error_logs
+                WHERE id IN (
+                    SELECT id FROM error_logs
+                    ORDER BY last_seen_at DESC, id DESC
+                    OFFSET %s
+                )
+                """,
+                (int(max_rows),),
+            )
+            deleted += cur2.rowcount
+            await conn.commit()
+        return deleted
+
+    # ------------------------------------------------------------------
+    # Per-User Durable Reply-Keyboard Sessions
+    # ------------------------------------------------------------------
+    async def save_user_session(
+        self,
+        user_id: int,
+        *,
+        screen: str,
+        language: str | None,
+        button_map: dict[str, Any],
+        keyboard_rows: list[list[str]],
+        state_json: dict[str, Any] | None = None,
+        ttl_seconds: int = 86_400,
+    ) -> dict[str, Any]:
+        now = datetime.now(timezone.utc)
+        expires = now + timedelta(seconds=ttl_seconds)
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                """
+                INSERT INTO user_sessions (
+                    user_id, screen, language, button_map, keyboard_rows,
+                    state_json, updated_at, expires_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (user_id) DO UPDATE
+                SET screen = EXCLUDED.screen,
+                    language = EXCLUDED.language,
+                    button_map = EXCLUDED.button_map,
+                    keyboard_rows = EXCLUDED.keyboard_rows,
+                    state_json = EXCLUDED.state_json,
+                    updated_at = EXCLUDED.updated_at,
+                    expires_at = EXCLUDED.expires_at
+                RETURNING *
+                """,
+                (
+                    user_id,
+                    screen,
+                    language,
+                    Jsonb(button_map),
+                    Jsonb(keyboard_rows),
+                    Jsonb(state_json or {}),
+                    now,
+                    expires,
+                ),
+            )
+            row = await cur.fetchone()
+            await conn.commit()
+            return dict(row)
+
+    async def get_user_session(self, user_id: int) -> dict[str, Any] | None:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM user_sessions WHERE user_id = %s LIMIT 1",
+                (user_id,),
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def delete_user_session(self, user_id: int) -> None:
+        async with self.pool.connection() as conn:
+            await conn.execute(
+                "DELETE FROM user_sessions WHERE user_id = %s", (user_id,)
+            )
+            await conn.commit()
