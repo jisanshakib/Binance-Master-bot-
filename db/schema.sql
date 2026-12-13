@@ -162,7 +162,7 @@ CREATE TABLE IF NOT EXISTS error_logs (
     component text NOT NULL CHECK (
         component IN (
             'announcements', 'alpha', 'web3', 'leaderboard', 'onchain',
-            'notify', 'telegram', 'db', 'admin', 'wizard', 'cache', 'health', 'main'
+            'notify', 'telegram', 'db', 'admin', 'wizard', 'cache', 'health', 'gemini', 'main'
         )
     ),
     event_id uuid,

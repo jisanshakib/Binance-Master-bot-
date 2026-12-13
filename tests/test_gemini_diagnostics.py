@@ -52,7 +52,7 @@ async def test_gemini_missing_key_shows_not_configured_bn_en_and_logs_without_cr
     health.set_bot_polling(True)
     health.set_gemini(gemini)
     payload = health.build_payload()
-    assert payload["version"] == BOT_VERSION == "1.4.0"
+    assert payload["version"] == BOT_VERSION == "1.4.1"
     assert payload["gemini"]["configured"] is False
     assert payload["gemini"]["model"] == "gemini-2.5-flash"
 
@@ -272,12 +272,14 @@ async def test_gemini_each_failure_mode_logs_redacted_error_and_shows_distinct_b
         assert expected_bn_substr in bn_reply
         assert FAKE_GEMINI_KEY not in bn_reply
 
-        # 3. Verify Error Log entry in DB: component='gemini', deduped x2, key redacted!
+        # 3. Verify Error Log entry in DB: component='gemini', deduped, key redacted!
+        # (model_not_found activates 1h cooldown after first 404 -> single incident row, count == 1)
         gem_logs = [e for e in db.store.error_logs if e["component"] == "gemini"]
         assert len(gem_logs) == 1
         entry = gem_logs[0]
         assert entry["error_type"] == expected_err_type
-        assert entry["occurrence_count"] == 2
+        expected_occ = 1 if mode == "http_404_model" else 2
+        assert entry["occurrence_count"] == expected_occ
         assert f"category={expected_category}" in entry["error_message"]
         assert "feature=bn_draft" in entry["error_message"]
         assert "model=gemini-2.5-flash" in entry["error_message"]
