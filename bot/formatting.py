@@ -53,11 +53,11 @@ def format_official_hyperlink(
     return f"{prefix}{escape(eff_label)}"
 
 
-def format_dhaka_time_short(dt: datetime | None, lang: str = "en") -> str:
-    """Compact Asia/Dhaka time for short notification cards.
+def format_dhaka_clock_only(dt: datetime | None, lang: str = "en") -> str:
+    """Compact Asia/Dhaka clock without 'Dhaka' suffix (for paired time lines & end dates).
 
-    EN: '07:59 Dhaka'
-    BN: 'সকাল ৭:৫৯ Dhaka'
+    EN: '09:59', '16:00'
+    BN: 'সকাল ৯:৫৯', 'বিকাল ৪:০০'
     """
     norm = normalize_lang(lang)
     if dt is None:
@@ -79,12 +79,41 @@ def format_dhaka_time_short(dt: datetime | None, lang: str = "en") -> str:
         else:
             period = "রাত"
         h12 = hour % 12 or 12
-        return f"{period} {to_bn_digits(h12)}:{to_bn_digits(f'{minute:02d}')} Dhaka"
-    return f"{dhaka_dt.strftime('%H:%M')} Dhaka"
+        return f"{period} {to_bn_digits(h12)}:{to_bn_digits(f'{minute:02d}')}"
+    return dhaka_dt.strftime("%H:%M")
+
+
+def format_dhaka_time_short(dt: datetime | None, lang: str = "en") -> str:
+    """Compact Asia/Dhaka time for short notification cards.
+
+    EN: '09:59 Dhaka'
+    BN: 'সকাল ৯:৫৯ Dhaka'
+    """
+    norm = normalize_lang(lang)
+    if dt is None:
+        return t(norm, "not_published")
+    return f"{format_dhaka_clock_only(dt, norm)} Dhaka"
+
+
+def format_dhaka_short_date_time(dt: datetime | None, lang: str = "en") -> str:
+    """Short Asia/Dhaka date + clock for Style 1 Spot detail cards.
+
+    EN: '16 Dec, 16:00 Dhaka'
+    BN: '16 Dec, বিকাল ৪:০০'
+    """
+    norm = normalize_lang(lang)
+    if dt is None:
+        return t(norm, "not_published")
+    dhaka_dt = ensure_utc(dt).astimezone(DHAKA_TZ)
+    date_part = dhaka_dt.strftime("%d %b").lstrip("0")
+    clock_part = format_dhaka_clock_only(dt, norm)
+    if norm == "bn":
+        return f"{date_part}, {clock_part}"
+    return f"{date_part}, {clock_part} Dhaka"
 
 
 def format_dhaka_datetime_compact(dt: datetime | None, lang: str = "en") -> str:
-    """Compact Asia/Dhaka date + time for the Spot detail card (no UTC duplicate).
+    """Compact Asia/Dhaka date + time (no UTC duplicate).
 
     EN: '2026-12-17 16:00 Dhaka'
     BN: '2026-12-17 বিকাল ৪:০০ Dhaka'
@@ -204,13 +233,20 @@ def render_leaderboard_notification_short(
     ranked_total: int | None = None,
     price_quote: TokenPriceQuote | None = None,
 ) -> str:
-    """Render the exact <=5-line short leaderboard update card (BN + EN).
+    """Render the locked Style A leaderboard update notification (BN + EN).
 
-    Rules:
-      - Max 5 lines. No period/end date, no tier cutoffs, no Top 1 name,
-        no closing instruction line, no long event title.
-      - Numbers strictly from stored Decimal snapshot; comma-formatted; zero scientific notation.
-      - Official Binance Link rendered as HTML hyperlink (no raw URL).
+    BN:
+      🏆 <b>Season 15 লিডারবোর্ড আপডেট</b>
+
+      👥 Top 1,000-এর পরে: <b>৫৯৮ জন</b>
+      📈 মোট volume: <b>$317,472</b>
+      🎁 প্রতি 1,000 volume-এ: <b>~5,040 SENT ≈ $133.71</b>
+      🔒 Cap: 2,000 SENT ≈ $53.06
+
+      🕐 সকাল ৯:৫৯ Dhaka · 📢 <a href="...">অফিসিয়াল লিংক</a>
+
+    EN mirrors with identical blank-line grouping.
+    Numbers strictly from stored Decimal snapshot; ≈ $ ONLY when price is fresh.
     """
     norm = normalize_lang(lang)
     short_name = escape(extract_short_event_label(detail, event))
@@ -263,57 +299,72 @@ def render_leaderboard_notification_short(
     ):
         under_1000 = True
 
-    lines: list[str] = []
     if norm == "bn":
-        lines.append(f"🏆 {short_name} লিডারবোর্ড আপডেট")
+        header_line = f"🏆 <b>{short_name} লিডারবোর্ড আপডেট</b>"
     else:
-        lines.append(f"🏆 {short_name} Leaderboard Updated")
+        header_line = f"🏆 <b>{short_name} Leaderboard Updated</b>"
 
+    stats_lines: list[str] = []
     if eff_count is not None and int(eff_count) > 0 and eff_vol is not None and eff_vol > 0:
         cnt_int = int(eff_count)
         vol_str = escape(format_usd_compact(eff_vol))
         if norm == "bn":
             cnt_bn = escape(to_bn_digits(f"{cnt_int:,}"))
-            lines.append(f"Top 1,000-এর পরে: {cnt_bn} জন | {vol_str} volume")
+            stats_lines.append(f"👥 Top 1,000-এর পরে: <b>{cnt_bn} জন</b>")
+            stats_lines.append(f"📈 মোট volume: <b>{vol_str}</b>")
         else:
-            lines.append(f"After Top 1,000: {cnt_int:,} users | {vol_str} volume")
+            stats_lines.append(f"👥 After Top 1,000: <b>{cnt_int:,} users</b>")
+            stats_lines.append(f"📈 Total volume: <b>{vol_str}</b>")
 
         if pool_amt is not None and pool_amt > 0 and token_sym:
             per_1000 = (pool_amt / eff_vol) * Decimal("1000")
-            val_text = escape(
-                format_per_1000_reward_text(
+            per_val = escape(
+                format_per_1000_value_only(
                     per_1000,
                     str(token_sym),
-                    cap_per_user=cap,
                     price_quote=price_quote,
-                    include_cap_usd=False,
                 )
             )
             if norm == "bn":
-                lines.append(f"প্রতি 1,000 volume-এ: {val_text}")
+                stats_lines.append(f"🎁 প্রতি 1,000 volume-এ: <b>{per_val}</b>")
             else:
-                lines.append(f"Per 1,000 volume: {val_text}")
+                stats_lines.append(f"🎁 Per 1,000 volume: <b>{per_val}</b>")
+            if cap is not None:
+                cap_val = escape(
+                    format_cap_value_only(
+                        cap,
+                        str(token_sym),
+                        price_quote=price_quote,
+                    )
+                )
+                stats_lines.append(f"🔒 Cap: {cap_val}")
     elif under_1000 and eff_ranked is not None:
         if norm == "bn":
-            lines.append(
-                f"Top 1,000-এর পরে: এখনো শুরু হয়নি (র‍্যাংকড: {escape(to_bn_digits(f'{int(eff_ranked):,}'))})"
+            ranked_bn = escape(to_bn_digits(f"{int(eff_ranked):,}"))
+            stats_lines.append(
+                f"👥 Top 1,000-এর পরে: এখনো শুরু হয়নি (<b>{ranked_bn}</b> র‍্যাংকড)"
             )
         else:
-            lines.append(f"After Top 1,000: not yet ({int(eff_ranked):,} ranked)")
+            stats_lines.append(
+                f"👥 After Top 1,000: not yet (<b>{int(eff_ranked):,}</b> ranked)"
+            )
     else:
         if norm == "bn":
-            lines.append("Top 1,000-এর পরে: এখনো প্রকাশিত হয়নি")
+            stats_lines.append("👥 Top 1,000-এর পরে: এখনো প্রকাশিত হয়নি")
         else:
-            lines.append("After Top 1,000: not published yet")
+            stats_lines.append("👥 After Top 1,000: not published yet")
 
     upd_str = escape(format_dhaka_time_short(eff_updated, norm))
-    if norm == "bn":
-        lines.append(f"আপডেট: {upd_str}")
-    else:
-        lines.append(f"Updated: {upd_str}")
+    link_label = "অফিসিয়াল লিংক" if norm == "bn" else "Official Link"
+    link_html = format_official_hyperlink(
+        event.get("official_url"),
+        norm,
+        with_icon=True,
+        label=link_label,
+    )
+    footer_line = f"🕐 {upd_str} · {link_html}"
 
-    lines.append(format_official_hyperlink(event.get("official_url"), norm, with_icon=True))
-    return "\n".join(lines[:5])
+    return "\n\n".join([header_line, "\n".join(stats_lines), footer_line])
 
 
 def ensure_utc(dt: datetime) -> datetime:
@@ -419,6 +470,73 @@ def format_usd_value(value: Decimal | int | float | str) -> str:
     return f"${s}"
 
 
+def _is_fresh_non_stable_price_quote(
+    price_quote: TokenPriceQuote | None, token: str | None
+) -> bool:
+    """Return True ONLY when price_quote is a fresh (not stale), positive, non-stable quote."""
+    return (
+        price_quote is not None
+        and not price_quote.is_stable
+        and not price_quote.is_stale
+        and not is_stablecoin_token(token)
+        and price_quote.price_usdt > 0
+    )
+
+
+def format_per_1000_value_only(
+    per_1000_amount: Decimal | int | float | str,
+    token: str,
+    *,
+    price_quote: TokenPriceQuote | None = None,
+) -> str:
+    """Format just the per-1,000-volume value (no cap suffix) for Style 1 / Style A.
+
+    - Stablecoin: '~$5.20'
+    - Non-stable + fresh price: '~5,040 SENT ≈ $133.71'
+    - Non-stable + stale/missing price: '~5,040 SENT'
+    """
+    amt_dec = (
+        per_1000_amount
+        if isinstance(per_1000_amount, Decimal)
+        else Decimal(str(per_1000_amount))
+    )
+    tok = str(token or "").strip()
+    if is_stablecoin_token(tok) or (price_quote is not None and price_quote.is_stable):
+        return f"~{format_usd_value(amt_dec)}"
+    per_fmt = format_reward_estimate(amt_dec)
+    if _is_fresh_non_stable_price_quote(price_quote, tok) and price_quote is not None:
+        usd_main = format_usd_value(amt_dec * price_quote.price_usdt)
+        return f"~{per_fmt} {tok} ≈ {usd_main}"
+    return f"~{per_fmt} {tok}"
+
+
+def format_cap_value_only(
+    cap_per_user: Decimal | int | float | str,
+    token: str,
+    *,
+    price_quote: TokenPriceQuote | None = None,
+) -> str:
+    """Format the standalone '🔒 Cap: ...' value for Style 1 / Style A.
+
+    - Stablecoin: '$500'
+    - Non-stable + fresh price: '2,000 SENT ≈ $53.06'
+    - Non-stable + stale/missing price: '2,000 SENT'
+    """
+    cap_dec = (
+        cap_per_user
+        if isinstance(cap_per_user, Decimal)
+        else Decimal(str(cap_per_user))
+    )
+    tok = str(token or "").strip()
+    if is_stablecoin_token(tok) or (price_quote is not None and price_quote.is_stable):
+        return format_usd_amount(cap_dec)
+    cap_fmt = format_decimal(cap_dec)
+    if _is_fresh_non_stable_price_quote(price_quote, tok) and price_quote is not None:
+        cap_usd = format_usd_value(cap_dec * price_quote.price_usdt)
+        return f"{cap_fmt} {tok} ≈ {cap_usd}"
+    return f"{cap_fmt} {tok}"
+
+
 def format_per_1000_reward_text(
     per_1000_amount: Decimal | int | float | str,
     token: str,
@@ -430,10 +548,10 @@ def format_per_1000_reward_text(
     """Format per-1,000-volume reward in token + live USDT value (pure Decimal, never invents $).
 
     - Stablecoin (USDT/USDC/etc.): '~$5.20' (+ '(cap $500)' if cap given).
-    - Non-stable with fresh/recent (<1h) price:
+    - Non-stable with fresh (not stale) price:
         include_cap_usd=True  -> '~0.3145 BNB ≈ $28.40 (cap 0.1 BNB ≈ $9.03)'
         include_cap_usd=False -> '~0.3145 BNB ≈ $28.40 (cap 0.1)'
-    - Non-stable without price (unknown/stale/failed):
+    - Non-stable without fresh price (unknown/stale/failed):
         '~0.3145 BNB (cap 0.1)' (zero fake $ value).
     """
     amt_dec = (
@@ -457,12 +575,7 @@ def format_per_1000_reward_text(
         return main
 
     per_fmt = format_reward_estimate(amt_dec)
-    has_price = (
-        price_quote is not None
-        and not price_quote.is_stable
-        and price_quote.price_usdt > 0
-    )
-    if has_price and price_quote is not None:
+    if _is_fresh_non_stable_price_quote(price_quote, tok) and price_quote is not None:
         usd_main = format_usd_value(amt_dec * price_quote.price_usdt)
         if cap_dec is not None:
             if include_cap_usd:
@@ -590,120 +703,169 @@ def render_spot_tournament(
     *,
     price_quote: TokenPriceQuote | None = None,
 ) -> str:
-    """Exact compact Spot Trading Tournament user card (BN + EN, zero blank lines, zero raw URL)."""
+    """Locked Style 1 Spot Trading Tournament detail card (BN + EN, identical grouping).
+
+    BN:
+      🏆 <b>Spot Season 15</b>
+      💰 Prize: 8,000,000 SENT
+      🟢 চলছে · শেষ 16 Dec, বিকাল ৪:০০
+
+      📊 Pair: ALGO/USDC · SENT/USDT · STRK/USDT
+      🎯 সর্বনিম্ন volume: 500 USD
+
+      👥 Top 1,000-এর পরে: <b>৫৯৮ জন</b>
+      📈 মোট volume: <b>$317,472</b>
+      🎁 প্রতি 1,000 volume-এ: <b>~5,040 SENT ≈ $133.71</b>
+      🔒 Cap: 2,000 SENT ≈ $53.06
+
+      🕐 লিডারবোর্ড: সকাল ৯:৫৯ · দাম: সকাল ১১:৩৮
+      📢 <a href="...">অফিসিয়াল Binance লিংক</a>
+    """
     norm = normalize_lang(lang)
     extra = detail.get("extra_json") or {}
 
-    # Line 1: Short title + prize pool
+    # Group 1: Title, Prize, Status · Ends
     short_title = extract_short_spot_title(detail, event, norm)
     prize_pool = str(event.get("prize_pool_text") or "").strip()
-    if prize_pool and prize_pool.lower() not in short_title.lower():
-        title_line = f"🏆 <b>{escape(short_title)} — {escape(prize_pool)}</b>"
-    else:
-        title_line = f"🏆 <b>{escape(short_title)}</b>"
-
-    # Line 2: Status | Ends (Dhaka primary, no UTC duplicate, no Starts line)
+    if not prize_pool:
+        prize_pool = format_money(
+            event.get("prize_pool_amount"), event.get("prize_token"), norm
+        )
     status_str = _spot_status_compact(str(event.get("status") or "running"), norm)
-    end_str = escape(format_dhaka_datetime_compact(event.get("end_at"), norm))
+    end_str = escape(format_dhaka_short_date_time(event.get("end_at"), norm))
     if norm == "bn":
-        status_line = f"{status_str} | শেষ: {end_str}"
+        status_line = f"{status_str} · শেষ {end_str}"
     else:
-        status_line = f"{status_str} | Ends: {end_str}"
+        status_line = f"{status_str} · Ends {end_str}"
 
-    # Line 3: Eligible pairs | Min volume
+    group1 = [
+        f"🏆 <b>{escape(short_title)}</b>",
+        f"💰 Prize: {escape(prize_pool)}",
+        status_line,
+    ]
+
+    # Group 2: Pairs (dot-separated) & Minimum volume
     pairs_raw = extra.get("pairs")
     if isinstance(pairs_raw, list):
-        pairs_str = ", ".join(str(p).strip() for p in pairs_raw if str(p).strip())
+        pair_items = [str(p).strip() for p in pairs_raw if str(p).strip()]
     else:
-        pairs_str = str(pairs_raw or "").strip()
+        pair_items = [
+            p.strip()
+            for p in re.split(r"[,·|]+", str(pairs_raw or ""))
+            if p.strip()
+        ]
+    pairs_str = " · ".join(pair_items)
     pairs_disp = escape(pairs_str) if pairs_str else escape(t(norm, "not_published"))
     min_disp = escape(_compact_min_volume(extra.get("min_volume"), norm))
     if norm == "bn":
-        pairs_line = f"Pair: {pairs_disp} | সর্বনিম্ন: {min_disp}"
+        group2 = [
+            f"📊 Pair: {pairs_disp}",
+            f"🎯 সর্বনিম্ন volume: {min_disp}",
+        ]
     else:
-        pairs_line = f"Pairs: {pairs_disp} | Min: {min_disp}"
+        group2 = [
+            f"📊 Pairs: {pairs_disp}",
+            f"🎯 Minimum volume: {min_disp}",
+        ]
 
-    lines: list[str] = [title_line, status_line, pairs_line]
+    # Group 3: After Top 1,000 block (or 1 honest line when unavailable / under 1,000)
+    group3: list[str] = []
+    lb_ts: datetime | None = None
+    manual_suffix = ""
+    showed_fresh_non_stable_price = False
 
-    # Lines 4-6: After Top 1,000 + Per 1,000 volume + Leaderboard time (cached Decimal math, never invented)
     after_stats = get_cached_after_1000_stats(snapshot, detail, event)
     if after_stats is not None:
         is_manual = after_stats.get("source") == "admin_manual"
         manual_suffix = (" (অ্যাডমিন)" if norm == "bn" else " (admin)") if is_manual else ""
-        showed_non_stable_price = False
+        lb_ts = after_stats.get("leaderboard_updated_at") or (
+            snapshot.get("fetched_at") if snapshot else None
+        )
 
         if after_stats.get("status") == "under_1000":
             ranked_int = int(after_stats.get("ranked_total") or 0)
             if norm == "bn":
-                lines.append(
-                    f"Top 1,000-এর পরে: এখনো শুরু হয়নি "
-                    f"(র‍্যাংকড: {escape(to_bn_digits(f'{ranked_int:,}'))})"
+                ranked_bn = escape(to_bn_digits(f"{ranked_int:,}"))
+                group3.append(
+                    f"👥 Top 1,000-এর পরে: এখনো শুরু হয়নি (<b>{ranked_bn}</b> র‍্যাংকড)"
                 )
             else:
-                lines.append(f"After Top 1,000: not yet ({ranked_int:,} ranked)")
+                group3.append(
+                    f"👥 After Top 1,000: not yet (<b>{ranked_int:,}</b> ranked)"
+                )
         else:
             cnt_int = int(after_stats["after_1000_count"])
-            vol_fmt = escape(format_usd_amount(after_stats["after_1000_total_volume"]))
+            vol_fmt = escape(format_usd_compact(after_stats["after_1000_total_volume"]))
             if norm == "bn":
                 cnt_bn = escape(to_bn_digits(f"{cnt_int:,}"))
-                lines.append(f"Top 1,000-এর পরে: {cnt_bn} জন | {vol_fmt} volume")
+                group3.append(f"👥 Top 1,000-এর পরে: <b>{cnt_bn} জন</b>")
+                group3.append(f"📈 মোট volume: <b>{vol_fmt}</b>")
             else:
-                lines.append(f"After Top 1,000: {cnt_int:,} users | {vol_fmt} volume")
+                group3.append(f"👥 After Top 1,000: <b>{cnt_int:,} users</b>")
+                group3.append(f"📈 Total volume: <b>{vol_fmt}</b>")
 
             if after_stats.get("reward_per_1000") is not None and after_stats.get("token"):
                 tok_str = str(after_stats["token"])
                 cap = after_stats.get("cap_per_user")
-                val_text = escape(
-                    format_per_1000_reward_text(
+                per_val = escape(
+                    format_per_1000_value_only(
                         after_stats["reward_per_1000"],
                         tok_str,
-                        cap_per_user=cap,
                         price_quote=price_quote,
-                        include_cap_usd=True,
                     )
                 )
-                if (
-                    price_quote is not None
-                    and not price_quote.is_stable
-                    and not is_stablecoin_token(tok_str)
-                    and price_quote.price_usdt > 0
-                ):
-                    showed_non_stable_price = True
+                if _is_fresh_non_stable_price_quote(price_quote, tok_str):
+                    showed_fresh_non_stable_price = True
                 if norm == "bn":
-                    lines.append(f"প্রতি 1,000 volume-এ: {val_text}")
+                    group3.append(f"🎁 প্রতি 1,000 volume-এ: <b>{per_val}</b>")
                 else:
-                    lines.append(f"Per 1,000 volume: {val_text}")
-
-        lb_ts = after_stats.get("leaderboard_updated_at") or (
-            snapshot.get("fetched_at") if snapshot else None
-        )
-        price_note_part = ""
-        if showed_non_stable_price and price_quote is not None:
-            p_tok = escape(price_quote.token)
-            p_time = escape(format_dhaka_time_short(price_quote.fetched_at, norm))
-            if norm == "bn":
-                price_note_part = f"{p_tok} দাম: {p_time}"
-            else:
-                price_note_part = f"{p_tok} price: {p_time}"
-
-        if lb_ts is not None:
-            lb_str = escape(format_dhaka_datetime_compact(lb_ts, norm))
-            sep_price = f" | {price_note_part}" if price_note_part else ""
-            if norm == "bn":
-                lines.append(f"লিডারবোর্ড: {lb_str}{escape(manual_suffix)}{sep_price}")
-            else:
-                lines.append(f"Leaderboard: {lb_str}{escape(manual_suffix)}{sep_price}")
-        elif price_note_part:
-            lines.append(price_note_part)
+                    group3.append(f"🎁 Per 1,000 volume: <b>{per_val}</b>")
+                if cap is not None:
+                    cap_val = escape(
+                        format_cap_value_only(
+                            cap,
+                            tok_str,
+                            price_quote=price_quote,
+                        )
+                    )
+                    group3.append(f"🔒 Cap: {cap_val}")
     else:
         if norm == "bn":
-            lines.append("Top 1,000-এর পরে: এখনো প্রকাশিত হয়নি")
+            group3.append("👥 Top 1,000-এর পরে: এখনো প্রকাশিত হয়নি")
         else:
-            lines.append("After Top 1,000: not published yet")
+            group3.append("👥 After Top 1,000: not published yet")
 
-    # Last line: Official Binance Link hyperlink (NO raw URL, NO Last Updated line, NO blank lines)
-    lines.append(format_official_hyperlink(event.get("official_url"), norm, with_icon=True))
-    return "\n".join(lines)
+    # Group 4: Leaderboard + Price time (drop price-time when stable or price stale/missing) + Official link
+    group4: list[str] = []
+    if lb_ts is not None and showed_fresh_non_stable_price and price_quote is not None:
+        lb_clock = escape(format_dhaka_clock_only(lb_ts, norm))
+        price_clock = escape(format_dhaka_clock_only(price_quote.fetched_at, norm))
+        if norm == "bn":
+            group4.append(
+                f"🕐 লিডারবোর্ড: {lb_clock}{escape(manual_suffix)} · দাম: {price_clock}"
+            )
+        else:
+            group4.append(
+                f"🕐 Leaderboard: {lb_clock}{escape(manual_suffix)} · Price: {price_clock} Dhaka"
+            )
+    elif lb_ts is not None:
+        lb_clock = escape(format_dhaka_clock_only(lb_ts, norm))
+        if norm == "bn":
+            group4.append(f"🕐 লিডারবোর্ড: {lb_clock}{escape(manual_suffix)}")
+        else:
+            group4.append(f"🕐 Leaderboard: {lb_clock}{escape(manual_suffix)} Dhaka")
+    elif showed_fresh_non_stable_price and price_quote is not None:
+        price_clock = escape(format_dhaka_clock_only(price_quote.fetched_at, norm))
+        if norm == "bn":
+            group4.append(f"🕐 দাম: {price_clock}")
+        else:
+            group4.append(f"🕐 Price: {price_clock} Dhaka")
+
+    group4.append(format_official_hyperlink(event.get("official_url"), norm, with_icon=True))
+
+    return "\n\n".join(
+        "\n".join(g) for g in (group1, group2, group3, group4) if g
+    )
 
 
 def render_alpha_trading(
@@ -712,74 +874,81 @@ def render_alpha_trading(
     snapshot: dict[str, Any] | None,
     lang: str,
 ) -> str:
-    """§4B Alpha Trading Competition template."""
+    """§4B Alpha Trading Competition template (consistent emoji + bold values + grouping)."""
     extra = detail.get("extra_json") or {}
-    lines: list[str] = [
+    group1: list[str] = [
         f"⚡ <b>{escape(detail.get('title') or '')}</b>",
-        f"<b>{t(lang, 'label_token')}:</b> {_val(extra.get('token') or event.get('prize_token'), lang)}",
-        f"<b>{t(lang, 'label_round')}:</b> {_val(extra.get('round_info') or extra.get('rounds'), lang)}",
-        f"<b>{t(lang, 'label_status')}:</b> {_status_label(event['status'], lang)}",
-        f"<b>{t(lang, 'label_period')}:</b>\n"
+        f"🪙 {t(lang, 'label_token')}: <b>{_val(extra.get('token') or event.get('prize_token'), lang)}</b>",
+        f"🔄 {t(lang, 'label_round')}: <b>{_val(extra.get('round_info') or extra.get('rounds'), lang)}</b>",
+        f"{t(lang, 'label_status')}: <b>{_status_label(event['status'], lang)}</b>",
+        f"📅 <b>{t(lang, 'label_period')}:</b>\n"
         f"  • {t(lang, 'starts_label')}: {escape(format_utc_dhaka(event.get('start_at'), lang))}\n"
         f"  • {t(lang, 'ends_label')}: {escape(format_utc_dhaka(event.get('end_at'), lang))}",
     ]
-
     rounds_schedule = extra.get("rounds_schedule") or []
-    if rounds_schedule:
-        for r in rounds_schedule:
-            r_name = escape(str(r.get("name", "Round")))
-            r_period = escape(str(r.get("period", "")))
-            lines.append(f"  • {r_name}: {r_period}")
+    for r in rounds_schedule:
+        r_name = escape(str(r.get("name", "Round")))
+        r_period = escape(str(r.get("period", "")))
+        group1.append(f"  • {r_name}: {r_period}")
 
-    lines.append(
-        f"<b>{t(lang, 'label_where_to_trade')}:</b> "
-        f"{_val(extra.get('where_to_trade', 'Binance Wallet (Keyless) or Binance Alpha ONLY'), lang)}"
+    default_where = (
+        "শুধুমাত্র Binance Wallet (Keyless) বা Binance Alpha"
+        if normalize_lang(lang) == "bn"
+        else "Binance Wallet (Keyless) or Binance Alpha ONLY"
     )
-    lines.append(
-        f"<b>{t(lang, 'label_what_counts')}:</b> "
-        f"{_val(extra.get('what_counts', 'PURCHASES ONLY after clicking [Join]. Selling, Alpha-to-Alpha pairs, and bridging excluded.'), lang)}"
+    default_what = (
+        "[Join] ক্লিক করার পর শুধুমাত্র কেনা (PURCHASES ONLY) গণনা হবে। বিক্রি, Alpha-to-Alpha পেয়ার এবং ব্রিজিং বাদ।"
+        if normalize_lang(lang) == "bn"
+        else "PURCHASES ONLY after clicking [Join]. Selling, Alpha-to-Alpha pairs, and bridging excluded."
     )
-
+    group2: list[str] = [
+        f"📍 <b>{t(lang, 'label_where_to_trade')}:</b> "
+        f"{_val(extra.get('where_to_trade') or default_where, lang)}",
+        f"📋 <b>{t(lang, 'label_what_counts')}:</b> "
+        f"{_val(extra.get('what_counts') or default_what, lang)}",
+    ]
     early_bird = extra.get("early_bird_multipliers") or []
     if early_bird:
-        lines.append(f"\n<b>{t(lang, 'label_early_bird')}:</b>")
+        group2.append(f"🔥 <b>{t(lang, 'label_early_bird')}:</b>")
         for row in early_bird:
             if isinstance(row, dict):
-                lines.append(
+                group2.append(
                     f"  • {escape(str(row.get('day', '')))}: <b>{escape(str(row.get('multiplier', '')))}</b>"
                 )
             else:
-                lines.append(f"  • {escape(str(row))}")
+                group2.append(f"  • {escape(str(row))}")
     else:
-        lines.append(
-            f"<b>{t(lang, 'label_early_bird')}:</b> {escape(t(lang, 'not_published'))}"
+        group2.append(
+            f"🔥 <b>{t(lang, 'label_early_bird')}:</b> {escape(t(lang, 'not_published'))}"
         )
-
-    lines.append(
-        f"<b>{t(lang, 'label_rising_trader')}:</b> {_val(extra.get('rising_trader_boost'), lang)}"
+    group2.append(
+        f"🚀 <b>{t(lang, 'label_rising_trader')}:</b> {_val(extra.get('rising_trader_boost'), lang)}"
     )
-    lines.append(
-        f"\n<b>{t(lang, 'label_pool_per_round')}:</b> "
-        f"{_val(extra.get('pool_per_round') or event.get('prize_pool_text'), lang)}"
-    )
-    lines.append(f"<b>{t(lang, 'label_per_winner')}:</b> {_val(extra.get('per_winner'), lang)}")
-    lines.append(f"<b>{t(lang, 'label_winners_count')}:</b> {_val(extra.get('winners_count'), lang)}")
-    lines.append(f"<b>{t(lang, 'label_claim_info')}:</b> {_val(extra.get('claim_info'), lang)}")
-    lines.append(f"\n<b>{t(lang, 'label_how_to_join')}:</b>\n{_val(detail.get('how_to_join'), lang)}")
 
-    # Leaderboard: only shown if Binance actually published one for this event (§4B, §6.5)
-    lines.append("")
+    group3: list[str] = [
+        f"💰 {t(lang, 'label_pool_per_round')}: "
+        f"<b>{_val(extra.get('pool_per_round') or event.get('prize_pool_text'), lang)}</b>",
+        f"🎁 {t(lang, 'label_per_winner')}: <b>{_val(extra.get('per_winner'), lang)}</b>",
+        f"👥 {t(lang, 'label_winners_count')}: <b>{_val(extra.get('winners_count'), lang)}</b>",
+        f"⏳ <b>{t(lang, 'label_claim_info')}:</b> {_val(extra.get('claim_info'), lang)}",
+    ]
+
+    group4: list[str] = [
+        f"📘 <b>{t(lang, 'label_how_to_join')}:</b>\n{_val(detail.get('how_to_join'), lang)}",
+    ]
     allow_lb = bool(snapshot and snapshot.get("top_10_json"))
-    lines.extend(_render_leaderboard_block(snapshot, lang, allow_leaderboard=allow_lb))
+    group5 = _render_leaderboard_block(snapshot, lang, allow_leaderboard=allow_lb)
+    group5.append(f"\n{t(lang, 'alpha_trading_cutoff_warning')}")
+    _append_compact_join_guide(group5, detail, lang)
 
-    lines.append(f"\n{t(lang, 'alpha_trading_cutoff_warning')}")
-    _append_compact_join_guide(lines, detail, lang)
-    lines.append(f"\n{format_official_hyperlink(event.get('official_url'), lang, with_icon=True)}")
-    lines.append(
-        f"<i>{t(lang, 'label_last_updated')}: "
-        f"{escape(format_utc_dhaka(event.get('updated_at'), lang))}</i>"
+    group6: list[str] = [
+        format_official_hyperlink(event.get("official_url"), lang, with_icon=True),
+        f"🕐 <i>{t(lang, 'label_last_updated')}: "
+        f"{escape(format_utc_dhaka(event.get('updated_at'), lang))}</i>",
+    ]
+    return "\n\n".join(
+        "\n".join(g) for g in (group1, group2, group3, group4, group5, group6) if g
     )
-    return "\n".join(lines)
 
 
 def render_alpha_points(
@@ -787,46 +956,55 @@ def render_alpha_points(
     detail: dict[str, Any],
     lang: str,
 ) -> str:
-    """§4C Alpha Points Events template (Airdrop / TGE / Alpha Box)."""
+    """§4C Alpha Points Events template (Airdrop / TGE / Alpha Box; consistent visual language)."""
     extra = detail.get("extra_json") or {}
-    lines: list[str] = [
+    group1: list[str] = [
         f"🎯 <b>{escape(detail.get('title') or '')}</b>",
-        f"<b>{t(lang, 'label_token')}:</b> {_val(extra.get('token') or event.get('prize_token'), lang)}",
-        f"<b>{t(lang, 'label_event_kind')}:</b> {_val(extra.get('event_kind'), lang)}",
-        f"<b>{t(lang, 'label_status')}:</b> {_status_label(event['status'], lang)}",
-        f"<b>{t(lang, 'label_threshold')}:</b> {_val(extra.get('threshold'), lang)}",
+        f"🪙 {t(lang, 'label_token')}: <b>{_val(extra.get('token') or event.get('prize_token'), lang)}</b>",
+        f"📌 {t(lang, 'label_event_kind')}: <b>{_val(extra.get('event_kind'), lang)}</b>",
+        f"{t(lang, 'label_status')}: <b>{_status_label(event['status'], lang)}</b>",
+    ]
+
+    group2: list[str] = [
+        f"🎯 {t(lang, 'label_threshold')}: <b>{_val(extra.get('threshold'), lang)}</b>",
     ]
     if extra.get("current_threshold") is not None:
-        lines.append(
-            f"<b>{t(lang, 'label_current_threshold')}:</b> {escape(str(extra['current_threshold']))}"
+        group2.append(
+            f"📉 {t(lang, 'label_current_threshold')}: <b>{escape(str(extra['current_threshold']))}</b>"
         )
-    lines.extend(
+    group2.extend(
         [
-            f"<b>{t(lang, 'label_cost_points')}:</b> {_val(extra.get('cost_points'), lang)}",
-            f"<b>{t(lang, 'label_allocation')}:</b> {_val(extra.get('allocation') or event.get('prize_pool_text'), lang)}",
-            f"<b>{t(lang, 'label_confirm_window')}:</b> {_val(extra.get('confirm_window', '24 hours'), lang)}",
-            f"<b>{t(lang, 'label_threshold_drop')}:</b> {_val(extra.get('threshold_drop_rule'), lang)}",
-            f"<b>{t(lang, 'label_claim_window')}:</b>\n"
+            f"🎟️ {t(lang, 'label_cost_points')}: <b>{_val(extra.get('cost_points'), lang)}</b>",
+            f"🎁 {t(lang, 'label_allocation')}: "
+            f"<b>{_val(extra.get('allocation') or event.get('prize_pool_text'), lang)}</b>",
+            f"⏱️ <b>{t(lang, 'label_confirm_window')}:</b> "
+            f"{_val(extra.get('confirm_window') or ('২৪ ঘণ্টা' if normalize_lang(lang) == 'bn' else '24 hours'), lang)}",
+            f"📉 <b>{t(lang, 'label_threshold_drop')}:</b> {_val(extra.get('threshold_drop_rule'), lang)}",
+            f"📅 <b>{t(lang, 'label_claim_window')}:</b>\n"
             f"  • {t(lang, 'starts_label')}: {escape(format_utc_dhaka(event.get('start_at'), lang))}\n"
             f"  • {t(lang, 'ends_label')}: {escape(format_utc_dhaka(event.get('end_at'), lang))}",
         ]
     )
     if extra.get("remaining_pool") is not None:
-        lines.append(
-            f"<b>{t(lang, 'label_remaining_pool')}:</b> {_val(extra.get('remaining_pool'), lang)}"
+        group2.append(
+            f"📦 {t(lang, 'label_remaining_pool')}: <b>{_val(extra.get('remaining_pool'), lang)}</b>"
         )
-    lines.append(f"\n<b>{t(lang, 'label_how_to_claim')}:</b>\n{_val(detail.get('how_to_join'), lang)}")
-    lines.append(
+
+    group3: list[str] = [
+        f"📘 <b>{t(lang, 'label_how_to_claim')}:</b>\n{_val(detail.get('how_to_join'), lang)}",
         f"\n💡 <b>{t(lang, 'alpha_points_explainer_title')}</b>\n"
-        f"{escape(t(lang, 'alpha_points_explainer'))}"
+        f"{escape(t(lang, 'alpha_points_explainer'))}",
+    ]
+    _append_compact_join_guide(group3, detail, lang)
+
+    group4: list[str] = [
+        format_official_hyperlink(event.get("official_url"), lang, with_icon=True),
+        f"🕐 <i>{t(lang, 'label_last_updated')}: "
+        f"{escape(format_utc_dhaka(event.get('updated_at'), lang))}</i>",
+    ]
+    return "\n\n".join(
+        "\n".join(g) for g in (group1, group2, group3, group4) if g
     )
-    _append_compact_join_guide(lines, detail, lang)
-    lines.append(f"\n{format_official_hyperlink(event.get('official_url'), lang, with_icon=True)}")
-    lines.append(
-        f"<i>{t(lang, 'label_last_updated')}: "
-        f"{escape(format_utc_dhaka(event.get('updated_at'), lang))}</i>"
-    )
-    return "\n".join(lines)
 
 
 def render_defi_event(
@@ -838,37 +1016,43 @@ def render_defi_event(
 ) -> str:
     """§4D DeFi Event template with on-chain participant stats & mandatory warnings."""
     extra = detail.get("extra_json") or {}
-    lines: list[str] = [
+    group1: list[str] = [
         f"🌐 <b>{escape(detail.get('title') or '')}</b>",
-        f"<b>{t(lang, 'label_vault_name')}:</b> {_val(extra.get('vault_name'), lang)}",
-        f"<b>{t(lang, 'label_protocol')}:</b> {_val(extra.get('protocol'), lang)}",
-        f"<b>{t(lang, 'label_status')}:</b> {_status_label(event['status'], lang)}",
-        f"<b>{t(lang, 'label_period')}:</b>\n"
+        f"🏦 {t(lang, 'label_vault_name')}: <b>{_val(extra.get('vault_name'), lang)}</b>",
+        f"🔗 {t(lang, 'label_protocol')}: <b>{_val(extra.get('protocol'), lang)}</b>",
+        f"{t(lang, 'label_status')}: <b>{_status_label(event['status'], lang)}</b>",
+        f"📅 <b>{t(lang, 'label_period')}:</b>\n"
         f"  • {t(lang, 'starts_label')}: {escape(format_utc_dhaka(event.get('start_at'), lang))}\n"
         f"  • {t(lang, 'ends_label')}: {escape(format_utc_dhaka(event.get('end_at'), lang))}",
-        f"<b>{t(lang, 'label_deposit_token')}:</b> {_val(extra.get('deposit_token') or (vault or {}).get('deposit_token'), lang)}",
-        f"<b>{t(lang, 'label_min_deposit')}:</b> {_val(extra.get('min_deposit'), lang)}",
-        f"<b>{t(lang, 'label_apy')}:</b> {_val(extra.get('apy'), lang)}",
-        f"<b>{t(lang, 'label_reward_sharing')}:</b> {_val(detail.get('reward_text') or event.get('prize_pool_text'), lang)}",
-        f"<b>{t(lang, 'label_hold_lock')}:</b> {_val(extra.get('lock_period'), lang)}",
-        f"\n<b>{t(lang, 'label_redemption')}:</b>\n{_val(extra.get('redemption_rules'), lang)}",
     ]
 
+    group2: list[str] = [
+        f"🪙 {t(lang, 'label_deposit_token')}: "
+        f"<b>{_val(extra.get('deposit_token') or (vault or {}).get('deposit_token'), lang)}</b>",
+        f"🎯 {t(lang, 'label_min_deposit')}: <b>{_val(extra.get('min_deposit'), lang)}</b>",
+        f"📈 {t(lang, 'label_apy')}: <b>{_val(extra.get('apy'), lang)}</b>",
+        f"💰 {t(lang, 'label_reward_sharing')}: "
+        f"<b>{_val(detail.get('reward_text') or event.get('prize_pool_text'), lang)}</b>",
+        f"🔒 {t(lang, 'label_hold_lock')}: <b>{_val(extra.get('lock_period'), lang)}</b>",
+        f"⏳ <b>{t(lang, 'label_redemption')}:</b>\n{_val(extra.get('redemption_rules'), lang)}",
+    ]
+
+    group3: list[str] = []
     if vault and vault.get("receipt_token"):
         token_name = extra.get("receipt_token_symbol") or ""
         name_part = f"{escape(token_name)} — " if token_name else ""
-        lines.append(
-            f"\n<b>{t(lang, 'label_receipt_token')}:</b> "
+        group3.append(
+            f"🧾 <b>{t(lang, 'label_receipt_token')}:</b> "
             f"{name_part}<code>{escape(str(vault['receipt_token']))}</code> "
             f"({vault.get('receipt_decimals')} decimals)"
         )
     elif extra.get("receipt_token"):
-        lines.append(
-            f"\n<b>{t(lang, 'label_receipt_token')}:</b> {_val(extra.get('receipt_token'), lang)}"
+        group3.append(
+            f"🧾 <b>{t(lang, 'label_receipt_token')}:</b> {_val(extra.get('receipt_token'), lang)}"
         )
     else:
-        lines.append(
-            f"\n<b>{t(lang, 'label_receipt_token')}:</b> {escape(t(lang, 'not_published'))}"
+        group3.append(
+            f"🧾 <b>{t(lang, 'label_receipt_token')}:</b> {escape(t(lang, 'not_published'))}"
         )
 
     # On-chain participant count (§7.2: ONLY if vault metadata exists)
@@ -877,32 +1061,37 @@ def render_defi_event(
         mints = int(onchain_stats["mint_events"])
         receipt_sym = extra.get("receipt_token_symbol") or "receipt tokens"
         total_minted = format_decimal(onchain_stats["total_minted"], max_decimals=6)
-        lines.append(
-            f"<b>{t(lang, 'label_participants')}:</b> <b>{uniq:,}</b> unique wallets "
+        group3.append(
+            f"👥 <b>{t(lang, 'label_participants')}:</b> <b>{uniq:,}</b> unique wallets "
             f"({mints:,} mints)\n"
             f"  <i>({escape(t(lang, 'onchain_estimate_label'))})</i>"
         )
-        lines.append(
-            f"<b>{t(lang, 'label_total_deposited')}:</b> {total_minted} {escape(receipt_sym)}"
+        group3.append(
+            f"📊 <b>{t(lang, 'label_total_deposited')}:</b> <b>{total_minted} {escape(receipt_sym)}</b>"
         )
         if onchain_stats.get("estimated_reward_per_person") is not None:
             est = format_decimal(onchain_stats["estimated_reward_per_person"], max_decimals=2)
-            lines.append(f"<b>{t(lang, 'label_est_reward_per_user')}:</b> ~${est} USD")
-        lines.append(escape(t(lang, "defi_caveats")))
+            group3.append(f"🎁 <b>{t(lang, 'label_est_reward_per_user')}:</b> <b>~${est} USD</b>")
+        group3.append(escape(t(lang, "defi_caveats")))
     else:
-        lines.append(
-            f"<b>{t(lang, 'label_participants')}:</b> {escape(t(lang, 'onchain_not_available'))}"
+        group3.append(
+            f"👥 <b>{t(lang, 'label_participants')}:</b> {escape(t(lang, 'onchain_not_available'))}"
         )
 
-    lines.append(f"\n{t(lang, 'defi_risk_warning')}")
-    lines.append(f"\n<b>{t(lang, 'label_how_to_subscribe')}:</b>\n{_val(detail.get('how_to_join'), lang)}")
-    _append_compact_join_guide(lines, detail, lang)
-    lines.append(f"\n{format_official_hyperlink(event.get('official_url'), lang, with_icon=True)}")
-    lines.append(
-        f"<i>{t(lang, 'label_last_updated')}: "
-        f"{escape(format_utc_dhaka(event.get('updated_at'), lang))}</i>"
+    group4: list[str] = [
+        t(lang, "defi_risk_warning"),
+        f"\n📘 <b>{t(lang, 'label_how_to_subscribe')}:</b>\n{_val(detail.get('how_to_join'), lang)}",
+    ]
+    _append_compact_join_guide(group4, detail, lang)
+
+    group5: list[str] = [
+        format_official_hyperlink(event.get("official_url"), lang, with_icon=True),
+        f"🕐 <i>{t(lang, 'label_last_updated')}: "
+        f"{escape(format_utc_dhaka(event.get('updated_at'), lang))}</i>",
+    ]
+    return "\n\n".join(
+        "\n".join(g) for g in (group1, group2, group3, group4, group5) if g
     )
-    return "\n".join(lines)
 
 
 def render_booster_campaign(
@@ -910,54 +1099,59 @@ def render_booster_campaign(
     detail: dict[str, Any],
     lang: str,
 ) -> str:
-    """§4E Booster Campaign template."""
+    """§4E Booster Campaign template (consistent emoji + bold values + grouping)."""
     extra = detail.get("extra_json") or {}
     unlock_date = extra.get("unlock_date") or t(lang, "booster_unlock_unknown")
-    lines: list[str] = [
+    group1: list[str] = [
         f"🚀 <b>{escape(detail.get('title') or '')}</b>",
-        f"<b>{t(lang, 'label_project')}:</b> {_val(extra.get('project'), lang)}",
-        f"<b>{t(lang, 'label_token')}:</b> {_val(extra.get('token') or event.get('prize_token'), lang)}",
-        f"<b>{t(lang, 'label_status')}:</b> {_status_label(event['status'], lang)}",
-        f"<b>{t(lang, 'label_campaign_stages')}:</b> {_val(extra.get('stages'), lang)}",
-        f"<b>{t(lang, 'label_period')}:</b>\n"
+        f"🧩 {t(lang, 'label_project')}: <b>{_val(extra.get('project'), lang)}</b>",
+        f"🪙 {t(lang, 'label_token')}: <b>{_val(extra.get('token') or event.get('prize_token'), lang)}</b>",
+        f"{t(lang, 'label_status')}: <b>{_status_label(event['status'], lang)}</b>",
+        f"📍 <b>{t(lang, 'label_campaign_stages')}:</b> {_val(extra.get('stages'), lang)}",
+        f"📅 <b>{t(lang, 'label_period')}:</b>\n"
         f"  • {t(lang, 'starts_label')}: {escape(format_utc_dhaka(event.get('start_at'), lang))}\n"
         f"  • {t(lang, 'ends_label')}: {escape(format_utc_dhaka(event.get('end_at'), lang))}",
-        f"<b>{t(lang, 'label_alpha_threshold_join')}:</b> {_val(extra.get('alpha_threshold'), lang)}",
-        f"<b>{t(lang, 'label_prize_pool')}:</b> {_val(detail.get('reward_text') or event.get('prize_pool_text'), lang)}",
     ]
 
+    group2: list[str] = [
+        f"🎯 {t(lang, 'label_alpha_threshold_join')}: <b>{_val(extra.get('alpha_threshold'), lang)}</b>",
+        f"💰 {t(lang, 'label_prize_pool')}: "
+        f"<b>{_val(detail.get('reward_text') or event.get('prize_pool_text'), lang)}</b>",
+    ]
     quests = extra.get("quests") or []
     if quests:
-        lines.append(f"\n<b>{t(lang, 'label_quests')}:</b>")
+        group2.append(f"✅ <b>{t(lang, 'label_quests')}:</b>")
         for idx, q in enumerate(quests, start=1):
             if isinstance(q, dict):
                 action = escape(str(q.get("action", "")))
                 verify = escape(str(q.get("verification", "")))
                 v_part = f" <i>({verify})</i>" if verify else ""
-                lines.append(f"  {idx}. {action}{v_part}")
+                group2.append(f"  {idx}. {action}{v_part}")
             else:
-                lines.append(f"  {idx}. {escape(str(q))}")
+                group2.append(f"  {idx}. {escape(str(q))}")
     else:
-        lines.append(f"\n<b>{t(lang, 'label_quests')}:</b> {escape(t(lang, 'not_published'))}")
+        group2.append(f"✅ <b>{t(lang, 'label_quests')}:</b> {escape(t(lang, 'not_published'))}")
 
-    lines.extend(
-        [
-            f"\n<b>{t(lang, 'label_vesting')}:</b> {_val(extra.get('vesting'), lang)}",
-            f"<b>{t(lang, 'label_unlock_date')}:</b> {escape(str(unlock_date))}",
-            f"<b>{t(lang, 'label_tge_date')}:</b> {_val(extra.get('tge_date'), lang)}",
-            f"\n<b>{t(lang, 'label_how_to_claim')}:</b>\n{_val(detail.get('how_to_join'), lang)}",
-            f"\n{t(lang, 'booster_claim_warning')}",
-        ]
+    group3: list[str] = [
+        f"🔒 <b>{t(lang, 'label_vesting')}:</b> {_val(extra.get('vesting'), lang)}",
+        f"🔓 {t(lang, 'label_unlock_date')}: <b>{escape(str(unlock_date))}</b>",
+        f"📅 <b>{t(lang, 'label_tge_date')}:</b> {_val(extra.get('tge_date'), lang)}",
+    ]
+
+    group4: list[str] = [
+        f"📘 <b>{t(lang, 'label_how_to_claim')}:</b>\n{_val(detail.get('how_to_join'), lang)}",
+        f"\n{t(lang, 'booster_claim_warning')}",
+    ]
+    _append_compact_join_guide(group4, detail, lang)
+
+    group5: list[str] = [
+        format_official_hyperlink(event.get("official_url"), lang, with_icon=True),
+        f"🕐 <i>{t(lang, 'label_last_updated')}: "
+        f"{escape(format_utc_dhaka(event.get('updated_at'), lang))}</i>",
+    ]
+    return "\n\n".join(
+        "\n".join(g) for g in (group1, group2, group3, group4, group5) if g
     )
-    _append_compact_join_guide(lines, detail, lang)
-    lines.extend(
-        [
-            f"\n{format_official_hyperlink(event.get('official_url'), lang, with_icon=True)}",
-            f"<i>{t(lang, 'label_last_updated')}: "
-            f"{escape(format_utc_dhaka(event.get('updated_at'), lang))}</i>",
-        ]
-    )
-    return "\n".join(lines)
 
 
 def render_event_join_guide_view(

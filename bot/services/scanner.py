@@ -142,6 +142,7 @@ class FullScanService:
         source_timeout: float = DEFAULT_SOURCE_TIMEOUT_SECONDS,
         max_concurrency: int = MAX_CONCURRENT_SOURCES,
         error_log: Any | None = None,
+        translation_service: Any | None = None,
     ) -> None:
         self.db = db
         self.event_service = event_service
@@ -150,6 +151,7 @@ class FullScanService:
         self.source_timeout = source_timeout
         self.max_concurrency = max(1, max_concurrency)
         self.error_log = error_log
+        self.translation_service = translation_service
         self._scan_lock = asyncio.Lock()
         self._last_finished_monotonic: float = 0.0
 
@@ -366,6 +368,20 @@ class FullScanService:
 
             if extra_tasks:
                 await asyncio.gather(*extra_tasks)
+
+            # Backfill any existing events missing/stale BN translation (rate-limited, zero notifications)
+            if self.translation_service is not None and hasattr(
+                self.translation_service, "process_pending_and_backfill"
+            ):
+                try:
+                    await asyncio.wait_for(
+                        self.translation_service.process_pending_and_backfill(
+                            limit=5, now_utc=now_utc
+                        ),
+                        timeout=self.source_timeout,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Owner scan BN translation backfill skipped: %s", exc)
 
             report.duration_seconds = time.monotonic() - started
             self._last_finished_monotonic = time.monotonic()

@@ -479,6 +479,8 @@ async def _dispatch_admin_action(
         await _admin_update_leaderboard(update, context, str(action_obj["event_id"]))
     elif act == "adm_ai_bn_draft":
         await _admin_ai_bn_draft(update, context, str(action_obj["event_id"]))
+    elif act == "adm_retranslate_bn":
+        await _admin_retranslate_bn(update, context, str(action_obj["event_id"]))
     elif act == "adm_guide_view":
         await _show_admin_join_guide_view(update, context, str(action_obj["event_id"]))
     elif act == "adm_preview_card":
@@ -697,6 +699,24 @@ async def _show_admin_stats(
                 f"\n📘 Join guides pending: BN=<b>{p_counts['pending_bn']}</b> | "
                 f"EN=<b>{p_counts['pending_en']}</b>"
             )
+    trans_svc = context.bot_data.get("translation_service")
+    if trans_svc is not None and hasattr(trans_svc, "count_missing_bn"):
+        bn_counts = await trans_svc.count_missing_bn()
+        miss_n = bn_counts["missing_bn"]
+        fail_n = bn_counts["failed_bn"]
+        if lang == "bn":
+            fail_part = f" (ব্যর্থ: {fail_n})" if fail_n > 0 else ""
+            text += f"\n🌐 বাংলা অনুবাদ বাকি: <b>{miss_n}</b>টি{fail_part}"
+        else:
+            fail_part = f" (failed: {fail_n})" if fail_n > 0 else ""
+            text += f"\n🌐 Events missing BN: <b>{miss_n}</b>{fail_part}"
+    gemini_svc = context.bot_data.get("gemini")
+    if gemini_svc is not None and hasattr(gemini_svc, "calls_today"):
+        calls_n = int(gemini_svc.calls_today)
+        if lang == "bn":
+            text += f"\n🤖 আজকের Gemini কল: <b>{calls_n}</b>"
+        else:
+            text += f"\n🤖 Gemini calls today: <b>{calls_n}</b>"
     price_svc = context.bot_data.get("price_service")
     if price_svc is not None and hasattr(price_svc, "status_summary"):
         p_sum = price_svc.status_summary()
@@ -862,22 +882,87 @@ async def _show_admin_event_actions(
         checkers = context.bot_data.get("checkers") or {}
         lb_chk = checkers.get("leaderboard")
         if lb_chk is not None and hasattr(lb_chk, "get_probe_status"):
-            pstat = lb_chk.get_probe_status(event_id, event=ev, detail=det)
-            last_probe = (
-                f"{str(pstat['last_probe_at'])[:19]} UTC ({pstat['last_probe_status']})"
-                if pstat.get("last_probe_at")
-                else ("এখনো হয়নি" if lang == "bn" else "not probed yet")
+            snap = (
+                await db.get_latest_leaderboard(event_id)
+                if hasattr(db, "get_latest_leaderboard")
+                else None
             )
-            last_sig = (
-                f"{str(pstat['last_signal_at'])[:19]} UTC"
-                if pstat.get("last_signal_at")
-                else ("এখনো নেই" if lang == "bn" else "none yet")
-            )
-            last_fetch = (
-                f"{pstat['last_fetch_status']} ({str(pstat['last_fetch_at'])[:19]} UTC)"
-                if pstat.get("last_fetch_at")
-                else ("এখনো হয়নি" if lang == "bn" else "not fetched yet")
-            )
+            pstat = lb_chk.get_probe_status(event_id, event=ev, detail=det, snapshot=snap)
+
+            def _fmt_dhaka(val: Any) -> str | None:
+                if val is None:
+                    return None
+                if isinstance(val, datetime):
+                    return format_dhaka_time_short(val, lang)
+                try:
+                    dt = datetime.fromisoformat(str(val).replace("Z", "+00:00"))
+                    return format_dhaka_time_short(dt, lang)
+                except ValueError:
+                    return str(val)[:19]
+
+            def _probe_status_label(raw_st: str) -> str:
+                if lang == "bn":
+                    return {
+                        "unchanged": "পরিবর্তন নেই",
+                        "signal_updated": "আপডেট হয়েছে",
+                        "signal_same_hash": "সিগন্যাল (একই হ্যাশ)",
+                        "signal_triggered": "ফেচ চলছে",
+                        "paused_blocked": "ব্লক/ত্রুটিতে বিরতি",
+                        "missing_event_id": "ইভেন্ট আইডি বাকি",
+                        "pending": "অপেক্ষমাণ",
+                    }.get(raw_st, raw_st)
+                return {
+                    "unchanged": "unchanged",
+                    "signal_updated": "updated",
+                    "signal_same_hash": "signal (same hash)",
+                    "signal_triggered": "fetching",
+                    "paused_blocked": "paused on error",
+                    "missing_event_id": "missing Event ID",
+                    "pending": "pending",
+                }.get(raw_st, raw_st)
+
+            def _fetch_status_label(raw_st: str) -> str:
+                if lang == "bn":
+                    return {
+                        "updated": "আপডেট হয়েছে",
+                        "unchanged": "পরিবর্তন নেই",
+                        "stored_snapshot": "সংরক্ষিত স্ন্যাপশট",
+                        "error": "ত্রুটি",
+                    }.get(raw_st, raw_st)
+                return {
+                    "updated": "updated",
+                    "unchanged": "unchanged",
+                    "stored_snapshot": "stored snapshot",
+                    "error": "error",
+                }.get(raw_st, raw_st)
+
+            probe_t = _fmt_dhaka(pstat.get("last_probe_at"))
+            probe_st_lbl = _probe_status_label(str(pstat.get("last_probe_status") or "pending"))
+            if probe_t:
+                last_probe = f"{probe_t} ({probe_st_lbl})"
+            else:
+                last_probe = "এখনো প্রোব হয়নি" if lang == "bn" else "not probed yet"
+
+            sig_t = _fmt_dhaka(pstat.get("last_signal_at"))
+            if sig_t:
+                if pstat.get("last_signal_restored"):
+                    last_sig = (
+                        f"{sig_t} (DB স্ন্যাপশট থেকে)"
+                        if lang == "bn"
+                        else f"{sig_t} (from DB snapshot)"
+                    )
+                else:
+                    last_sig = sig_t
+            else:
+                last_sig = "এখনো স্ন্যাপশট নেই" if lang == "bn" else "no snapshot yet"
+
+            fetch_t = _fmt_dhaka(pstat.get("last_fetch_at"))
+            if fetch_t:
+                f_lbl = _fetch_status_label(str(pstat.get("last_fetch_status") or "stored_snapshot"))
+                last_fetch = f"{f_lbl} ({fetch_t})"
+            else:
+                last_fetch = "এখনো পূর্ণ ফেচ হয়নি" if lang == "bn" else "no full fetch yet"
+
             if not pstat.get("has_verified_id"):
                 next_probe = (
                     "শিডিউল করা নেই (ইভেন্ট আইডি বাকি)"
@@ -885,19 +970,29 @@ async def _show_admin_event_actions(
                     else "not scheduled (missing Event ID)"
                 )
             elif pstat.get("paused"):
-                mins = pstat["paused_remaining_minutes"]
-                next_probe = (
-                    f"বিরতিতে (~{to_bn_digits(mins)} মিনিট পর)"
-                    if lang == "bn"
-                    else f"paused (~{mins} min)"
-                )
+                mins = int(pstat.get("paused_remaining_minutes") or 1)
+                reason = str(pstat.get("pause_reason") or "probe error")
+                resume_t = _fmt_dhaka(pstat.get("paused_until_at"))
+                if lang == "bn":
+                    resume_part = f" — পুনরায় শুরু {resume_t}" if resume_t else ""
+                    next_probe = (
+                        f"বিরতিতে ({reason}){resume_part} (~{to_bn_digits(mins)} মিনিটে)"
+                    )
+                else:
+                    resume_part = f" — resumes {resume_t}" if resume_t else ""
+                    next_probe = f"paused ({reason}){resume_part} (in ~{mins} min)"
             else:
-                mins = pstat.get("next_probe_in_minutes") or 5
-                next_probe = (
-                    f"~{to_bn_digits(mins)} মিনিটে"
-                    if lang == "bn"
-                    else f"in ~{mins} min"
-                )
+                mins = int(pstat.get("next_probe_in_minutes") or 5)
+                next_t = _fmt_dhaka(pstat.get("next_probe_at"))
+                if lang == "bn":
+                    next_probe = (
+                        f"{next_t} (~{to_bn_digits(mins)} মিনিটে)"
+                        if next_t
+                        else f"~{to_bn_digits(mins)} মিনিটে"
+                    )
+                else:
+                    next_probe = f"{next_t} (in ~{mins} min)" if next_t else f"in ~{mins} min"
+
             if lang == "bn":
                 fetch_line = (
                     f"\n🔎 সর্বশেষ লাইট প্রোব: <code>{escape(last_probe)}</code>"
@@ -935,6 +1030,59 @@ async def _show_admin_event_actions(
     )
     guide_line = f"\n📘 Join Guide: EN=<code>{escape(g_en_stat)}</code> | BN=<code>{escape(g_bn_stat)}</code>"
 
+    trans_svc = context.bot_data.get("translation_service")
+    bn_meta = (det_bn_g.get("extra_json") or {}).get("bn_translation_meta") or {}
+    if trans_svc is not None and hasattr(trans_svc, "get_event_bn_status"):
+        bn_info = trans_svc.get_event_bn_status(ev, det_en_g, det_bn_g)
+    else:
+        bn_raw_st = str(bn_meta.get("status") or "").strip().lower()
+        if bn_raw_st == "ready" and not (det_bn_g.get("extra_json") or {}).get("bn_translation_pending"):
+            bn_st_key = "ready"
+        elif bn_raw_st == "failed":
+            bn_st_key = "failed"
+        elif "bn.title" in locked and "bn.how_to_join" in locked:
+            bn_st_key = "admin_locked"
+        else:
+            bn_st_key = "pending"
+        bn_info = {
+            "status": bn_st_key,
+            "translated_at": bn_meta.get("translated_at"),
+            "model": bn_meta.get("model"),
+            "last_error": bn_meta.get("last_error"),
+        }
+    bn_st_map = (
+        {
+            "ready": "প্রস্তুত ✅",
+            "pending": "অপেক্ষমাণ ⏳",
+            "failed": "ব্যর্থ ❌",
+            "admin_locked": "অ্যাডমিন লক 🔒",
+        }
+        if lang == "bn"
+        else {
+            "ready": "ready ✅",
+            "pending": "pending ⏳",
+            "failed": "failed ❌",
+            "admin_locked": "admin-locked 🔒",
+        }
+    )
+    bn_st_lbl = bn_st_map.get(bn_info["status"], str(bn_info["status"]))
+    bn_time_part = ""
+    if bn_info.get("translated_at"):
+        try:
+            t_dt = datetime.fromisoformat(str(bn_info["translated_at"]).replace("Z", "+00:00"))
+            bn_time_part = f" ({format_dhaka_time_short(t_dt, lang)})"
+        except ValueError:
+            bn_time_part = f" ({str(bn_info['translated_at'])[:19]})"
+    bn_err_part = (
+        f" — <i>{escape(str(bn_info['last_error'])[:120])}</i>"
+        if bn_info.get("last_error") and bn_info["status"] in ("failed", "pending")
+        else ""
+    )
+    if lang == "bn":
+        bn_trans_line = f"\n🌐 বাংলা অনুবাদ: <code>{escape(bn_st_lbl)}</code>{escape(bn_time_part)}{bn_err_part}"
+    else:
+        bn_trans_line = f"\n🌐 BN Translation: <code>{escape(bn_st_lbl)}</code>{escape(bn_time_part)}{bn_err_part}"
+
     text = (
         t(
             lang,
@@ -949,6 +1097,7 @@ async def _show_admin_event_actions(
         + reason_line
         + fetch_line
         + guide_line
+        + bn_trans_line
     )
     if prefix_note:
         text = f"{prefix_note}\n\n{text}"
@@ -996,10 +1145,16 @@ async def _show_admin_event_actions(
         bmap[prev_adm_lbl] = {"action": "adm_preview_card", "event_id": event_id}
         bmap[guide_adm_lbl] = {"action": "adm_guide_view", "event_id": event_id}
     gemini = context.bot_data.get("gemini")
-    if gemini is not None and getattr(gemini, "enabled", False) and ev["status"] != "deleted":
-        ai_bn_lbl = t(lang, "btn_admin_ai_bn_draft")
-        rows.append([ai_bn_lbl])
-        bmap[ai_bn_lbl] = {"action": "adm_ai_bn_draft", "event_id": event_id}
+    if ev["status"] != "deleted":
+        retrans_lbl = t(lang, "btn_admin_retranslate_bn")
+        if gemini is not None and getattr(gemini, "enabled", False):
+            ai_bn_lbl = t(lang, "btn_admin_ai_bn_draft")
+            rows.append([retrans_lbl, ai_bn_lbl])
+            bmap[retrans_lbl] = {"action": "adm_retranslate_bn", "event_id": event_id}
+            bmap[ai_bn_lbl] = {"action": "adm_ai_bn_draft", "event_id": event_id}
+        elif trans_svc is not None:
+            rows.append([retrans_lbl])
+            bmap[retrans_lbl] = {"action": "adm_retranslate_bn", "event_id": event_id}
     if ev.get("needs_review") and ev["status"] != "deleted":
         app_lbl = t(lang, "btn_admin_approve_publish")
         rows.append([app_lbl])
@@ -1393,6 +1548,65 @@ async def _admin_ai_bn_draft(
     if draft.discarded_unverified:
         lines.append(f"<i>Discarded unverified fields: {escape(', '.join(draft.discarded_unverified))}</i>")
     await _show_admin_event_actions(update, context, event_id, prefix_note="\n".join(lines))
+
+
+async def _admin_retranslate_bn(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, event_id: str
+) -> None:
+    """Admin-triggered re-translate / retry for all unlocked BN event detail fields."""
+    user_id = update.effective_user.id
+    if not await _is_live_admin(context, user_id):
+        await show_main_menu(update, context)
+        return
+
+    db = context.bot_data["db"]
+    lang = await _get_admin_lang(db, user_id)
+    trans_svc = context.bot_data.get("translation_service")
+    gemini = context.bot_data.get("gemini")
+    if trans_svc is None:
+        from bot.services.translation import EventTranslationService
+
+        trans_svc = EventTranslationService(
+            db=db,
+            gemini=gemini,
+            cache=context.bot_data.get("cache"),
+            error_log=context.bot_data.get("error_log"),
+        )
+
+    res = await trans_svc.translate_for_event(event_id, force=True, admin_id=user_id)
+    st = res.get("status")
+    if st == "translated":
+        n_fields = len(res.get("updated_fields") or [])
+        skipped = res.get("skipped_locked") or []
+        if lang == "bn":
+            lock_note = f" (অ্যাডমিন-লক অপরিবর্তিত: {len(skipped)})" if skipped else ""
+            note = f"✅ বাংলা অনুবাদ সম্পন্ন হয়েছে ({n_fields}টি ফিল্ড আপডেট){lock_note}।"
+        else:
+            lock_note = f" (admin-locked preserved: {len(skipped)})" if skipped else ""
+            note = f"✅ Bengali translation updated ({n_fields} fields){lock_note}."
+    elif st == "admin_locked":
+        note = (
+            "🔒 সব বাংলা ফিল্ড অ্যাডমিন-লক করা আছে — কোনো পরিবর্তন করা হয়নি।"
+            if lang == "bn"
+            else "🔒 All Bengali fields are admin-locked — nothing overwritten."
+        )
+    else:
+        failure = res.get("failure") or (
+            gemini.get_last_failure("bn_translate")
+            if gemini and hasattr(gemini, "get_last_failure")
+            else None
+        )
+        if failure is not None:
+            note = escape(
+                format_gemini_failure_message(
+                    failure, lang, model=getattr(gemini, "model", "")
+                )
+            )
+        elif res.get("reason") == "not_configured":
+            note = escape(t(lang, "gemini_err_not_configured"))
+        else:
+            note = f"⚠️ BN translation failed: {escape(str(res.get('reason') or 'unknown')[:180])}"
+    await _show_admin_event_actions(update, context, event_id, prefix_note=note)
 
 
 async def _show_admin_join_guide_view(
@@ -2289,7 +2503,12 @@ async def _event_id_confirm_save(
                         lb_summary_lines.append(
                             f"• <b>{t(lang, 'label_per_1000_volume')}:</b> {escape(val_str)}"
                         )
-                        if p_quote is not None and not p_quote.is_stable and p_quote.price_usdt > 0:
+                        if (
+                            p_quote is not None
+                            and not p_quote.is_stable
+                            and not p_quote.is_stale
+                            and p_quote.price_usdt > 0
+                        ):
                             p_time = escape(format_dhaka_time_short(p_quote.fetched_at, lang))
                             src_part = (
                                 f" • {escape(format_price_source_label(p_quote.source))}"
@@ -4017,7 +4236,14 @@ async def _wiz_step_13_preview(
         "updated_at": now,
     }
     det = cand.detail_bn if preview_lang == "bn" else cand.detail_en
-    preview_text = render_event_detail(fake_ev, det, preview_lang)
+    price_quote = None
+    price_service = context.bot_data.get("price_service")
+    if price_service is not None and fake_ev.get("event_type") == "spot_tournament":
+        _, prop_tok, _ = extract_proportional_tier(det, fake_ev)
+        tok = prop_tok or fake_ev.get("prize_token")
+        if tok:
+            price_quote = price_service.get_cached_quote(tok)
+    preview_text = render_event_detail(fake_ev, det, preview_lang, price_quote=price_quote)
 
     token = uuid.uuid4().hex[:12]
     switch_lbl = (

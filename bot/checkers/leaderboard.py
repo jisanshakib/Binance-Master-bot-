@@ -1594,11 +1594,17 @@ class LeaderboardChecker:
         self._last_landing_attempt_mono: dict[str, float] = {}
         self._fetch_meta: dict[str, dict[str, Any]] = {}
         self._last_fetch_result: dict[str, LeaderboardFetchResult] = {}
-        # Light 5-minute probe tracking
+        # Light 5-minute probe tracking (completely independent of token price source backoff)
         self._probe_meta: dict[str, dict[str, Any]] = {}
         self._last_probe_signal: dict[str, tuple[str | None, int | None, int | None]] = {}
         self._probe_paused_until_mono: dict[str, float] = {}
+        self._probe_paused_until_utc: dict[str, datetime] = {}
+        self._probe_pause_reason: dict[str, str] = {}
         self._probe_incident_logged: dict[str, bool] = {}
+        self._last_probe_offsets: dict[str, int] = {}
+        self._next_cycle_provider: Callable[[], datetime | None] | None = None
+        self._last_cycle_started_mono: float = 0.0
+        self._last_cycle_started_utc: datetime | None = None
         self._last_cycle_summary: dict[str, Any] = {
             "last_cycle_at": None,
             "probed": 0,
@@ -1623,48 +1629,180 @@ class LeaderboardChecker:
     def get_last_cycle_summary(self) -> dict[str, Any]:
         return dict(self._last_cycle_summary)
 
+    def set_next_cycle_provider(
+        self, provider: Callable[[], datetime | None] | None
+    ) -> None:
+        """Attach APScheduler's next_run_time callback for accurate next-probe visibility."""
+        self._next_cycle_provider = provider
+
+    @staticmethod
+    def _extract_pause_reason(exc: Exception) -> str:
+        """Concise human-readable reason for a leaderboard probe pause (never leaks secrets)."""
+        status_code = getattr(exc, "status_code", None)
+        if isinstance(status_code, int) and status_code > 0:
+            if status_code == 202:
+                return "HTTP 202 WAF"
+            return f"HTTP {status_code}"
+        msg = str(exc)
+        for code in (418, 429, 403, 202, 503, 502, 500):
+            if f"HTTP {code}" in msg or f"status={code}" in msg:
+                return "HTTP 202 WAF" if code == 202 else f"HTTP {code}"
+        low = msg.lower()
+        if "timeout" in type(exc).__name__.lower() or "timeout" in low:
+            return "timeout"
+        if "backoff" in low:
+            return "rate-limit backoff"
+        return type(exc).__name__
+
+    @staticmethod
+    def _extract_stored_snapshot_times(
+        detail: dict[str, Any] | None,
+        snapshot: dict[str, Any] | None,
+    ) -> tuple[datetime | None, datetime | None]:
+        """Extract (last_fetch_dt, last_signal_dt) from DB snapshot and/or persisted extra_json."""
+        extra = (detail.get("extra_json") or {}) if detail else {}
+        persisted = extra.get("leaderboard_after_1000")
+        p_dict = persisted if isinstance(persisted, dict) else {}
+
+        fetch_dt: datetime | None = None
+        if snapshot and snapshot.get("fetched_at") is not None:
+            fetch_dt = _parse_iso_dt(snapshot.get("fetched_at"))
+        if fetch_dt is None and p_dict.get("calculated_at") is not None:
+            fetch_dt = _parse_iso_dt(p_dict.get("calculated_at"))
+        if fetch_dt is None and p_dict.get("binance_updated_at") is not None:
+            fetch_dt = _parse_iso_dt(p_dict.get("binance_updated_at"))
+
+        signal_dt: datetime | None = None
+        if snapshot and snapshot.get("binance_updated_at") is not None:
+            signal_dt = _parse_iso_dt(snapshot.get("binance_updated_at"))
+        if signal_dt is None and p_dict.get("binance_updated_at") is not None:
+            signal_dt = _parse_iso_dt(p_dict.get("binance_updated_at"))
+        if signal_dt is None:
+            signal_dt = fetch_dt
+
+        return fetch_dt, signal_dt
+
     def get_probe_status(
         self,
         event_id: str,
         *,
         event: dict[str, Any] | None = None,
         detail: dict[str, Any] | None = None,
+        snapshot: dict[str, Any] | None = None,
         now_mono: float | None = None,
         now_utc: datetime | None = None,
     ) -> dict[str, Any]:
-        """Return admin-facing probe visibility: last probe, last signal, last fetch, next probe ~X min."""
+        """Return admin-facing probe visibility: last probe, signal, full fetch (DB-restored), next probe."""
         ev_id = str(event_id)
         now_m = time.monotonic() if now_mono is None else now_mono
         now_dt = now_utc or datetime.now(timezone.utc)
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=timezone.utc)
+        else:
+            now_dt = now_dt.astimezone(timezone.utc)
+
         pmeta = self._probe_meta.get(ev_id) or {}
         fmeta = self._fetch_meta.get(ev_id) or {}
         has_id = is_verified_event_id(event, detail) if event is not None else (ev_id in self._probe_meta)
+
+        # Restore last full fetch & last signal timestamps from DB snapshot after worker restarts
+        stored_fetch_dt, stored_signal_dt = self._extract_stored_snapshot_times(detail, snapshot)
+        mem_fetch_at = fmeta.get("last_fetch_at")
+        mem_signal_at = pmeta.get("last_signal_at")
+        last_fetch_at = mem_fetch_at or (
+            stored_fetch_dt.astimezone(timezone.utc).isoformat() if stored_fetch_dt else None
+        )
+        last_fetch_status = fmeta.get("status") or (
+            "stored_snapshot" if stored_fetch_dt is not None else None
+        )
+        last_fetch_restored = bool(not mem_fetch_at and stored_fetch_dt is not None)
+
+        last_signal_at = mem_signal_at or (
+            stored_signal_dt.astimezone(timezone.utc).isoformat() if stored_signal_dt else None
+        )
+        last_signal_restored = bool(
+            (not mem_signal_at and stored_signal_dt is not None)
+            or pmeta.get("last_signal_restored", False)
+        )
+
         paused_until = self._probe_paused_until_mono.get(ev_id, 0.0)
         paused_rem_s = max(0.0, paused_until - now_m) if paused_until > now_m else 0.0
+        is_paused = paused_rem_s > 0
+        pause_reason = self._probe_pause_reason.get(ev_id) if is_paused else None
+        paused_until_at: str | None = None
 
         next_probe_min: int | None = None
+        next_probe_at: str | None = None
+        stagger_s = int(self._last_probe_offsets.get(ev_id, 0))
+
         if not has_id:
             next_probe_min = None
-        elif paused_rem_s > 0:
+            next_probe_at = None
+        elif is_paused:
+            resume_dt = self._probe_paused_until_utc.get(ev_id) or (
+                now_dt + timedelta(seconds=paused_rem_s)
+            )
+            if resume_dt.tzinfo is None:
+                resume_dt = resume_dt.replace(tzinfo=timezone.utc)
+            paused_until_at = resume_dt.astimezone(timezone.utc).isoformat()
+            next_probe_at = paused_until_at
             next_probe_min = max(1, int(math.ceil(paused_rem_s / 60.0)))
         else:
-            last_probe_mono = pmeta.get("last_probe_mono")
-            if isinstance(last_probe_mono, (int, float)) and last_probe_mono > 0:
-                rem_s = max(0.0, (last_probe_mono + self.probe_interval_seconds) - now_m)
-                next_probe_min = max(1, int(math.ceil(rem_s / 60.0))) if rem_s > 0 else 1
+            sched_dt: datetime | None = None
+            if self._next_cycle_provider is not None:
+                try:
+                    raw_sched = self._next_cycle_provider()
+                    if isinstance(raw_sched, datetime):
+                        sched_dt = (
+                            raw_sched.replace(tzinfo=timezone.utc)
+                            if raw_sched.tzinfo is None
+                            else raw_sched.astimezone(timezone.utc)
+                        )
+                except Exception:  # noqa: BLE001
+                    sched_dt = None
+
+            if sched_dt is not None:
+                target_dt = sched_dt + timedelta(seconds=stagger_s)
+                rem_s = max(0.0, (target_dt - now_dt).total_seconds())
+                # Guard against stale/drifted clock > interval + stagger
+                max_normal_s = float(self.probe_interval_seconds + self.stagger_max_seconds)
+                if rem_s > max_normal_s:
+                    rem_s = float(self.probe_interval_seconds + stagger_s)
+                    target_dt = now_dt + timedelta(seconds=rem_s)
             else:
-                next_probe_min = max(1, int(math.ceil(self.probe_interval_seconds / 60.0)))
+                last_probe_mono = pmeta.get("last_probe_mono")
+                if isinstance(last_probe_mono, (int, float)) and last_probe_mono > 0:
+                    elapsed = max(0.0, now_m - last_probe_mono)
+                    if elapsed < self.probe_interval_seconds:
+                        rem_s = float(self.probe_interval_seconds) - elapsed
+                    else:
+                        # Periodic cycle runs every probe_interval_seconds
+                        rem_s = float(self.probe_interval_seconds) - (
+                            elapsed % float(self.probe_interval_seconds)
+                        )
+                else:
+                    rem_s = float(self.probe_interval_seconds + stagger_s)
+                target_dt = now_dt + timedelta(seconds=rem_s)
+
+            next_probe_min = max(1, int(math.ceil(rem_s / 60.0))) if rem_s > 0 else 1
+            next_probe_at = target_dt.astimezone(timezone.utc).isoformat()
 
         return {
             "has_verified_id": has_id,
             "last_probe_at": pmeta.get("last_probe_at"),
             "last_probe_status": pmeta.get("status") or ("missing_event_id" if not has_id else "pending"),
-            "last_signal_at": pmeta.get("last_signal_at"),
-            "last_fetch_at": fmeta.get("last_fetch_at"),
-            "last_fetch_status": fmeta.get("status"),
-            "paused": paused_rem_s > 0,
-            "paused_remaining_minutes": max(1, int(math.ceil(paused_rem_s / 60.0))) if paused_rem_s > 0 else 0,
+            "last_signal_at": last_signal_at,
+            "last_signal_restored": last_signal_restored,
+            "last_fetch_at": last_fetch_at,
+            "last_fetch_status": last_fetch_status,
+            "last_fetch_restored": last_fetch_restored,
+            "paused": is_paused,
+            "pause_reason": pause_reason,
+            "paused_until_at": paused_until_at,
+            "paused_remaining_minutes": max(1, int(math.ceil(paused_rem_s / 60.0))) if is_paused else 0,
             "next_probe_in_minutes": next_probe_min,
+            "next_probe_at": next_probe_at,
+            "stagger_offset_seconds": stagger_s,
             "probe_interval_seconds": self.probe_interval_seconds,
             "now_utc": now_dt.isoformat(),
         }
@@ -2206,12 +2344,16 @@ class LeaderboardChecker:
                 self.probe_block_pause_seconds,
                 float(retry_after) if isinstance(retry_after, (int, float)) else 0.0,
             )
+            reason = self._extract_pause_reason(exc)
             self._probe_paused_until_mono[ev_id] = now_m + pause_s
+            self._probe_paused_until_utc[ev_id] = now_dt + timedelta(seconds=pause_s)
+            self._probe_pause_reason[ev_id] = reason
             self._probe_meta[ev_id] = {
                 **prev_meta,
                 "last_probe_at": now_dt.isoformat(),
                 "last_probe_mono": now_m,
                 "status": "paused_blocked",
+                "pause_reason": reason,
                 "last_error": str(exc)[:200],
             }
             if not self._probe_incident_logged.get(ev_id):
@@ -2238,15 +2380,37 @@ class LeaderboardChecker:
         # Probe succeeded -> clear incident flag and pause
         self._probe_incident_logged.pop(ev_id, None)
         self._probe_paused_until_mono.pop(ev_id, None)
+        self._probe_paused_until_utc.pop(ev_id, None)
+        self._probe_pause_reason.pop(ev_id, None)
 
         stored = await self._get_stored_probe_signal(ev_id, detail)
         if stored is not None and self._signals_equal(stored, signal):
-            self._probe_meta[ev_id] = {
+            # Hydrate stored snapshot timestamps in memory after restart so Admin never sees "none"
+            stored_snap = (
+                await self.db.get_latest_leaderboard(ev_id)
+                if (
+                    ev_id not in self._fetch_meta
+                    and hasattr(self.db, "get_latest_leaderboard")
+                )
+                else None
+            )
+            s_fetch_dt, s_sig_dt = self._extract_stored_snapshot_times(detail, stored_snap)
+            if ev_id not in self._fetch_meta and s_fetch_dt is not None:
+                self._fetch_meta[ev_id] = {
+                    "last_fetch_at": s_fetch_dt.astimezone(timezone.utc).isoformat(),
+                    "status": "stored_snapshot",
+                    "message": "Restored from stored DB snapshot",
+                }
+            meta_update: dict[str, Any] = {
                 **prev_meta,
                 "last_probe_at": now_dt.isoformat(),
                 "last_probe_mono": now_m,
                 "status": "unchanged",
             }
+            if not meta_update.get("last_signal_at") and s_sig_dt is not None:
+                meta_update["last_signal_at"] = s_sig_dt.astimezone(timezone.utc).isoformat()
+                meta_update["last_signal_restored"] = True
+            self._probe_meta[ev_id] = meta_update
             logger.debug(
                 "leaderboard_probe event_id=%s rid=%d page_size=%d status=unchanged updated=%s count=%s duration_ms=%d",
                 ev_id,
@@ -2264,6 +2428,7 @@ class LeaderboardChecker:
             "last_probe_at": now_dt.isoformat(),
             "last_probe_mono": now_m,
             "last_signal_at": now_dt.isoformat(),
+            "last_signal_restored": False,
             "status": "signal_triggered",
         }
         logger.info(
@@ -2285,8 +2450,12 @@ class LeaderboardChecker:
                 self.probe_block_pause_seconds,
                 float(retry_after) if isinstance(retry_after, (int, float)) else 0.0,
             )
+            reason = self._extract_pause_reason(exc)
             self._probe_paused_until_mono[ev_id] = now_m + pause_s
+            self._probe_paused_until_utc[ev_id] = now_dt + timedelta(seconds=pause_s)
+            self._probe_pause_reason[ev_id] = reason
             self._probe_meta[ev_id]["status"] = "paused_blocked"
+            self._probe_meta[ev_id]["pause_reason"] = reason
             self._probe_incident_logged[ev_id] = True
             return "blocked_paused"
 
@@ -2294,8 +2463,11 @@ class LeaderboardChecker:
         self, *, stagger: bool = True, now_utc: datetime | None = None
     ) -> dict[str, Any]:
         """Run one 5-minute light-probe cycle across running Spot events with staggered offsets."""
+        cycle_now = now_utc or datetime.now(timezone.utc)
+        self._last_cycle_started_mono = time.monotonic()
+        self._last_cycle_started_utc = cycle_now
         summary: dict[str, Any] = {
-            "last_cycle_at": (now_utc or datetime.now(timezone.utc)).isoformat(),
+            "last_cycle_at": cycle_now.isoformat(),
             "probed": 0,
             "signals": 0,
             "updated": 0,
@@ -2326,13 +2498,16 @@ class LeaderboardChecker:
                     continue
                 probeable.append((ev, det))
 
-            # Refresh cached USDT prices once per 5-min cycle (shared across all events & users;
-            # price movement alone NEVER triggers user notifications).
+            # Refresh cached USDT prices independently & bounded (12s max); price-source
+            # 418/403/429 backoffs NEVER pause, block, or delay leaderboard probe scheduling.
             if self.price_service is not None and reward_tokens:
                 try:
-                    await self.price_service.refresh_tokens(reward_tokens, now_utc=now_utc)
-                except Exception as exc:  # noqa: BLE001
-                    logger.debug("Cycle token price refresh skipped: %s", exc)
+                    await asyncio.wait_for(
+                        self.price_service.refresh_tokens(reward_tokens, now_utc=now_utc),
+                        timeout=12.0,
+                    )
+                except (asyncio.TimeoutError, Exception) as exc:  # noqa: BLE001
+                    logger.debug("Cycle token price refresh skipped/timed out: %s", exc)
 
             offsets = (
                 assign_staggered_probe_offsets(
@@ -2342,6 +2517,7 @@ class LeaderboardChecker:
                 if stagger and len(probeable) > 1
                 else {str(ev["id"]): 0 for ev, _ in probeable}
             )
+            self._last_probe_offsets = dict(offsets)
             summary["offsets"] = dict(offsets)
 
             async def _run_one(ev: dict[str, Any], det: dict[str, Any] | None) -> str:

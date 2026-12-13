@@ -33,6 +33,7 @@ from bot.services.gemini import GeminiAdvisor
 from bot.services.notify import NotificationService
 from bot.services.prices import TokenPriceService
 from bot.services.scanner import FullScanService
+from bot.services.translation import EventTranslationService
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +89,7 @@ def build_application(settings: Settings) -> Application:
     cache = BotCache()
     rate_limiter = RateLimiter(max_actions=10, window_seconds=10.0)
     http_client = OfficialBinanceClient()
+    price_http_client = OfficialBinanceClient()
     rpc_pool = RpcPool(
         eth_rpc_url=settings.eth_rpc_url,
         bsc_rpc_url=settings.bsc_rpc_url,
@@ -178,7 +180,7 @@ def build_application(settings: Settings) -> Application:
         )
         health_state.set_gemini(gemini)
         price_service = TokenPriceService(
-            http_client=http_client,
+            http_client=price_http_client,
             coingecko_api_key=settings.coingecko_api_key,
             error_log=error_log,
             cache=cache,
@@ -194,12 +196,16 @@ def build_application(settings: Settings) -> Application:
         explanation_service = EventExplanationService(
             db=db, gemini=gemini, cache=cache, error_log=error_log
         )
+        translation_service = EventTranslationService(
+            db=db, gemini=gemini, cache=cache, error_log=error_log
+        )
         event_service = EventService(
             db=db,
             notifier=notifier,
             cache=cache,
             error_log=error_log,
             explanation_service=explanation_service,
+            translation_service=translation_service,
         )
 
         ann_checker = AnnouncementChecker(
@@ -234,6 +240,7 @@ def build_application(settings: Settings) -> Application:
             event_service=event_service,
             checkers=checkers,
             error_log=error_log,
+            translation_service=translation_service,
         )
 
         app.bot_data["settings"] = settings
@@ -244,6 +251,7 @@ def build_application(settings: Settings) -> Application:
         app.bot_data["gemini"] = gemini
         app.bot_data["price_service"] = price_service
         app.bot_data["explanation_service"] = explanation_service
+        app.bot_data["translation_service"] = translation_service
         app.bot_data["notifier"] = notifier
         app.bot_data["event_service"] = event_service
         app.bot_data["checkers"] = checkers
@@ -275,6 +283,13 @@ def build_application(settings: Settings) -> Application:
             id="leaderboard",
             max_instances=1,
             coalesce=True,
+        )
+        lb_checker.set_next_cycle_provider(
+            lambda: (
+                job.next_run_time
+                if (job := scheduler.get_job("leaderboard")) is not None
+                else None
+            )
         )
         scheduler.add_job(
             _bounded,
@@ -311,6 +326,15 @@ def build_application(settings: Settings) -> Application:
             coalesce=True,
         )
         scheduler.add_job(
+            _bounded,
+            "interval",
+            args=[translation_service.process_pending_and_backfill],
+            seconds=300,
+            id="bn_translation_backfill",
+            max_instances=1,
+            coalesce=True,
+        )
+        scheduler.add_job(
             log_heartbeat,
             "interval",
             seconds=settings.heartbeat_seconds,
@@ -326,6 +350,9 @@ def build_application(settings: Settings) -> Application:
         if gemini.enabled:
             app.bot_data["startup_guide_backfill_task"] = asyncio.create_task(
                 _bounded(explanation_service.process_pending_and_backfill)
+            )
+            app.bot_data["startup_bn_translation_backfill_task"] = asyncio.create_task(
+                _bounded(translation_service.process_pending_and_backfill)
             )
         health_state.set_bot_polling(True)
         await health_state.refresh_if_stale(force=True)
@@ -350,6 +377,9 @@ def build_application(settings: Settings) -> Application:
         guide_task = app.bot_data.get("startup_guide_backfill_task")
         if guide_task is not None and not guide_task.done():
             guide_task.cancel()
+        trans_task = app.bot_data.get("startup_bn_translation_backfill_task")
+        if trans_task is not None and not trans_task.done():
+            trans_task.cancel()
         if scheduler.running:
             scheduler.shutdown(wait=False)
         await health_server.stop()
@@ -371,6 +401,7 @@ def build_application(settings: Settings) -> Application:
         price_svc = app.bot_data.get("price_service")
         if price_svc is not None:
             await price_svc.close()
+        await price_http_client.close()
         await http_client.close()
         await rpc_pool.close()
         await db.close()

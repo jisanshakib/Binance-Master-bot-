@@ -49,10 +49,105 @@ ALLOWED_EVENT_TYPES = (
 
 _NUMBER_RE = re.compile(r"\b\d+(?:,\d{3})*(?:\.\d+)?\b")
 _DATE_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2}(?::\d{2})?)?\b")
+_SHORT_DATE_RE = re.compile(
+    r"\b\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b",
+    re.IGNORECASE,
+)
+_TIME_RE = re.compile(r"\b\d{2}:\d{2}(?::\d{2})?\b")
+_PERCENT_RE = re.compile(r"\b\d+(?:,\d{3})*(?:\.\d+)?%")
+_URL_RE = re.compile(r"https?://[^\s<>\"')]+", re.IGNORECASE)
 _PAIR_RE = re.compile(r"\b[A-Z0-9]{2,10}/[A-Z0-9]{2,10}\b")
+_TICKER_RE = re.compile(r"\b[A-Z][A-Z0-9]{1,9}\b")
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _TG_USER_ID_RE = re.compile(r"\b(?:user_id|chat_id|telegram_id)\s*[=:]\s*\d{5,15}\b", re.IGNORECASE)
 _BN_TO_ASCII_DIGITS = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
+
+# Common English ALL-CAPS words that may legitimately be translated to Bengali (not token symbols)
+_NON_TOKEN_UPPER_WORDS: frozenset[str] = frozenset(
+    {
+        "ALL", "AND", "ANY", "ARE", "BUT", "BUY", "CAN", "CAP", "COME", "DAY", "DAYS",
+        "END", "FEE", "FEES", "FOR", "FROM", "GAS", "GET", "HAS", "HAVE", "HOLD", "HOW",
+        "INTO", "JOIN", "KEY", "LESS", "LINK", "LIST", "LOCK", "LOSS", "MAIN", "MAX",
+        "MAY", "MIN", "MORE", "MUST", "NEW", "NOT", "NOW", "OFF", "ONE", "ONLY", "OPEN",
+        "OR", "OUT", "PAGE", "PAID", "PART", "PAY", "PER", "POOL", "POST", "RANK", "READ",
+        "RISK", "RULE", "RUN", "SAFE", "SAVE", "SEE", "SELL", "SET", "SHOW", "SIGN",
+        "SIZE", "SPOT", "STEP", "STOP", "SWAP", "TAP", "TEAM", "TERM", "TEXT", "THAN",
+        "THAT", "THE", "THEN", "THIS", "TIME", "TIPS", "TOP", "TWO", "USE", "USER",
+        "VIEW", "WAIT", "WEEK", "WHO", "WHY", "WILL", "WIN", "WITH", "YES", "YOU", "YOUR",
+        "ZERO", "AFTER", "AGAIN", "ALPHA", "APPLY", "CHECK", "CLAIM", "COUNT", "DATES",
+        "DEFI", "EARLY", "ENDED", "ENTER", "EQUAL", "EVENT", "EVERY", "EXACT", "EXTRA",
+        "FIRST", "FIXED", "HOURS", "LIMIT", "LIVES", "LOCAL", "LOWER", "MAKER", "MATCH",
+        "MONTH", "NEVER", "NOTES", "ORDER", "OTHER", "PAIRS", "PARTY", "PHASE", "PLACE",
+        "POINT", "PRICE", "PRIZE", "PROOF", "QUEST", "RATES", "RESET", "ROUND", "RULES",
+        "SCORE", "SHARE", "SHORT", "SPEND", "SPENT", "SPLIT", "STAGE", "STAKE", "START",
+        "STATS", "STEPS", "TABLE", "TERMS", "THIRD", "TIERS", "TITLE", "TOKEN", "TOTAL",
+        "TRADE", "TRIAL", "TYPES", "UNDER", "UNTIL", "UPPER", "USERS", "USING", "VALUE",
+        "VAULT", "WEEKS", "WHERE", "WHICH", "WHILE", "WINS", "WORDS", "WORKS", "WORTH",
+        "AMOUNT", "BEFORE", "BINANCE", "BOOSTER", "BRIDGE", "CAPPED", "CHANGE", "CLAIMS",
+        "CLOSED", "COUNTS", "CREATE", "CREDIT", "CUTOFF", "DIRECT", "EARNED", "ENDING",
+        "EVENTS", "EXPIRE", "FAILED", "FINISH", "FOLLOW", "FORMAT", "FUTURE", "GLOBAL",
+        "HIDDEN", "HIGHER", "HOLDER", "HOURLY", "IGNORE", "IMPORT", "INCOME", "INSIDE",
+        "JOINED", "LAUNCH", "LEADER", "LOCKED", "LOSSES", "MANUAL", "MARKET", "MEMBER",
+        "METHOD", "MINUTE", "MOBILE", "MODELS", "MOVING", "NATIVE", "NEEDED", "NORMAL",
+        "NOTICE", "NUMBER", "ONLINE", "ORDERS", "OUTPUT", "PAYOUT", "PEOPLE", "PERIOD",
+        "PHASES", "PLACES", "POINTS", "POLICY", "POOLS", "PORTAL", "PROFIT", "PUBLIC",
+        "QUESTS", "QUOTAS", "RANDOM", "RANKED", "RATING", "RECENT", "RECORD", "REDEEM",
+        "REGION", "REMOVE", "REOPEN", "REPEAT", "REPORT", "RESULT", "RETAIL", "RETURN",
+        "REVIEW", "REWARD", "RISING", "ROUNDS", "SAFETY", "SAMPLE", "SAVING", "SCHEME",
+        "SCREEN", "SEARCH", "SEASON", "SECOND", "SECURE", "SELECT", "SENDER", "SERIES",
+        "SERVED", "SERVER", "SETTLE", "SHARED", "SIGNAL", "SIMPLE", "SINGLE", "SOURCE",
+        "SPRINT", "STAGES", "STAKED", "STARTS", "STATED", "STATES", "STATUS", "STORED",
+        "STRICT", "SUBMIT", "SUPPLY", "SWITCH", "SYMBOL", "SYSTEM", "TARGET", "TOKENS",
+        "TRADER", "TRADES", "UNLOCK", "UPDATE", "UPLOAD", "VAULTS", "VERIFY", "VOLUME",
+        "WALLET", "WEEKLY", "WEIGHT", "WINDOW", "WINNER", "WITHIN", "WORKER", "AIRDROP",
+        "BALANCE", "BRIDGED", "CHECKED", "CONFIRM", "CURRENT", "DEPOSIT", "DETAILS",
+        "ELIGIBLE", "ESTIMATE", "EXCLUDED", "EXPIRING", "FEATURES", "FESTIVAL", "FINANCED",
+        "FOLLOWED", "HOLDINGS", "INCLUDED", "INSTANT", "KEYLESS", "MANUALLY", "MINIMUM",
+        "MONTHLY", "OFFICIAL", "OPTIONAL", "ORIGINAL", "PENDING", "PERCENT", "PERSONAL",
+        "POSITION", "PREVIOUS", "PRIORITY", "PROGRESS", "PROJECTS", "PROMOTED", "PROTOCOL",
+        "PROVIDER", "PURCHASE", "PURCHASES", "QUANTITY", "RANKINGS", "RECEIVED", "RECEIPT",
+        "REFERRAL", "REGISTER", "REGULAR", "REMAINING", "REQUIRED", "REWARDS", "SCHEDULE",
+        "SECURITY", "SELECTED", "SEPARATE", "SETTINGS", "SNAPSHOT", "SPECIFIC", "STANDARD",
+        "STARTING", "STRATEGY", "STRUCTURE", "SUBSCRIB", "SUMMARY", "SUPPORT", "TIMELINE",
+        "TRADING", "TRANSFER", "UNLOCKED", "UPCOMING", "UPDATED", "VERIFIED", "VESTING",
+        "VOUCHER", "VOUCHERS", "WARNING", "WINNERS", "PRINCIPAL", "PROTECTED", "REDEMPTION",
+        "PROPORTIONAL", "PARTICIPANTS", "COMPETITION", "TOURNAMENT", "DISTRIBUTION",
+    }
+)
+
+TRANSLATABLE_EXTRA_TEXT_FIELDS: tuple[str, ...] = (
+    "summary",
+    "eligibility",
+    "who_can_join",
+    "rules",
+    "notes",
+    "distribution_info",
+    "team_split",
+    "volume_multipliers",
+    "round_info",
+    "rounds",
+    "where_to_trade",
+    "what_counts",
+    "rising_trader_boost",
+    "claim_info",
+    "winners_count",
+    "event_kind",
+    "threshold",
+    "cost_points",
+    "confirm_window",
+    "threshold_drop_rule",
+    "remaining_pool",
+    "vault_name",
+    "lock_period",
+    "redemption_rules",
+    "apy",
+    "min_deposit",
+    "stages",
+    "alpha_threshold",
+    "vesting",
+    "unlock_date",
+    "tge_date",
+)
 
 _FORBIDDEN_PROMISE_RE = re.compile(
     r"(?:"
@@ -240,6 +335,22 @@ class GeminiBengaliDraft:
 
 
 @dataclass
+class GeminiBengaliTranslationResult:
+    """Validated full-event Bengali field translations (all fields checked against EN source)."""
+
+    translated_fields: dict[str, str]
+    model: str
+    source_hash: str
+    translated_at: datetime
+    chunks_used: int = 1
+    retried: bool = False
+
+
+class _FullBnTranslationSchema(BaseModel):
+    translations: dict[str, str] = Field(default_factory=dict)
+
+
+@dataclass
 class GeminiErrorExplanation:
     summary_bn: str
     likely_cause_bn: str
@@ -351,6 +462,7 @@ def build_verified_source_facts(
         "join_guide_text",
         "join_guide_meta",
         "bn_translation_pending",
+        "bn_translation_meta",
         "landing_url",
     }
     clean_extra = {
@@ -377,6 +489,158 @@ def build_verified_source_facts(
         "rank_table": list(detail_en.get("rank_table_json") or [])[:12],
         "rules": clean_extra,
     }
+
+
+def extract_translatable_en_fields(detail_en: dict[str, Any]) -> dict[str, str]:
+    """Extract ALL user-facing translatable text fields from an EN event_details row."""
+    out: dict[str, str] = {}
+    for top_key in ("title", "short_title", "how_to_join", "reward_text"):
+        val = detail_en.get(top_key)
+        if isinstance(val, str) and val.strip():
+            out[top_key] = val.strip()
+
+    extra = detail_en.get("extra_json") or {}
+    if isinstance(extra, dict):
+        for k in TRANSLATABLE_EXTRA_TEXT_FIELDS:
+            val = extra.get(k)
+            if isinstance(val, str) and val.strip():
+                out[f"extra.{k}"] = val.strip()
+
+        quests = extra.get("quests") or []
+        if isinstance(quests, list):
+            for idx, q in enumerate(quests):
+                if isinstance(q, dict):
+                    act = str(q.get("action") or "").strip()
+                    ver = str(q.get("verification") or "").strip()
+                    if act:
+                        out[f"extra.quest.{idx}.action"] = act
+                    if ver:
+                        out[f"extra.quest.{idx}.verification"] = ver
+                elif isinstance(q, str) and q.strip():
+                    out[f"extra.quest.{idx}"] = q.strip()
+
+        rounds_sched = extra.get("rounds_schedule") or []
+        if isinstance(rounds_sched, list):
+            for idx, r in enumerate(rounds_sched):
+                if isinstance(r, dict):
+                    r_name = str(r.get("name") or "").strip()
+                    if r_name:
+                        out[f"extra.round_sched.{idx}.name"] = r_name
+    return out
+
+
+def compute_bn_translation_source_hash(
+    event: dict[str, Any], detail_en: dict[str, Any]
+) -> str:
+    """Deterministic SHA256 hash over all translatable EN fields of an event."""
+    fields = extract_translatable_en_fields(detail_en)
+    payload = {
+        "event_type": str(event.get("event_type") or ""),
+        "fields": fields,
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _extract_mandatory_tokens(
+    en_text: str, extra_required_tokens: set[str] | None = None
+) -> set[str]:
+    """Identify uppercase token symbols in EN text that must remain verbatim in BN."""
+    found: set[str] = set()
+    for m in _TICKER_RE.finditer(en_text):
+        tok = m.group(0)
+        if tok not in _NON_TOKEN_UPPER_WORDS:
+            found.add(tok)
+    if extra_required_tokens:
+        for req in extra_required_tokens:
+            cleaned = (req or "").strip()
+            if cleaned and re.search(rf"\b{re.escape(cleaned)}\b", en_text):
+                found.add(cleaned)
+    return found
+
+
+def validate_bn_translation_field(
+    en_text: str,
+    bn_text: str,
+    *,
+    field_name: str = "",
+    required_tokens: set[str] | None = None,
+) -> tuple[bool, list[str]]:
+    """Strictly validate one translated BN field against its EN source.
+
+    Enforces:
+      - Non-empty, non-truncated, sane length ratio
+      - Exact normalized numbers set match (ASCII or BN digits normalized)
+      - Exact percentages match
+      - Exact dates / times match
+      - Exact trading pairs match
+      - Mandatory token symbols preserved
+      - Exact URLs preserved (no altered or invented URLs)
+      - Zero forbidden profit-promise phrases
+    """
+    reasons: list[str] = []
+    src = (en_text or "").strip()
+    dst = (bn_text or "").strip()
+    prefix = f"{field_name}:" if field_name else ""
+
+    if not dst:
+        return False, [f"{prefix}empty_output"]
+
+    # Sane length check (prevents silent truncation or hallucinated essays)
+    if len(src) >= 16 and len(dst) < max(4, int(len(src) * 0.25)):
+        reasons.append(f"{prefix}truncated_too_short")
+    max_len = max(250, int(len(src) * 4.5))
+    if len(dst) > max_len:
+        reasons.append(f"{prefix}excessive_length")
+
+    if _FORBIDDEN_PROMISE_RE.search(dst):
+        reasons.append(f"{prefix}forbidden_profit_promise")
+
+    dst_ascii_digits = dst.translate(_BN_TO_ASCII_DIGITS)
+
+    # 1. Exact numbers match
+    src_nums = _extract_normalized_numbers(src)
+    dst_nums = _extract_normalized_numbers(dst_ascii_digits)
+    if src_nums != dst_nums:
+        missing_n = sorted(src_nums - dst_nums)
+        extra_n = sorted(dst_nums - src_nums)
+        reasons.append(f"{prefix}number_mismatch(missing={missing_n[:4]},extra={extra_n[:4]})")
+
+    # 2. Exact percentages match
+    src_pcts = {_normalize_number_token(m.group(0)[:-1]) for m in _PERCENT_RE.finditer(src)}
+    dst_pcts = {_normalize_number_token(m.group(0)[:-1]) for m in _PERCENT_RE.finditer(dst_ascii_digits)}
+    if src_pcts != dst_pcts:
+        reasons.append(f"{prefix}percent_mismatch")
+
+    # 3. Exact ISO dates, short dates, and HH:MM times
+    for d in {m.group(0) for m in _DATE_RE.finditer(src)}:
+        if d not in dst_ascii_digits:
+            reasons.append(f"{prefix}missing_date({d})")
+    for sd in {m.group(0) for m in _SHORT_DATE_RE.finditer(src)}:
+        if sd.lower() not in dst_ascii_digits.lower():
+            reasons.append(f"{prefix}missing_short_date({sd})")
+    for tm in {m.group(0) for m in _TIME_RE.finditer(src)}:
+        if tm not in dst_ascii_digits:
+            reasons.append(f"{prefix}missing_time({tm})")
+
+    # 4. Exact trading pairs match
+    src_pairs = {m.group(0).upper() for m in _PAIR_RE.finditer(src)}
+    dst_pairs = {m.group(0).upper() for m in _PAIR_RE.finditer(dst)}
+    if src_pairs != dst_pairs:
+        reasons.append(f"{prefix}pair_mismatch")
+
+    # 5. Mandatory token symbols preserved
+    for tok in sorted(_extract_mandatory_tokens(src, required_tokens)):
+        if tok not in dst:
+            reasons.append(f"{prefix}missing_token({tok})")
+
+    # 6. Exact URLs match (no changed or invented URLs)
+    src_urls = {m.group(0).rstrip(".,);]") for m in _URL_RE.finditer(src)}
+    dst_urls = {m.group(0).rstrip(".,);]") for m in _URL_RE.finditer(dst)}
+    if src_urls != dst_urls:
+        reasons.append(f"{prefix}url_mismatch")
+
+    return len(reasons) == 0, reasons
 
 
 def compute_join_guide_source_hash(
@@ -833,6 +1097,7 @@ class GeminiAdvisor:
         *,
         event_id: str | None = None,
         max_output_tokens: int = 1500,
+        bypass_cache: bool = False,
     ) -> dict[str, Any] | None:
         self._last_failure_by_feature.pop(feature, None)
         if not self.enabled:
@@ -850,10 +1115,11 @@ class GeminiAdvisor:
             f"{feature}|{self._model}|{safe_prompt}".encode("utf-8")
         ).hexdigest()
         now = time.monotonic()
-        cached = self._cache.get(cache_key)
-        if cached and now < cached[0]:
-            self.last_success_at = datetime.now(timezone.utc)
-            return dict(cached[1])
+        if not bypass_cache:
+            cached = self._cache.get(cache_key)
+            if cached and now < cached[0]:
+                self.last_success_at = datetime.now(timezone.utc)
+                return dict(cached[1])
 
         # Enforce model_not_found cooldown (1h): stop hammering Google in a loop, keep 1 error incident
         if now < self._model_unavailable_until:
@@ -948,7 +1214,15 @@ class GeminiAdvisor:
                             min(self._rate_limit_streak, len(GEMINI_429_BACKOFF_STEPS) - 1)
                         ]
                         self._rate_limit_streak += 1
-                        self._rate_limit_backoff_until = time.monotonic() + step
+                        retry_hdr = resp.headers.get("Retry-After")
+                        retry_s = 0.0
+                        if retry_hdr:
+                            try:
+                                retry_s = max(0.0, min(3600.0, float(retry_hdr.strip())))
+                            except ValueError:
+                                retry_s = 0.0
+                        wait_s = max(float(step), retry_s)
+                        self._rate_limit_backoff_until = time.monotonic() + wait_s
                         self._last_rate_limit_info = (g_stat, g_msg)
                     await self._record_failure(
                         feature=feature,
@@ -1485,6 +1759,228 @@ class GeminiAdvisor:
                 "len_en": len(explanation_en),
                 "len_bn": len(explanation_bn),
                 "translated_title_bn": bool(safe_title_bn),
+            },
+            admin_id=admin_id,
+            event_id=eff_event_id,
+        )
+        return res
+
+    @staticmethod
+    def _chunk_translation_fields(
+        fields: dict[str, str], *, max_chars_per_chunk: int = 3500
+    ) -> list[dict[str, str]]:
+        """Batch fields into as few chunks as possible while keeping each prompt compact."""
+        chunks: list[dict[str, str]] = []
+        current: dict[str, str] = {}
+        cur_len = 0
+        for key, val in fields.items():
+            item_len = len(key) + len(val) + 16
+            if current and cur_len + item_len > max_chars_per_chunk:
+                chunks.append(current)
+                current = {}
+                cur_len = 0
+            current[key] = val
+            cur_len += item_len
+        if current:
+            chunks.append(current)
+        return chunks
+
+    @staticmethod
+    def _collect_event_required_tokens(
+        event: dict[str, Any], detail_en: dict[str, Any]
+    ) -> set[str]:
+        """Gather known exact token symbols for this event so validation always enforces them."""
+        extra = detail_en.get("extra_json") or {}
+        toks: set[str] = set()
+        for raw in (
+            event.get("prize_token"),
+            extra.get("token"),
+            extra.get("deposit_token"),
+            extra.get("receipt_token_symbol"),
+            extra.get("proportional_pool_token"),
+        ):
+            if isinstance(raw, str) and raw.strip():
+                toks.add(raw.strip())
+        pairs = extra.get("pairs") or []
+        if isinstance(pairs, list):
+            for p in pairs:
+                for part in str(p).split("/"):
+                    cleaned = part.strip()
+                    if cleaned:
+                        toks.add(cleaned)
+        return toks
+
+    async def translate_event_fields_bn(
+        self,
+        event: dict[str, Any],
+        detail_en: dict[str, Any],
+        fields_to_translate: dict[str, str],
+        *,
+        source_hash: str | None = None,
+        admin_id: int = 0,
+        event_id: str | None = None,
+    ) -> GeminiBengaliTranslationResult | None:
+        """Translate all provided EN event fields to natural Bangladeshi Bengali with strict validation.
+
+        - Batches fields into minimal Gemini calls (chunks safely if long).
+        - Validates every field (numbers, dates, pairs, tokens, URLs, length, no promises).
+        - On validation failure: logs reason in Error Logs, retries ONCE with correction hint;
+          if still invalid, saves NOTHING and returns None.
+        """
+        eff_event_id = event_id or (str(event["id"]) if event.get("id") else None)
+        if not fields_to_translate:
+            return None
+        if not self.enabled:
+            await self.record_not_configured("bn_translate", event_id=eff_event_id)
+            return None
+
+        eff_hash = source_hash or compute_bn_translation_source_hash(event, detail_en)
+        required_tokens = self._collect_event_required_tokens(event, detail_en)
+        chunks = self._chunk_translation_fields(fields_to_translate)
+
+        base_sys_prompt = (
+            "You translate verified Binance event details from English into natural, simple Bengali "
+            "that a Bangladeshi user understands clearly.\n"
+            "STRICT ACCURACY RULES:\n"
+            "1. Keep common crypto/trading terms where natural in Bengali (e.g., Leaderboard, volume, reward, Top 1,000, Spot, DeFi, APY).\n"
+            "2. Keep ALL token symbols (e.g., BNB, USDT, USDC, STRN, SENT, nFXCF), trading pairs (e.g., ETH/USDC), "
+            "numbers, percentages, dates, times, and URLs EXACTLY UNCHANGED (use ASCII digits for numbers/dates/times).\n"
+            "3. Preserve exact structure, line breaks, bullet/numbered formatting, and emojis.\n"
+            "4. Do NOT add or remove facts, conditions, or deadlines. Do NOT explain beyond the source. NEVER promise profit.\n"
+            "5. Return JSON ONLY with the exact same keys inside \"translations\":\n"
+            '{"translations": {"<same_key>": "<Bengali translation>", ...}}'
+        )
+
+        merged_bn: dict[str, str] = {}
+        any_retried = False
+
+        for chunk_idx, chunk in enumerate(chunks):
+            chunk_ok = False
+            last_errors: list[str] = []
+
+            for attempt in range(2):
+                if attempt == 1:
+                    any_retried = True
+                    sys_prompt = (
+                        base_sys_prompt
+                        + "\nPREVIOUS ATTEMPT FAILED VALIDATION FOR THESE EXACT REASONS: "
+                        + "; ".join(last_errors[:6])
+                        + "\nFix EVERY issue above. Keep every number, percentage, date, time, token symbol, pair, and URL verbatim."
+                    )
+                else:
+                    sys_prompt = base_sys_prompt
+
+                raw = await self._call_json(
+                    "bn_translate",
+                    sys_prompt,
+                    json.dumps(
+                        {
+                            "event_type": str(event.get("event_type") or ""),
+                            "fields": chunk,
+                        },
+                        ensure_ascii=False,
+                    ),
+                    event_id=eff_event_id,
+                    max_output_tokens=2400,
+                    bypass_cache=(attempt > 0),
+                )
+                if not raw:
+                    return None
+
+                # Accept {"translations": {...}} or flat {...}
+                cand_map: dict[str, Any]
+                if isinstance(raw.get("translations"), dict):
+                    try:
+                        parsed = _FullBnTranslationSchema.model_validate(raw)
+                        cand_map = dict(parsed.translations)
+                    except ValidationError as exc:
+                        last_errors = [f"schema:{exc}"]
+                        await self._record_failure(
+                            feature="bn_translate",
+                            category="schema_validation",
+                            error_type="GeminiSchemaValidationError",
+                            severity="WARNING",
+                            http_status=200,
+                            google_message=str(exc),
+                            exc=exc,
+                            event_id=eff_event_id,
+                        )
+                        continue
+                elif all(isinstance(v, str) for v in raw.values()):
+                    cand_map = dict(raw)
+                else:
+                    last_errors = ["schema:missing_translations_dict"]
+                    await self._record_failure(
+                        feature="bn_translate",
+                        category="schema_validation",
+                        error_type="GeminiSchemaValidationError",
+                        severity="WARNING",
+                        http_status=200,
+                        google_message="Gemini response missing translations object",
+                        event_id=eff_event_id,
+                    )
+                    continue
+
+                chunk_errors: list[str] = []
+                validated_chunk: dict[str, str] = {}
+                for k, en_val in chunk.items():
+                    bn_raw = cand_map.get(k)
+                    if not isinstance(bn_raw, str) or not bn_raw.strip():
+                        chunk_errors.append(f"{k}:missing_or_empty")
+                        continue
+                    clean_bn = self.sanitize_for_gemini(bn_raw.strip())
+                    ok, errs = validate_bn_translation_field(
+                        en_val,
+                        clean_bn,
+                        field_name=k,
+                        required_tokens=required_tokens,
+                    )
+                    if not ok:
+                        chunk_errors.extend(errs)
+                    else:
+                        validated_chunk[k] = clean_bn
+
+                if not chunk_errors:
+                    merged_bn.update(validated_chunk)
+                    chunk_ok = True
+                    break
+
+                last_errors = chunk_errors
+                await self._record_failure(
+                    feature="bn_translate",
+                    category="numbers_unverified",
+                    error_type="GeminiTranslationRejected",
+                    severity="WARNING",
+                    http_status=200,
+                    google_message=(
+                        f"BN translation chunk {chunk_idx + 1}/{len(chunks)} attempt {attempt + 1} "
+                        f"rejected: {'; '.join(chunk_errors[:6])}"
+                    ),
+                    retry_count=attempt,
+                    event_id=eff_event_id,
+                )
+
+            if not chunk_ok:
+                return None
+
+        now = datetime.now(timezone.utc)
+        res = GeminiBengaliTranslationResult(
+            translated_fields=merged_bn,
+            model=self._model,
+            source_hash=eff_hash,
+            translated_at=now,
+            chunks_used=len(chunks),
+            retried=any_retried,
+        )
+        await self._audit(
+            "gemini_bn_translation_saved",
+            {
+                "event_type": str(event.get("event_type") or ""),
+                "source_hash": eff_hash[:12],
+                "model": self._model,
+                "field_count": len(merged_bn),
+                "chunks_used": len(chunks),
+                "retried": any_retried,
             },
             admin_id=admin_id,
             event_id=eff_event_id,

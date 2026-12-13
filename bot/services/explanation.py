@@ -262,7 +262,9 @@ class EventExplanationService:
                         and "short_title" not in locked
                     ):
                         upd_bn["short_title"] = bundle.short_title_bn
-                    ex_bn["bn_translation_pending"] = False
+                    # Only mark full BN translation complete if dedicated full-field translation is not tracking it
+                    if not ex_bn.get("bn_translation_meta"):
+                        ex_bn["bn_translation_pending"] = False
                 upd_bn["extra_json"] = ex_bn
                 await self.db.upsert_event_detail(ev_id, "bn", upd_bn)
                 updated_langs.append("bn")

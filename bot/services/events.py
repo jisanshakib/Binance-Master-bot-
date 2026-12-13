@@ -393,12 +393,14 @@ class EventService:
         cache: Any | None = None,
         error_log: Any | None = None,
         explanation_service: Any | None = None,
+        translation_service: Any | None = None,
     ) -> None:
         self.db = db
         self.notifier = notifier
         self.cache = cache
         self.error_log = error_log
         self.explanation_service = explanation_service
+        self.translation_service = translation_service
         self._ingest_locks: dict[str, asyncio.Lock] = {}
 
     def _get_ingest_lock(self, key: str) -> asyncio.Lock:
@@ -661,6 +663,9 @@ class EventService:
             if self.explanation_service is not None and updated.get("status") in ("running", "upcoming"):
                 await self.explanation_service.mark_pending(str(updated["id"]), reason="en_updated")
                 self.explanation_service.enqueue_event(str(updated["id"]))
+            if self.translation_service is not None and updated.get("status") in ("running", "upcoming"):
+                await self.translation_service.mark_pending(str(updated["id"]), reason="en_updated")
+                self.translation_service.enqueue_event(str(updated["id"]))
             return updated, "updated"
 
         # Insert brand new validated event
@@ -729,6 +734,9 @@ class EventService:
         if self.explanation_service is not None and status in ("running", "upcoming"):
             await self.explanation_service.mark_pending(str(created["id"]), reason="new_event")
             self.explanation_service.enqueue_event(str(created["id"]))
+        if self.translation_service is not None and status in ("running", "upcoming"):
+            await self.translation_service.mark_pending(str(created["id"]), reason="new_event")
+            self.translation_service.enqueue_event(str(created["id"]))
         return created, "created"
 
     async def ingest_ai_review_draft(
@@ -988,6 +996,14 @@ class EventService:
         ):
             await self.explanation_service.mark_pending(str(event_id), reason=f"admin_edit_en_{field_name}")
             self.explanation_service.enqueue_event(str(event_id))
+        if (
+            self.translation_service is not None
+            and lang == "en"
+            and field_name != "join_guide"
+            and event.get("status") in ("running", "upcoming")
+        ):
+            await self.translation_service.mark_pending(str(event_id), reason=f"admin_edit_en_{field_name}")
+            self.translation_service.enqueue_event(str(event_id))
         return True, "OK"
 
     async def admin_save_event_id(

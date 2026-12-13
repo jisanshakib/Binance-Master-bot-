@@ -393,7 +393,7 @@ class NotificationService:
         after_1000_total_volume: Any | None = None,
         ranked_total: int | None = None,
     ) -> tuple[int, int]:
-        """Broadcast compact <=5-line short leaderboard update card (same for auto + manual updates)."""
+        """Broadcast locked Style A leaderboard update card (same for auto + manual updates)."""
         event_id = str(event["id"])
         snap = await self.db.get_latest_leaderboard(event_id)
 

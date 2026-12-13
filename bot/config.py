@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlparse
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, field_validator
 
-BOT_VERSION = "1.4.4"
+BOT_VERSION = "1.4.7"
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_LEADERBOARD_PROBE_SECONDS = 300
 MIN_LEADERBOARD_PROBE_SECONDS = 120
@@ -297,10 +297,8 @@ def load_settings(env_file: str | None = ".env") -> Settings:
     except ValueError as exc:
         raise RuntimeError(str(exc)) from exc
 
-    lb_probe_raw = (
-        os.getenv("LEADERBOARD_PROBE_SECONDS", "").strip()
-        or os.getenv("LEADERBOARD_POLL_SECONDS", "").strip()
-    )
+    lb_probe_raw = os.getenv("LEADERBOARD_PROBE_SECONDS", "").strip()
+    legacy_poll_raw = os.getenv("LEADERBOARD_POLL_SECONDS", "").strip()
     if lb_probe_raw:
         try:
             lb_probe = int(lb_probe_raw)
@@ -308,6 +306,13 @@ def load_settings(env_file: str | None = ".env") -> Settings:
             lb_probe = DEFAULT_LEADERBOARD_PROBE_SECONDS
     else:
         lb_probe = DEFAULT_LEADERBOARD_PROBE_SECONDS
+        if legacy_poll_raw:
+            logging.getLogger(__name__).warning(
+                "Ignoring legacy LEADERBOARD_POLL_SECONDS=%s for light probe; "
+                "using default %ds (set LEADERBOARD_PROBE_SECONDS to override).",
+                legacy_poll_raw,
+                DEFAULT_LEADERBOARD_PROBE_SECONDS,
+            )
     if lb_probe < MIN_LEADERBOARD_PROBE_SECONDS:
         logging.getLogger(__name__).warning(
             "LEADERBOARD_PROBE_SECONDS=%d is below minimum %ds; clamping to %ds",
