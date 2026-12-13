@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from telegram import Update
@@ -12,8 +13,11 @@ from telegram.ext import Application, ContextTypes
 
 from bot.checkers.leaderboard import extract_proportional_tier
 from bot.formatting import (
+    DHAKA_TZ,
     _render_leaderboard_block,
+    ensure_utc,
     escape,
+    extract_short_event_label,
     format_official_hyperlink,
     format_usd_amount,
     render_event_button_label,
@@ -27,6 +31,13 @@ from bot.handlers.start import (
     show_main_menu,
 )
 from bot.i18n import normalize_lang, t
+from bot.services.calculator import (
+    CALCULATOR_SESSION_TTL_SECONDS,
+    calculate_spot_reward,
+    extract_spot_calculator_context,
+    parse_calculator_volume_usd,
+    render_spot_calculator_result,
+)
 from bot.ui import (
     build_reply_keyboard,
     make_unique_button_labels,
@@ -108,34 +119,13 @@ async def show_category(
 async def _trigger_subcategory_refresh(
     context: ContextTypes.DEFAULT_TYPE, subcat_key: str
 ) -> None:
-    checkers: dict[str, Any] = context.bot_data.get("checkers") or {}
-    tasks: list[Any] = []
-    if subcat_key == "spot_trading_tournament":
-        # Cache-first policy: NEVER fetch leaderboard HTTP on public user taps;
-        # leaderboards update only on modest schedule, Owner Scan, or Admin Update Leaderboard.
-        if "announcements" in checkers:
-            tasks.append(checkers["announcements"].run_once())
-    elif subcat_key == "defi_event":
-        if "onchain" in checkers:
-            tasks.append(checkers["onchain"].run_once())
-        if "web3" in checkers:
-            tasks.append(checkers["web3"].run_once())
-    elif subcat_key == "booster_campaign":
-        if "web3" in checkers:
-            tasks.append(checkers["web3"].run_once())
-    elif subcat_key in ("alpha_points_events", "alpha_trading_competition"):
-        if "alpha" in checkers:
-            tasks.append(checkers["alpha"].run_once())
-        if "announcements" in checkers:
-            tasks.append(checkers["announcements"].run_once())
+    """Public user Refresh is strictly cache-invalidating + DB re-read (ZERO upstream HTTP on user taps).
 
-    if tasks:
-        try:
-            await asyncio.wait_for(
-                asyncio.gather(*tasks, return_exceptions=True), timeout=8.0
-            )
-        except asyncio.TimeoutError:
-            logger.debug("Subcategory live refresh timed out for %s; serving DB data", subcat_key)
+    Upstream Binance/RPC fetches run ONLY on background schedules, Owner Full Scan, or Admin Refresh Now
+    so user taps stay instant (<50ms) and cannot trigger Binance rate limits or RPC exhaustion.
+    """
+    _ = (context, subcat_key)
+    return None
 
 
 async def show_subcategory(
@@ -255,20 +245,17 @@ async def show_subcategory(
 async def _trigger_event_refresh(
     context: ContextTypes.DEFAULT_TYPE, event: dict[str, Any]
 ) -> None:
-    """User Refresh re-reads DB/cache for Spot leaderboards (NEVER triggers Binance leaderboard HTTP per user tap)."""
-    checkers: dict[str, Any] = context.bot_data.get("checkers") or {}
-    etype = event.get("event_type")
-    try:
-        if etype == "defi" and "onchain" in checkers:
-            await asyncio.wait_for(
-                checkers["onchain"].scan_event_by_id(str(event["id"])), timeout=6.0
-            )
-    except (asyncio.TimeoutError, Exception) as exc:  # noqa: BLE001
-        logger.debug("Quick event refresh skipped/timed out: %s", exc)
+    """Public user Refresh is strictly cache-invalidating + DB re-read (ZERO upstream HTTP/RPC on user taps)."""
+    _ = (context, event)
+    return None
 
 
 def _build_detail_rows_and_map(
-    lang: str, event_id: str, subcategory_id: int
+    lang: str,
+    event_id: str,
+    subcategory_id: int,
+    *,
+    event_type: str = "",
 ) -> tuple[list[list[str]], dict[str, dict[str, Any]]]:
     guide_lbl = t(lang, "btn_how_to_join_guide")
     off_lbl = t(lang, "btn_official_link")
@@ -277,20 +264,32 @@ def _build_detail_rows_and_map(
     back_lbl = t(lang, "btn_back")
     main_lbl = t(lang, "btn_main_menu")
 
-    rows = [
-        [guide_lbl],
-        [off_lbl, lb_lbl],
-        [ref_lbl],
-        [back_lbl, main_lbl],
-    ]
-    bmap = {
+    rows: list[list[str]] = [[guide_lbl]]
+    bmap: dict[str, dict[str, Any]] = {
         guide_lbl: {"action": "ev_guide", "event_id": event_id},
-        off_lbl: {"action": "ev_official", "event_id": event_id},
-        lb_lbl: {"action": "ev_leaderboard", "event_id": event_id},
-        ref_lbl: {"action": "ev_ref", "event_id": event_id},
-        back_lbl: {"action": "sub", "subcategory_id": int(subcategory_id), "page": 0},
-        main_lbl: {"action": "main_menu"},
     }
+    # Reward Calculator is strictly Binance Internal (Spot Trading Tournament) ONLY
+    if event_type == "spot_tournament":
+        calc_lbl = t(lang, "btn_reward_calculator")
+        rows.append([calc_lbl])
+        bmap[calc_lbl] = {"action": "ev_calc", "event_id": event_id}
+
+    rows.extend(
+        [
+            [off_lbl, lb_lbl],
+            [ref_lbl],
+            [back_lbl, main_lbl],
+        ]
+    )
+    bmap.update(
+        {
+            off_lbl: {"action": "ev_official", "event_id": event_id},
+            lb_lbl: {"action": "ev_leaderboard", "event_id": event_id},
+            ref_lbl: {"action": "ev_ref", "event_id": event_id},
+            back_lbl: {"action": "sub", "subcategory_id": int(subcategory_id), "page": 0},
+            main_lbl: {"action": "main_menu"},
+        }
+    )
     return rows, bmap
 
 
@@ -300,6 +299,7 @@ async def show_event_detail(
     event_id: str,
     *,
     is_refresh: bool = False,
+    prefix_note: str | None = None,
 ) -> None:
     lang = await _get_user_lang_or_prompt(update, context)
     if not lang:
@@ -312,13 +312,19 @@ async def show_event_detail(
         hit, cached_payload = cache.get_rendered_detail(event_id, lang)
         if hit and cached_payload is not None:
             rows, bmap = _build_detail_rows_and_map(
-                lang, event_id, cached_payload["subcategory_id"]
+                lang,
+                event_id,
+                cached_payload["subcategory_id"],
+                event_type=str(cached_payload.get("event_type") or ""),
             )
+            body = cached_payload["text"]
+            if prefix_note:
+                body = f"{prefix_note}\n\n{body}"
             await show_screen(
                 update,
                 context,
                 screen="event_detail",
-                text=cached_payload["text"],
+                text=body,
                 rows=rows,
                 button_map=bmap,
                 lang=lang,
@@ -349,9 +355,6 @@ async def show_event_detail(
 
     if is_refresh:
         await _trigger_event_refresh(context, event)
-        pair = await db.get_event_with_detail(event_id, lang)
-        if pair:
-            event, detail = pair
 
     snapshot = None
     if cache is not None and not is_refresh:
@@ -410,17 +413,22 @@ async def show_event_detail(
                 "text": text,
                 "official_url": event["official_url"],
                 "subcategory_id": int(event["subcategory_id"]),
+                "event_type": str(event.get("event_type") or ""),
             },
         )
 
     rows, bmap = _build_detail_rows_and_map(
-        lang, event_id, int(event["subcategory_id"])
+        lang,
+        event_id,
+        int(event["subcategory_id"]),
+        event_type=str(event.get("event_type") or ""),
     )
+    body = f"{prefix_note}\n\n{text}" if prefix_note else text
     await show_screen(
         update,
         context,
         screen="event_detail",
-        text=text,
+        text=body,
         rows=rows,
         button_map=bmap,
         lang=lang,
@@ -448,7 +456,12 @@ async def show_event_official_link(
         )
         return
 
-    rows, _ = _build_detail_rows_and_map(lang, event_id, int(ev["subcategory_id"]))
+    rows, _ = _build_detail_rows_and_map(
+        lang,
+        event_id,
+        int(ev["subcategory_id"]),
+        event_type=str(ev.get("event_type") or ""),
+    )
     await send_html_reply_safe(
         update.effective_message,
         t(
@@ -491,7 +504,7 @@ async def show_event_join_guide(
     snapshot = None
     price_quote = None
     if ev.get("event_type") == "spot_tournament":
-        snapshot = await db.get_latest_leaderboard(event_id)
+        snapshot = await _load_spot_snapshot_cached(context, event_id)
         price_service = context.bot_data.get("price_service")
         if price_service is not None:
             _, prop_tok, _ = extract_proportional_tier(det, ev)
@@ -502,7 +515,12 @@ async def show_event_join_guide(
     text = render_event_join_guide_view(
         ev, det, lang, snapshot=snapshot, price_quote=price_quote
     )
-    rows, _ = _build_detail_rows_and_map(lang, event_id, int(ev["subcategory_id"]))
+    rows, _ = _build_detail_rows_and_map(
+        lang,
+        event_id,
+        int(ev["subcategory_id"]),
+        event_type=str(ev.get("event_type") or ""),
+    )
     await send_html_reply_safe(
         update.effective_message,
         text,
@@ -538,7 +556,7 @@ async def show_event_leaderboard(
         )
         return
 
-    snapshot = await db.get_latest_leaderboard(event_id)
+    snapshot = await _load_spot_snapshot_cached(context, event_id)
     allow_lb = ev["event_type"] == "spot_tournament" or bool(
         snapshot and snapshot.get("top_10_json")
     )
@@ -561,7 +579,12 @@ async def show_event_leaderboard(
                 f"\n<b>{t(lang, 'label_tier_cutoffs')}:</b>\n  • " + " | ".join(cutoff_parts)
             )
 
-    rows, _ = _build_detail_rows_and_map(lang, event_id, int(ev["subcategory_id"]))
+    rows, _ = _build_detail_rows_and_map(
+        lang,
+        event_id,
+        int(ev["subcategory_id"]),
+        event_type=str(ev.get("event_type") or ""),
+    )
     await send_html_reply_safe(
         update.effective_message,
         "\n".join(lines),
@@ -569,6 +592,448 @@ async def show_event_leaderboard(
         reply_markup=build_reply_keyboard(rows),
         error_log=context.bot_data.get("error_log"),
         component="telegram",
+    )
+
+
+async def _load_spot_snapshot_cached(
+    context: ContextTypes.DEFAULT_TYPE, event_id: str
+) -> dict[str, Any] | None:
+    """Read latest leaderboard snapshot from cache/DB (ZERO upstream HTTP calls on tap)."""
+    db = context.bot_data["db"]
+    cache = context.bot_data.get("cache")
+    if cache is not None:
+        lb_hit, lb_val = cache.get_leaderboard(event_id)
+        if lb_hit:
+            return lb_val
+    snap = await db.get_latest_leaderboard(event_id)
+    if cache is not None:
+        cache.set_leaderboard(event_id, snap)
+    return snap
+
+
+def format_calc_home_event_button(
+    event: dict[str, Any], detail: dict[str, Any] | None, lang: str
+) -> str:
+    """Short button label for the Home Reward Calculator running Spot list (Dhaka end date).
+
+    BN: '🏆 Season 15 — 8,000,000 SENT · শেষ 16 Dec'
+    EN: '🏆 Season 15 — 8,000,000 SENT · Ends 16 Dec'
+    """
+    norm = normalize_lang(lang)
+    short_lbl = extract_short_event_label(detail, event)
+    prize = (event.get("prize_pool_text") or "").strip() or t(norm, "not_published")
+    end_at = event.get("end_at")
+    if isinstance(end_at, datetime):
+        dhaka_end = ensure_utc(end_at).astimezone(DHAKA_TZ)
+        date_str = dhaka_end.strftime("%d %b").lstrip("0")
+    else:
+        date_str = "?"
+    if norm == "bn":
+        return f"🏆 {short_lbl} — {prize} · শেষ {date_str}"
+    return f"🏆 {short_lbl} — {prize} · Ends {date_str}"
+
+
+async def show_spot_calculator_home_list(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    page: int = 0,
+    prefix_note: str | None = None,
+    bypass_cache: bool = False,
+) -> None:
+    """List RUNNING Spot Trading Tournament events ONLY for the Home Page Reward Calculator."""
+    lang = await _get_user_lang_or_prompt(update, context)
+    if not lang:
+        return
+    db = context.bot_data["db"]
+    cache = context.bot_data.get("cache")
+
+    cached_items: list[dict[str, str]] | None = None
+    if bypass_cache and cache is not None and hasattr(cache, "calc_home_lists"):
+        cache.calc_home_lists.clear()
+    elif cache is not None and hasattr(cache, "get_calc_home_list"):
+        hit, val = cache.get_calc_home_list(lang)
+        if hit and val is not None:
+            cached_items = val
+
+    if cached_items is None:
+        if hasattr(db, "list_running_spot_events_with_details"):
+            pairs = await db.list_running_spot_events_with_details(lang)
+        else:
+            raw_events = await db.list_active_events_by_type("spot_tournament")
+            running_only = [
+                ev
+                for ev in raw_events
+                if ev.get("event_type") == "spot_tournament"
+                and ev.get("status") == "running"
+                and not ev.get("is_hidden")
+                and not ev.get("needs_review")
+            ]
+            running_only.sort(
+                key=lambda e: ensure_utc(e["end_at"])
+                if isinstance(e.get("end_at"), datetime)
+                else datetime.max.replace(tzinfo=timezone.utc)
+            )
+            pairs = []
+            for ev in running_only:
+                det = await db.get_event_detail(str(ev["id"]), lang) or await db.get_event_detail(
+                    str(ev["id"]), "en"
+                )
+                pairs.append((ev, det or {}))
+
+        raw_pairs = [
+            (format_calc_home_event_button(ev, det, lang), str(ev["id"]))
+            for ev, det in pairs
+        ]
+        unique_pairs = make_unique_button_labels(raw_pairs)
+        cached_items = [{"id": eid, "label": lbl} for lbl, eid in unique_pairs]
+        if cache is not None and hasattr(cache, "set_calc_home_list"):
+            cache.set_calc_home_list(lang, cached_items)
+
+    back_lbl = t(lang, "btn_back")
+    main_lbl = t(lang, "btn_main_menu")
+
+    if not cached_items:
+        body = t(lang, "calc_home_empty")
+        if prefix_note:
+            body = f"{prefix_note}\n\n{body}"
+        await show_screen(
+            update,
+            context,
+            screen="spot_calc_home",
+            text=body,
+            rows=[[back_lbl, main_lbl]],
+            button_map={
+                back_lbl: {"action": "main_menu"},
+                main_lbl: {"action": "main_menu"},
+            },
+            lang=lang,
+            state_json={"page": 0},
+        )
+        return
+
+    total = len(cached_items)
+    total_pages = max(1, (total + EVENTS_PER_PAGE - 1) // EVENTS_PER_PAGE)
+    safe_page = max(0, min(int(page), total_pages - 1))
+    page_items = cached_items[safe_page * EVENTS_PER_PAGE : (safe_page + 1) * EVENTS_PER_PAGE]
+
+    rows: list[list[str]] = []
+    bmap: dict[str, dict[str, Any]] = {}
+    for it in page_items:
+        rows.append([it["label"]])
+        bmap[it["label"]] = {"action": "ev_calc", "event_id": it["id"], "origin": "home"}
+
+    if total_pages > 1:
+        nav_row: list[str] = []
+        if safe_page > 0:
+            prev_lbl = t(lang, "btn_prev_page")
+            nav_row.append(prev_lbl)
+            bmap[prev_lbl] = {"action": "calc_home", "page": safe_page - 1}
+        if safe_page < total_pages - 1:
+            next_lbl = t(lang, "btn_next_page")
+            nav_row.append(next_lbl)
+            bmap[next_lbl] = {"action": "calc_home", "page": safe_page + 1}
+        if nav_row:
+            rows.append(nav_row)
+
+    rows.append([back_lbl, main_lbl])
+    bmap[back_lbl] = {"action": "main_menu"}
+    bmap[main_lbl] = {"action": "main_menu"}
+
+    body = t(lang, "calc_home_choose")
+    if total_pages > 1:
+        body += f"\n<i>Page {safe_page + 1}/{total_pages}</i>"
+    if prefix_note:
+        body = f"{prefix_note}\n\n{body}"
+
+    await show_screen(
+        update,
+        context,
+        screen="spot_calc_home",
+        text=body,
+        rows=rows,
+        button_map=bmap,
+        lang=lang,
+        state_json={"page": safe_page},
+    )
+
+
+async def start_spot_reward_calculator(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    event_id: str,
+    *,
+    origin: str = "detail",
+    prefix_note: str | None = None,
+    now_utc: datetime | None = None,
+) -> None:
+    """Open the Reward Calculator volume prompt (strictly Binance Internal Spot ONLY)."""
+    lang = await _get_user_lang_or_prompt(update, context)
+    if not lang:
+        return
+    eff_origin = "home" if origin == "home" else "detail"
+    db = context.bot_data["db"]
+    pair = await db.get_event_with_detail(event_id, lang)
+    if not pair:
+        if eff_origin == "home":
+            await show_spot_calculator_home_list(
+                update, context, prefix_note=t(lang, "calc_stale_event"), bypass_cache=True
+            )
+            return
+        await show_main_menu(
+            update, context, lang=lang, prefix_note=t(lang, "event_not_found")
+        )
+        return
+    ev, det = pair
+    if (
+        ev.get("is_hidden")
+        or ev.get("needs_review")
+        or ev.get("status") in ("hidden", "deleted")
+        or (eff_origin == "home" and ev.get("status") != "running")
+    ):
+        if eff_origin == "home":
+            await show_spot_calculator_home_list(
+                update, context, prefix_note=t(lang, "calc_stale_event"), bypass_cache=True
+            )
+            return
+        await show_main_menu(
+            update, context, lang=lang, prefix_note=t(lang, "event_not_found")
+        )
+        return
+
+    # Strict scope guard: Binance Internal Spot Trading Tournament ONLY
+    if ev.get("event_type") != "spot_tournament":
+        if eff_origin == "home":
+            await show_spot_calculator_home_list(
+                update, context, prefix_note=t(lang, "calc_stale_event"), bypass_cache=True
+            )
+            return
+        await show_event_detail(update, context, event_id)
+        return
+
+    snapshot = await _load_spot_snapshot_cached(context, event_id)
+    calc_ctx, status_code = extract_spot_calculator_context(ev, det, snapshot)
+    if calc_ctx is None:
+        msg_key = (
+            "calc_ended_no_data" if status_code == "ended_no_data" else "calc_not_ready"
+        )
+        if eff_origin == "home":
+            await show_spot_calculator_home_list(
+                update, context, prefix_note=t(lang, msg_key)
+            )
+            return
+        rows, _ = _build_detail_rows_and_map(
+            lang, event_id, int(ev["subcategory_id"]), event_type="spot_tournament"
+        )
+        await send_html_reply_safe(
+            update.effective_message,
+            t(lang, msg_key),
+            parse_mode=ParseMode.HTML,
+            reply_markup=build_reply_keyboard(rows),
+            error_log=context.bot_data.get("error_log"),
+            component="telegram",
+        )
+        return
+
+    now_dt = now_utc or datetime.now(timezone.utc)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=timezone.utc)
+    calc_expires = (
+        now_dt + timedelta(seconds=CALCULATOR_SESSION_TTL_SECONDS)
+    ).astimezone(timezone.utc).isoformat()
+
+    event_label = escape(extract_short_event_label(det, ev))
+    prompt_text = t(lang, "calc_prompt", event_label=event_label)
+    if prefix_note:
+        prompt_text = f"{prefix_note}\n\n{prompt_text}"
+
+    if eff_origin == "home":
+        back_lbl = t(lang, "btn_back")
+        cancel_lbl = t(lang, "btn_cancel")
+        rows = [[back_lbl, cancel_lbl]]
+        bmap = {
+            back_lbl: {"action": "calc_home", "page": 0},
+            cancel_lbl: {"action": "calc_home", "page": 0},
+        }
+    else:
+        back_ev_lbl = t(lang, "btn_back_to_event")
+        cancel_lbl = t(lang, "btn_cancel")
+        rows = [[back_ev_lbl, cancel_lbl]]
+        bmap = {
+            back_ev_lbl: {"action": "ev", "event_id": event_id},
+            cancel_lbl: {"action": "ev", "event_id": event_id},
+        }
+    await show_screen(
+        update,
+        context,
+        screen="spot_calc_input",
+        text=prompt_text,
+        rows=rows,
+        button_map=bmap,
+        lang=lang,
+        state_json={
+            "event_id": event_id,
+            "origin": eff_origin,
+            "calc_expires_at": calc_expires,
+        },
+    )
+
+
+async def handle_spot_calculator_input(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    session: dict[str, Any],
+    *,
+    now_utc: datetime | None = None,
+) -> None:
+    """Validate free-text USD volume input for the Spot Reward Calculator & render result card."""
+    lang = await _get_user_lang_or_prompt(update, context)
+    if not lang:
+        return
+    state = session.get("state_json") or {}
+    event_id = str(state.get("event_id") or "").strip()
+    eff_origin = "home" if state.get("origin") == "home" else "detail"
+    if not event_id:
+        await show_main_menu(update, context, lang=lang)
+        return
+
+    now_dt = now_utc or datetime.now(timezone.utc)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=timezone.utc)
+
+    # Session timeout -> cleanly return user to the Spot event detail (or home list if gone)
+    exp_raw = state.get("calc_expires_at")
+    if isinstance(exp_raw, str) and exp_raw.strip():
+        try:
+            exp_dt = datetime.fromisoformat(exp_raw.strip().replace("Z", "+00:00"))
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+            if now_dt >= exp_dt:
+                await show_event_detail(
+                    update,
+                    context,
+                    event_id,
+                    prefix_note=t(lang, "calc_session_timeout"),
+                )
+                return
+        except ValueError:
+            pass
+
+    db = context.bot_data["db"]
+    pair = await db.get_event_with_detail(event_id, lang)
+    if not pair:
+        if eff_origin == "home":
+            await show_spot_calculator_home_list(
+                update, context, prefix_note=t(lang, "calc_stale_event"), bypass_cache=True
+            )
+            return
+        await show_main_menu(
+            update, context, lang=lang, prefix_note=t(lang, "event_not_found")
+        )
+        return
+    ev, det = pair
+    if (
+        ev.get("is_hidden")
+        or ev.get("needs_review")
+        or ev.get("status") in ("hidden", "deleted")
+        or ev.get("event_type") != "spot_tournament"
+        or (eff_origin == "home" and ev.get("status") != "running")
+    ):
+        if eff_origin == "home":
+            await show_spot_calculator_home_list(
+                update, context, prefix_note=t(lang, "calc_stale_event"), bypass_cache=True
+            )
+            return
+        await show_main_menu(
+            update, context, lang=lang, prefix_note=t(lang, "event_not_found")
+        )
+        return
+
+    raw_text = (update.effective_message.text or "").strip() if update.effective_message else ""
+    vol_dec, err_code = parse_calculator_volume_usd(raw_text)
+    if vol_dec is None:
+        err_key = "calc_too_large" if err_code == "too_large" else "calc_invalid_input"
+        await start_spot_reward_calculator(
+            update,
+            context,
+            event_id,
+            origin=eff_origin,
+            prefix_note=t(lang, err_key),
+            now_utc=now_dt,
+        )
+        return
+
+    snapshot = await _load_spot_snapshot_cached(context, event_id)
+    calc_ctx, status_code = extract_spot_calculator_context(ev, det, snapshot)
+    if calc_ctx is None:
+        msg_key = (
+            "calc_ended_no_data" if status_code == "ended_no_data" else "calc_not_ready"
+        )
+        if eff_origin == "home":
+            await show_spot_calculator_home_list(
+                update, context, prefix_note=t(lang, msg_key)
+            )
+            return
+        await show_event_detail(
+            update,
+            context,
+            event_id,
+            prefix_note=t(lang, msg_key),
+        )
+        return
+
+    calc_res = calculate_spot_reward(calc_ctx, vol_dec)
+
+    # Pure in-memory price cache lookup (ZERO HTTP calls on user tap!)
+    price_quote = None
+    price_service = context.bot_data.get("price_service")
+    if price_service is not None:
+        price_quote = price_service.get_cached_quote(calc_ctx.token)
+
+    result_text = render_spot_calculator_result(
+        ev,
+        det,
+        calc_ctx,
+        calc_res,
+        lang,
+        price_quote=price_quote,
+    )
+    again_lbl = t(lang, "btn_calc_again")
+    back_ev_lbl = t(lang, "btn_back_to_event")
+    main_lbl = t(lang, "btn_main_menu")
+
+    if eff_origin == "home":
+        list_lbl = t(lang, "btn_calc_other_events")
+        rows = [
+            [again_lbl],
+            [list_lbl, back_ev_lbl],
+            [main_lbl],
+        ]
+        bmap = {
+            again_lbl: {"action": "ev_calc", "event_id": event_id, "origin": "home"},
+            list_lbl: {"action": "calc_home", "page": 0},
+            back_ev_lbl: {"action": "ev", "event_id": event_id},
+            main_lbl: {"action": "main_menu"},
+        }
+    else:
+        rows = [
+            [again_lbl],
+            [back_ev_lbl, main_lbl],
+        ]
+        bmap = {
+            again_lbl: {"action": "ev_calc", "event_id": event_id, "origin": "detail"},
+            back_ev_lbl: {"action": "ev", "event_id": event_id},
+            main_lbl: {"action": "main_menu"},
+        }
+    await show_screen(
+        update,
+        context,
+        screen="spot_calc_result",
+        text=result_text,
+        rows=rows,
+        button_map=bmap,
+        lang=lang,
+        state_json={"event_id": event_id, "origin": eff_origin},
     )
 
 

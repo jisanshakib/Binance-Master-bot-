@@ -266,11 +266,13 @@ def build_application(settings: Settings) -> Application:
             )
 
         # Schedule background polling jobs for live-verified sources only (§1B, §9)
+        # Staggered jitter prevents simultaneous 5-minute thundering-herd DB/network spikes
         scheduler.add_job(
             _bounded,
             "interval",
             args=[ann_checker.run_once],
             seconds=settings.announcement_poll_seconds,
+            jitter=5,
             id="announcements",
             max_instances=1,
             coalesce=True,
@@ -296,6 +298,7 @@ def build_application(settings: Settings) -> Application:
             "interval",
             args=[onchain_checker.run_once],
             seconds=settings.defi_onchain_poll_seconds,
+            jitter=30,
             id="onchain",
             max_instances=1,
             coalesce=True,
@@ -304,6 +307,7 @@ def build_application(settings: Settings) -> Application:
             notifier.process_lifecycle_notifications,
             "interval",
             seconds=120,
+            jitter=15,
             id="lifecycle",
             max_instances=1,
             coalesce=True,
@@ -312,6 +316,7 @@ def build_application(settings: Settings) -> Application:
             error_log.prune_old_logs,
             "interval",
             hours=12,
+            jitter=60,
             id="error_log_retention",
             max_instances=1,
             coalesce=True,
@@ -321,6 +326,7 @@ def build_application(settings: Settings) -> Application:
             "interval",
             args=[explanation_service.process_pending_and_backfill],
             seconds=300,
+            jitter=20,
             id="join_guide_backfill",
             max_instances=1,
             coalesce=True,
@@ -330,6 +336,7 @@ def build_application(settings: Settings) -> Application:
             "interval",
             args=[translation_service.process_pending_and_backfill],
             seconds=300,
+            jitter=25,
             id="bn_translation_backfill",
             max_instances=1,
             coalesce=True,
@@ -338,21 +345,28 @@ def build_application(settings: Settings) -> Application:
             log_heartbeat,
             "interval",
             seconds=settings.heartbeat_seconds,
+            jitter=10,
             id="heartbeat",
             max_instances=1,
             coalesce=True,
         )
         scheduler.start()
-        # Immediate non-blocking startup catch-up light probe so restarts pick up changes right away
+
+        async def _staggered_startup(delay_seconds: float, fn: Any) -> None:
+            if delay_seconds > 0:
+                await asyncio.sleep(delay_seconds)
+            await _bounded(fn)
+
+        # Staggered non-blocking startup tasks avoid a t=0s DB/Binance/Gemini burst
         app.bot_data["startup_probe_task"] = asyncio.create_task(
-            _bounded(lb_checker.run_startup_catchup_probe)
+            _staggered_startup(2.0, lb_checker.run_startup_catchup_probe)
         )
         if gemini.enabled:
-            app.bot_data["startup_guide_backfill_task"] = asyncio.create_task(
-                _bounded(explanation_service.process_pending_and_backfill)
-            )
             app.bot_data["startup_bn_translation_backfill_task"] = asyncio.create_task(
-                _bounded(translation_service.process_pending_and_backfill)
+                _staggered_startup(10.0, translation_service.process_pending_and_backfill)
+            )
+            app.bot_data["startup_guide_backfill_task"] = asyncio.create_task(
+                _staggered_startup(20.0, explanation_service.process_pending_and_backfill)
             )
         health_state.set_bot_polling(True)
         await health_state.refresh_if_stale(force=True)

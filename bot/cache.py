@@ -5,7 +5,34 @@ from __future__ import annotations
 import copy
 import time
 from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
 from typing import Any
+from uuid import UUID
+
+_IMMUTABLE_TYPES = (str, int, float, bool, bytes, Decimal, datetime, UUID)
+
+
+def _fast_clone(value: Any) -> Any:
+    """Fast mutation-safe clone for cache entries (avoids copy.deepcopy overhead).
+
+    Copies mutable containers (`dict`, `list`, `tuple`, `set`) structurally while
+    reusing immutable primitives (`str`, `int`, `float`, `bool`, `None`, `Decimal`,
+    `datetime`, `UUID`, `bytes`) directly. Falls back to `copy.deepcopy` only for
+    unusual custom mutable objects.
+    """
+    if value is None or isinstance(value, _IMMUTABLE_TYPES):
+        return value
+    t = type(value)
+    if t is dict:
+        return {k: _fast_clone(v) for k, v in value.items()}
+    if t is list:
+        return [_fast_clone(v) for v in value]
+    if t is tuple:
+        return tuple(_fast_clone(v) for v in value)
+    if t is set:
+        return {_fast_clone(v) for v in value}
+    return copy.deepcopy(value)
 
 # Chosen TTLs (seconds) — balanced for instant UX without serving stale data:
 TTL_CATEGORIES = 3600.0      # Category & subcategory tree rarely changes; invalidated on change
@@ -44,7 +71,7 @@ class _NamespaceCache:
             self.misses += 1
             return False, None
         self.hits += 1
-        return True, copy.deepcopy(entry.value)
+        return True, _fast_clone(entry.value)
 
     def set(self, key: Any, value: Any, ttl: float | None = None) -> None:
         now = time.monotonic()
@@ -57,7 +84,7 @@ class _NamespaceCache:
                 oldest_key = min(self._data.items(), key=lambda kv: kv[1].expires_at)[0]
                 del self._data[oldest_key]
         eff_ttl = self.default_ttl if ttl is None else ttl
-        self._data[key] = _Entry(value=copy.deepcopy(value), expires_at=now + eff_ttl)
+        self._data[key] = _Entry(value=_fast_clone(value), expires_at=now + eff_ttl)
 
     def delete(self, key: Any) -> None:
         self._data.pop(key, None)
@@ -95,6 +122,7 @@ class BotCache:
         self.leaderboards = _NamespaceCache(ttl_leaderboard, max_size=256)
         self.onchain = _NamespaceCache(ttl_onchain, max_size=256)
         self.sessions = _NamespaceCache(120.0, max_size=5000)
+        self.calc_home_lists = _NamespaceCache(ttl_event_list, max_size=32)
 
     # ---- Category & Subcategory helpers ----
     def get_categories(self) -> tuple[bool, list[dict[str, Any]] | None]:
@@ -126,13 +154,20 @@ class BotCache:
     def set_rendered_detail(self, event_id: str, lang: str, payload: dict[str, Any]) -> None:
         self.event_details.set((str(event_id), lang), payload)
 
+    def get_calc_home_list(self, lang: str) -> tuple[bool, Any]:
+        return self.calc_home_lists.get(lang)
+
+    def set_calc_home_list(self, lang: str, items: Any) -> None:
+        self.calc_home_lists.set(lang, items)
+
     def invalidate_event(self, event_id: str, subcategory_id: int | None = None) -> None:
-        """Immediately evict BN + EN detail, leaderboard, on-chain, and event lists."""
+        """Immediately evict BN + EN detail, leaderboard, on-chain, calc home list, and event lists."""
         ev_str = str(event_id)
         self.event_details.delete((ev_str, "en"))
         self.event_details.delete((ev_str, "bn"))
         self.leaderboards.delete(ev_str)
         self.onchain.delete(ev_str)
+        self.calc_home_lists.clear()
         if subcategory_id is not None:
             self.event_lists.delete((int(subcategory_id), "en"))
             self.event_lists.delete((int(subcategory_id), "bn"))

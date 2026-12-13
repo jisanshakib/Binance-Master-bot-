@@ -110,9 +110,14 @@ class RateLimiter:
         ts = now if now is not None else time.monotonic()
         cutoff = ts - self.window_seconds
 
-        # Prevent unbounded memory growth on long-running workers
-        if len(self._buckets) > self.max_tracked_users and user_id not in self._buckets:
+        # Prevent unbounded memory growth on long-running workers (hard upper bound)
+        if len(self._buckets) >= self.max_tracked_users and user_id not in self._buckets:
             self._prune(cutoff)
+            if len(self._buckets) >= self.max_tracked_users:
+                # All entries are currently active within window: evict oldest tracked keys
+                drop_count = max(1, len(self._buckets) - self.max_tracked_users + 1)
+                for old_uid in list(self._buckets.keys())[:drop_count]:
+                    self._buckets.pop(old_uid, None)
 
         q = self._buckets[user_id]
         while q and q[0] <= cutoff:

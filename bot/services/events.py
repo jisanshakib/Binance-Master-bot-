@@ -406,6 +406,10 @@ class EventService:
     def _get_ingest_lock(self, key: str) -> asyncio.Lock:
         lock = self._ingest_locks.get(key)
         if lock is None:
+            if len(self._ingest_locks) >= 512:
+                unlocked = [k for k, lk in self._ingest_locks.items() if not lk.locked()]
+                for k in unlocked[: max(1, len(unlocked) // 2)]:
+                    self._ingest_locks.pop(k, None)
             lock = asyncio.Lock()
             self._ingest_locks[key] = lock
         return lock

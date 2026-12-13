@@ -21,6 +21,23 @@ STRINGS: dict[str, dict[str, str]] = {
         "btn_refresh": "🔄 Refresh",
         "btn_official_link": "📢 Official Page",
         "btn_how_to_join_guide": "📘 How to Join & Earn",
+        "btn_reward_calculator": "🧮 Reward Calculator",
+        "btn_calc_again": "🔄 Calculate again",
+        "btn_calc_other_events": "📋 Event list",
+        "btn_back_to_event": "⬅️ Back to event",
+        "calc_home_choose": "🧮 <b>Which event would you like to calculate?</b>",
+        "calc_home_empty": "🧮 <b>Reward Calculator</b>\n\nNo Spot Tournament event is running right now.",
+        "calc_stale_event": "⚠️ That event is no longer running or available. Here is the refreshed list:",
+        "calc_not_ready": "⏳ Leaderboard data is not ready yet for this event. Check back after the next leaderboard update.",
+        "calc_ended_no_data": "⚪ This event has ended and final leaderboard data is not available.",
+        "calc_prompt": (
+            "🧮 <b>Reward Calculator</b> — {event_label}\n\n"
+            "Your total volume in USD?\n"
+            "<i>Example: 5000 or 5,000 (numbers only)</i>"
+        ),
+        "calc_invalid_input": "⚠️ Please enter a valid positive number in USD (e.g. 5000 or 1,250).",
+        "calc_too_large": "⚠️ That volume looks too large. Please enter a realistic trading volume in USD.",
+        "calc_session_timeout": "⏱️ Calculator session timed out — back to event.",
         "btn_leaderboard": "🏆 Leaderboard",
         "btn_settings": "⚙️ Profile / Settings",
         "btn_cancel": "❌ Cancel",
@@ -655,6 +672,23 @@ STRINGS: dict[str, dict[str, str]] = {
         "btn_refresh": "🔄 রিফ্রেশ",
         "btn_official_link": "📢 অফিসিয়াল পেজ",
         "btn_how_to_join_guide": "📘 কীভাবে অংশ নেবেন ও আয় করবেন",
+        "btn_reward_calculator": "🧮 রিওয়ার্ড ক্যালকুলেটর",
+        "btn_calc_again": "🔄 আবার হিসাব",
+        "btn_calc_other_events": "📋 ইভেন্ট তালিকা",
+        "btn_back_to_event": "⬅️ ইভেন্টে ফিরুন",
+        "calc_home_choose": "🧮 <b>কোন ইভেন্টের হিসাব করবে?</b>",
+        "calc_home_empty": "🧮 <b>রিওয়ার্ড ক্যালকুলেটর</b>\n\nএখন কোনো Spot ইভেন্ট চলছে না।",
+        "calc_stale_event": "⚠️ এই ইভেন্টটি এখন আর চলছে না বা উপলব্ধ নেই। আপডেট তালিকা নিচে দেওয়া হলো:",
+        "calc_not_ready": "⏳ এই ইভেন্টের লিডারবোর্ড ডেটা এখনো প্রস্তুত হয়নি। পরবর্তী লিডারবোর্ড আপডেটের পর আবার দেখো।",
+        "calc_ended_no_data": "⚪ ইভেন্টটি শেষ হয়ে গেছে এবং চূড়ান্ত লিডারবোর্ড ডেটা পাওয়া যায়নি।",
+        "calc_prompt": (
+            "🧮 <b>রিওয়ার্ড ক্যালকুলেটর</b> — {event_label}\n\n"
+            "তোমার মোট volume কত USD?\n"
+            "<i>উদাহরণ: 5000 বা ৫,০০০ (শুধু সংখ্যা লিখুন)</i>"
+        ),
+        "calc_invalid_input": "⚠️ অনুগ্রহ করে USD-এ একটি সঠিক ধনাত্মক সংখ্যা লিখুন (যেমন: 5000 বা ৫,০০০)।",
+        "calc_too_large": "⚠️ এই volume অনেক বেশি মনে হচ্ছে। অনুগ্রহ করে বাস্তবসম্মত USD volume লিখুন।",
+        "calc_session_timeout": "⏱️ ক্যালকুলেটর সেশনের সময় শেষ — ইভেন্টে ফিরে আসা হয়েছে।",
         "btn_leaderboard": "🏆 লিডারবোর্ড",
         "btn_settings": "⚙️ প্রোফাইল / সেটিংস",
         "btn_cancel": "❌ বাতিল",

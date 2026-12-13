@@ -623,25 +623,41 @@ class Database:
         ev_str = _to_uuid_str(event_id)
         fallback = "en" if language == "bn" else "bn"
         async with self._tx() as conn:
-            ev_cur = await conn.execute(
-                "SELECT * FROM events WHERE id = %s::uuid", (ev_str,)
-            )
-            ev_row = await ev_cur.fetchone()
-            if not ev_row:
-                return None
-            det_cur = await conn.execute(
+            cur = await conn.execute(
                 """
-                SELECT * FROM event_details
-                WHERE event_id = %s::uuid AND language IN (%s, %s)
-                ORDER BY CASE WHEN language = %s THEN 0 ELSE 1 END
+                SELECT e.*,
+                       COALESCE(d_req.language, d_fb.language) AS d_language,
+                       COALESCE(d_req.title, d_fb.title) AS d_title,
+                       COALESCE(d_req.short_title, d_fb.short_title) AS d_short_title,
+                       COALESCE(d_req.how_to_join, d_fb.how_to_join) AS d_how_to_join,
+                       COALESCE(d_req.reward_text, d_fb.reward_text) AS d_reward_text,
+                       COALESCE(d_req.rank_table_json, d_fb.rank_table_json) AS d_rank_table_json,
+                       COALESCE(d_req.extra_json, d_fb.extra_json) AS d_extra_json
+                FROM events e
+                LEFT JOIN event_details d_req
+                    ON d_req.event_id = e.id AND d_req.language = %s
+                LEFT JOIN event_details d_fb
+                    ON d_fb.event_id = e.id AND d_fb.language = %s
+                WHERE e.id = %s::uuid
                 LIMIT 1
                 """,
-                (ev_str, language, fallback, language),
+                (language, fallback, ev_str),
             )
-            det_row = await det_cur.fetchone()
-            if not det_row:
+            row = await cur.fetchone()
+            if not row or row.get("d_language") is None:
                 return None
-            return dict(ev_row), dict(det_row)
+            ev_dict = dict(row)
+            detail = {
+                "event_id": ev_dict["id"],
+                "language": ev_dict.pop("d_language"),
+                "title": ev_dict.pop("d_title") or "",
+                "short_title": ev_dict.pop("d_short_title") or "",
+                "how_to_join": ev_dict.pop("d_how_to_join") or "",
+                "reward_text": ev_dict.pop("d_reward_text") or "",
+                "rank_table_json": ev_dict.pop("d_rank_table_json") or [],
+                "extra_json": ev_dict.pop("d_extra_json") or {},
+            }
+            return ev_dict, detail
 
     async def list_visible_events_for_subcategory(
         self,
@@ -824,6 +840,48 @@ class Database:
                 results.append((dict(row), detail))
             return results
 
+    async def list_running_spot_events_with_details(
+        self, language: str
+    ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+        """Single-JOIN fetch of running Spot Trading Tournament events with details (soonest ending first)."""
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                """
+                SELECT e.*,
+                       COALESCE(d_req.title, d_en.title) AS d_title,
+                       COALESCE(d_req.short_title, d_en.short_title) AS d_short_title,
+                       COALESCE(d_req.how_to_join, d_en.how_to_join) AS d_how_to_join,
+                       COALESCE(d_req.reward_text, d_en.reward_text) AS d_reward_text,
+                       COALESCE(d_req.rank_table_json, d_en.rank_table_json) AS d_rank_table_json,
+                       COALESCE(d_req.extra_json, d_en.extra_json) AS d_extra_json
+                FROM events e
+                LEFT JOIN event_details d_req
+                    ON d_req.event_id = e.id AND d_req.language = %s
+                LEFT JOIN event_details d_en
+                    ON d_en.event_id = e.id AND d_en.language = 'en'
+                WHERE e.event_type = 'spot_tournament'
+                  AND e.status = 'running'
+                  AND e.is_hidden = false
+                  AND e.needs_review = false
+                ORDER BY e.end_at ASC
+                """,
+                (language,),
+            )
+            results: list[tuple[dict[str, Any], dict[str, Any]]] = []
+            for row in await cur.fetchall():
+                detail = {
+                    "event_id": row["id"],
+                    "language": language,
+                    "title": row.pop("d_title") or "",
+                    "short_title": row.pop("d_short_title") or "",
+                    "how_to_join": row.pop("d_how_to_join") or "",
+                    "reward_text": row.pop("d_reward_text") or "",
+                    "rank_table_json": row.pop("d_rank_table_json") or [],
+                    "extra_json": row.pop("d_extra_json") or {},
+                }
+                results.append((dict(row), detail))
+            return results
+
     async def list_published_non_ended_events(self) -> list[dict[str, Any]]:
         async with self._tx() as conn:
             cur = await conn.execute(
@@ -836,6 +894,92 @@ class Database:
                 """
             )
             return [dict(r) for r in await cur.fetchall()]
+
+    async def list_published_non_ended_events_with_both_details(
+        self,
+    ) -> list[tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]]:
+        """Single-JOIN fetch of all published non-ended events paired with both EN and BN details.
+
+        Eliminates 1 + 2N N+1 queries in Admin Stats, Gemini BN translation backfill, and Join Guide backfill.
+        """
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                """
+                SELECT e.*,
+                       d_en.language AS en_language,
+                       d_en.title AS en_title,
+                       d_en.short_title AS en_short_title,
+                       d_en.how_to_join AS en_how_to_join,
+                       d_en.reward_text AS en_reward_text,
+                       d_en.rank_table_json AS en_rank_table_json,
+                       d_en.extra_json AS en_extra_json,
+                       d_bn.language AS bn_language,
+                       d_bn.title AS bn_title,
+                       d_bn.short_title AS bn_short_title,
+                       d_bn.how_to_join AS bn_how_to_join,
+                       d_bn.reward_text AS bn_reward_text,
+                       d_bn.rank_table_json AS bn_rank_table_json,
+                       d_bn.extra_json AS bn_extra_json
+                FROM events e
+                LEFT JOIN event_details d_en
+                    ON d_en.event_id = e.id AND d_en.language = 'en'
+                LEFT JOIN event_details d_bn
+                    ON d_bn.event_id = e.id AND d_bn.language = 'bn'
+                WHERE e.status IN ('running', 'upcoming')
+                  AND e.is_hidden = false
+                  AND e.needs_review = false
+                ORDER BY e.end_at ASC
+                """
+            )
+            results: list[tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]] = []
+            for row in await cur.fetchall():
+                ev_dict = dict(row)
+                en_lang = ev_dict.pop("en_language")
+                en_title = ev_dict.pop("en_title")
+                en_short = ev_dict.pop("en_short_title")
+                en_how = ev_dict.pop("en_how_to_join")
+                en_rew = ev_dict.pop("en_reward_text")
+                en_rank = ev_dict.pop("en_rank_table_json")
+                en_extra = ev_dict.pop("en_extra_json")
+
+                bn_lang = ev_dict.pop("bn_language")
+                bn_title = ev_dict.pop("bn_title")
+                bn_short = ev_dict.pop("bn_short_title")
+                bn_how = ev_dict.pop("bn_how_to_join")
+                bn_rew = ev_dict.pop("bn_reward_text")
+                bn_rank = ev_dict.pop("bn_rank_table_json")
+                bn_extra = ev_dict.pop("bn_extra_json")
+
+                det_en = (
+                    {
+                        "event_id": ev_dict["id"],
+                        "language": "en",
+                        "title": en_title or "",
+                        "short_title": en_short or "",
+                        "how_to_join": en_how or "",
+                        "reward_text": en_rew or "",
+                        "rank_table_json": en_rank or [],
+                        "extra_json": en_extra or {},
+                    }
+                    if en_lang is not None
+                    else None
+                )
+                det_bn = (
+                    {
+                        "event_id": ev_dict["id"],
+                        "language": "bn",
+                        "title": bn_title or "",
+                        "short_title": bn_short or "",
+                        "how_to_join": bn_how or "",
+                        "reward_text": bn_rew or "",
+                        "rank_table_json": bn_rank or [],
+                        "extra_json": bn_extra or {},
+                    }
+                    if bn_lang is not None
+                    else None
+                )
+                results.append((ev_dict, det_en, det_bn))
+            return results
 
     async def insert_event_with_details(
         self,
@@ -1564,6 +1708,20 @@ class Database:
             )
             row = await cur.fetchone()
             return dict(row) if row else None
+
+    async def get_user_sessions_batch(
+        self, user_ids: Iterable[int]
+    ) -> dict[int, dict[str, Any]]:
+        """Batch-fetch user sessions in a single query for notification broadcasts."""
+        ids = list({int(uid) for uid in user_ids})
+        if not ids:
+            return {}
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM user_sessions WHERE user_id = ANY(%s)",
+                (ids,),
+            )
+            return {int(r["user_id"]): dict(r) for r in await cur.fetchall()}
 
     async def delete_user_session(self, user_id: int) -> None:
         async with self._tx() as conn:

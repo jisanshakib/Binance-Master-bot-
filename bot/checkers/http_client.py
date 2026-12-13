@@ -194,7 +194,9 @@ class OfficialBinanceClient:
             float(MAX_BACKOFF_SECONDS),
             max(jittered, retry_after) if retry_after is not None else jittered,
         )
-        self._backoff_until[key] = time.monotonic() + delay
+        now_b = time.monotonic()
+        self._backoff_until[key] = now_b + delay
+        self._prune_tracking_dicts(now_b)
         logger.warning(
             "Binance returned HTTP %d for %s; backing off for %.1fs (attempt %d, retry_after=%s)",
             status_code,
@@ -204,6 +206,21 @@ class OfficialBinanceClient:
             retry_after,
         )
         return delay
+
+    def _prune_tracking_dicts(self, now: float) -> None:
+        """Prevent unbounded growth of negative-cache and backoff maps over months of uptime."""
+        if len(self._neg_cache_until) > 256:
+            expired = [k for k, until in self._neg_cache_until.items() if now >= until]
+            for k in expired:
+                self._neg_cache_until.pop(k, None)
+            if len(self._neg_cache_until) > 256:
+                for k in list(self._neg_cache_until.keys())[: len(self._neg_cache_until) - 256]:
+                    self._neg_cache_until.pop(k, None)
+        if len(self._backoff_until) > 256:
+            expired_b = [k for k, until in self._backoff_until.items() if now >= until]
+            for k in expired_b:
+                self._backoff_until.pop(k, None)
+                self._failure_count.pop(k, None)
 
     def _record_success(self, key: str) -> None:
         self._failure_count.pop(key, None)

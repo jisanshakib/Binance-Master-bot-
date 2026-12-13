@@ -61,14 +61,65 @@ class NotificationService:
             return False
         return True
 
+    @staticmethod
+    def _is_session_active(session: dict[str, Any] | None, now: datetime) -> bool:
+        if not session or not session.get("keyboard_rows"):
+            return False
+        expires_at = session.get("expires_at")
+        if isinstance(expires_at, datetime):
+            exp_utc = (
+                expires_at.astimezone(timezone.utc)
+                if expires_at.tzinfo
+                else expires_at.replace(tzinfo=timezone.utc)
+            )
+            if now >= exp_utc:
+                return False
+        return True
+
+    async def _prefetch_batch_sessions(
+        self, batch_user_ids: list[int]
+    ) -> dict[int, dict[str, Any] | None]:
+        """Prefetch sessions for one broadcast batch in a single DB query (eliminates N+1)."""
+        resolved: dict[int, dict[str, Any] | None] = {}
+        missing: list[int] = []
+        now = datetime.now(timezone.utc)
+
+        for uid in batch_user_ids:
+            if self.cache is not None:
+                hit, cached = self.cache.get_session(uid)
+                if hit:
+                    if self._is_session_active(cached, now):
+                        resolved[uid] = cached
+                    else:
+                        self.cache.invalidate_session(uid)
+                        resolved[uid] = None
+                    continue
+            missing.append(uid)
+
+        if missing and hasattr(self.db, "get_user_sessions_batch"):
+            fetched = await self.db.get_user_sessions_batch(missing)
+            for uid in missing:
+                row = fetched.get(uid)
+                if self._is_session_active(row, now):
+                    if self.cache is not None and row is not None:
+                        self.cache.set_session(uid, row)
+                    resolved[uid] = row
+                else:
+                    resolved[uid] = None
+        return resolved
+
     async def _keyboard_for_user(
         self,
         user_id: int,
         lang: str,
         default_keyboards: dict[str, ReplyKeyboardMarkup],
+        prefetched_sessions: dict[int, dict[str, Any] | None] | None = None,
     ) -> ReplyKeyboardMarkup:
         """Preserve user's CURRENT screen keyboard if active; NEVER touch/mutate user_sessions."""
-        session = await load_user_session(self.db, user_id, cache=self.cache)
+        if prefetched_sessions is not None and user_id in prefetched_sessions:
+            session = prefetched_sessions[user_id]
+        else:
+            session = await load_user_session(self.db, user_id, cache=self.cache)
         if session and session.get("keyboard_rows"):
             return build_reply_keyboard(session["keyboard_rows"])
         return default_keyboards[lang]
@@ -238,10 +289,13 @@ class NotificationService:
             for start in range(0, len(users), batch_size):
                 batch = users[start : start + batch_size]
                 loop_start = asyncio.get_running_loop().time()
+                prefetched = await self._prefetch_batch_sessions([int(u["id"]) for u in batch])
                 for user in batch:
                     uid = int(user["id"])
                     lang = normalize_lang(user.get("language"))
-                    kb = await self._keyboard_for_user(uid, lang, default_kbs)
+                    kb = await self._keyboard_for_user(
+                        uid, lang, default_kbs, prefetched_sessions=prefetched
+                    )
                     ok = await self._send_one(
                         uid, rendered_texts[lang], kb, counters=counters
                     )

@@ -1615,9 +1615,44 @@ class LeaderboardChecker:
             "errors": 0,
         }
 
+    MAX_TRACKED_EVENTS = 256
+
+    def _prune_event_state(self, max_entries: int | None = None) -> None:
+        """Keep all per-event in-memory tracking dicts bounded on long-running workers."""
+        cap = self.MAX_TRACKED_EVENTS if max_entries is None else max(16, int(max_entries))
+        if len(self._event_locks) >= cap:
+            unlocked = [k for k, lk in self._event_locks.items() if not lk.locked()]
+            drop_n = max(1, len(self._event_locks) - cap + (cap // 4))
+            for k in unlocked[:drop_n]:
+                self._event_locks.pop(k, None)
+
+        for store in (
+            self._last_manual_mono,
+            self._last_landing_attempt_mono,
+            self._fetch_meta,
+            self._last_fetch_result,
+            self._probe_meta,
+            self._last_probe_signal,
+            self._probe_paused_until_mono,
+            self._probe_paused_until_utc,
+            self._probe_pause_reason,
+            self._probe_incident_logged,
+            self._last_probe_offsets,
+        ):
+            if len(store) >= cap:
+                drop_n = max(1, len(store) - cap + (cap // 4))
+                for k in list(store.keys())[:drop_n]:
+                    store.pop(k, None)
+
     def _get_event_lock(self, event_id: str) -> asyncio.Lock:
         lock = self._event_locks.get(event_id)
         if lock is None:
+            if (
+                len(self._event_locks) >= self.MAX_TRACKED_EVENTS
+                or len(self._probe_meta) >= self.MAX_TRACKED_EVENTS
+                or len(self._fetch_meta) >= self.MAX_TRACKED_EVENTS
+            ):
+                self._prune_event_state()
             lock = asyncio.Lock()
             self._event_locks[event_id] = lock
         return lock

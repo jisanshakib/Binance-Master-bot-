@@ -20,6 +20,9 @@ from bot.ui import load_user_session, show_screen
 
 logger = logging.getLogger(__name__)
 
+# Public user screens that accept explicit numeric input (Spot Reward Calculator ONLY)
+USER_TEXT_INPUT_SCREENS = frozenset({"spot_calc_input"})
+
 # Admin screens that explicitly accept free-text input from verified admins/owner
 ADMIN_TEXT_INPUT_SCREENS = frozenset(
     {
@@ -106,6 +109,10 @@ async def build_main_menu_layout(
         label = f"{icon} {name}"
         rows.append([label])
         bmap[label] = {"action": "cat", "category_id": int(cat["id"])}
+
+    calc_lbl = t(lang, "btn_reward_calculator")
+    rows.append([calc_lbl])
+    bmap[calc_lbl] = {"action": "calc_home", "page": 0}
 
     settings_lbl = t(lang, "btn_settings")
     rows.append([settings_lbl])
@@ -267,6 +274,13 @@ async def dispatch_text_message(
             await admin_handlers.handle_admin_text_input(update, context, session)
             return
 
+        # 2b. Explicit numeric input screen for Spot Reward Calculator (Internal Spot ONLY)
+        if session.get("screen") in USER_TEXT_INPUT_SCREENS:
+            from bot.handlers import browse as browse_handlers
+
+            await browse_handlers.handle_spot_calculator_input(update, context, session)
+            return
+
     # 3. No match -> free text or stale button from an old screen (NO typed search!)
     # Log at INFO level only — never flood error_logs with normal free-text messages
     role = await resolve_user_role(context, user_id)
@@ -362,6 +376,19 @@ async def _execute_mapped_action(
     if act == "ev_guide":
         await browse_handlers.show_event_join_guide(
             update, context, str(action_obj["event_id"])
+        )
+        return
+    if act == "calc_home":
+        await browse_handlers.show_spot_calculator_home_list(
+            update, context, page=int(action_obj.get("page", 0))
+        )
+        return
+    if act == "ev_calc":
+        await browse_handlers.start_spot_reward_calculator(
+            update,
+            context,
+            str(action_obj["event_id"]),
+            origin=str(action_obj.get("origin", "detail")),
         )
         return
     if act == "ev_leaderboard":

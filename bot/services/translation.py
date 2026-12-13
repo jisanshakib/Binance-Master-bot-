@@ -186,9 +186,27 @@ class EventTranslationService:
     def _get_lock(self, event_id: str) -> asyncio.Lock:
         lock = self._event_locks.get(event_id)
         if lock is None:
+            if len(self._event_locks) >= 512:
+                unlocked = [k for k, lk in self._event_locks.items() if not lk.locked()]
+                for k in unlocked[: max(1, len(unlocked) // 2)]:
+                    self._event_locks.pop(k, None)
             lock = asyncio.Lock()
             self._event_locks[event_id] = lock
         return lock
+
+    async def _load_active_events_with_details(
+        self,
+    ) -> list[tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]]:
+        if hasattr(self.db, "list_published_non_ended_events_with_both_details"):
+            return await self.db.list_published_non_ended_events_with_both_details()
+        events = await self.db.list_published_non_ended_events()
+        out: list[tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]] = []
+        for ev in events:
+            ev_id = str(ev["id"])
+            det_en = await self.db.get_event_detail(ev_id, "en")
+            det_bn = await self.db.get_event_detail(ev_id, "bn")
+            out.append((ev, det_en, det_bn))
+        return out
 
     def _put_field_cache(self, field_key: str, en_text: str, bn_text: str) -> None:
         if len(self._field_cache) >= MAX_FIELD_CACHE_ENTRIES:
@@ -557,14 +575,12 @@ class EventTranslationService:
         if now_dt.tzinfo is None:
             now_dt = now_dt.replace(tzinfo=timezone.utc)
 
-        events = await self.db.list_published_non_ended_events()
+        rows = await self._load_active_events_with_details()
         processed = 0
-        for ev in events:
+        for ev, det_en, det_bn in rows:
             if processed >= max(1, int(limit)):
                 break
             ev_id = str(ev["id"])
-            det_en = await self.db.get_event_detail(ev_id, "en")
-            det_bn = await self.db.get_event_detail(ev_id, "bn")
             if not det_en or not det_bn:
                 continue
             locked = list(ev.get("locked_fields") or [])
@@ -614,7 +630,7 @@ class EventTranslationService:
 
     async def count_missing_bn(self) -> dict[str, int]:
         """Count active published events missing, pending, failed, ready, or admin-locked for BN."""
-        events = await self.db.list_published_non_ended_events()
+        rows = await self._load_active_events_with_details()
         counts = {
             "missing_bn": 0,
             "pending_bn": 0,
@@ -622,10 +638,7 @@ class EventTranslationService:
             "ready_bn": 0,
             "locked_bn": 0,
         }
-        for ev in events:
-            ev_id = str(ev["id"])
-            det_en = await self.db.get_event_detail(ev_id, "en")
-            det_bn = await self.db.get_event_detail(ev_id, "bn")
+        for ev, det_en, det_bn in rows:
             info = self.get_event_bn_status(ev, det_en, det_bn)
             st = info["status"]
             if st == "ready":
