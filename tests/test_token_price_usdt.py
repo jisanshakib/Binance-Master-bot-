@@ -212,8 +212,8 @@ async def test_bn_en_detail_card_notification_explanation_admin_and_zero_http_on
         transport=httpx.MockTransport(_forbidden_tap_http), follow_redirects=False
     )
     try:
-        # Allow deterministic historical ts (00:59 UTC == 06:59 Dhaka) in this display-format test
-        price_svc = TokenPriceService(http, max_stale_seconds=86400)
+        # Allow deterministic historical ts (00:59 UTC == 06:59 Dhaka) to stay fresh in this display-format test
+        price_svc = TokenPriceService(http, ttl_seconds=86400, max_stale_seconds=86400)
         # 2026-12-13 00:59 UTC == 06:59 Dhaka / সকাল ৬:৫৯ Dhaka
         ts = datetime(2026, 12, 13, 0, 59, tzinfo=timezone.utc)
         price_svc.set_quote("BNB", Decimal("90.30"), fetched_at=ts)
@@ -266,37 +266,67 @@ async def test_bn_en_detail_card_notification_explanation_admin_and_zero_http_on
         en_lines = [strip_html_to_plain_text(x) for x in u_en.effective_message.replies[0]["text"].split("\n")]
         bn_lines = [strip_html_to_plain_text(x) for x in u_bn.effective_message.replies[0]["text"].split("\n")]
         assert en_lines == [
-            "🏆 Spot Season 16 — 400 BNB",
-            "🟢 Running | Ends: 2026-12-17 16:00 Dhaka",
-            "Pairs: ETH/USDC, SIGN/USDT | Min: 500 USD",
-            "After Top 1,000: 474 users | $254,394.72 volume",
-            "Per 1,000 volume: ~0.3145 BNB ≈ $28.40 (cap 0.1 BNB ≈ $9.03)",
-            "Leaderboard: 2026-12-13 06:59 Dhaka | BNB price: 06:59 Dhaka",
+            "🏆 Spot Season 16",
+            "💰 Prize: 400 BNB",
+            "🟢 Running · Ends 17 Dec, 16:00 Dhaka",
+            "",
+            "📊 Pairs: ETH/USDC · SIGN/USDT",
+            "🎯 Minimum volume: 500 USD",
+            "",
+            "👥 After Top 1,000: 474 users",
+            "📈 Total volume: $254,395",
+            "🎁 Per 1,000 volume: ~0.3145 BNB ≈ $28.40",
+            "🔒 Cap: 0.1 BNB ≈ $9.03",
+            "",
+            "🕐 Leaderboard: 06:59 · Price: 06:59 Dhaka",
             "📢 Official Binance Link",
         ]
         assert bn_lines == [
-            "🏆 Spot Season 16 — 400 BNB",
-            "🟢 চলছে | শেষ: 2026-12-17 বিকাল ৪:০০ Dhaka",
-            "Pair: ETH/USDC, SIGN/USDT | সর্বনিম্ন: 500 USD",
-            "Top 1,000-এর পরে: ৪৭৪ জন | $254,394.72 volume",
-            "প্রতি 1,000 volume-এ: ~0.3145 BNB ≈ $28.40 (cap 0.1 BNB ≈ $9.03)",
-            "লিডারবোর্ড: 2026-12-13 সকাল ৬:৫৯ Dhaka | BNB দাম: সকাল ৬:৫৯ Dhaka",
+            "🏆 Spot Season 16",
+            "💰 Prize: 400 BNB",
+            "🟢 চলছে · শেষ 17 Dec, বিকাল ৪:০০",
+            "",
+            "📊 Pair: ETH/USDC · SIGN/USDT",
+            "🎯 সর্বনিম্ন volume: 500 USD",
+            "",
+            "👥 Top 1,000-এর পরে: ৪৭৪ জন",
+            "📈 মোট volume: $254,395",
+            "🎁 প্রতি 1,000 volume-এ: ~0.3145 BNB ≈ $28.40",
+            "🔒 Cap: 0.1 BNB ≈ $9.03",
+            "",
+            "🕐 লিডারবোর্ড: সকাল ৬:৫৯ · দাম: সকাল ৬:৫৯",
             "📢 অফিসিয়াল Binance লিংক",
         ]
         # Accuracy disclaimer MUST NOT be repeated on the Spot detail card
         assert "actual reward value at distribution" not in u_en.effective_message.replies[0]["text"]
 
-        # 2. Leaderboard short notification (EN & BN): <=5 lines, cap token only, NO price-time note!
+        # 2. Leaderboard Style A notification (EN & BN): cap on own line with ≈ $, NO price-time note!
         en_notif = next(m["text"] for m in bot.sent_messages if m["chat_id"] == 9501)
         bn_notif = next(m["text"] for m in bot.sent_messages if m["chat_id"] == 9502)
         en_n_lines = [strip_html_to_plain_text(x) for x in en_notif.split("\n")]
         bn_n_lines = [strip_html_to_plain_text(x) for x in bn_notif.split("\n")]
-        assert len(en_n_lines) == 5
-        assert len(bn_n_lines) == 5
-        assert en_n_lines[2] == "Per 1,000 volume: ~0.3145 BNB ≈ $28.40 (cap 0.1)"
-        assert bn_n_lines[2] == "প্রতি 1,000 volume-এ: ~0.3145 BNB ≈ $28.40 (cap 0.1)"
-        assert "BNB price:" not in en_notif
-        assert "BNB দাম:" not in bn_notif
+        assert en_n_lines == [
+            "🏆 Season 16 Leaderboard Updated",
+            "",
+            "👥 After Top 1,000: 474 users",
+            "📈 Total volume: $254,395",
+            "🎁 Per 1,000 volume: ~0.3145 BNB ≈ $28.40",
+            "🔒 Cap: 0.1 BNB ≈ $9.03",
+            "",
+            "🕐 06:59 Dhaka · 📢 Official Link",
+        ]
+        assert bn_n_lines == [
+            "🏆 Season 16 লিডারবোর্ড আপডেট",
+            "",
+            "👥 Top 1,000-এর পরে: ৪৭৪ জন",
+            "📈 মোট volume: $254,395",
+            "🎁 প্রতি 1,000 volume-এ: ~0.3145 BNB ≈ $28.40",
+            "🔒 Cap: 0.1 BNB ≈ $9.03",
+            "",
+            "🕐 সকাল ৬:৫৯ Dhaka · 📢 অফিসিয়াল লিংক",
+        ]
+        assert "Price:" not in en_notif
+        assert "দাম:" not in bn_notif
 
         # 3. Explanation view (EN & BN): shows live per-1,000 value + single market-price accuracy note!
         u_g_en = FakeUpdate(9501, text="guide")
@@ -403,7 +433,7 @@ async def test_price_only_movement_does_not_trigger_user_notifications() -> None
         )
 
         # Cycle 1 at t0: initial leaderboard fetch + BNB @ $450 -> 1 notification
-        t0 = datetime(2026, 12, 13, 2, 0, tzinfo=timezone.utc)
+        t0 = datetime.now(timezone.utc).replace(second=0, microsecond=0) - timedelta(minutes=12)
         await lb.run_probe_cycle(stagger=False, now_utc=t0)
         assert len(bot.sent_messages) == 1
         assert price_svc.get_cached_quote("BNB", now_utc=t0).price_usdt == Decimal("450.00")
@@ -474,10 +504,12 @@ async def test_stablecoin_spot_event_renders_usd_only_without_price_call() -> No
     q = price_svc.get_cached_quote("USDC", now_utc=ts)
 
     en_card = render_event_detail(ev, det_en, "en", snapshot=snap, price_quote=q)
-    assert "Per 1,000 volume: ~$5.20 (cap $500)" in en_card
+    assert "🎁 Per 1,000 volume: <b>~$5.20</b>" in en_card
+    assert "🔒 Cap: $500" in en_card
     assert "USDC ≈" not in en_card
-    assert "USDC price:" not in en_card
+    assert "Price:" not in en_card
 
     notif = render_leaderboard_notification_short(ev, det_en, "en", snapshot=snap, price_quote=q)
-    assert "Per 1,000 volume: ~$5.20 (cap $500)" in notif
+    assert "🎁 Per 1,000 volume: <b>~$5.20</b>" in notif
+    assert "🔒 Cap: $500" in notif
     assert "USDC ≈" not in notif

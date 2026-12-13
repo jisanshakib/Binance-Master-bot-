@@ -274,14 +274,16 @@ async def test_probe_signal_changed_runs_full_fetch_aggregates_saves_and_notifie
     assert len(full_calls) == 13
     assert len(db.store.leaderboard_snapshots) == 2
 
-    # Notified both EN and BN opted-in users ONCE with compact <=5-line BN/EN card + Dhaka time
+    # Notified both EN and BN opted-in users ONCE with locked Style A card + Dhaka time
     assert len(bot.sent_messages) == 2
     en_msg = next(m["text"] for m in bot.sent_messages if m["chat_id"] == USER_EN)
     bn_msg = next(m["text"] for m in bot.sent_messages if m["chat_id"] == USER_BN)
-    assert len(en_msg.splitlines()) <= 5
-    assert len(bn_msg.splitlines()) <= 5
-    assert "250 users | $200,000 volume" in en_msg and "11:59 Dhaka" in en_msg
-    assert "২৫০ জন | $200,000 volume" in bn_msg and "সকাল ১১:৫৯ Dhaka" in bn_msg
+    assert "👥 After Top 1,000: <b>250 users</b>" in en_msg
+    assert "📈 Total volume: <b>$200,000</b>" in en_msg
+    assert "🕐 11:59 Dhaka" in en_msg
+    assert "👥 Top 1,000-এর পরে: <b>২৫০ জন</b>" in bn_msg
+    assert "📈 মোট volume: <b>$200,000</b>" in bn_msg
+    assert "🕐 সকাল ১১:৫৯ Dhaka" in bn_msg
 
     # Card reflects latest After-1,000 numbers
     det_en = await db.get_event_detail(ev["id"], "en")

@@ -115,12 +115,16 @@ def test_short_leaderboard_card_exact_bn_and_en_format_stats_no_raw_url_no_top1(
         ranked_total=1485,
     )
     en_lines = en_html.splitlines()
-    assert len(en_lines) == 5
-    assert en_lines[0] == "🏆 Season 16 Leaderboard Updated"
-    assert en_lines[1] == "After Top 1,000: 485 users | $227,253 volume"
-    assert en_lines[2] == "Per 1,000 volume: ~0.352 BNB (cap 0.1)"
-    assert en_lines[3] == "Updated: 07:59 Dhaka"
-    assert en_lines[4] == f'📢 <a href="{OFFICIAL_URL}">Official Binance Link</a>'
+    assert en_lines == [
+        "🏆 <b>Season 16 Leaderboard Updated</b>",
+        "",
+        "👥 After Top 1,000: <b>485 users</b>",
+        "📈 Total volume: <b>$227,253</b>",
+        "🎁 Per 1,000 volume: <b>~0.352 BNB</b>",
+        "🔒 Cap: 0.1 BNB",
+        "",
+        f'🕐 07:59 Dhaka · 📢 <a href="{OFFICIAL_URL}">Official Link</a>',
+    ]
 
     # Visible text (HTML stripped) has ZERO raw URL, ZERO long title, ZERO Top 1, ZERO tier cutoffs/end date
     en_visible = strip_html_to_plain_text(en_html)
@@ -141,17 +145,21 @@ def test_short_leaderboard_card_exact_bn_and_en_format_stats_no_raw_url_no_top1(
         ranked_total=1485,
     )
     bn_lines = bn_html.splitlines()
-    assert len(bn_lines) == 5
-    assert bn_lines[0] == "🏆 Season 16 লিডারবোর্ড আপডেট"
-    assert bn_lines[1] == "Top 1,000-এর পরে: ৪৮৫ জন | $227,253 volume"
-    assert bn_lines[2] == "প্রতি 1,000 volume-এ: ~0.352 BNB (cap 0.1)"
-    assert bn_lines[3] == "আপডেট: সকাল ৭:৫৯ Dhaka"
-    assert bn_lines[4] == f'📢 <a href="{OFFICIAL_URL}">অফিসিয়াল Binance লিংক</a>'
+    assert bn_lines == [
+        "🏆 <b>Season 16 লিডারবোর্ড আপডেট</b>",
+        "",
+        "👥 Top 1,000-এর পরে: <b>৪৮৫ জন</b>",
+        "📈 মোট volume: <b>$227,253</b>",
+        "🎁 প্রতি 1,000 volume-এ: <b>~0.352 BNB</b>",
+        "🔒 Cap: 0.1 BNB",
+        "",
+        f'🕐 সকাল ৭:৫৯ Dhaka · 📢 <a href="{OFFICIAL_URL}">অফিসিয়াল লিংক</a>',
+    ]
     assert "https://" not in strip_html_to_plain_text(bn_html)
 
 
 def test_short_card_unavailable_after_1000_uses_single_honest_line_and_html_escaping() -> None:
-    """Unavailable after-1,000 data replaces the two stat lines with one honest line; HTML escaped safely."""
+    """Unavailable after-1,000 data replaces the stat block with one honest line; HTML escaped safely."""
     clear_after_1000_cache()
     ev, det_en, det_bn = _spot_event_and_details(
         season="<b>Special & Promo</b>",
@@ -161,27 +169,31 @@ def test_short_card_unavailable_after_1000_uses_single_honest_line_and_html_esca
 
     en_html = render_leaderboard_notification_short(ev, det_en, "en", binance_updated_at=upd_utc)
     en_lines = en_html.splitlines()
-    assert len(en_lines) == 4
-    assert "&lt;b&gt;Special &amp; Promo&lt;/b&gt;" in en_lines[0]
-    assert en_lines[1] == "After Top 1,000: not published yet"
-    assert en_lines[2] == "Updated: 20:15 Dhaka"
-    assert en_lines[3] == "📢 Official Binance Link"
+    assert en_lines == [
+        "🏆 <b>&lt;b&gt;Special &amp; Promo&lt;/b&gt; Leaderboard Updated</b>",
+        "",
+        "👥 After Top 1,000: not published yet",
+        "",
+        "🕐 20:15 Dhaka · 📢 Official Link",
+    ]
     assert "evil.example.com" not in en_html
 
     bn_html = render_leaderboard_notification_short(ev, det_bn, "bn", binance_updated_at=upd_utc)
     bn_lines = bn_html.splitlines()
-    assert len(bn_lines) == 4
-    assert bn_lines[1] == "Top 1,000-এর পরে: এখনো প্রকাশিত হয়নি"
-    assert bn_lines[2] == "আপডেট: রাত ৮:১৫ Dhaka"
-    assert bn_lines[3] == "📢 অফিসিয়াল Binance লিংক"
+    assert bn_lines == [
+        "🏆 <b>&lt;b&gt;Special &amp; Promo&lt;/b&gt; লিডারবোর্ড আপডেট</b>",
+        "",
+        "👥 Top 1,000-এর পরে: এখনো প্রকাশিত হয়নি",
+        "",
+        "🕐 রাত ৮:১৫ Dhaka · 📢 অফিসিয়াল লিংক",
+    ]
 
     # Also verify under_1000 honest line
     ev_ok, det_en_ok, _ = _spot_event_and_details()
     under_html = render_leaderboard_notification_short(
         ev_ok, det_en_ok, "en", binance_updated_at=upd_utc, ranked_total=420
     )
-    assert len(under_html.splitlines()) == 4
-    assert "420 ranked" in under_html
+    assert "👥 After Top 1,000: not yet (<b>420</b> ranked)" in under_html
     assert format_dhaka_time_short(datetime(2026, 12, 13, 8, 5, tzinfo=timezone.utc), "bn") == "দুপুর ২:০৫ Dhaka"
 
 
@@ -240,8 +252,8 @@ async def test_html_entity_error_falls_back_to_plain_text_without_raw_url_and_lo
     assert delivered.get("disable_web_page_preview") is True
     assert "https://" not in delivered["text"]
     assert "wh***1" not in delivered["text"]
-    assert "📢 Official Binance Link" in delivered["text"]
-    assert len(delivered["text"].splitlines()) == 5
+    assert "📢 Official Link" in delivered["text"]
+    assert len(delivered["text"].splitlines()) == 8
     assert any(e["error_type"] == "TelegramHtmlEntityError" for e in db.store.error_logs)
 
 
@@ -351,15 +363,18 @@ async def test_auto_probe_and_manual_update_send_identical_short_template_once_p
     assert len(bot.sent_messages) == 2
     manual_msg = bot.sent_messages[1]["text"]
 
-    # Compare structural shape of auto_msg and manual_msg (identical short template!)
+    # Compare structural shape of auto_msg and manual_msg (identical Style A template!)
     for msg in (auto_msg, manual_msg):
         lines = msg.splitlines()
-        assert len(lines) == 5
-        assert lines[0] == "🏆 Season 16 Leaderboard Updated"
-        assert lines[1].startswith("After Top 1,000: ")
-        assert lines[2].startswith("Per 1,000 volume: ~")
-        assert lines[3].startswith("Updated: ") and lines[3].endswith(" Dhaka")
-        assert lines[4] == f'📢 <a href="{OFFICIAL_URL}">Official Binance Link</a>'
+        assert len(lines) == 8
+        assert lines[0] == "🏆 <b>Season 16 Leaderboard Updated</b>"
+        assert lines[1] == ""
+        assert lines[2].startswith("👥 After Top 1,000: <b>")
+        assert lines[3].startswith("📈 Total volume: <b>$")
+        assert lines[4].startswith("🎁 Per 1,000 volume: <b>~")
+        assert lines[5].startswith("🔒 Cap: ")
+        assert lines[6] == ""
+        assert lines[7].startswith("🕐 ") and f'Dhaka · 📢 <a href="{OFFICIAL_URL}">Official Link</a>' in lines[7]
         assert "topSecretUser_" not in msg
         assert "https://" not in strip_html_to_plain_text(msg)
 

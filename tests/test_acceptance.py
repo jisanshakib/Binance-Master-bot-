@@ -291,13 +291,14 @@ async def test_acceptance_04_spot_season_16_and_rank_reconciliation() -> None:
     assert len(det["rank_table_json"]) == 10
     assert len(det["extra_json"]["sprint_rounds"]) == 2
 
-    # User-facing Spot card is the compact version
+    # User-facing Spot card is the locked Style 1 version
     rendered = render_event_detail(ev, det, "en")
-    assert "Spot Season 16 — 400 BNB" in rendered
-    assert "ETH/USDC, SIGN/USDT" in rendered
-    assert "Min: 500 USD" in rendered
-    assert "Ends: 2026-12-17 16:00 Dhaka" in rendered
-    assert "After Top 1,000: not published yet" in rendered
+    assert "🏆 <b>Spot Season 16</b>" in rendered
+    assert "💰 Prize: 400 BNB" in rendered
+    assert "ETH/USDC · SIGN/USDT" in rendered
+    assert "Minimum volume: 500 USD" in rendered
+    assert "🟢 Running · Ends 17 Dec, 16:00 Dhaka" in rendered
+    assert "👥 After Top 1,000: not published yet" in rendered
     assert "Main Rank Table" not in rendered
     assert "Sprint Rounds" not in rendered
     assert 'href="https://www.binance.com/en/support/announcement/detail/spot-tournament-s16"' in rendered
@@ -948,8 +949,8 @@ async def test_all_remaining_templates_and_7day_ended_rule() -> None:
     assert "Leader 15%" in team_det["extra_json"]["team_split"]
     team_text = render_event_detail(team_ev, team_det, "en")
     assert "650,000 USDC" in team_text
-    assert "BTC/USDC, ETH/USDC" in team_text
-    assert "After Top 1,000: not published yet" in team_text
+    assert "BTC/USDC · ETH/USDC" in team_text
+    assert "👥 After Top 1,000: not published yet" in team_text
 
     ap_cand = EventCandidate(
         source="binance_alpha",

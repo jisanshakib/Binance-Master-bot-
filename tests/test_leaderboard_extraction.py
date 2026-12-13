@@ -220,8 +220,9 @@ async def test_missing_page_aborts_whole_snapshot_and_keeps_last_good_data() -> 
     assert after_fail_snap["snapshot_hash"] == good_snap["snapshot_hash"]
     det_en = await db.get_event_detail(ev["id"], "en")
     en_card = render_event_detail(ev, det_en, "en", snapshot=after_fail_snap)
-    assert "After Top 1,000: 545 users | $286,246.85 volume" in en_card
-    assert "Leaderboard: 2026-12-12 18:00 Dhaka" in en_card
+    assert "👥 After Top 1,000: <b>545 users</b>" in en_card
+    assert "📈 Total volume: <b>$286,247</b>" in en_card
+    assert "🕐 Leaderboard: 18:00 Dhaka" in en_card
     assert "0 users" not in en_card
     assert "$0" not in en_card
 
@@ -304,8 +305,8 @@ async def test_decimal_math_season15_season16_and_under_1000_zero_volume_edge_ca
 
     en_card = render_event_detail(ev, det_en, "en", snapshot=snap)
     bn_card = render_event_detail(ev, det_bn, "bn", snapshot=snap)
-    assert "After Top 1,000: not yet (640 ranked)" in en_card
-    assert "Top 1,000-এর পরে: এখনো শুরু হয়নি (র‍্যাংকড: ৬৪০)" in bn_card
+    assert "👥 After Top 1,000: not yet (<b>640</b> ranked)" in en_card
+    assert "👥 Top 1,000-এর পরে: এখনো শুরু হয়নি (<b>৬৪০</b> র‍্যাংকড)" in bn_card
     assert "0 users" not in en_card
     assert "$0" not in en_card
     assert "not published" not in en_card
@@ -395,12 +396,16 @@ async def test_hash_change_notifies_once_and_persists_across_worker_restart() ->
         bn_card = render_event_detail(ev, det_bn, "bn", snapshot=snap)
 
         # 50 users * $520 = $26,000; 1,600,000 / 26,000 * 1,000 = 61,538.46 -> ~61,538 SENT
-        assert "After Top 1,000: 50 users | $26,000 volume" in en_card
-        assert "Per 1,000 volume: ~61,538 SENT (cap 2,000)" in en_card
-        assert "Leaderboard: 2026-12-12 23:59 Dhaka" in en_card
-        assert "Top 1,000-এর পরে: ৫০ জন | $26,000 volume" in bn_card
-        assert "প্রতি 1,000 volume-এ: ~61,538 SENT (cap 2,000)" in bn_card
-        assert "লিডারবোর্ড: 2026-12-12 রাত ১১:৫৯ Dhaka" in bn_card
+        assert "👥 After Top 1,000: <b>50 users</b>" in en_card
+        assert "📈 Total volume: <b>$26,000</b>" in en_card
+        assert "🎁 Per 1,000 volume: <b>~61,538 SENT</b>" in en_card
+        assert "🔒 Cap: 2,000 SENT" in en_card
+        assert "🕐 Leaderboard: 23:59 Dhaka" in en_card
+        assert "👥 Top 1,000-এর পরে: <b>৫০ জন</b>" in bn_card
+        assert "📈 মোট volume: <b>$26,000</b>" in bn_card
+        assert "🎁 প্রতি 1,000 volume-এ: <b>~61,538 SENT</b>" in bn_card
+        assert "🔒 Cap: 2,000 SENT" in bn_card
+        assert "🕐 লিডারবোর্ড: রাত ১১:৫৯" in bn_card
         assert not SCI_NOTATION_RE.search(en_card)
         assert not SCI_NOTATION_RE.search(bn_card)
 
@@ -568,10 +573,14 @@ async def test_step_3a_admin_manual_after_1000_entry_and_bn_en_card_rendering() 
     en_card = render_event_detail(ev, det_en, "en", snapshot=None)
     bn_card = render_event_detail(ev, det_bn, "bn", snapshot=None)
 
-    assert "After Top 1,000: 545 users | $286,246.85 volume" in en_card
-    assert "Per 1,000 volume: ~5,590 SENT (cap 2,000)" in en_card
+    assert "👥 After Top 1,000: <b>545 users</b>" in en_card
+    assert "📈 Total volume: <b>$286,247</b>" in en_card
+    assert "🎁 Per 1,000 volume: <b>~5,590 SENT</b>" in en_card
+    assert "🔒 Cap: 2,000 SENT" in en_card
     assert "(admin)" in en_card
 
-    assert "Top 1,000-এর পরে: ৫৪৫ জন | $286,246.85 volume" in bn_card
-    assert "প্রতি 1,000 volume-এ: ~5,590 SENT (cap 2,000)" in bn_card
+    assert "👥 Top 1,000-এর পরে: <b>৫৪৫ জন</b>" in bn_card
+    assert "📈 মোট volume: <b>$286,247</b>" in bn_card
+    assert "🎁 প্রতি 1,000 volume-এ: <b>~5,590 SENT</b>" in bn_card
+    assert "🔒 Cap: 2,000 SENT" in bn_card
     assert "(অ্যাডমিন)" in bn_card

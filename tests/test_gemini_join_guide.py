@@ -363,7 +363,7 @@ async def test_new_event_auto_generates_bn_en_explanation_all_5_categories_and_s
     spot_bn = await db.get_event_detail(spot_ev["id"], "bn")
     spot_card_en = render_event_detail(spot_ev, spot_en, "en")
     assert "🪜 How to join:" not in spot_card_en  # Spot card stays short!
-    assert "ETH/USDC, SIGN/USDT" in spot_card_en
+    assert "ETH/USDC · SIGN/USDT" in spot_card_en
 
     ctx = FakeContext(bot, {"db": db, "cache": cache})
     u_en = FakeUpdate(USER_EN)

@@ -103,31 +103,41 @@ async def test_exact_compact_spot_card_en_and_bn_shape_and_removed_fields() -> N
     en_html = render_event_detail(ev, det_en, "en", snapshot=snap)
     bn_html = render_event_detail(ev, det_bn, "bn", snapshot=snap)
 
-    # Zero blank lines
     en_raw_lines = en_html.split("\n")
     bn_raw_lines = bn_html.split("\n")
-    assert all(line.strip() != "" for line in en_raw_lines)
-    assert all(line.strip() != "" for line in bn_raw_lines)
-
     en_visible_lines = [strip_html_to_plain_text(line) for line in en_raw_lines]
     bn_visible_lines = [strip_html_to_plain_text(line) for line in bn_raw_lines]
 
     assert en_visible_lines == [
-        "🏆 Spot Season 16 — 400 BNB",
-        "🟢 Running | Ends: 2026-12-17 16:00 Dhaka",
-        "Pairs: ETH/USDC, SIGN/USDT | Min: 500 USD",
-        "After Top 1,000: 474 users | $254,394.72 volume",
-        "Per 1,000 volume: ~0.3145 BNB (cap 0.1)",
-        "Leaderboard: 2026-12-13 06:59 Dhaka",
+        "🏆 Spot Season 16",
+        "💰 Prize: 400 BNB",
+        "🟢 Running · Ends 17 Dec, 16:00 Dhaka",
+        "",
+        "📊 Pairs: ETH/USDC · SIGN/USDT",
+        "🎯 Minimum volume: 500 USD",
+        "",
+        "👥 After Top 1,000: 474 users",
+        "📈 Total volume: $254,395",
+        "🎁 Per 1,000 volume: ~0.3145 BNB",
+        "🔒 Cap: 0.1 BNB",
+        "",
+        "🕐 Leaderboard: 06:59 Dhaka",
         "📢 Official Binance Link",
     ]
     assert bn_visible_lines == [
-        "🏆 Spot Season 16 — 400 BNB",
-        "🟢 চলছে | শেষ: 2026-12-17 বিকাল ৪:০০ Dhaka",
-        "Pair: ETH/USDC, SIGN/USDT | সর্বনিম্ন: 500 USD",
-        "Top 1,000-এর পরে: ৪৭৪ জন | $254,394.72 volume",
-        "প্রতি 1,000 volume-এ: ~0.3145 BNB (cap 0.1)",
-        "লিডারবোর্ড: 2026-12-13 সকাল ৬:৫৯ Dhaka",
+        "🏆 Spot Season 16",
+        "💰 Prize: 400 BNB",
+        "🟢 চলছে · শেষ 17 Dec, বিকাল ৪:০০",
+        "",
+        "📊 Pair: ETH/USDC · SIGN/USDT",
+        "🎯 সর্বনিম্ন volume: 500 USD",
+        "",
+        "👥 Top 1,000-এর পরে: ৪৭৪ জন",
+        "📈 মোট volume: $254,395",
+        "🎁 প্রতি 1,000 volume-এ: ~0.3145 BNB",
+        "🔒 Cap: 0.1 BNB",
+        "",
+        "🕐 লিডারবোর্ড: সকাল ৬:৫৯",
         "📢 অফিসিয়াল Binance লিংক",
     ]
 
@@ -173,17 +183,27 @@ async def test_unavailable_after_1000_shows_one_short_honest_line() -> None:
     bn_lines = [strip_html_to_plain_text(x) for x in bn_html.split("\n")]
 
     assert en_lines == [
-        "🏆 Spot Season 16 — 400 BNB",
-        "🟢 Running | Ends: 2026-12-17 16:00 Dhaka",
-        "Pairs: ETH/USDC, SIGN/USDT | Min: 500 USD",
-        "After Top 1,000: not published yet",
+        "🏆 Spot Season 16",
+        "💰 Prize: 400 BNB",
+        "🟢 Running · Ends 17 Dec, 16:00 Dhaka",
+        "",
+        "📊 Pairs: ETH/USDC · SIGN/USDT",
+        "🎯 Minimum volume: 500 USD",
+        "",
+        "👥 After Top 1,000: not published yet",
+        "",
         "📢 Official Binance Link",
     ]
     assert bn_lines == [
-        "🏆 Spot Season 16 — 400 BNB",
-        "🟢 চলছে | শেষ: 2026-12-17 বিকাল ৪:০০ Dhaka",
-        "Pair: ETH/USDC, SIGN/USDT | সর্বনিম্ন: 500 USD",
-        "Top 1,000-এর পরে: এখনো প্রকাশিত হয়নি",
+        "🏆 Spot Season 16",
+        "💰 Prize: 400 BNB",
+        "🟢 চলছে · শেষ 17 Dec, বিকাল ৪:০০",
+        "",
+        "📊 Pair: ETH/USDC · SIGN/USDT",
+        "🎯 সর্বনিম্ন volume: 500 USD",
+        "",
+        "👥 Top 1,000-এর পরে: এখনো প্রকাশিত হয়নি",
+        "",
         "📢 অফিসিয়াল Binance লিংক",
     ]
     assert "0 users" not in en_html
@@ -294,14 +314,16 @@ async def test_all_user_paths_and_admin_preview_never_show_raw_url_and_match_use
         ctx,
     )
     _assert_no_raw_url_in_visible_text(r_wiz_bn["text"])
-    assert "Spot Season 99 — 250 BNB" in r_wiz_bn["text"]
+    assert "🏆 <b>Spot Season 99</b>" in r_wiz_bn["text"]
+    assert "💰 Prize: 250 BNB" in r_wiz_bn["text"]
     assert ">অফিসিয়াল Binance লিংক</a>" in r_wiz_bn["text"]
     assert "Starts:" not in r_wiz_bn["text"]
     assert "Last Updated" not in r_wiz_bn["text"]
 
     r_wiz_en = await tap_button(OWNER_ID, "🇬🇧 Preview English", ctx)
     _assert_no_raw_url_in_visible_text(r_wiz_en["text"])
-    assert "Spot Season 99 — 250 BNB" in r_wiz_en["text"]
+    assert "🏆 <b>Spot Season 99</b>" in r_wiz_en["text"]
+    assert "💰 Prize: 250 BNB" in r_wiz_en["text"]
     assert ">Official Binance Link</a>" in r_wiz_en["text"]
 
 
@@ -325,7 +347,7 @@ async def test_html_escaping_and_entity_error_plain_fallback_without_raw_url() -
 
     det_en = await db.get_event_detail(ev["id"], "en")
     rendered = render_event_detail(ev, det_en, "en", snapshot=snap)
-    assert "A&amp;B/USDT, C&lt;D&gt;/USDC" in rendered
+    assert "A&amp;B/USDT · C&lt;D&gt;/USDC" in rendered
     assert "500 USD &amp; up" in rendered
     assert "<D>" not in rendered
 
@@ -372,10 +394,10 @@ async def test_html_escaping_and_entity_error_plain_fallback_without_raw_url() -
 
 
 def test_version_bumped_and_dhaka_compact_time_formatting() -> None:
-    """Verify BOT_VERSION bumped to 1.4.4 for deploy verification and exact BN/EN Dhaka formatting."""
-    assert BOT_VERSION == "1.4.4"
+    """Verify BOT_VERSION bumped to 1.4.5 for deploy verification and exact BN/EN Dhaka formatting."""
+    assert BOT_VERSION == "1.4.7"
     hs = HealthState()
-    assert hs.build_payload()["version"] == "1.4.4"
+    assert hs.build_payload()["version"] == "1.4.7"
 
     dt_afternoon = datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc)
     dt_morning = datetime(2026, 12, 13, 0, 59, tzinfo=timezone.utc)
