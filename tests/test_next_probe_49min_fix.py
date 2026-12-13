@@ -123,8 +123,8 @@ async def _noop_sleep(_s: float) -> None:
 
 def test_legacy_leaderboard_poll_seconds_3600_cannot_hijack_5min_light_probe_and_version_146() -> None:
     """Legacy LEADERBOARD_POLL_SECONDS=3600 must NOT turn the 5-min light probe into a 60-min probe."""
-    assert BOT_VERSION == "1.5.0"
-    assert HealthState().build_payload()["version"] == "1.5.0"
+    assert BOT_VERSION == "1.6.0"
+    assert HealthState().build_payload()["version"] == "1.6.0"
 
     keys = (
         "BOT_TOKEN",

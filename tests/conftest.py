@@ -25,6 +25,7 @@ class InMemoryStore:
                 "name_bn": "বাইন্যান্স ইন্টারনাল",
                 "name_en": "Binance Internal",
                 "sort_order": 1,
+                "is_visible": True,
             },
             {
                 "id": 2,
@@ -32,6 +33,7 @@ class InMemoryStore:
                 "name_bn": "বাইন্যান্স ওয়েব৩",
                 "name_en": "Binance Web3",
                 "sort_order": 2,
+                "is_visible": True,
             },
             {
                 "id": 3,
@@ -39,6 +41,7 @@ class InMemoryStore:
                 "name_bn": "বাইন্যান্স আলফা",
                 "name_en": "Binance Alpha",
                 "sort_order": 3,
+                "is_visible": True,
             },
         ]
         self.subcategories: list[dict[str, Any]] = [
@@ -235,6 +238,21 @@ class InMemoryDatabase:
                 return copy.deepcopy(c)
         return None
 
+    async def get_category_by_key(self, key: str) -> dict[str, Any] | None:
+        for c in self.store.categories:
+            if c["key"] == key:
+                return copy.deepcopy(c)
+        return None
+
+    async def set_category_visibility(
+        self, category_id: int, is_visible: bool
+    ) -> dict[str, Any] | None:
+        for c in self.store.categories:
+            if c["id"] == int(category_id):
+                c["is_visible"] = bool(is_visible)
+                return copy.deepcopy(c)
+        return None
+
     async def list_subcategories(self, category_id: int) -> list[dict[str, Any]]:
         return copy.deepcopy(
             sorted(
@@ -252,6 +270,7 @@ class InMemoryDatabase:
                     out["category_key"] = cat["key"]
                     out["category_name_bn"] = cat["name_bn"]
                     out["category_name_en"] = cat["name_en"]
+                    out["category_is_visible"] = bool(cat.get("is_visible", True))
                 return out
         return None
 
@@ -300,6 +319,13 @@ class InMemoryDatabase:
         )
         if not det:
             return None
+        sub = await self.get_subcategory(ev["subcategory_id"])
+        if sub:
+            ev["category_id"] = sub["category_id"]
+            ev["category_key"] = sub.get("category_key")
+            ev["category_is_visible"] = bool(sub.get("category_is_visible", True))
+        else:
+            ev["category_is_visible"] = True
         return ev, det
 
     async def list_visible_events_for_subcategory(
@@ -307,6 +333,9 @@ class InMemoryDatabase:
     ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
         now_dt = now_utc or datetime.now(timezone.utc)
         cutoff = now_dt - timedelta(days=7)
+        sub = await self.get_subcategory(subcategory_id)
+        if sub is not None and not sub.get("category_is_visible", True):
+            return []
         matched = []
         for ev in self.store.events.values():
             if ev["subcategory_id"] != subcategory_id:
@@ -411,11 +440,21 @@ class InMemoryDatabase:
     async def list_running_spot_events_with_details(
         self, language: str
     ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+        sub_vis = {
+            s["id"]: bool(
+                next(
+                    (c.get("is_visible", True) for c in self.store.categories if c["id"] == s["category_id"]),
+                    True,
+                )
+            )
+            for s in self.store.subcategories
+        }
         pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
         for ev in self.store.events.values():
             if (
                 ev["event_type"] == "spot_tournament"
                 and ev["status"] == "running"
+                and sub_vis.get(ev["subcategory_id"], True)
                 and not ev["is_hidden"]
                 and not ev["needs_review"]
             ):
@@ -670,15 +709,29 @@ class InMemoryDatabase:
         dedupe_key: str | None,
         sent_count: int,
         failed_count: int,
+        *,
+        suppressed: bool = False,
+        suppressed_reason: str | None = None,
     ) -> None:
+        ev_str = str(event_id) if event_id else None
+        if dedupe_key is not None:
+            for existing in self.store.notifications_log:
+                if (
+                    existing["event_id"] == ev_str
+                    and existing["kind"] == kind
+                    and existing["dedupe_key"] == dedupe_key
+                ):
+                    return
         self.store.notifications_log.append(
             {
-                "event_id": str(event_id) if event_id else None,
+                "event_id": ev_str,
                 "kind": kind,
                 "dedupe_key": dedupe_key,
                 "sent_at": datetime.now(timezone.utc),
                 "sent_count": sent_count,
                 "failed_count": failed_count,
+                "suppressed": bool(suppressed),
+                "suppressed_reason": suppressed_reason,
             }
         )
 

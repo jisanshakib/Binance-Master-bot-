@@ -1,7 +1,7 @@
 -- ============================================================================
 -- Binance Events Telegram Bot — ONE Complete Database SQL File (db/schema.sql)
 -- ============================================================================
--- Schema Version : 1.5.0
+-- Schema Version : 1.6.0
 -- Last Updated   : 2026-12-13
 --
 -- WHAT THIS FILE IS (Simple Guide):
@@ -53,7 +53,8 @@ CREATE TABLE IF NOT EXISTS public.categories (
     key text NOT NULL UNIQUE,
     name_bn text NOT NULL,
     name_en text NOT NULL,
-    sort_order int NOT NULL DEFAULT 0
+    sort_order int NOT NULL DEFAULT 0,
+    is_visible boolean NOT NULL DEFAULT true
 );
 
 -- 4. Sub-categories (extensible in DB; shipped bot seeds exact 5-item tree)
@@ -155,7 +156,9 @@ CREATE TABLE IF NOT EXISTS public.notifications_log (
     dedupe_key text,
     sent_at timestamptz NOT NULL DEFAULT now(),
     sent_count int NOT NULL DEFAULT 0,
-    failed_count int NOT NULL DEFAULT 0
+    failed_count int NOT NULL DEFAULT 0,
+    suppressed boolean NOT NULL DEFAULT false,
+    suppressed_reason text
 );
 
 -- 11. Admin Audit Log (every admin mutation)
@@ -228,6 +231,9 @@ ALTER TABLE public.users
     ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now(),
     ADD COLUMN IF NOT EXISTS last_seen_at timestamptz NOT NULL DEFAULT now();
 
+ALTER TABLE public.categories
+    ADD COLUMN IF NOT EXISTS is_visible boolean NOT NULL DEFAULT true;
+
 ALTER TABLE public.events
     ADD COLUMN IF NOT EXISTS prize_pool_amount numeric,
     ADD COLUMN IF NOT EXISTS prize_token text,
@@ -246,7 +252,9 @@ ALTER TABLE public.event_details
 ALTER TABLE public.notifications_log
     ADD COLUMN IF NOT EXISTS dedupe_key text,
     ADD COLUMN IF NOT EXISTS sent_count int NOT NULL DEFAULT 0,
-    ADD COLUMN IF NOT EXISTS failed_count int NOT NULL DEFAULT 0;
+    ADD COLUMN IF NOT EXISTS failed_count int NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS suppressed boolean NOT NULL DEFAULT false,
+    ADD COLUMN IF NOT EXISTS suppressed_reason text;
 
 ALTER TABLE public.checker_state
     ADD COLUMN IF NOT EXISTS last_run_at timestamptz,
@@ -283,15 +291,27 @@ ALTER TABLE public.admins
 ALTER TABLE public.admins
     ADD CONSTRAINT admins_role_check CHECK (role IN ('owner', 'admin'));
 
+ALTER TABLE public.categories
+    ADD COLUMN IF NOT EXISTS is_visible boolean NOT NULL DEFAULT true;
+
 ALTER TABLE public.events
     DROP CONSTRAINT IF EXISTS events_event_type_check;
+ALTER TABLE public.categories
+    ADD COLUMN IF NOT EXISTS is_visible boolean NOT NULL DEFAULT true;
+
 ALTER TABLE public.events
     ADD CONSTRAINT events_event_type_check CHECK (
         event_type IN ('spot_tournament', 'alpha_trading', 'alpha_points', 'defi', 'booster')
     );
 
+ALTER TABLE public.categories
+    ADD COLUMN IF NOT EXISTS is_visible boolean NOT NULL DEFAULT true;
+
 ALTER TABLE public.events
     DROP CONSTRAINT IF EXISTS events_status_check;
+ALTER TABLE public.categories
+    ADD COLUMN IF NOT EXISTS is_visible boolean NOT NULL DEFAULT true;
+
 ALTER TABLE public.events
     ADD CONSTRAINT events_status_check CHECK (
         status IN ('upcoming', 'running', 'ended', 'hidden', 'deleted')

@@ -51,9 +51,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 @pytest.mark.asyncio
 async def test_gemini_default_model_35_flash_lite_request_shape_and_model_not_found_cooldown() -> None:
     """Default model is gemini-3.5-flash-lite; model_not_found triggers 1h cooldown and stops backfill loops."""
-    assert BOT_VERSION == "1.5.0"
+    assert BOT_VERSION == "1.6.0"
     assert DEFAULT_GEMINI_MODEL == "gemini-3.5-flash-lite"
-    assert HealthState().build_payload()["version"] == "1.5.0"
+    assert HealthState().build_payload()["version"] == "1.6.0"
 
     cfg = Settings(
         bot_token="123456789:ABCDEF1234567890ABCDEF1234567890",

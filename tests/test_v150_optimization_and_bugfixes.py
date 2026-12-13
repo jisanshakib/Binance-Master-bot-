@@ -358,7 +358,7 @@ async def test_home_calculator_rejects_stale_ended_event_during_volume_input() -
 
     # User opens calculator from HOME while running
     await browse_handlers.start_spot_reward_calculator(
-        FakeUpdate(701), ctx, ev["id"], origin="home", now_utc=NOW_REF
+        FakeUpdate(701), ctx, ev["id"], origin="home"
     )
     # Event ends before user submits volume
     await db.update_event_fields(ev["id"], {"status": "ended"})
@@ -369,7 +369,7 @@ async def test_home_calculator_rejects_stale_ended_event_during_volume_input() -
 
     # From DETAIL card, ended Spot event with final snapshot STILL computes cleanly
     await browse_handlers.start_spot_reward_calculator(
-        FakeUpdate(701), ctx, ev["id"], origin="detail", now_utc=NOW_REF
+        FakeUpdate(701), ctx, ev["id"], origin="detail"
     )
     reply_detail = await tap_button(701, "1000", ctx)
     assert "0.08" in reply_detail["text"] and "BNB" in reply_detail["text"]
@@ -377,8 +377,8 @@ async def test_home_calculator_rejects_stale_ended_event_during_volume_input() -
 
 def test_schema_sql_includes_v150_performance_indexes_and_version() -> None:
     """Verify v1.5.0 version bump and the 3 new idempotent indexes in db/schema.sql."""
-    assert BOT_VERSION == "1.5.0"
-    assert HealthState().build_payload()["version"] == "1.5.0"
+    assert BOT_VERSION == "1.6.0"
+    assert HealthState().build_payload()["version"] == "1.6.0"
 
     sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
     for idx_name in (
