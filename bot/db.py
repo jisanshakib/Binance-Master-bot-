@@ -50,7 +50,7 @@ REQUIRED_TABLES: tuple[str, ...] = (
 REQUIRED_COLUMNS_BY_TABLE: dict[str, tuple[str, ...]] = {
     "users": ("id", "username", "language", "notifications_on", "is_blocked", "created_at", "last_seen_at"),
     "admins": ("user_id", "username", "role", "appointed_by", "appointed_at"),
-    "categories": ("id", "key", "name_bn", "name_en", "sort_order"),
+    "categories": ("id", "key", "name_bn", "name_en", "sort_order", "is_visible"),
     "subcategories": ("id", "category_id", "key", "name_bn", "name_en", "sort_order"),
     "events": (
         "id", "source", "source_event_id", "subcategory_id", "event_type", "status",
@@ -78,6 +78,7 @@ REQUIRED_COLUMNS_BY_TABLE: dict[str, tuple[str, ...]] = {
     ),
     "notifications_log": (
         "id", "event_id", "kind", "dedupe_key", "sent_at", "sent_count", "failed_count",
+        "suppressed", "suppressed_reason",
     ),
     "audit_log": ("id", "admin_id", "action", "event_id", "details", "created_at"),
     "checker_state": (
@@ -536,6 +537,29 @@ class Database:
             row = await cur.fetchone()
             return dict(row) if row else None
 
+    async def get_category_by_key(self, key: str) -> dict[str, Any] | None:
+        async with self._tx() as conn:
+            cur = await conn.execute("SELECT * FROM categories WHERE key = %s", (key,))
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def set_category_visibility(
+        self, category_id: int, is_visible: bool
+    ) -> dict[str, Any] | None:
+        """Persist public visibility toggle for a category in Postgres (survives restarts)."""
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                """
+                UPDATE categories
+                SET is_visible = %s
+                WHERE id = %s
+                RETURNING *
+                """,
+                (bool(is_visible), int(category_id)),
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
     async def list_subcategories(self, category_id: int) -> list[dict[str, Any]]:
         async with self._tx() as conn:
             cur = await conn.execute(
@@ -548,7 +572,9 @@ class Database:
         async with self._tx() as conn:
             cur = await conn.execute(
                 """
-                SELECT s.*, c.key AS category_key, c.name_bn AS category_name_bn, c.name_en AS category_name_en
+                SELECT s.*, c.key AS category_key, c.name_bn AS category_name_bn,
+                       c.name_en AS category_name_en,
+                       COALESCE(c.is_visible, true) AS category_is_visible
                 FROM subcategories s
                 JOIN categories c ON c.id = s.category_id
                 WHERE s.id = %s
@@ -562,7 +588,9 @@ class Database:
         async with self._tx() as conn:
             cur = await conn.execute(
                 """
-                SELECT s.*, c.key AS category_key, c.name_bn AS category_name_bn, c.name_en AS category_name_en
+                SELECT s.*, c.key AS category_key, c.name_bn AS category_name_bn,
+                       c.name_en AS category_name_en,
+                       COALESCE(c.is_visible, true) AS category_is_visible
                 FROM subcategories s
                 JOIN categories c ON c.id = s.category_id
                 WHERE s.key = %s
@@ -626,6 +654,9 @@ class Database:
             cur = await conn.execute(
                 """
                 SELECT e.*,
+                       c.id AS category_id,
+                       c.key AS category_key,
+                       COALESCE(c.is_visible, true) AS category_is_visible,
                        COALESCE(d_req.language, d_fb.language) AS d_language,
                        COALESCE(d_req.title, d_fb.title) AS d_title,
                        COALESCE(d_req.short_title, d_fb.short_title) AS d_short_title,
@@ -634,6 +665,8 @@ class Database:
                        COALESCE(d_req.rank_table_json, d_fb.rank_table_json) AS d_rank_table_json,
                        COALESCE(d_req.extra_json, d_fb.extra_json) AS d_extra_json
                 FROM events e
+                LEFT JOIN subcategories s ON s.id = e.subcategory_id
+                LEFT JOIN categories c ON c.id = s.category_id
                 LEFT JOIN event_details d_req
                     ON d_req.event_id = e.id AND d_req.language = %s
                 LEFT JOIN event_details d_fb
@@ -647,6 +680,7 @@ class Database:
             if not row or row.get("d_language") is None:
                 return None
             ev_dict = dict(row)
+            ev_dict["category_is_visible"] = bool(ev_dict.get("category_is_visible", True))
             detail = {
                 "event_id": ev_dict["id"],
                 "language": ev_dict.pop("d_language"),
@@ -683,11 +717,14 @@ class Database:
                        COALESCE(d_req.rank_table_json, d_en.rank_table_json) AS d_rank_table_json,
                        COALESCE(d_req.extra_json, d_en.extra_json) AS d_extra_json
                 FROM events e
+                JOIN subcategories s ON s.id = e.subcategory_id
+                JOIN categories c ON c.id = s.category_id
                 LEFT JOIN event_details d_req
                     ON d_req.event_id = e.id AND d_req.language = %s
                 LEFT JOIN event_details d_en
                     ON d_en.event_id = e.id AND d_en.language = 'en'
                 WHERE e.subcategory_id = %s
+                  AND c.is_visible = true
                   AND e.is_hidden = false
                   AND e.needs_review = false
                   AND e.status IN ('running', 'upcoming', 'ended')
@@ -855,12 +892,15 @@ class Database:
                        COALESCE(d_req.rank_table_json, d_en.rank_table_json) AS d_rank_table_json,
                        COALESCE(d_req.extra_json, d_en.extra_json) AS d_extra_json
                 FROM events e
+                JOIN subcategories s ON s.id = e.subcategory_id
+                JOIN categories c ON c.id = s.category_id
                 LEFT JOIN event_details d_req
                     ON d_req.event_id = e.id AND d_req.language = %s
                 LEFT JOIN event_details d_en
                     ON d_en.event_id = e.id AND d_en.language = 'en'
                 WHERE e.event_type = 'spot_tournament'
                   AND e.status = 'running'
+                  AND c.is_visible = true
                   AND e.is_hidden = false
                   AND e.needs_review = false
                 ORDER BY e.end_at ASC
@@ -1356,17 +1396,29 @@ class Database:
         dedupe_key: str | None,
         sent_count: int,
         failed_count: int,
+        *,
+        suppressed: bool = False,
+        suppressed_reason: str | None = None,
     ) -> None:
         async with self._tx() as conn:
             await conn.execute(
                 """
                 INSERT INTO notifications_log (
-                    event_id, kind, dedupe_key, sent_at, sent_count, failed_count
+                    event_id, kind, dedupe_key, sent_at, sent_count, failed_count,
+                    suppressed, suppressed_reason
                 )
-                VALUES (%s::uuid, %s, %s, now(), %s, %s)
+                VALUES (%s::uuid, %s, %s, now(), %s, %s, %s, %s)
                 ON CONFLICT DO NOTHING
                 """,
-                (_to_uuid_str(event_id), kind, dedupe_key, sent_count, failed_count),
+                (
+                    _to_uuid_str(event_id),
+                    kind,
+                    dedupe_key,
+                    sent_count,
+                    failed_count,
+                    bool(suppressed),
+                    suppressed_reason,
+                ),
             )
 
     # ------------------------------------------------------------------

@@ -61,6 +61,21 @@ class NotificationService:
             return False
         return True
 
+    async def _check_event_category_visibility(
+        self,
+        event: dict[str, Any],
+        subcat: dict[str, Any] | None = None,
+    ) -> tuple[bool, str]:
+        """Check live DB category visibility for public broadcasts (never blocks admin alerts)."""
+        sub = subcat
+        if sub is None and event.get("subcategory_id") is not None:
+            sub = await self.db.get_subcategory(int(event["subcategory_id"]))
+        if not sub:
+            return True, "unknown"
+        return bool(sub.get("category_is_visible", True)), str(
+            sub.get("category_key") or "unknown"
+        )
+
     @staticmethod
     def _is_session_active(session: dict[str, Any] | None, now: datetime) -> bool:
         if not session or not session.get("keyboard_rows"):
@@ -251,6 +266,8 @@ class NotificationService:
         kind: str,
         dedupe_key: str,
         message_builder: Any,
+        *,
+        subcat: dict[str, Any] | None = None,
     ) -> tuple[int, int]:
         """Broadcast localized messages while preserving each user's current reply keyboard."""
         event_id = str(event["id"])
@@ -269,6 +286,27 @@ class NotificationService:
                     event_id,
                     kind,
                     dedupe_key,
+                )
+                return 0, 0
+
+            cat_visible, cat_key = await self._check_event_category_visibility(
+                event, subcat=subcat
+            )
+            if not cat_visible:
+                logger.info(
+                    "Suppressed %s notification for event_id=%s (category '%s' hidden for public)",
+                    kind,
+                    event_id,
+                    cat_key,
+                )
+                await self.db.log_notification(
+                    event_id,
+                    kind,
+                    dedupe_key,
+                    0,
+                    0,
+                    suppressed=True,
+                    suppressed_reason=f"category_hidden:{cat_key}",
                 )
                 return 0, 0
 
@@ -364,7 +402,9 @@ class NotificationService:
                 official_url=format_official_hyperlink(raw_official_url, lang, with_icon=False),
             )
 
-        return await self.broadcast(event, "new_event", "new_event", _build)
+        return await self.broadcast(
+            event, "new_event", "new_event", _build, subcat=subcat
+        )
 
     async def notify_owner_missing_event_id(self, event: dict[str, Any]) -> bool:
         """Alert the owner when a new Spot Tournament is detected without a Leaderboard Resource ID.

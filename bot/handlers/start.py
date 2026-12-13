@@ -100,6 +100,8 @@ async def build_main_menu_layout(
     rows: list[list[str]] = []
     bmap: dict[str, dict[str, Any]] = {}
     for cat in categories:
+        if not cat.get("is_visible", True):
+            continue
         name = cat["name_bn"] if lang == "bn" else cat["name_en"]
         icon = {
             "binance_internal": "🏦",
@@ -157,7 +159,8 @@ async def show_main_menu(
 
     norm = normalize_lang(lang)
     rows, bmap = await build_main_menu_layout(db, norm, cache=cache)
-    body = t(norm, "main_menu_title")
+    has_visible_cats = any(v.get("action") == "cat" for v in bmap.values())
+    body = t(norm, "main_menu_title") if has_visible_cats else t(norm, "main_menu_all_hidden")
     if prefix_note:
         body = f"{prefix_note}\n\n{body}"
     await show_screen(

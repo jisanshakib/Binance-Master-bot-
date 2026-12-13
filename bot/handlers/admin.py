@@ -312,6 +312,7 @@ async def show_admin_menu(
         rev_lbl = t(lang, "btn_admin_needs_review", count=counts["review_events"])
         add_lbl = t(lang, "btn_admin_manual_add")
         err_lbl = t(lang, "btn_admin_error_logs")
+        cat_vis_lbl = t(lang, "btn_admin_cat_visibility")
         stats_lbl = t(lang, "btn_admin_stats")
         lang_lbl = t(lang, "btn_panel_lang")
 
@@ -319,6 +320,7 @@ async def show_admin_menu(
             [evid_lbl],
             [all_ev_lbl, rev_lbl],
             [add_lbl, err_lbl],
+            [cat_vis_lbl],
         ]
         bmap: dict[str, dict[str, Any]] = {
             evid_lbl: {"action": "adm_evid_list", "page": 0},
@@ -326,6 +328,7 @@ async def show_admin_menu(
             rev_lbl: {"action": "adm_list", "filter": "review", "page": 0},
             add_lbl: {"action": "wiz_start"},
             err_lbl: {"action": "adm_err_home"},
+            cat_vis_lbl: {"action": "adm_cat_vis"},
             stats_lbl: {"action": "adm_stats"},
             lang_lbl: {"action": "adm_lang"},
         }
@@ -450,6 +453,12 @@ async def _dispatch_admin_action(
         await show_admin_menu(update, context)
     elif act == "adm_stats":
         await _show_admin_stats(update, context)
+    elif act == "adm_cat_vis":
+        await _show_admin_category_visibility(update, context)
+    elif act == "adm_cat_toggle":
+        await _admin_toggle_category_visibility(
+            update, context, int(action_obj["category_id"])
+        )
     elif act == "adm_events":
         await _show_admin_events_filter(update, context)
     elif act == "adm_list":
@@ -652,6 +661,136 @@ async def handle_admin_text_input(
         await _wiz_receive_official_url(update, context, session)
     else:
         await show_admin_menu(update, context)
+
+
+# ------------------------------------------------------------------
+# Category Visibility Controls (Owner + Appointed Admins, Public-Only Effect)
+# ------------------------------------------------------------------
+_CAT_VIS_ICONS: dict[str, str] = {
+    "binance_internal": "🏦",
+    "binance_web3": "🌐",
+    "binance_alpha": "🔺",
+}
+
+
+def format_category_visibility_button(cat: dict[str, Any], lang: str) -> str:
+    """Format an independent category visibility toggle button label in BN or EN."""
+    icon = _CAT_VIS_ICONS.get(str(cat.get("key") or ""), "📂")
+    cat_name = str(cat.get("name_en") or cat.get("name_bn") or cat.get("key") or "")
+    is_visible = bool(cat.get("is_visible", True))
+    state_lbl = t(
+        lang,
+        "cat_vis_state_showing" if is_visible else "cat_vis_state_hidden",
+    )
+    return f"{icon} {cat_name} — {state_lbl}"
+
+
+async def _show_admin_category_visibility(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    prefix_note: str | None = None,
+) -> None:
+    user_id = update.effective_user.id
+    if not await _is_live_admin(context, user_id):
+        await show_main_menu(update, context)
+        return
+
+    db = context.bot_data["db"]
+    lang = await _get_admin_lang(db, user_id)
+    cats = await db.list_categories()
+
+    rows: list[list[str]] = []
+    bmap: dict[str, dict[str, Any]] = {}
+    for cat in cats:
+        btn_lbl = format_category_visibility_button(cat, lang)
+        rows.append([btn_lbl])
+        bmap[btn_lbl] = {
+            "action": "adm_cat_toggle",
+            "category_id": int(cat["id"]),
+        }
+
+    back_lbl = t(lang, "btn_back")
+    panel_lbl = t(lang, "btn_admin_panel")
+    rows.append([back_lbl, panel_lbl])
+    bmap[back_lbl] = {"action": "adm_menu"}
+    bmap[panel_lbl] = {"action": "adm_menu"}
+
+    text = t(lang, "admin_cat_vis_header")
+    if prefix_note:
+        text = f"{prefix_note}\n\n{text}"
+
+    await show_screen(
+        update,
+        context,
+        screen="adm_cat_visibility",
+        text=text,
+        rows=rows,
+        button_map=bmap,
+        lang=lang,
+    )
+
+
+async def _admin_toggle_category_visibility(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    category_id: int,
+) -> None:
+    user_id = update.effective_user.id
+    role = await resolve_user_role(context, user_id)
+    if role not in ("owner", "admin"):
+        await show_main_menu(update, context)
+        return
+
+    db = context.bot_data["db"]
+    lang = await _get_admin_lang(db, user_id)
+    cat = await db.get_category(int(category_id))
+    if not cat:
+        await _show_admin_category_visibility(update, context)
+        return
+
+    old_visible = bool(cat.get("is_visible", True))
+    new_visible = not old_visible
+    updated = await db.set_category_visibility(int(cat["id"]), new_visible)
+    if updated is None:
+        await _show_admin_category_visibility(update, context)
+        return
+
+    cache = context.bot_data.get("cache")
+    if cache is not None:
+        if hasattr(cache, "invalidate_category_visibility"):
+            cache.invalidate_category_visibility()
+        else:
+            cache.invalidate_categories()
+
+    changed_at = datetime.now(timezone.utc)
+    await db.log_audit(
+        user_id,
+        "category_visibility_change",
+        None,
+        {
+            "admin_id": user_id,
+            "admin_role": role,
+            "admin_username": getattr(update.effective_user, "username", None),
+            "category_id": int(cat["id"]),
+            "category_key": str(cat.get("key") or ""),
+            "category_name_en": str(cat.get("name_en") or ""),
+            "old_visible": old_visible,
+            "new_visible": new_visible,
+            "new_state": "showing" if new_visible else "hidden",
+            "changed_at_utc": changed_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        },
+    )
+
+    display_name = (
+        f"{cat.get('name_bn')} ({cat.get('name_en')})"
+        if lang == "bn" and cat.get("name_bn") and cat.get("name_en")
+        else str(cat.get("name_en") or cat.get("name_bn") or cat.get("key") or "")
+    )
+    confirm_key = (
+        "admin_cat_vis_shown_confirm" if new_visible else "admin_cat_vis_hidden_confirm"
+    )
+    confirm_msg = t(lang, confirm_key, category=escape(display_name))
+    await _show_admin_category_visibility(update, context, prefix_note=confirm_msg)
 
 
 # ------------------------------------------------------------------

@@ -87,6 +87,11 @@ async def show_category(
     if not cat:
         await show_main_menu(update, context, lang=lang)
         return
+    if not cat.get("is_visible", True):
+        await show_main_menu(
+            update, context, lang=lang, prefix_note=t(lang, "cat_hidden_notice")
+        )
+        return
 
     subcats = await _get_cached_subcategories(context, cat_id)
     cat_name = cat["name_bn"] if lang == "bn" else cat["name_en"]
@@ -153,6 +158,11 @@ async def show_subcategory(
         sub = await db.get_subcategory(subcat_id)
         if not sub:
             await show_main_menu(update, context, lang=lang)
+            return
+        if not sub.get("category_is_visible", True):
+            await show_main_menu(
+                update, context, lang=lang, prefix_note=t(lang, "cat_hidden_notice")
+            )
             return
 
         if is_refresh:
@@ -343,6 +353,11 @@ async def show_event_detail(
         return
 
     event, detail = pair
+    if not event.get("category_is_visible", True):
+        await show_main_menu(
+            update, context, lang=lang, prefix_note=t(lang, "cat_hidden_notice")
+        )
+        return
     if (
         event.get("is_hidden")
         or event.get("needs_review")
@@ -455,6 +470,12 @@ async def show_event_official_link(
             update, context, lang=lang, prefix_note=t(lang, "event_not_found")
         )
         return
+    sub = await db.get_subcategory(int(ev["subcategory_id"]))
+    if sub is not None and not sub.get("category_is_visible", True):
+        await show_main_menu(
+            update, context, lang=lang, prefix_note=t(lang, "cat_hidden_notice")
+        )
+        return
 
     rows, _ = _build_detail_rows_and_map(
         lang,
@@ -491,6 +512,11 @@ async def show_event_join_guide(
         )
         return
     ev, det = pair
+    if not ev.get("category_is_visible", True):
+        await show_main_menu(
+            update, context, lang=lang, prefix_note=t(lang, "cat_hidden_notice")
+        )
+        return
     if (
         ev.get("is_hidden")
         or ev.get("needs_review")
@@ -546,6 +572,11 @@ async def show_event_leaderboard(
         )
         return
     ev, det = pair
+    if not ev.get("category_is_visible", True):
+        await show_main_menu(
+            update, context, lang=lang, prefix_note=t(lang, "cat_hidden_notice")
+        )
+        return
     if (
         ev.get("is_hidden")
         or ev.get("needs_review")
@@ -660,26 +691,31 @@ async def show_spot_calculator_home_list(
         if hasattr(db, "list_running_spot_events_with_details"):
             pairs = await db.list_running_spot_events_with_details(lang)
         else:
-            raw_events = await db.list_active_events_by_type("spot_tournament")
-            running_only = [
-                ev
-                for ev in raw_events
-                if ev.get("event_type") == "spot_tournament"
-                and ev.get("status") == "running"
-                and not ev.get("is_hidden")
-                and not ev.get("needs_review")
-            ]
-            running_only.sort(
-                key=lambda e: ensure_utc(e["end_at"])
-                if isinstance(e.get("end_at"), datetime)
-                else datetime.max.replace(tzinfo=timezone.utc)
-            )
-            pairs = []
-            for ev in running_only:
-                det = await db.get_event_detail(str(ev["id"]), lang) or await db.get_event_detail(
-                    str(ev["id"]), "en"
+            cats = await get_cached_categories(context)
+            internal_cat = next((c for c in cats if c.get("key") == "binance_internal"), None)
+            if internal_cat is not None and not internal_cat.get("is_visible", True):
+                pairs = []
+            else:
+                raw_events = await db.list_active_events_by_type("spot_tournament")
+                running_only = [
+                    ev
+                    for ev in raw_events
+                    if ev.get("event_type") == "spot_tournament"
+                    and ev.get("status") == "running"
+                    and not ev.get("is_hidden")
+                    and not ev.get("needs_review")
+                ]
+                running_only.sort(
+                    key=lambda e: ensure_utc(e["end_at"])
+                    if isinstance(e.get("end_at"), datetime)
+                    else datetime.max.replace(tzinfo=timezone.utc)
                 )
-                pairs.append((ev, det or {}))
+                pairs = []
+                for ev in running_only:
+                    det = await db.get_event_detail(str(ev["id"]), lang) or await db.get_event_detail(
+                        str(ev["id"]), "en"
+                    )
+                    pairs.append((ev, det or {}))
 
         raw_pairs = [
             (format_calc_home_event_button(ev, det, lang), str(ev["id"]))
@@ -785,6 +821,16 @@ async def start_spot_reward_calculator(
         )
         return
     ev, det = pair
+    if not ev.get("category_is_visible", True):
+        if eff_origin == "home":
+            await show_spot_calculator_home_list(
+                update, context, prefix_note=t(lang, "cat_hidden_notice"), bypass_cache=True
+            )
+            return
+        await show_main_menu(
+            update, context, lang=lang, prefix_note=t(lang, "cat_hidden_notice")
+        )
+        return
     if (
         ev.get("is_hidden")
         or ev.get("needs_review")
@@ -932,6 +978,16 @@ async def handle_spot_calculator_input(
         )
         return
     ev, det = pair
+    if not ev.get("category_is_visible", True):
+        if eff_origin == "home":
+            await show_spot_calculator_home_list(
+                update, context, prefix_note=t(lang, "cat_hidden_notice"), bypass_cache=True
+            )
+            return
+        await show_main_menu(
+            update, context, lang=lang, prefix_note=t(lang, "cat_hidden_notice")
+        )
+        return
     if (
         ev.get("is_hidden")
         or ev.get("needs_review")

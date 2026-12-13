@@ -141,6 +141,14 @@ class BotCache:
         self.categories.clear()
         self.subcategories.clear()
 
+    def invalidate_category_visibility(self) -> None:
+        """Immediately evict categories + all public-facing lists/details/calculator caches on toggle."""
+        self.categories.clear()
+        self.subcategories.clear()
+        self.event_lists.clear()
+        self.event_details.clear()
+        self.calc_home_lists.clear()
+
     # ---- Event list & rendered detail (strictly separate keys for BN and EN) ----
     def get_event_list(self, subcategory_id: int, lang: str) -> tuple[bool, Any]:
         return self.event_lists.get((int(subcategory_id), lang))

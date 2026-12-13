@@ -15,6 +15,11 @@ STRINGS: dict[str, dict[str, str]] = {
             "📊 <b>Binance Events Tracker</b>\n"
             "Select a category below to browse verified Binance events:"
         ),
+        "main_menu_all_hidden": (
+            "📊 <b>Binance Events Tracker</b>\n"
+            "No event categories are currently available. Please check back later."
+        ),
+        "cat_hidden_notice": "ℹ️ This category is currently unavailable. Here is your refreshed menu:",
         "btn_main_menu": "🏠 Main Menu",
         "btn_back": "⬅️ Back",
         "btn_back_to_list": "⬅️ Back to list",
@@ -256,6 +261,25 @@ STRINGS: dict[str, dict[str, str]] = {
         "btn_admin_stats": "📊 Stats",
         "btn_owner_scan_all": "🔍 Check All Events & Add",
         "btn_admin_error_logs": "🧾 Error Logs",
+        "btn_admin_cat_visibility": "👁️ Category Visibility",
+        "cat_vis_state_showing": "🟢 Showing",
+        "cat_vis_state_hidden": "🔴 Hidden",
+        "admin_cat_vis_header": (
+            "👁️ <b>Category Visibility (Public Users)</b>\n\n"
+            "Tap any category below to flip between <b>🟢 Showing</b> and <b>🔴 Hidden</b>.\n"
+            "<i>Changes take effect immediately for public users. Admin/Owner views and background updates continue normally.</i>"
+        ),
+        "admin_cat_vis_hidden_confirm": (
+            "🔴 <b>{category}</b> is now <b>Hidden</b> from public users.\n"
+            "• Removed from public Home menu, event lists, details, join guides, and Reward Calculator.\n"
+            "• Public user notifications for this category are suppressed (not queued).\n"
+            "• Background updates and Admin/Owner views continue normally."
+        ),
+        "admin_cat_vis_shown_confirm": (
+            "🟢 <b>{category}</b> is now <b>Showing</b> to public users.\n"
+            "• Category and current events are visible again immediately.\n"
+            "• No backlog notifications will be sent for events/updates during the hidden period; only future changes will notify."
+        ),
         "btn_event_id_setup": "🆔 Event ID Setup",
         "btn_event_id_setup_missing": "🆔 Event ID Setup ({count} missing)",
         "owner_alert_missing_event_id": (
@@ -666,6 +690,11 @@ STRINGS: dict[str, dict[str, str]] = {
             "📊 <b>বাইন্যান্স ইভেন্ট ট্র্যাকার</b>\n"
             "যাচাইকৃত বাইন্যান্স ইভেন্ট দেখতে নিচের যেকোনো ক্যাটাগরি বেছে নিন:"
         ),
+        "main_menu_all_hidden": (
+            "📊 <b>বাইন্যান্স ইভেন্ট ট্র্যাকার</b>\n"
+            "বর্তমানে কোনো ইভেন্ট ক্যাটাগরি দেখানো হচ্ছে না। অনুগ্রহ করে পরে আবার দেখুন।"
+        ),
+        "cat_hidden_notice": "ℹ️ এই ক্যাটাগরিটি বর্তমানে দেখানো হচ্ছে না। আপডেট করা মেনু নিচে দেওয়া হলো:",
         "btn_main_menu": "🏠 মূল মেনু",
         "btn_back": "⬅️ পেছনে",
         "btn_back_to_list": "⬅️ তালিকায় ফিরুন",
@@ -906,6 +935,25 @@ STRINGS: dict[str, dict[str, str]] = {
         "btn_admin_stats": "📊 পরিসংখ্যান",
         "btn_owner_scan_all": "🔍 সব ইভেন্ট চেক করে যোগ করো",
         "btn_admin_error_logs": "🧾 এরর লগ",
+        "btn_admin_cat_visibility": "👁️ ক্যাটাগরি দেখানো-লুকানো",
+        "cat_vis_state_showing": "🟢 দেখানো হচ্ছে",
+        "cat_vis_state_hidden": "🔴 লুকানো",
+        "admin_cat_vis_header": (
+            "👁️ <b>ক্যাটাগরি দেখানো-লুকানো (পাবলিক ইউজার)</b>\n\n"
+            "যেকোনো ক্যাটাগরিতে ট্যাপ করে <b>🟢 দেখানো হচ্ছে</b> এবং <b>🔴 লুকানো</b> পরিবর্তন করুন।\n"
+            "<i>পরিবর্তন সাথে সাথেই পাবলিক ইউজারদের জন্য কার্যকর হবে। অ্যাডমিন/ওনার ভিউ এবং ব্যাকগ্রাউন্ড আপডেট স্বাভাবিকভাবে চলবে।</i>"
+        ),
+        "admin_cat_vis_hidden_confirm": (
+            "🔴 <b>{category}</b> এখন পাবলিক ইউজারদের জন্য <b>লুকানো (Hidden)</b> হয়েছে।\n"
+            "• পাবলিক হোম মেনু, ইভেন্ট তালিকা, বিস্তারিত, জয়েন গাইড ও রিওয়ার্ড ক্যালকুলেটর থেকে সরানো হয়েছে।\n"
+            "• এই ক্যাটাগরির ইউজার নোটিফিকেশন বন্ধ থাকবে (কিউ হবে না)।\n"
+            "• ব্যাকগ্রাউন্ড ডেটা আপডেট এবং অ্যাডমিন/ওনার ভিউ স্বাভাবিকভাবে চলবে।"
+        ),
+        "admin_cat_vis_shown_confirm": (
+            "🟢 <b>{category}</b> এখন পাবলিক ইউজারদের জন্য <b>দেখানো হচ্ছে (Showing)</b>।\n"
+            "• ক্যাটাগরি ও বর্তমান ইভেন্টগুলো সাথে সাথেই আবার দেখা যাবে।\n"
+            "• লুকানো সময়ে হওয়া কোনো ইভেন্ট বা আপডেটের পুরনো নোটিফিকেশন পাঠানো হবে না; শুধু ভবিষ্যতের পরিবর্তনে নোটিফিকেশন যাবে।"
+        ),
         "btn_event_id_setup": "🆔 ইভেন্ট আইডি সেটআপ",
         "btn_event_id_setup_missing": "🆔 ইভেন্ট আইডি সেটআপ ({count_bn}টি বাকি)",
         "owner_alert_missing_event_id": (
