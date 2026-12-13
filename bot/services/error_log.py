@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import traceback
+import uuid
 from datetime import datetime, timezone
 from typing import Any, Iterable
 
@@ -421,7 +422,17 @@ class ErrorLogService:
             or ("checkviolation" in type(exc).__name__.lower() and "component" in low)
         )
 
-    def _next_log_id(self, now_utc: datetime) -> str:
+    @staticmethod
+    def _is_log_id_unique_violation(exc: BaseException) -> bool:
+        low = str(exc).lower()
+        return (
+            "error_logs_log_id_key" in low
+            or ("duplicate key" in low and "log_id" in low)
+            or ("uniqueviolation" in type(exc).__name__.lower() and "log_id" in low)
+        )
+
+    def _next_log_id(self, now_utc: datetime, *, suffix_len: int = 4) -> str:
+        """Generate collision-free readable log_id (ERR-YYYYMMDD-NNNN-XXXX) safe across restarts."""
         day = now_utc.strftime("%Y%m%d")
         seq = self._daily_seq.get(day, 0) + 1
         self._daily_seq[day] = seq
@@ -429,7 +440,8 @@ class ErrorLogService:
         if len(self._daily_seq) > 7:
             oldest = min(self._daily_seq.keys())
             del self._daily_seq[oldest]
-        return f"ERR-{day}-{seq:04d}"
+        suffix = uuid.uuid4().hex[: max(4, int(suffix_len))].upper()
+        return f"ERR-{day}-{seq:04d}-{suffix}"
 
     async def log(
         self,
@@ -483,76 +495,46 @@ class ErrorLogService:
         dedupe_hash = compute_error_dedupe_hash(comp, red_type, red_msg)
         log_id = self._next_log_id(ts)
 
-        # Write to DB; if DB rejects component CHECK constraint, fall back to component='main'
-        # preserving [component=<orig>] in message so logs STILL reach admin .txt exports!
+        # Write to DB with atomic retry on:
+        # 1) log_id unique collision (regenerates a fresh UUID-suffixed log_id), and
+        # 2) older DB error_logs_component_check rejection (maps to 'main' with [component=<orig>] prefix).
         row: dict[str, Any] | None = None
         is_new = True
-        try:
-            row, is_new = await self.db.upsert_error_log(
-                log_id=log_id,
-                dedupe_hash=dedupe_hash,
-                severity=sev,
-                component=comp,
-                event_id=event_id,
-                event_name=red_event_name,
-                error_type=red_type,
-                error_message=red_msg,
-                traceback_short=red_tb,
-                bot_action=red_action,
-                retry_count=retry_count,
-                now_utc=ts,
-            )
-        except Exception as db_exc:  # noqa: BLE001
-            if comp != "main" and self._is_component_check_violation(db_exc):
-                self._db_unsupported_components.add(orig_comp)
-                logger.warning(
-                    "DB error_logs_component_check rejected component=%r; mapping to 'main' "
-                    "(preserving [component=%s] in message). Run "
-                    "db/migrations/20261213_add_gemini_error_log_component.sql in Supabase SQL Editor.",
-                    orig_comp,
-                    orig_comp,
+        max_attempts = 4
+        for attempt in range(max_attempts):
+            try:
+                row, is_new = await self.db.upsert_error_log(
+                    log_id=log_id,
+                    dedupe_hash=dedupe_hash,
+                    severity=sev,
+                    component=comp,
+                    event_id=event_id,
+                    event_name=red_event_name,
+                    error_type=red_type,
+                    error_message=red_msg,
+                    traceback_short=red_tb,
+                    bot_action=red_action,
+                    retry_count=retry_count,
+                    now_utc=ts,
                 )
-                fb_msg = f"[component={orig_comp}] {raw_red_msg}"[:1500]
-                fb_hash = compute_error_dedupe_hash("main", red_type, fb_msg)
-                try:
-                    row, is_new = await self.db.upsert_error_log(
-                        log_id=log_id,
-                        dedupe_hash=fb_hash,
-                        severity=sev,
-                        component="main",
-                        event_id=event_id,
-                        event_name=red_event_name,
-                        error_type=red_type,
-                        error_message=fb_msg,
-                        traceback_short=red_tb,
-                        bot_action=red_action,
-                        retry_count=retry_count,
-                        now_utc=ts,
+                break
+            except Exception as db_exc:  # noqa: BLE001
+                if self._is_log_id_unique_violation(db_exc) and attempt + 1 < max_attempts:
+                    log_id = self._next_log_id(ts, suffix_len=6)
+                    continue
+                if comp != "main" and self._is_component_check_violation(db_exc) and attempt + 1 < max_attempts:
+                    self._db_unsupported_components.add(orig_comp)
+                    logger.warning(
+                        "DB error_logs_component_check rejected component=%r; mapping to 'main' "
+                        "(preserving [component=%s] in message). Re-run db/schema.sql "
+                        "in Supabase SQL Editor (safe, no data loss).",
+                        orig_comp,
+                        orig_comp,
                     )
                     comp = "main"
-                    red_msg = fb_msg
-                except Exception as fb_exc:  # noqa: BLE001
-                    safe_fb_err = self.redactor.redact(str(fb_exc))
-                    logger.error(
-                        "ErrorLogService fallback DB write failed (falling back to stdout): %s",
-                        safe_fb_err,
-                    )
-                    row = {
-                        "log_id": log_id,
-                        "severity": sev,
-                        "component": "main",
-                        "event_id": event_id,
-                        "event_name": red_event_name,
-                        "error_type": red_type,
-                        "error_message": fb_msg,
-                        "traceback_short": red_tb,
-                        "bot_action": red_action,
-                        "retry_count": retry_count,
-                        "occurrence_count": 1,
-                        "first_seen_at": ts,
-                        "last_seen_at": ts,
-                    }
-            else:
+                    red_msg = f"[component={orig_comp}] {raw_red_msg}"[:1500]
+                    dedupe_hash = compute_error_dedupe_hash("main", red_type, red_msg)
+                    continue
                 safe_db_err = self.redactor.redact(str(db_exc))
                 logger.error(
                     "ErrorLogService DB write failed (falling back to stdout): %s",
@@ -573,6 +555,7 @@ class ErrorLogService:
                     "first_seen_at": ts,
                     "last_seen_at": ts,
                 }
+                break
 
         # CRITICAL errors notify ONLY the owner immediately (never all users, never warnings)
         if sev == "CRITICAL" and is_new and self.bot is not None and self.owner_telegram_id:

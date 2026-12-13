@@ -47,6 +47,67 @@ REQUIRED_TABLES: tuple[str, ...] = (
     "user_sessions",
 )
 
+REQUIRED_COLUMNS_BY_TABLE: dict[str, tuple[str, ...]] = {
+    "users": ("id", "username", "language", "notifications_on", "is_blocked", "created_at", "last_seen_at"),
+    "admins": ("user_id", "username", "role", "appointed_by", "appointed_at"),
+    "categories": ("id", "key", "name_bn", "name_en", "sort_order"),
+    "subcategories": ("id", "category_id", "key", "name_bn", "name_en", "sort_order"),
+    "events": (
+        "id", "source", "source_event_id", "subcategory_id", "event_type", "status",
+        "is_hidden", "is_manual", "start_at", "end_at", "prize_pool_text",
+        "prize_pool_amount", "prize_token", "official_url", "source_hash",
+        "locked_fields", "needs_review", "review_reason", "notify_on_change",
+        "leaderboard_url", "created_at", "updated_at",
+    ),
+    "event_details": (
+        "event_id", "language", "title", "short_title", "how_to_join",
+        "reward_text", "rank_table_json", "extra_json",
+    ),
+    "leaderboard_snapshots": (
+        "id", "event_id", "snapshot_hash", "top_10_json",
+        "total_participants", "total_volume", "fetched_at",
+    ),
+    "defi_vaults": (
+        "event_id", "chain_id", "receipt_token", "receipt_decimals",
+        "deposit_token", "min_deposit", "start_block", "last_scanned_block",
+        "prize_pool_usd", "share_rule",
+    ),
+    "defi_mints": (
+        "event_id", "tx_hash", "log_index", "block_number",
+        "recipient", "amount_raw", "first_seen_at",
+    ),
+    "notifications_log": (
+        "id", "event_id", "kind", "dedupe_key", "sent_at", "sent_count", "failed_count",
+    ),
+    "audit_log": ("id", "admin_id", "action", "event_id", "details", "created_at"),
+    "checker_state": (
+        "checker_name", "last_run_at", "last_success_at", "last_error", "consecutive_failures",
+    ),
+    "error_logs": (
+        "id", "log_id", "dedupe_hash", "severity", "component", "event_id",
+        "event_name", "error_type", "error_message", "traceback_short",
+        "bot_action", "retry_count", "occurrence_count", "first_seen_at", "last_seen_at",
+    ),
+    "user_sessions": (
+        "user_id", "screen", "language", "button_map", "keyboard_rows",
+        "state_json", "updated_at", "expires_at",
+    ),
+}
+
+
+def find_missing_columns(
+    existing_by_table: dict[str, set[str]],
+    required_by_table: dict[str, tuple[str, ...]] = REQUIRED_COLUMNS_BY_TABLE,
+) -> list[str]:
+    """Return sorted list of 'table.column' names missing from existing DB columns."""
+    missing: list[str] = []
+    for table, cols in required_by_table.items():
+        present = existing_by_table.get(table, set())
+        for col in cols:
+            if col not in present:
+                missing.append(f"{table}.{col}")
+    return missing
+
 
 def _to_uuid_str(value: str | UUID | None) -> str | None:
     if value is None:
@@ -91,6 +152,7 @@ class Database:
         self._max_size = max_size
         self._statement_timeout_ms = int(statement_timeout_ms)
         self._pool: AsyncConnectionPool | None = None
+        self.missing_columns: list[str] = []
         self.missing_error_log_components: list[str] = []
         self.schema_warnings: list[str] = []
 
@@ -196,9 +258,40 @@ class Database:
                     f"Database schema incomplete — missing table(s): {', '.join(missing)}. "
                     "Run db/schema.sql once in the Supabase SQL Editor before starting the bot."
                 )
-            # Non-fatal startup check: warn if error_logs_component_check is missing values code uses
+            # Non-fatal startup checks: warn clearly if columns or constraint values are missing
+            # so the owner knows to re-run db/schema.sql in Supabase SQL Editor (without crashing).
+            self.missing_columns = []
             self.missing_error_log_components = []
             self.schema_warnings = []
+            try:
+                col_cur = await conn.execute(
+                    """
+                    SELECT table_name, column_name
+                    FROM information_schema.columns
+                    WHERE table_schema = 'public'
+                    """
+                )
+                col_rows = await col_cur.fetchall()
+                if col_rows:
+                    existing_cols: dict[str, set[str]] = {}
+                    for r in col_rows:
+                        tname = str(r.get("table_name") or "")
+                        cname = str(r.get("column_name") or "")
+                        if tname and cname:
+                            existing_cols.setdefault(tname, set()).add(cname)
+                    missing_cols = find_missing_columns(existing_cols, REQUIRED_COLUMNS_BY_TABLE)
+                    if missing_cols:
+                        self.missing_columns = missing_cols
+                        col_warn = (
+                            "Database schema is missing column(s): "
+                            f"{', '.join(missing_cols)}. "
+                            "Re-run db/schema.sql in Supabase SQL Editor (safe, no data loss)."
+                        )
+                        self.schema_warnings.append(col_warn)
+                        logger.warning(col_warn)
+            except Exception as col_exc:  # noqa: BLE001
+                logger.debug("Optional column verification skipped: %s", col_exc)
+
             try:
                 from bot.services.error_log import VALID_COMPONENTS
 
@@ -222,9 +315,9 @@ class Database:
                         self.missing_error_log_components = missing_comps
                         warn_msg = (
                             "Database constraint error_logs_component_check is missing component(s): "
-                            f"{', '.join(missing_comps)}. Run "
-                            "db/migrations/20261213_add_gemini_error_log_component.sql in Supabase SQL Editor "
-                            "(until then, those logs are mapped safely to component='main' with [component=...] prefix)."
+                            f"{', '.join(missing_comps)}. Re-run db/schema.sql in Supabase SQL Editor "
+                            "(safe, no data loss; until then, those logs are mapped safely to "
+                            "component='main' with [component=...] prefix)."
                         )
                         self.schema_warnings.append(warn_msg)
                         logger.warning(warn_msg)

@@ -367,6 +367,9 @@ def build_application(settings: Settings) -> Application:
         gemini_svc = app.bot_data.get("gemini")
         if gemini_svc is not None:
             await gemini_svc.close()
+        price_svc = app.bot_data.get("price_service")
+        if price_svc is not None:
+            await price_svc.close()
         await http_client.close()
         await rpc_pool.close()
         await db.close()

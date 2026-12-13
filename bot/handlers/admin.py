@@ -52,6 +52,7 @@ from bot.services.events import (
 )
 from bot.services.gemini import format_gemini_failure_message
 from bot.services.scanner import format_scan_summary
+from bot.services.prices import format_price_source_label
 from bot.ui import (
     load_user_session,
     make_unique_button_labels,
@@ -696,6 +697,27 @@ async def _show_admin_stats(
                 f"\n📘 Join guides pending: BN=<b>{p_counts['pending_bn']}</b> | "
                 f"EN=<b>{p_counts['pending_en']}</b>"
             )
+    price_svc = context.bot_data.get("price_service")
+    if price_svc is not None and hasattr(price_svc, "status_summary"):
+        p_sum = price_svc.status_summary()
+        src_lbl = p_sum.get("last_success_source_label")
+        src_at = p_sum.get("last_success_at")
+        if src_lbl and src_at is not None:
+            t_str = escape(format_dhaka_time_short(src_at, lang))
+            if lang == "bn":
+                text += f"\n💱 প্রাইস সোর্স: <b>{escape(src_lbl)}</b> ({t_str})"
+            else:
+                text += f"\n💱 Price source: <b>{escape(src_lbl)}</b> ({t_str})"
+        else:
+            any_resting = any(
+                s.get("rest_seconds", 0) > 0 for s in (p_sum.get("sources") or {}).values()
+            )
+            if lang == "bn":
+                st_txt = "ব্লকের কারণে বিরতিতে" if any_resting else "এখনো ফেচ হয়নি"
+                text += f"\n💱 প্রাইস সোর্স: <i>{st_txt}</i>"
+            else:
+                st_txt = "resting after block" if any_resting else "none yet"
+                text += f"\n💱 Price source: <i>{st_txt}</i>"
     back_lbl = t(lang, "btn_back")
     panel_lbl = t(lang, "btn_admin_panel")
     await show_screen(
@@ -1301,9 +1323,14 @@ async def _admin_update_leaderboard(
                     )
                     if p_quote is not None and not p_quote.is_stable and p_quote.price_usdt > 0:
                         p_time = escape(format_dhaka_time_short(p_quote.fetched_at, lang))
+                        src_part = (
+                            f" • {escape(format_price_source_label(p_quote.source))}"
+                            if p_quote.source
+                            else ""
+                        )
                         lines.append(
                             f"• <b>{escape(p_quote.token)} price:</b> "
-                            f"{escape(format_usd_value(p_quote.price_usdt))} ({p_time})"
+                            f"{escape(format_usd_value(p_quote.price_usdt))} ({p_time}{src_part})"
                         )
             else:
                 lines.append(
@@ -2264,9 +2291,14 @@ async def _event_id_confirm_save(
                         )
                         if p_quote is not None and not p_quote.is_stable and p_quote.price_usdt > 0:
                             p_time = escape(format_dhaka_time_short(p_quote.fetched_at, lang))
+                            src_part = (
+                                f" • {escape(format_price_source_label(p_quote.source))}"
+                                if p_quote.source
+                                else ""
+                            )
                             lb_summary_lines.append(
                                 f"• <b>{escape(p_quote.token)} price:</b> "
-                                f"{escape(format_usd_value(p_quote.price_usdt))} ({p_time})"
+                                f"{escape(format_usd_value(p_quote.price_usdt))} ({p_time}{src_part})"
                             )
                 else:
                     lb_summary_lines.append(
