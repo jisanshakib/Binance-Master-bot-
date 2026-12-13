@@ -1,13 +1,17 @@
 """Read-only Binance Spot public ticker price service (no API key, 5-min shared cache).
 
-- Uses ONLY official Binance Spot public endpoint:
-    GET https://api.binance.com/api/v3/ticker/price?symbol=<TOKEN>USDT
-    (or batch ?symbols=["BNBUSDT","SENTUSDT"] when multiple tokens are needed).
+- Primary official market-data mirror (cloud-friendly, no API key):
+    GET https://data-api.binance.vision/api/v3/ticker/price
+- Fallback official Spot API:
+    GET https://api.binance.com/api/v3/ticker/price
+- Supports single `?symbol=<TOKEN>USDT` or batch `?symbols=["BNBUSDT","SENTUSDT"]` with
+  automatic HTTP 400 fallback for unlisted symbols (1h negative cache).
 - All math uses Decimal; never invents prices.
 - User taps NEVER trigger HTTP price calls (pure in-memory reads via get_cached_quote()).
 - Background refresh aligns with the 5-minute leaderboard probe cycle (1 call per cycle).
-- On failure: keeps last good price with its fetched_at if <1h old; hides $ value if >=1h old;
-  logs ErrorLog once per incident.
+- On HTTP 418/403: long per-endpoint backoff (30 min -> 60 min) so blocked cloud IPs are
+  never probed every 5 minutes; keeps last good price with timestamp if <1h, hides $ if >=1h,
+  and logs ErrorLog once per incident.
 """
 
 from __future__ import annotations
@@ -24,11 +28,14 @@ from bot.checkers.http_client import FetchError, OfficialBinanceClient
 
 logger = logging.getLogger(__name__)
 
-SPOT_TICKER_PRICE_URL = "https://api.binance.com/api/v3/ticker/price"
+SPOT_TICKER_PRIMARY_URL = "https://data-api.binance.vision/api/v3/ticker/price"
+SPOT_TICKER_FALLBACK_URL = "https://api.binance.com/api/v3/ticker/price"
+SPOT_TICKER_PRICE_URL = SPOT_TICKER_PRIMARY_URL  # Backwards-compatible alias
 
-DEFAULT_PRICE_TTL_SECONDS = 300.0      # 5 minutes (aligned with leaderboard probe cycle)
-MAX_STALE_SECONDS = 3600.0             # Keep last price with timestamp if <1h; hide $ if >=1h
-UNKNOWN_SYMBOL_TTL_SECONDS = 3600.0    # Negative cache for HTTP 400 unlisted symbols
+DEFAULT_PRICE_TTL_SECONDS = 300.0        # 5 minutes (aligned with leaderboard probe cycle)
+MAX_STALE_SECONDS = 3600.0               # Keep last price with timestamp if <1h; hide $ if >=1h
+UNKNOWN_SYMBOL_TTL_SECONDS = 3600.0      # Negative cache for HTTP 400 unlisted symbols
+BLOCK_BACKOFF_STEPS_SECONDS = (1800.0, 3600.0)  # 30 min -> 60 min on HTTP 418 / 403
 
 # Stablecoins whose 1 token == $1 USD (no external ticker call required)
 STABLECOIN_TOKENS: frozenset[str] = frozenset(
@@ -79,22 +86,32 @@ class TokenPriceService:
         self,
         http_client: OfficialBinanceClient | None,
         *,
+        primary_url: str = SPOT_TICKER_PRIMARY_URL,
+        fallback_url: str | None = SPOT_TICKER_FALLBACK_URL,
         ttl_seconds: float = DEFAULT_PRICE_TTL_SECONDS,
         max_stale_seconds: float = MAX_STALE_SECONDS,
         unknown_ttl_seconds: float = UNKNOWN_SYMBOL_TTL_SECONDS,
+        block_backoff_steps: tuple[float, ...] = BLOCK_BACKOFF_STEPS_SECONDS,
         error_log: Any | None = None,
         cache: Any | None = None,
     ) -> None:
         self.http = http_client
+        self.primary_url = primary_url
+        self.fallback_url = fallback_url
         self.ttl_seconds = max(30.0, float(ttl_seconds))
         self.max_stale_seconds = max(self.ttl_seconds, float(max_stale_seconds))
         self.unknown_ttl_seconds = max(60.0, float(unknown_ttl_seconds))
+        self.block_backoff_steps = tuple(
+            max(60.0, float(s)) for s in (block_backoff_steps or BLOCK_BACKOFF_STEPS_SECONDS)
+        )
         self.error_log = error_log
         self.cache = cache
 
         self._quotes: dict[str, TokenPriceQuote] = {}
         self._unknown_until: dict[str, datetime] = {}
         self._incident_logged: set[str] = set()
+        self._endpoint_blocked_until: dict[str, datetime] = {}
+        self._endpoint_block_streak: dict[str, int] = {}
 
     @staticmethod
     def _ensure_utc(dt: datetime | None) -> datetime:
@@ -103,6 +120,50 @@ class TokenPriceService:
         if dt.tzinfo is None:
             return dt.replace(tzinfo=timezone.utc)
         return dt.astimezone(timezone.utc)
+
+    def _endpoints(self) -> list[str]:
+        urls = [self.primary_url]
+        if self.fallback_url and self.fallback_url != self.primary_url:
+            urls.append(self.fallback_url)
+        return urls
+
+    def endpoint_block_remaining(
+        self, url: str, *, now_utc: datetime | None = None
+    ) -> float:
+        """Seconds remaining in 418/403 long backoff for an endpoint URL."""
+        until = self._endpoint_blocked_until.get(url)
+        if until is None:
+            return 0.0
+        now = self._ensure_utc(now_utc)
+        rem = (until - now).total_seconds()
+        if rem <= 0:
+            self._endpoint_blocked_until.pop(url, None)
+            return 0.0
+        return rem
+
+    def _record_endpoint_block(
+        self, url: str, status_code: int, now: datetime, retry_after: float | None = None
+    ) -> float:
+        streak = self._endpoint_block_streak.get(url, 0)
+        step = self.block_backoff_steps[min(streak, len(self.block_backoff_steps) - 1)]
+        self._endpoint_block_streak[url] = streak + 1
+        delay = max(step, float(retry_after)) if retry_after is not None else step
+        delay = min(delay, float(self.block_backoff_steps[-1]))
+        self._endpoint_blocked_until[url] = now + timedelta(seconds=delay)
+        logger.warning(
+            "Price ticker endpoint %s returned HTTP %d; backing off for %d min (streak=%d)",
+            url,
+            status_code,
+            int(round(delay / 60.0)),
+            streak + 1,
+        )
+        return delay
+
+    def _record_endpoint_success(self, url: str) -> None:
+        self._endpoint_blocked_until.pop(url, None)
+        self._endpoint_block_streak.pop(url, None)
+        self._incident_logged.discard("all_blocked")
+        self._incident_logged.discard("batch")
 
     def get_cached_quote(
         self,
@@ -244,21 +305,67 @@ class TokenPriceService:
             return None
         return self.set_quote(tok, dec, fetched_at=now)
 
+    async def _get_json_with_fallback(
+        self, params: dict[str, Any], now: datetime
+    ) -> tuple[Any | None, str | None, FetchError | None]:
+        """Try primary market-data mirror first, falling back to api.binance.com on error/418/403.
+
+        Skips any endpoint currently in 418/403 long backoff (30-60 min).
+        Returns (payload, used_url, last_error).
+        """
+        if self.http is None:
+            return None, None, None
+
+        candidates = [
+            u for u in self._endpoints() if self.endpoint_block_remaining(u, now_utc=now) <= 0
+        ]
+        if not candidates:
+            return None, None, None
+
+        last_err: FetchError | None = None
+        for url in candidates:
+            try:
+                payload = await self.http.get_json(
+                    url,
+                    params=params,
+                    bypass_cache=True,
+                    raise_on_error=True,
+                )
+                self._record_endpoint_success(url)
+                return payload, url, None
+            except FetchError as exc:
+                last_err = exc
+                if exc.status_code == 400:
+                    # Invalid symbol (-1121) is an API data answer, not an endpoint outage
+                    self._record_endpoint_success(url)
+                    raise
+                if exc.status_code in (418, 403):
+                    self._record_endpoint_block(
+                        url, exc.status_code, now, retry_after=exc.retry_after
+                    )
+                    continue
+                # Transient 429 / 5xx / timeout -> try fallback endpoint once if available
+                logger.warning(
+                    "Price ticker endpoint %s failed (status=%s): %s",
+                    url,
+                    exc.status_code,
+                    exc,
+                )
+                continue
+            except Exception as exc:  # noqa: BLE001
+                last_err = FetchError(f"Unexpected error from {url}: {type(exc).__name__}")
+                continue
+        return None, None, last_err
+
     async def _fetch_single_symbol(
         self, tok: str, sym: str, now: datetime
     ) -> TokenPriceQuote | None:
         if self.http is None:
             return None
         try:
-            payload = await self.http.get_json(
-                SPOT_TICKER_PRICE_URL,
-                params={"symbol": sym},
-                bypass_cache=True,
-                raise_on_error=True,
-            )
+            payload, _, last_err = await self._get_json_with_fallback({"symbol": sym}, now)
         except FetchError as exc:
             if exc.status_code == 400:
-                # Confirmed unlisted Spot symbol (e.g. Alpha-only token like STRN) — negative-cache 1h
                 self._unknown_until[tok] = now + timedelta(seconds=self.unknown_ttl_seconds)
                 logger.info(
                     "Token %s (%s) not listed on Binance Spot ticker (HTTP 400); hiding USD value",
@@ -272,21 +379,21 @@ class TokenPriceService:
                 exc=exc,
             )
             return None
-        except Exception as exc:  # noqa: BLE001
-            await self._log_incident_once(
-                tok,
-                f"Unexpected error fetching Binance Spot ticker for {sym}: {type(exc).__name__}",
-                exc=exc,
-            )
-            return None
 
         if isinstance(payload, dict):
             q = self._parse_price_item(payload, {sym: tok}, now)
             if q is not None:
                 return q
-        await self._log_incident_once(
-            tok, f"Binance Spot ticker returned unparseable payload for {sym}"
-        )
+        if last_err is not None:
+            await self._log_incident_once(
+                tok,
+                f"Binance Spot ticker failed for {sym}: {last_err}",
+                exc=last_err,
+            )
+        elif payload is not None:
+            await self._log_incident_once(
+                tok, f"Binance Spot ticker returned unparseable payload for {sym}"
+            )
         return None
 
     async def refresh_tokens(
@@ -300,6 +407,8 @@ class TokenPriceService:
 
         - Stablecoins are returned immediately without HTTP calls.
         - Fresh cached tokens (<5m) are reused without HTTP calls unless force=True.
+        - If all endpoints are in 418/403 long backoff (30-60m), makes 0 HTTP calls and
+          serves <1h stale quotes if available (or hides $ once >=1h).
         - If a batch call returns HTTP 400 (because one symbol in the batch is unlisted),
           falls back once to per-symbol calls and negative-caches unlisted symbols for 1h.
         """
@@ -335,6 +444,17 @@ class TokenPriceService:
                     results[tok] = fallback_q
             return results
 
+        # Respect 418/403 long backoff across all endpoints (do NOT probe every 5 min into a block)
+        available = [
+            u for u in self._endpoints() if self.endpoint_block_remaining(u, now_utc=now) <= 0
+        ]
+        if not available:
+            for sym, tok in to_fetch.items():
+                stale_q = self.get_cached_quote(tok, now_utc=now)
+                if stale_q is not None:
+                    results[tok] = stale_q
+            return results
+
         if len(to_fetch) == 1:
             sym, tok = next(iter(to_fetch.items()))
             q = await self._fetch_single_symbol(tok, sym, now)
@@ -346,32 +466,39 @@ class TokenPriceService:
                     results[tok] = stale_q
             return results
 
-        # Batch fetch: 1 tiny HTTP call for all needed symbols
+        # Batch fetch: 1 tiny HTTP call for all needed symbols (primary mirror -> fallback)
         sym_list = sorted(to_fetch.keys())
         batch_param = json.dumps(sym_list, separators=(",", ":"))
         try:
-            payload = await self.http.get_json(
-                SPOT_TICKER_PRICE_URL,
-                params={"symbols": batch_param},
-                bypass_cache=True,
-                raise_on_error=True,
+            payload, _, last_err = await self._get_json_with_fallback(
+                {"symbols": batch_param}, now
             )
             if isinstance(payload, list):
-                self._incident_logged.discard("batch")
                 for item in payload:
                     q = self._parse_price_item(item, to_fetch, now)
                     if q is not None:
                         results[q.token] = q
-                # Any requested symbol absent from valid batch response -> keep stale if <1h
                 for sym, tok in to_fetch.items():
                     if tok not in results:
                         stale_q = self.get_cached_quote(tok, now_utc=now)
                         if stale_q is not None:
                             results[tok] = stale_q
                 return results
-            await self._log_incident_once(
-                "batch", "Binance Spot batch ticker returned unexpected non-list payload"
-            )
+            if last_err is not None:
+                key = (
+                    "all_blocked"
+                    if last_err.status_code in (418, 403)
+                    else "batch"
+                )
+                await self._log_incident_once(
+                    key,
+                    f"Binance Spot batch ticker failed for {len(sym_list)} symbol(s): {last_err}",
+                    exc=last_err,
+                )
+            elif payload is not None:
+                await self._log_incident_once(
+                    "batch", "Binance Spot batch ticker returned unexpected non-list payload"
+                )
         except FetchError as exc:
             if exc.status_code == 400:
                 # At least one symbol in batch is unlisted on Spot; probe individually once
@@ -388,12 +515,6 @@ class TokenPriceService:
             await self._log_incident_once(
                 "batch",
                 f"Binance Spot batch ticker failed for {len(sym_list)} symbol(s): {exc}",
-                exc=exc,
-            )
-        except Exception as exc:  # noqa: BLE001
-            await self._log_incident_once(
-                "batch",
-                f"Unexpected error on Binance Spot batch ticker: {type(exc).__name__}",
                 exc=exc,
             )
 

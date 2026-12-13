@@ -30,6 +30,7 @@ import httpx
 from pydantic import BaseModel, Field, ValidationError
 
 from bot.i18n import normalize_lang, t
+from bot.config import DEFAULT_GEMINI_MODEL
 from bot.services.error_log import ErrorSecretRedactor
 
 logger = logging.getLogger(__name__)
@@ -258,7 +259,7 @@ def format_gemini_failure_message(
     if failure is None:
         return t(norm, "gemini_err_unknown")
 
-    eff_model = failure.model or model or "gemini-2.5-flash"
+    eff_model = failure.model or model or DEFAULT_GEMINI_MODEL
     status_str = str(failure.http_status) if failure.http_status is not None else "?"
     cat = failure.category
 
@@ -601,6 +602,9 @@ def verify_draft_against_source(
     return out
 
 
+DEFAULT_MODEL_UNAVAILABLE_COOLDOWN_SECONDS = 3600.0
+
+
 class GeminiAdvisor:
     """Optional guarded Gemini API helper (OFF unless GEMINI_API_KEY is configured)."""
 
@@ -608,7 +612,7 @@ class GeminiAdvisor:
         self,
         api_key: str = "",
         *,
-        model: str = "gemini-2.5-flash",
+        model: str = DEFAULT_GEMINI_MODEL,
         redactor: ErrorSecretRedactor | None = None,
         db: Any | None = None,
         error_log: Any | None = None,
@@ -617,10 +621,11 @@ class GeminiAdvisor:
         cache_ttl: float = 1800.0,
         max_cache_entries: int = 256,
         daily_quota_limit: int = DEFAULT_GEMINI_DAILY_QUOTA,
+        model_unavailable_cooldown_seconds: float = DEFAULT_MODEL_UNAVAILABLE_COOLDOWN_SECONDS,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self._api_key = (api_key or "").strip()
-        self._model = (model or "gemini-2.5-flash").strip()
+        self._model = (model or DEFAULT_GEMINI_MODEL).strip()
         self._redactor = redactor or ErrorSecretRedactor(
             [self._api_key] if self._api_key else ()
         )
@@ -631,6 +636,9 @@ class GeminiAdvisor:
         self._cache_ttl = cache_ttl
         self._max_cache_entries = max_cache_entries
         self._daily_quota_limit = max(1, int(daily_quota_limit))
+        self._model_unavailable_cooldown_seconds = max(
+            60.0, float(model_unavailable_cooldown_seconds)
+        )
         self._calls_today: int = 0
         self._quota_day: str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         self._rate_limit_backoff_until: float = 0.0
@@ -638,6 +646,11 @@ class GeminiAdvisor:
         self._last_rate_limit_info: tuple[str | None, str | None] = (
             "RESOURCE_EXHAUSTED",
             "Gemini rate-limit backoff active",
+        )
+        self._model_unavailable_until: float = 0.0
+        self._last_model_unavailable_info: tuple[str | None, str | None] = (
+            "NOT_FOUND",
+            "Gemini model unavailable (cooldown active)",
         )
         self._cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._owns_client = http_client is None
@@ -664,6 +677,10 @@ class GeminiAdvisor:
     def rate_limit_backoff_remaining(self) -> float:
         return max(0.0, self._rate_limit_backoff_until - time.monotonic())
 
+    def model_unavailable_remaining(self) -> float:
+        """Seconds remaining in model_not_found cooldown (prevents retry loops across events)."""
+        return max(0.0, self._model_unavailable_until - time.monotonic())
+
     @property
     def enabled(self) -> bool:
         return bool(self._api_key)
@@ -687,6 +704,7 @@ class GeminiAdvisor:
             "last_error_category": (
                 self.last_failure.category if self.last_failure is not None else None
             ),
+            "model_unavailable": self.model_unavailable_remaining() > 0,
         }
 
     async def close(self) -> None:
@@ -837,6 +855,23 @@ class GeminiAdvisor:
             self.last_success_at = datetime.now(timezone.utc)
             return dict(cached[1])
 
+        # Enforce model_not_found cooldown (1h): stop hammering Google in a loop, keep 1 error incident
+        if now < self._model_unavailable_until:
+            g_stat_prev, g_msg_prev = self._last_model_unavailable_info
+            cooldown_failure = GeminiFailure(
+                category="model_not_found",
+                feature=feature,
+                model=self._model,
+                error_type="GeminiModelNotFound",
+                http_status=404,
+                google_status=g_stat_prev,
+                google_message=g_msg_prev,
+                occurred_at=datetime.now(timezone.utc),
+            )
+            self.last_failure = cooldown_failure
+            self._last_failure_by_feature[feature] = cooldown_failure
+            return None
+
         # Enforce 429 cooldown backoff and daily quota counter
         if now < self._rate_limit_backoff_until:
             g_stat_prev, g_msg_prev = self._last_rate_limit_info
@@ -903,7 +938,12 @@ class GeminiAdvisor:
                     category, err_type, sev = _classify_http_failure(
                         resp.status_code, g_stat, g_msg
                     )
-                    if category == "quota_rate_limit":
+                    if category == "model_not_found":
+                        self._model_unavailable_until = (
+                            time.monotonic() + self._model_unavailable_cooldown_seconds
+                        )
+                        self._last_model_unavailable_info = (g_stat, g_msg)
+                    elif category == "quota_rate_limit":
                         step = GEMINI_429_BACKOFF_STEPS[
                             min(self._rate_limit_streak, len(GEMINI_429_BACKOFF_STEPS) - 1)
                         ]

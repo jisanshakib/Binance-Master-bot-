@@ -15,7 +15,7 @@ from urllib.parse import urljoin, urlparse
 
 import httpx
 
-from bot.security import is_official_binance_host
+from bot.security import is_official_binance_fetch_host
 
 logger = logging.getLogger(__name__)
 
@@ -145,10 +145,11 @@ class OfficialBinanceClient:
             or parsed.username is not None
             or parsed.password is not None
             or parsed.port not in (None, 443)
-            or not is_official_binance_host(host)
+            or not is_official_binance_fetch_host(host)
         ):
             raise ValueError(
-                f"Blocked non-official host '{host}'. Only official HTTPS *.binance.com hosts are allowed."
+                f"Blocked non-official host '{host}'. Only official HTTPS *.binance.com "
+                "or data-api.binance.vision hosts are allowed."
             )
         return host
 
@@ -332,16 +333,18 @@ class OfficialBinanceClient:
                                 )
                             return None
 
-                        if resp.status_code == 403:
+                        if resp.status_code in (403, 418):
                             retry_after = parse_retry_after(resp.headers.get("Retry-After"))
-                            self._record_backoff(backoff_key, 403, retry_after=retry_after)
+                            self._record_backoff(
+                                backoff_key, resp.status_code, retry_after=retry_after
+                            )
                             self._neg_cache_until[cache_key] = time.monotonic() + self._negative_ttl
                             if not bypass_cache and cached and time.monotonic() < cached.stale_until:
                                 return (200, cached.body) if return_status else cached.body
                             if raise_on_error:
                                 raise FetchError(
-                                    f"HTTP 403 from {backoff_key}",
-                                    status_code=403,
+                                    f"HTTP {resp.status_code} from {backoff_key}",
+                                    status_code=resp.status_code,
                                     retry_after=retry_after,
                                 )
                             return None

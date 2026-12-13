@@ -403,6 +403,23 @@ class ErrorLogService:
         self.err_crit_retention_days = err_crit_retention_days
         self.max_rows = max_rows
         self._daily_seq: dict[str, int] = {}
+        self._db_unsupported_components: set[str] = set()
+
+    def mark_db_unsupported_components(self, components: Iterable[str]) -> None:
+        """Record components rejected by an older DB CHECK constraint so logs map safely to 'main'."""
+        for c in components:
+            norm = str(c or "").strip().lower()
+            if norm and norm != "main":
+                self._db_unsupported_components.add(norm)
+
+    @staticmethod
+    def _is_component_check_violation(exc: BaseException) -> bool:
+        low = str(exc).lower()
+        return (
+            "error_logs_component_check" in low
+            or ("check constraint" in low and "component" in low)
+            or ("checkviolation" in type(exc).__name__.lower() and "component" in low)
+        )
 
     def _next_log_id(self, now_utc: datetime) -> str:
         day = now_utc.strftime("%Y%m%d")
@@ -432,13 +449,20 @@ class ErrorLogService:
         sev = severity.upper().strip()
         if sev not in VALID_SEVERITIES:
             sev = "ERROR"
-        comp = component.lower().strip()
+        orig_comp = (component or "").lower().strip() or "main"
+        comp = orig_comp
+        mapped_prefix = ""
         if comp not in VALID_COMPONENTS:
+            mapped_prefix = f"[component={orig_comp}] "
+            comp = "main"
+        elif comp in self._db_unsupported_components:
+            mapped_prefix = f"[component={orig_comp}] "
             comp = "main"
 
         ts = now_utc or datetime.now(timezone.utc)
         red_type = self.redactor.redact(error_type)[:120] or "Error"
-        red_msg = self.redactor.redact(message)[:1500] or "-"
+        raw_red_msg = self.redactor.redact(message) or "-"
+        red_msg = (f"{mapped_prefix}{raw_red_msg}")[:1500]
         red_tb = format_short_traceback(exc, redactor=self.redactor)[:1200]
         red_action = self.redactor.redact(bot_action)[:300] or "logged"
         red_event_name = self.redactor.redact(event_name)[:200] if event_name else None
@@ -448,9 +472,9 @@ class ErrorLogService:
         logger.log(
             py_lvl,
             "[%s] %s: %s | event=%s | action=%s | tb=%s",
-            comp,
+            orig_comp,
             red_type,
-            red_msg,
+            raw_red_msg[:1500],
             event_id or "-",
             red_action,
             red_tb,
@@ -459,7 +483,8 @@ class ErrorLogService:
         dedupe_hash = compute_error_dedupe_hash(comp, red_type, red_msg)
         log_id = self._next_log_id(ts)
 
-        # Write to DB; if DB fails, NEVER crash the bot — fall back to redacted stdout
+        # Write to DB; if DB rejects component CHECK constraint, fall back to component='main'
+        # preserving [component=<orig>] in message so logs STILL reach admin .txt exports!
         row: dict[str, Any] | None = None
         is_new = True
         try:
@@ -478,26 +503,76 @@ class ErrorLogService:
                 now_utc=ts,
             )
         except Exception as db_exc:  # noqa: BLE001
-            safe_db_err = self.redactor.redact(str(db_exc))
-            logger.error(
-                "ErrorLogService DB write failed (falling back to stdout): %s",
-                safe_db_err,
-            )
-            row = {
-                "log_id": log_id,
-                "severity": sev,
-                "component": comp,
-                "event_id": event_id,
-                "event_name": red_event_name,
-                "error_type": red_type,
-                "error_message": red_msg,
-                "traceback_short": red_tb,
-                "bot_action": red_action,
-                "retry_count": retry_count,
-                "occurrence_count": 1,
-                "first_seen_at": ts,
-                "last_seen_at": ts,
-            }
+            if comp != "main" and self._is_component_check_violation(db_exc):
+                self._db_unsupported_components.add(orig_comp)
+                logger.warning(
+                    "DB error_logs_component_check rejected component=%r; mapping to 'main' "
+                    "(preserving [component=%s] in message). Run "
+                    "db/migrations/20261213_add_gemini_error_log_component.sql in Supabase SQL Editor.",
+                    orig_comp,
+                    orig_comp,
+                )
+                fb_msg = f"[component={orig_comp}] {raw_red_msg}"[:1500]
+                fb_hash = compute_error_dedupe_hash("main", red_type, fb_msg)
+                try:
+                    row, is_new = await self.db.upsert_error_log(
+                        log_id=log_id,
+                        dedupe_hash=fb_hash,
+                        severity=sev,
+                        component="main",
+                        event_id=event_id,
+                        event_name=red_event_name,
+                        error_type=red_type,
+                        error_message=fb_msg,
+                        traceback_short=red_tb,
+                        bot_action=red_action,
+                        retry_count=retry_count,
+                        now_utc=ts,
+                    )
+                    comp = "main"
+                    red_msg = fb_msg
+                except Exception as fb_exc:  # noqa: BLE001
+                    safe_fb_err = self.redactor.redact(str(fb_exc))
+                    logger.error(
+                        "ErrorLogService fallback DB write failed (falling back to stdout): %s",
+                        safe_fb_err,
+                    )
+                    row = {
+                        "log_id": log_id,
+                        "severity": sev,
+                        "component": "main",
+                        "event_id": event_id,
+                        "event_name": red_event_name,
+                        "error_type": red_type,
+                        "error_message": fb_msg,
+                        "traceback_short": red_tb,
+                        "bot_action": red_action,
+                        "retry_count": retry_count,
+                        "occurrence_count": 1,
+                        "first_seen_at": ts,
+                        "last_seen_at": ts,
+                    }
+            else:
+                safe_db_err = self.redactor.redact(str(db_exc))
+                logger.error(
+                    "ErrorLogService DB write failed (falling back to stdout): %s",
+                    safe_db_err,
+                )
+                row = {
+                    "log_id": log_id,
+                    "severity": sev,
+                    "component": comp,
+                    "event_id": event_id,
+                    "event_name": red_event_name,
+                    "error_type": red_type,
+                    "error_message": red_msg,
+                    "traceback_short": red_tb,
+                    "bot_action": red_action,
+                    "retry_count": retry_count,
+                    "occurrence_count": 1,
+                    "first_seen_at": ts,
+                    "last_seen_at": ts,
+                }
 
         # CRITICAL errors notify ONLY the owner immediately (never all users, never warnings)
         if sev == "CRITICAL" and is_new and self.bot is not None and self.owner_telegram_id:

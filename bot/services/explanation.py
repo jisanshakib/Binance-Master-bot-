@@ -326,6 +326,12 @@ class EventExplanationService:
         stats = {"checked": 0, "generated": 0, "cached": 0, "pending": 0, "skipped_backoff": 0}
         if self.gemini is None or not getattr(self.gemini, "enabled", False):
             return stats
+        if (
+            hasattr(self.gemini, "model_unavailable_remaining")
+            and self.gemini.model_unavailable_remaining() > 0
+        ):
+            stats["skipped_backoff"] = 1
+            return stats
         if hasattr(self.gemini, "rate_limit_backoff_remaining") and self.gemini.rate_limit_backoff_remaining() > 0:
             stats["skipped_backoff"] = 1
             return stats
@@ -374,8 +380,14 @@ class EventExplanationService:
             else:
                 stats["pending"] += 1
                 if (
-                    hasattr(self.gemini, "rate_limit_backoff_remaining")
-                    and self.gemini.rate_limit_backoff_remaining() > 0
+                    (
+                        hasattr(self.gemini, "model_unavailable_remaining")
+                        and self.gemini.model_unavailable_remaining() > 0
+                    )
+                    or (
+                        hasattr(self.gemini, "rate_limit_backoff_remaining")
+                        and self.gemini.rate_limit_backoff_remaining() > 0
+                    )
                 ):
                     break
         return stats

@@ -11,7 +11,8 @@ from urllib.parse import parse_qs, urlparse
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, field_validator
 
-BOT_VERSION = "1.4.0"
+BOT_VERSION = "1.4.1"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_LEADERBOARD_PROBE_SECONDS = 300
 MIN_LEADERBOARD_PROBE_SECONDS = 120
 
@@ -46,7 +47,7 @@ class Settings(BaseModel):
     eth_rpc_url: str = Field(default="")
     bsc_rpc_url: str = Field(default="")
     gemini_api_key: str = Field(default="")
-    gemini_model: str = Field(default="gemini-2.5-flash")
+    gemini_model: str = Field(default=DEFAULT_GEMINI_MODEL)
     tz: str = Field(default="Asia/Dhaka")
     log_level: str = Field(default="INFO")
 
@@ -320,7 +321,7 @@ def load_settings(env_file: str | None = ".env") -> Settings:
         eth_rpc_url=os.getenv("ETH_RPC_URL", "").strip(),
         bsc_rpc_url=os.getenv("BSC_RPC_URL", "").strip(),
         gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
-        gemini_model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash",
+        gemini_model=os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL,
         leaderboard_probe_seconds=lb_probe,
         leaderboard_poll_seconds=lb_probe,
         tz=os.getenv("TZ", "Asia/Dhaka").strip() or "Asia/Dhaka",

@@ -15,11 +15,12 @@ Session Pooler (5432) and Direct (5432) connections:
 from __future__ import annotations
 
 import logging
+import re
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Iterable
 from urllib.parse import urlparse
 from uuid import UUID
 
@@ -64,6 +65,17 @@ def _safe_db_endpoint(database_url: str) -> str:
     return f"{host}:{port}"
 
 
+def check_error_log_constraint_components(
+    constraint_def: str,
+    expected_components: Iterable[str],
+) -> list[str]:
+    """Return expected component names missing from a PostgreSQL CHECK constraint definition."""
+    found = {m.lower() for m in re.findall(r"'([a-z0-9_]+)'", constraint_def or "", re.IGNORECASE)}
+    if not found:
+        return []
+    return [c for c in expected_components if str(c).lower() not in found]
+
+
 class Database:
     """Single-process small async connection pool compatible with Supabase Transaction Pooler."""
 
@@ -79,6 +91,8 @@ class Database:
         self._max_size = max_size
         self._statement_timeout_ms = int(statement_timeout_ms)
         self._pool: AsyncConnectionPool | None = None
+        self.missing_error_log_components: list[str] = []
+        self.schema_warnings: list[str] = []
 
     def build_connection_kwargs(self) -> dict[str, Any]:
         """Return psycopg v3 connection kwargs safe behind a transaction pooler."""
@@ -182,6 +196,40 @@ class Database:
                     f"Database schema incomplete — missing table(s): {', '.join(missing)}. "
                     "Run db/schema.sql once in the Supabase SQL Editor before starting the bot."
                 )
+            # Non-fatal startup check: warn if error_logs_component_check is missing values code uses
+            self.missing_error_log_components = []
+            self.schema_warnings = []
+            try:
+                from bot.services.error_log import VALID_COMPONENTS
+
+                ccur = await conn.execute(
+                    """
+                    SELECT pg_get_constraintdef(c.oid) AS def
+                    FROM pg_constraint c
+                    JOIN pg_class t ON t.oid = c.conrelid
+                    JOIN pg_namespace n ON n.oid = t.relnamespace
+                    WHERE n.nspname = 'public'
+                      AND t.relname = 'error_logs'
+                      AND c.conname = 'error_logs_component_check'
+                    LIMIT 1
+                    """
+                )
+                crow = await ccur.fetchone()
+                cdef = str((crow or {}).get("def") or "")
+                if cdef:
+                    missing_comps = check_error_log_constraint_components(cdef, VALID_COMPONENTS)
+                    if missing_comps:
+                        self.missing_error_log_components = missing_comps
+                        warn_msg = (
+                            "Database constraint error_logs_component_check is missing component(s): "
+                            f"{', '.join(missing_comps)}. Run "
+                            "db/migrations/20261213_add_gemini_error_log_component.sql in Supabase SQL Editor "
+                            "(until then, those logs are mapped safely to component='main' with [component=...] prefix)."
+                        )
+                        self.schema_warnings.append(warn_msg)
+                        logger.warning(warn_msg)
+            except Exception as check_exc:  # noqa: BLE001
+                logger.debug("Optional constraint verification skipped: %s", check_exc)
 
     async def apply_schema(self, schema_path: Path | None = None) -> None:
         """Execute db/schema.sql idempotently (intended for local dev/setup, not pooler startup)."""

@@ -17,6 +17,8 @@ _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 # Allowed official Binance domains (apex + official subdomains only)
 OFFICIAL_BINANCE_APEX = "binance.com"
+# Official Binance public market-data mirror (read-only Spot ticker only, no API key)
+OFFICIAL_BINANCE_MARKET_DATA_HOSTS = frozenset({"data-api.binance.vision"})
 _HOSTNAME_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
 
@@ -37,6 +39,16 @@ def is_official_binance_host(hostname: str | None) -> bool:
         return False
     labels = host.split(".")
     return all(_HOSTNAME_LABEL_RE.match(lbl) is not None for lbl in labels)
+
+
+def is_official_binance_fetch_host(hostname: str | None) -> bool:
+    """Allow *.binance.com plus official Binance public market-data mirror (data-api.binance.vision)."""
+    if is_official_binance_host(hostname):
+        return True
+    if not hostname:
+        return False
+    host = hostname.strip().lower().rstrip(".")
+    return host in OFFICIAL_BINANCE_MARKET_DATA_HOSTS
 
 
 def is_safe_official_binance_url(url: str | None) -> bool:

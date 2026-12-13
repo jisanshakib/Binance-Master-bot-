@@ -150,6 +150,8 @@ def build_application(settings: Settings) -> Application:
             owner_telegram_id=settings.owner_telegram_id,
             secrets=settings.secrets_for_redaction(),
         )
+        if getattr(db, "missing_error_log_components", None):
+            error_log.mark_db_unsupported_components(db.missing_error_log_components)
         if health_bind_error is not None:
             await error_log.log(
                 severity="CRITICAL",
