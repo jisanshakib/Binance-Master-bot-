@@ -45,8 +45,8 @@ from tests.test_acceptance import OWNER_ID
 @pytest.mark.asyncio
 async def test_three_source_price_order_60min_418_rest_and_coingecko_fallback() -> None:
     """Verify exact order api-gcp -> fapi -> CoinGecko, 60-min rest after 418, CoinGecko 10-min TTL, unknown hides $."""
-    assert BOT_VERSION == "1.11.1"
-    assert HealthState().build_payload()["version"] == "1.11.1"
+    assert BOT_VERSION == "1.11.2"
+    assert HealthState().build_payload()["version"] == "1.11.2"
     assert token_to_coingecko_id("BNB") == "binancecoin"
     assert token_to_coingecko_id("SENT") == "sentient"
     assert token_to_coingecko_id("USDT") is None

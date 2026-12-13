@@ -302,8 +302,8 @@ async def test_enforce_rate_limit_bn_en_single_notice_admin_exempt_owner_alert_p
 
 def test_rate_limiter_bounded_memory_and_schema_v110() -> None:
     """Verify idle eviction + hard cap keep both _buckets and _penalties strictly bounded, and db/schema.sql v1.10.0 is idempotent."""
-    assert BOT_VERSION == "1.11.1"
-    assert HealthState().build_payload()["version"] == "1.11.1"
+    assert BOT_VERSION == "1.11.2"
+    assert HealthState().build_payload()["version"] == "1.11.2"
 
     rl = RateLimiter(max_actions=20, window_seconds=60.0, max_tracked_users=40)
     t0 = datetime(2026, 12, 14, 10, 0, 0, tzinfo=timezone.utc)
@@ -323,7 +323,7 @@ def test_rate_limiter_bounded_memory_and_schema_v110() -> None:
     assert len(rl._penalties) == 0
 
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 1.11.1" in raw_sql
+    assert "Schema Version : 1.11.2" in raw_sql
     assert re.search(
         r"CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+public\.user_rate_penalties\b",
         raw_sql,

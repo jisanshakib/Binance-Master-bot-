@@ -910,10 +910,10 @@ async def test_restart_persistence_rapid_taps_zero_orphans_and_rate_limit_cleanu
 
 
 def test_version_1110_and_single_schema_sql_retention_and_screen_columns() -> None:
-    assert BOT_VERSION == "1.11.1"
-    assert HealthState().build_payload()["version"] == "1.11.1"
+    assert BOT_VERSION == "1.11.2"
+    assert HealthState().build_payload()["version"] == "1.11.2"
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 1.11.1" in raw_sql[:400]
+    assert "Schema Version : 1.11.2" in raw_sql[:400]
     assert "CREATE TABLE IF NOT EXISTS public.event_retention_tombstones" in raw_sql
     assert "screen_message_id bigint" in raw_sql
     assert "screen_message_sent_at timestamptz" in raw_sql

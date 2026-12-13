@@ -448,8 +448,8 @@ async def test_escaping_fallback_and_admin_preview_matches_user_view_with_price(
 
 def test_other_four_event_templates_share_consistent_visual_language_and_version_145() -> None:
     """Alpha Trading, Alpha Points, DeFi, and Booster templates use consistent emoji + bold values + grouping."""
-    assert BOT_VERSION == "1.11.1"
-    assert HealthState().build_payload()["version"] == "1.11.1"
+    assert BOT_VERSION == "1.11.2"
+    assert HealthState().build_payload()["version"] == "1.11.2"
 
     now = datetime(2026, 12, 13, 6, 0, tzinfo=timezone.utc)
     base = {

@@ -184,8 +184,8 @@ def _non_spot_candidates() -> list[EventCandidate]:
 
 def test_parse_volume_bengali_digits_commas_invalid_and_version_148() -> None:
     """Volume parser accepts Bengali digits, commas, $, USD and rejects invalid/negative/zero/huge inputs."""
-    assert BOT_VERSION == "1.11.1"
-    assert HealthState().build_payload()["version"] == "1.11.1"
+    assert BOT_VERSION == "1.11.2"
+    assert HealthState().build_payload()["version"] == "1.11.2"
 
     assert parse_calculator_volume_usd("5000") == (Decimal("5000"), None)
     assert parse_calculator_volume_usd("5,000") == (Decimal("5000"), None)

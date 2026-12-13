@@ -708,11 +708,11 @@ async def test_event_ended_immediate_and_post_end_spot_probing_final_notificatio
 
 def test_schema_sql_v180_subscriptions_and_alert_kinds_idempotent() -> None:
     """Verify db/schema.sql has idempotent subscription columns, expanded notification kinds, and version 1.8.0."""
-    assert BOT_VERSION == "1.11.1"
-    assert HealthState().build_payload()["version"] == "1.11.1"
+    assert BOT_VERSION == "1.11.2"
+    assert HealthState().build_payload()["version"] == "1.11.2"
 
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 1.11.1" in raw_sql
+    assert "Schema Version : 1.11.2" in raw_sql
     for col in ("sub_binance_internal", "sub_binance_web3", "sub_binance_alpha"):
         assert re.search(
             rf"ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+{col}\s+boolean\s+NOT\s+NULL\s+DEFAULT\s+true",

@@ -637,11 +637,11 @@ def test_alpha_points_join_guide_covers_all_verified_rules_bn_and_en() -> None:
 
 def test_schema_sql_v190_alpha_claim_sub_and_alert_kinds_idempotent() -> None:
     """Verify db/schema.sql v1.9.0 adds sub_alpha_claim and Alpha Claim notification kinds idempotently."""
-    assert BOT_VERSION == "1.11.1"
-    assert HealthState().build_payload()["version"] == "1.11.1"
+    assert BOT_VERSION == "1.11.2"
+    assert HealthState().build_payload()["version"] == "1.11.2"
 
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 1.11.1" in raw_sql
+    assert "Schema Version : 1.11.2" in raw_sql
     assert re.search(
         r"ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+sub_alpha_claim\s+boolean\s+NOT\s+NULL\s+DEFAULT\s+true",
         raw_sql,
