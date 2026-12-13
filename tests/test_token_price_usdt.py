@@ -129,6 +129,10 @@ async def test_price_cache_5min_shared_batch_unknown_and_stale_failure_behavior(
     try:
         svc = TokenPriceService(
             http,
+            okx_url=None,
+            bybit_url=None,
+            kraken_url=None,
+            coinbase_base_url=None,
             futures_url=None,
             coingecko_url=None,
             ttl_seconds=300,

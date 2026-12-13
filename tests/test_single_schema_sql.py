@@ -33,8 +33,8 @@ def _strip_sql_comments(sql: str) -> str:
 
 def test_single_schema_sql_contains_all_tables_columns_constraints_indexes_and_header() -> None:
     """Audit code vs db/schema.sql: every required table, column, component, and unique/dedupe index is present."""
-    assert BOT_VERSION == "1.4.3"
-    assert HealthState().build_payload()["version"] == "1.4.3"
+    assert BOT_VERSION == "1.4.4"
+    assert HealthState().build_payload()["version"] == "1.4.4"
     assert SCHEMA_PATH.exists()
 
     raw_sql = SCHEMA_PATH.read_text(encoding="utf-8")

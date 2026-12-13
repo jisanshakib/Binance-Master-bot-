@@ -52,7 +52,7 @@ async def test_gemini_missing_key_shows_not_configured_bn_en_and_logs_without_cr
     health.set_bot_polling(True)
     health.set_gemini(gemini)
     payload = health.build_payload()
-    assert payload["version"] == BOT_VERSION == "1.4.3"
+    assert payload["version"] == BOT_VERSION == "1.4.4"
     assert payload["gemini"]["configured"] is False
     assert payload["gemini"]["model"] == "gemini-2.5-flash"
 

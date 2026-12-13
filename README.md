@@ -97,6 +97,12 @@ binance-events-bot/
    - e.g. `https://bnb-mainnet.g.alchemy.com/v2/<YOUR_API_KEY>` → set as `BSC_RPC_URL`
 4. Keep these keys **only** in `.env` (local) or Render/Railway environment variables. They are automatically redacted from logs. If a primary RPC fails, the bot falls back to public RPCs (PublicNode, Tenderly, Blast) with a 10-minute cooldown on HTTP 429.
 
+### 4b. Optional Free CoinGecko Demo API Key (`COINGECKO_API_KEY`)
+> **Optional.** Live USDT prices work without any key via public spot exchange tickers (`Binance GCP` -> `OKX` -> `Bybit` -> `Kraken` -> `Coinbase` -> `Binance Futures` -> `CoinGecko`).
+
+- If you also want a dedicated free CoinGecko quota (avoiding shared cloud-IP 429 limits on Render), create a free Demo API key at **[CoinGecko Developer Dashboard](https://www.coingecko.com/en/api)** and set `COINGECKO_API_KEY` in Render/Railway Environment Variables.
+- When set, the bot sends the `x-cg-demo-api-key` header and automatically redacts the key from all logs and `.txt` exports. If unset, the keyless path runs unchanged.
+
 ---
 
 ## Local Development
