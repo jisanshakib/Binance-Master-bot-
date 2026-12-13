@@ -295,7 +295,7 @@ async def test_other_templates_alpha_defi_booster_unchanged() -> None:
     db = InMemoryDatabase()
     svc = EventService(db=db)
 
-    # 1. Alpha Trading (STRN)
+    # 1. Alpha Trading (STRN) — now uses its own locked compact Alpha Trading card
     strn_cand = parse_announcement_to_candidate(
         "alpha-strn-unchanged",
         "Binance Alpha STRN Trading Competition",
@@ -303,10 +303,12 @@ async def test_other_templates_alpha_defi_booster_unchanged() -> None:
     )
     assert strn_cand is not None
     strn_ev, _ = await svc.ingest_candidate(strn_cand, now_utc=NOW_REF, notify=False)
-    strn_card = render_event_detail(strn_ev, await db.get_event_detail(strn_ev["id"], "en"), "en")
-    assert "Early Bird Boost Multipliers" in strn_card
-    assert "How to Join" in strn_card
-    assert "Top 2,000 cutoff" in strn_card
+    strn_card = render_event_detail(
+        strn_ev, await db.get_event_detail(strn_ev["id"], "en"), "en", now_utc=NOW_REF
+    )
+    assert "🔺 <b>Alpha Trading — STRN</b>" in strn_card
+    assert "days 1–2 <b>2x</b>, then down to 1x" in strn_card
+    assert "Finish in Top 2,000 to win" in strn_card
 
     # 2. Alpha Points
     ap_ev, _ = await svc.ingest_candidate(
@@ -329,8 +331,8 @@ async def test_other_templates_alpha_defi_booster_unchanged() -> None:
         notify=False,
     )
     ap_card = render_event_detail(ap_ev, await db.get_event_detail(ap_ev["id"], "en"), "en")
-    assert "What are Alpha Points?" in ap_card
-    assert "How to Claim" in ap_card
+    assert "Alpha Points Airdrop — CYS" in ap_card
+    assert "245+ points" in ap_card
 
     # 3. DeFi Event
     defi_ev, _ = await svc.ingest_candidate(

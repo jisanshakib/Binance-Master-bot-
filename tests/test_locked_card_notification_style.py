@@ -448,8 +448,8 @@ async def test_escaping_fallback_and_admin_preview_matches_user_view_with_price(
 
 def test_other_four_event_templates_share_consistent_visual_language_and_version_145() -> None:
     """Alpha Trading, Alpha Points, DeFi, and Booster templates use consistent emoji + bold values + grouping."""
-    assert BOT_VERSION == "1.6.0"
-    assert HealthState().build_payload()["version"] == "1.6.0"
+    assert BOT_VERSION == "1.11.0"
+    assert HealthState().build_payload()["version"] == "1.11.0"
 
     now = datetime(2026, 12, 13, 6, 0, tzinfo=timezone.utc)
     base = {
@@ -478,11 +478,11 @@ def test_other_four_event_templates_share_consistent_visual_language_and_version
         "en",
     )
     assert "\n\n" in at_text
-    assert "🪙 Token: <b>STRN</b>" in at_text
-    assert "💰 Prize Pool per Round: <b>1,000,000 STRN</b>" in at_text
-    assert "🎁 Reward per Winner: <b>500 STRN</b>" in at_text
-    assert "Status: <b>🟢 Running</b>" in at_text
-    assert "🟢 Running · Status" not in at_text
+    assert "🔺 <b>Alpha Trading — STRN</b>" in at_text
+    assert "💰 Prize: 1,000,000 STRN · 500 STRN each" in at_text
+    assert "🟢 Running · Ends" in at_text
+    assert "⚖️ Volume count: day 1 <b>2x</b>" in at_text
+    assert "🏆 Finish in Top 2,000 to win" in at_text
 
     # Alpha Points
     ap_text = render_event_detail(
@@ -500,10 +500,10 @@ def test_other_four_event_templates_share_consistent_visual_language_and_version
         },
         "en",
     )
-    assert "\n\n" in ap_text
-    assert "🎯 Phase 1 Threshold: <b>245 points</b>" in ap_text
-    assert "🎟️ Cost to Claim: <b>15 points</b>" in ap_text
-    assert "🎁 Allocation per Claim: <b>60 CYS</b>" in ap_text
+    assert "🔺 <b>Alpha Points Airdrop — CYS</b>" in ap_text
+    assert "🎁 You get: 60 CYS" in ap_text
+    assert "🎯 Needed: <b>245+ points</b> · Cost 15 points" in ap_text
+    assert "⚠️ Binance does not publish remaining slots — check in the App" in ap_text
 
     # DeFi Event
     defi_text = render_event_detail(

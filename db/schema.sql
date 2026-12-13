@@ -1,8 +1,8 @@
 -- ============================================================================
 -- Binance Events Telegram Bot — ONE Complete Database SQL File (db/schema.sql)
 -- ============================================================================
--- Schema Version : 1.6.0
--- Last Updated   : 2026-12-13
+-- Schema Version : 1.11.0
+-- Last Updated   : 2026-12-14 (baseline 2026-12-13)
 --
 -- WHAT THIS FILE IS (Simple Guide):
 --   This is the ONLY SQL file you need for the bot's Supabase PostgreSQL database.
@@ -33,6 +33,10 @@ CREATE TABLE IF NOT EXISTS public.users (
     username text,
     language text CHECK (language IS NULL OR language IN ('bn', 'en')),
     notifications_on boolean NOT NULL DEFAULT true,
+    sub_binance_internal boolean NOT NULL DEFAULT true,
+    sub_binance_web3 boolean NOT NULL DEFAULT true,
+    sub_binance_alpha boolean NOT NULL DEFAULT true,
+    sub_alpha_claim boolean NOT NULL DEFAULT true,
     is_blocked boolean NOT NULL DEFAULT false,
     created_at timestamptz NOT NULL DEFAULT now(),
     last_seen_at timestamptz NOT NULL DEFAULT now()
@@ -152,7 +156,14 @@ CREATE TABLE IF NOT EXISTS public.defi_mints (
 CREATE TABLE IF NOT EXISTS public.notifications_log (
     id bigserial PRIMARY KEY,
     event_id uuid REFERENCES public.events(id) ON DELETE SET NULL,
-    kind text NOT NULL CHECK (kind IN ('new_event', 'leaderboard', 'ending_soon', 'ended')),
+    kind text NOT NULL CHECK (
+        kind IN (
+            'new_event', 'leaderboard', 'ending_soon', 'ended',
+            'countdown', 'final_leaderboard',
+            'alpha_round_start', 'alpha_mult_drop', 'alpha_round_end', 'alpha_claim_deadline',
+            'alpha_claim_live', 'alpha_claim_phase', 'alpha_claim_ending'
+        )
+    ),
     dedupe_key text,
     sent_at timestamptz NOT NULL DEFAULT now(),
     sent_count int NOT NULL DEFAULT 0,
@@ -213,8 +224,33 @@ CREATE TABLE IF NOT EXISTS public.user_sessions (
     button_map jsonb NOT NULL DEFAULT '{}'::jsonb,
     keyboard_rows jsonb NOT NULL DEFAULT '[]'::jsonb,
     state_json jsonb NOT NULL DEFAULT '{}'::jsonb,
+    screen_message_id bigint,
+    screen_message_sent_at timestamptz,
     updated_at timestamptz NOT NULL DEFAULT now(),
     expires_at timestamptz NOT NULL DEFAULT (now() + interval '24 hours')
+);
+
+-- 15. Per-User Rate Limit Penalties (persisted so active pauses/escalations survive restarts)
+CREATE TABLE IF NOT EXISTS public.user_rate_penalties (
+    user_id bigint PRIMARY KEY,
+    username text,
+    violation_count int NOT NULL DEFAULT 0,
+    paused_until timestamptz,
+    last_violation_at timestamptz,
+    penalties_today int NOT NULL DEFAULT 0,
+    penalties_today_date date,
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- 16. Event Retention Tombstones (prevents deleted >20d-old events from resurrecting in checkers)
+CREATE TABLE IF NOT EXISTS public.event_retention_tombstones (
+    source text NOT NULL,
+    source_event_id text NOT NULL,
+    official_url text,
+    event_type text,
+    ended_at timestamptz,
+    deleted_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (source, source_event_id)
 );
 
 -- ============================================================================
@@ -227,6 +263,10 @@ ALTER TABLE public.users
     ADD COLUMN IF NOT EXISTS username text,
     ADD COLUMN IF NOT EXISTS language text,
     ADD COLUMN IF NOT EXISTS notifications_on boolean NOT NULL DEFAULT true,
+    ADD COLUMN IF NOT EXISTS sub_binance_internal boolean NOT NULL DEFAULT true,
+    ADD COLUMN IF NOT EXISTS sub_binance_web3 boolean NOT NULL DEFAULT true,
+    ADD COLUMN IF NOT EXISTS sub_binance_alpha boolean NOT NULL DEFAULT true,
+    ADD COLUMN IF NOT EXISTS sub_alpha_claim boolean NOT NULL DEFAULT true,
     ADD COLUMN IF NOT EXISTS is_blocked boolean NOT NULL DEFAULT false,
     ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now(),
     ADD COLUMN IF NOT EXISTS last_seen_at timestamptz NOT NULL DEFAULT now();
@@ -277,8 +317,25 @@ ALTER TABLE public.user_sessions
     ADD COLUMN IF NOT EXISTS button_map jsonb NOT NULL DEFAULT '{}'::jsonb,
     ADD COLUMN IF NOT EXISTS keyboard_rows jsonb NOT NULL DEFAULT '[]'::jsonb,
     ADD COLUMN IF NOT EXISTS state_json jsonb NOT NULL DEFAULT '{}'::jsonb,
+    ADD COLUMN IF NOT EXISTS screen_message_id bigint,
+    ADD COLUMN IF NOT EXISTS screen_message_sent_at timestamptz,
     ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now(),
     ADD COLUMN IF NOT EXISTS expires_at timestamptz NOT NULL DEFAULT (now() + interval '24 hours');
+
+ALTER TABLE public.user_rate_penalties
+    ADD COLUMN IF NOT EXISTS username text,
+    ADD COLUMN IF NOT EXISTS violation_count int NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS paused_until timestamptz,
+    ADD COLUMN IF NOT EXISTS last_violation_at timestamptz,
+    ADD COLUMN IF NOT EXISTS penalties_today int NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS penalties_today_date date,
+    ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();
+
+ALTER TABLE public.event_retention_tombstones
+    ADD COLUMN IF NOT EXISTS official_url text,
+    ADD COLUMN IF NOT EXISTS event_type text,
+    ADD COLUMN IF NOT EXISTS ended_at timestamptz,
+    ADD COLUMN IF NOT EXISTS deleted_at timestamptz NOT NULL DEFAULT now();
 
 -- Refresh CHECK constraints safely on existing live databases (folds in 'gemini' & all code components)
 ALTER TABLE public.users
@@ -291,27 +348,15 @@ ALTER TABLE public.admins
 ALTER TABLE public.admins
     ADD CONSTRAINT admins_role_check CHECK (role IN ('owner', 'admin'));
 
-ALTER TABLE public.categories
-    ADD COLUMN IF NOT EXISTS is_visible boolean NOT NULL DEFAULT true;
-
 ALTER TABLE public.events
     DROP CONSTRAINT IF EXISTS events_event_type_check;
-ALTER TABLE public.categories
-    ADD COLUMN IF NOT EXISTS is_visible boolean NOT NULL DEFAULT true;
-
 ALTER TABLE public.events
     ADD CONSTRAINT events_event_type_check CHECK (
         event_type IN ('spot_tournament', 'alpha_trading', 'alpha_points', 'defi', 'booster')
     );
 
-ALTER TABLE public.categories
-    ADD COLUMN IF NOT EXISTS is_visible boolean NOT NULL DEFAULT true;
-
 ALTER TABLE public.events
     DROP CONSTRAINT IF EXISTS events_status_check;
-ALTER TABLE public.categories
-    ADD COLUMN IF NOT EXISTS is_visible boolean NOT NULL DEFAULT true;
-
 ALTER TABLE public.events
     ADD CONSTRAINT events_status_check CHECK (
         status IN ('upcoming', 'running', 'ended', 'hidden', 'deleted')
@@ -326,7 +371,12 @@ ALTER TABLE public.notifications_log
     DROP CONSTRAINT IF EXISTS notifications_log_kind_check;
 ALTER TABLE public.notifications_log
     ADD CONSTRAINT notifications_log_kind_check CHECK (
-        kind IN ('new_event', 'leaderboard', 'ending_soon', 'ended')
+        kind IN (
+            'new_event', 'leaderboard', 'ending_soon', 'ended',
+            'countdown', 'final_leaderboard',
+            'alpha_round_start', 'alpha_mult_drop', 'alpha_round_end', 'alpha_claim_deadline',
+            'alpha_claim_live', 'alpha_claim_phase', 'alpha_claim_ending'
+        )
     );
 
 ALTER TABLE public.error_logs
@@ -411,6 +461,42 @@ CREATE INDEX IF NOT EXISTS idx_error_logs_dedupe_hash
 
 CREATE INDEX IF NOT EXISTS idx_user_sessions_expires_at
     ON public.user_sessions (expires_at);
+
+CREATE INDEX IF NOT EXISTS idx_events_subcat_visible
+    ON public.events (subcategory_id, status, end_at)
+    WHERE is_hidden = false AND needs_review = false;
+
+CREATE INDEX IF NOT EXISTS idx_events_published_active
+    ON public.events (status, end_at ASC)
+    WHERE is_hidden = false AND needs_review = false;
+
+CREATE INDEX IF NOT EXISTS idx_events_updated_at
+    ON public.events (updated_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_user_rate_penalties_paused_until
+    ON public.user_rate_penalties (paused_until);
+
+CREATE INDEX IF NOT EXISTS idx_user_rate_penalties_last_violation
+    ON public.user_rate_penalties (last_violation_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_user_rate_penalties_today
+    ON public.user_rate_penalties (penalties_today_date);
+
+CREATE INDEX IF NOT EXISTS idx_error_logs_dedupe_recent
+    ON public.error_logs (dedupe_hash, last_seen_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_audit_log_created_at
+    ON public.audit_log (created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_events_end_at
+    ON public.events (end_at);
+
+CREATE INDEX IF NOT EXISTS idx_event_retention_tombstones_url_rtrim
+    ON public.event_retention_tombstones (lower(rtrim(official_url, '/')))
+    WHERE official_url IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_event_retention_tombstones_deleted_at
+    ON public.event_retention_tombstones (deleted_at DESC);
 
 -- ============================================================================
 -- SECTION 4: EXACT 3-CATEGORY / 5-SUBCATEGORY TREE (Idempotent Upsert)

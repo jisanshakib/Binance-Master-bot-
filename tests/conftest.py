@@ -9,7 +9,16 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 
-from telegram.error import Forbidden, RetryAfter
+from telegram.error import BadRequest, Forbidden, RetryAfter
+
+_TEST_UNSET: Any = object()
+_NEXT_FAKE_MSG_ID = 1000
+
+
+def _alloc_fake_msg_id() -> int:
+    global _NEXT_FAKE_MSG_ID
+    _NEXT_FAKE_MSG_ID += 1
+    return _NEXT_FAKE_MSG_ID
 
 
 class InMemoryStore:
@@ -96,6 +105,8 @@ class InMemoryStore:
         self.checker_state: dict[str, dict[str, Any]] = {}
         self.error_logs: list[dict[str, Any]] = []
         self.user_sessions: dict[int, dict[str, Any]] = {}
+        self.rate_penalties: dict[int, dict[str, Any]] = {}
+        self.event_retention_tombstones: dict[tuple[str, str], dict[str, Any]] = {}
 
 
 class InMemoryDatabase:
@@ -113,6 +124,10 @@ class InMemoryDatabase:
                 "username": clean,
                 "language": None,
                 "notifications_on": True,
+                "sub_binance_internal": True,
+                "sub_binance_web3": True,
+                "sub_binance_alpha": True,
+                "sub_alpha_claim": True,
                 "is_blocked": False,
                 "created_at": now,
                 "last_seen_at": now,
@@ -154,17 +169,58 @@ class InMemoryDatabase:
             self.store.users[user_id]["is_blocked"] = True
             self.store.users[user_id]["notifications_on"] = False
 
-    async def get_notifiable_users(self) -> list[dict[str, Any]]:
+    _SUB_COLS: dict[str, str] = {
+        "binance_internal": "sub_binance_internal",
+        "binance_web3": "sub_binance_web3",
+        "binance_alpha": "sub_binance_alpha",
+    }
+
+    async def set_user_category_subscription(
+        self, user_id: int, category_key: str, enabled: bool
+    ) -> dict[str, Any]:
+        col = self._SUB_COLS.get(str(category_key or "").strip().lower())
+        if not col:
+            raise ValueError(f"Unsupported category_key: {category_key}")
+        if user_id not in self.store.users:
+            await self.upsert_user(user_id, None)
+        self.store.users[user_id][col] = bool(enabled)
+        return copy.deepcopy(self.store.users[user_id])
+
+    async def set_user_alpha_claim_subscription(
+        self, user_id: int, enabled: bool
+    ) -> dict[str, Any]:
+        if user_id not in self.store.users:
+            await self.upsert_user(user_id, None)
+        self.store.users[user_id]["sub_alpha_claim"] = bool(enabled)
+        return copy.deepcopy(self.store.users[user_id])
+
+    async def get_notifiable_users(
+        self,
+        category_key: str | None = None,
+        *,
+        is_alpha_claim: bool = False,
+    ) -> list[dict[str, Any]]:
+        col = (
+            self._SUB_COLS.get(str(category_key).strip().lower())
+            if (category_key and not is_alpha_claim)
+            else None
+        )
         out = []
         for u in sorted(self.store.users.values(), key=lambda x: x["id"]):
-            if u["notifications_on"] and not u["is_blocked"]:
-                out.append(
-                    {
-                        "id": u["id"],
-                        "username": u.get("username"),
-                        "language": u.get("language") or "en",
-                    }
-                )
+            if not u["notifications_on"] or u["is_blocked"]:
+                continue
+            if is_alpha_claim:
+                if not u.get("sub_alpha_claim", True):
+                    continue
+            elif col and not u.get(col, True):
+                continue
+            out.append(
+                {
+                    "id": u["id"],
+                    "username": u.get("username"),
+                    "language": u.get("language") or "en",
+                }
+            )
         return out
 
     async def get_user_stats(self) -> dict[str, int]:
@@ -207,10 +263,12 @@ class InMemoryDatabase:
     ) -> dict[str, Any]:
         if not await self.is_owner(actor_id):
             raise PermissionError("Only the owner can do that.")
+        prev = self.store.admins.get(target_user_id)
+        clean_u = username.lstrip("@") if username else None
         row = {
             "user_id": target_user_id,
-            "username": username.lstrip("@") if username else None,
-            "role": "admin",
+            "username": clean_u if clean_u is not None else (prev.get("username") if prev else None),
+            "role": prev["role"] if (prev and prev.get("role") == "owner") else "admin",
             "appointed_by": actor_id,
             "appointed_at": datetime.now(timezone.utc),
         }
@@ -495,6 +553,40 @@ class InMemoryDatabase:
             and not e["needs_review"]
         ]
 
+    async def list_recently_ended_spot_events(
+        self,
+        within_hours: int = 6,
+        now_utc: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        now_dt = now_utc or datetime.now(timezone.utc)
+        cutoff = now_dt - timedelta(hours=max(1, int(within_hours)))
+        return [
+            copy.deepcopy(e)
+            for e in self.store.events.values()
+            if e["event_type"] == "spot_tournament"
+            and e["status"] == "ended"
+            and not e["is_hidden"]
+            and not e["needs_review"]
+            and e["end_at"] >= cutoff
+        ]
+
+    async def list_ended_alpha_events_for_claim_alerts(
+        self,
+        lookback_days: int = 45,
+        now_utc: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        now_dt = now_utc or datetime.now(timezone.utc)
+        cutoff = now_dt - timedelta(days=max(1, int(lookback_days)))
+        return [
+            copy.deepcopy(e)
+            for e in self.store.events.values()
+            if e["event_type"] == "alpha_trading"
+            and e["status"] == "ended"
+            and not e["is_hidden"]
+            and not e["needs_review"]
+            and e["end_at"] >= cutoff
+        ]
+
     async def list_published_non_ended_events_with_both_details(
         self,
     ) -> list[tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]]:
@@ -554,6 +646,11 @@ class InMemoryDatabase:
     async def update_event_fields(
         self, event_id: str, fields: dict[str, Any]
     ) -> dict[str, Any]:
+        from bot.db import Database
+
+        unknown = set(fields.keys()) - Database.ALLOWED_EVENT_UPDATE_COLUMNS
+        if unknown:
+            raise ValueError(f"Disallowed column(s) in update_event_fields: {sorted(unknown)}")
         ev = self.store.events[str(event_id)]
         ev.update(copy.deepcopy(fields))
         ev["updated_at"] = datetime.now(timezone.utc)
@@ -921,19 +1018,94 @@ class InMemoryDatabase:
         keyboard_rows: list[list[str]],
         state_json: dict[str, Any] | None = None,
         ttl_seconds: int = 86_400,
+        screen_message_id: Any = _TEST_UNSET,
+        screen_message_sent_at: Any = _TEST_UNSET,
     ) -> dict[str, Any]:
         now = datetime.now(timezone.utc)
+        uid = int(user_id)
+        prev = self.store.user_sessions.get(uid) or {}
+        st = copy.deepcopy(state_json or {})
+        if screen_message_id is _TEST_UNSET and screen_message_sent_at is _TEST_UNSET:
+            mid = prev.get("screen_message_id")
+            mts = prev.get("screen_message_sent_at")
+            if mid is not None and "_screen_msg_id" not in st:
+                st["_screen_msg_id"] = int(mid)
+            if isinstance(mts, datetime) and "_screen_msg_sent_at" not in st:
+                st["_screen_msg_sent_at"] = mts.astimezone(timezone.utc).isoformat()
+        else:
+            mid = int(screen_message_id) if screen_message_id is not None else None
+            mts = screen_message_sent_at if screen_message_sent_at is not _TEST_UNSET else None
+            if mid is not None:
+                st["_screen_msg_id"] = mid
+            else:
+                st.pop("_screen_msg_id", None)
+            if isinstance(mts, datetime):
+                st["_screen_msg_sent_at"] = mts.astimezone(timezone.utc).isoformat()
+            else:
+                st.pop("_screen_msg_sent_at", None)
         row = {
-            "user_id": int(user_id),
+            "user_id": uid,
             "screen": screen,
             "language": language,
             "button_map": copy.deepcopy(button_map),
             "keyboard_rows": copy.deepcopy(keyboard_rows),
-            "state_json": copy.deepcopy(state_json or {}),
+            "state_json": st,
+            "screen_message_id": mid,
+            "screen_message_sent_at": mts,
             "updated_at": now,
             "expires_at": now + timedelta(seconds=ttl_seconds),
         }
-        self.store.user_sessions[int(user_id)] = row
+        prev_mid = prev.get("screen_message_id")
+        prev_mts = prev.get("screen_message_sent_at")
+        prev_st = prev.get("state_json") or {}
+        if prev_mid is None and isinstance(prev_st, dict) and prev_st.get("_screen_msg_id") is not None:
+            try:
+                prev_mid = int(prev_st["_screen_msg_id"])
+            except (TypeError, ValueError):
+                prev_mid = None
+        if prev_mts is None and isinstance(prev_st, dict):
+            prev_mts = prev_st.get("_screen_msg_sent_at")
+        prev_extras = copy.deepcopy(prev_st.get("_extra_screen_msgs")) if isinstance(prev_st, dict) else None
+
+        self.store.user_sessions[uid] = row
+        out = copy.deepcopy(row)
+        out["_prev_screen_message_id"] = prev_mid
+        out["_prev_screen_message_sent_at"] = prev_mts
+        out["_prev_extra_screen_msgs"] = prev_extras
+        return out
+
+    async def update_user_session_screen_message(
+        self,
+        user_id: int,
+        *,
+        screen_message_id: Any = _TEST_UNSET,
+        screen_message_sent_at: Any = _TEST_UNSET,
+        extra_delete_ids: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any] | None:
+        uid = int(user_id)
+        row = self.store.user_sessions.get(uid)
+        if row is None:
+            return None
+        st = dict(row.get("state_json") or {})
+        if screen_message_id is not _TEST_UNSET:
+            row["screen_message_id"] = int(screen_message_id) if screen_message_id is not None else None
+            if row["screen_message_id"] is not None:
+                st["_screen_msg_id"] = row["screen_message_id"]
+            else:
+                st.pop("_screen_msg_id", None)
+        if screen_message_sent_at is not _TEST_UNSET:
+            row["screen_message_sent_at"] = screen_message_sent_at
+            if isinstance(screen_message_sent_at, datetime):
+                st["_screen_msg_sent_at"] = screen_message_sent_at.astimezone(timezone.utc).isoformat()
+            else:
+                st.pop("_screen_msg_sent_at", None)
+        if extra_delete_ids is not None:
+            if extra_delete_ids:
+                st["_extra_screen_msgs"] = copy.deepcopy(extra_delete_ids[-10:])
+            else:
+                st.pop("_extra_screen_msgs", None)
+        row["state_json"] = st
+        row["updated_at"] = datetime.now(timezone.utc)
         return copy.deepcopy(row)
 
     async def get_user_session(self, user_id: int) -> dict[str, Any] | None:
@@ -953,6 +1125,236 @@ class InMemoryDatabase:
     async def delete_user_session(self, user_id: int) -> None:
         self.store.user_sessions.pop(int(user_id), None)
 
+    async def upsert_rate_penalty(
+        self,
+        user_id: int,
+        *,
+        username: str | None = None,
+        violation_count: int = 0,
+        paused_until: datetime | None = None,
+        last_violation_at: datetime | None = None,
+        penalties_today: int = 0,
+        penalties_today_date: Any | None = None,
+    ) -> dict[str, Any]:
+        uid = int(user_id)
+        prev = self.store.rate_penalties.get(uid) or {}
+        clean_u = username.lstrip("@") if username else prev.get("username")
+        row = {
+            "user_id": uid,
+            "username": clean_u,
+            "violation_count": int(violation_count),
+            "paused_until": paused_until,
+            "last_violation_at": last_violation_at,
+            "penalties_today": int(penalties_today),
+            "penalties_today_date": penalties_today_date,
+            "updated_at": datetime.now(timezone.utc),
+        }
+        self.store.rate_penalties[uid] = row
+        return copy.deepcopy(row)
+
+    async def list_active_rate_penalties(
+        self, now_utc: datetime | None = None
+    ) -> list[dict[str, Any]]:
+        now_dt = now_utc or datetime.now(timezone.utc)
+        cutoff = now_dt - timedelta(hours=24)
+        out: list[dict[str, Any]] = []
+        for row in self.store.rate_penalties.values():
+            pu = row.get("paused_until")
+            lv = row.get("last_violation_at")
+            pd = row.get("penalties_today_date")
+            if (
+                (isinstance(pu, datetime) and pu >= cutoff)
+                or (isinstance(lv, datetime) and lv >= cutoff)
+                or pd == now_dt.date()
+            ):
+                out.append(copy.deepcopy(row))
+        return out
+
+    async def list_sent_notification_keys_for_events(
+        self, event_ids: list[str]
+    ) -> set[tuple[str, str, str]]:
+        id_set = {str(eid) for eid in event_ids if eid is not None}
+        if not id_set:
+            return set()
+        out: set[tuple[str, str, str]] = set()
+        for row in self.store.notifications_log:
+            eid = str(row.get("event_id") or "")
+            dk = row.get("dedupe_key")
+            if eid in id_set and dk is not None:
+                out.add((eid, str(row.get("kind") or ""), str(dk)))
+        return out
+
+    async def record_event_tombstone(
+        self,
+        source: str,
+        source_event_id: str,
+        *,
+        official_url: str | None = None,
+        event_type: str | None = None,
+        ended_at: datetime | None = None,
+        deleted_at: datetime | None = None,
+    ) -> bool:
+        key = (str(source), str(source_event_id))
+        prev = self.store.event_retention_tombstones.get(key) or {}
+        norm_url = (official_url or "").strip().rstrip("/") or prev.get("official_url")
+        self.store.event_retention_tombstones[key] = {
+            "source": str(source),
+            "source_event_id": str(source_event_id),
+            "official_url": norm_url,
+            "event_type": event_type or prev.get("event_type"),
+            "ended_at": ended_at or prev.get("ended_at"),
+            "deleted_at": deleted_at or datetime.now(timezone.utc),
+        }
+        return True
+
+    async def is_event_tombstoned(
+        self,
+        source: str,
+        source_event_id: str,
+        *,
+        official_url: str | None = None,
+    ) -> bool:
+        if (str(source), str(source_event_id)) in self.store.event_retention_tombstones:
+            return True
+        norm_url = (official_url or "").strip().rstrip("/").lower()
+        if norm_url:
+            for row in self.store.event_retention_tombstones.values():
+                if (row.get("official_url") or "").strip().rstrip("/").lower() == norm_url:
+                    return True
+        return False
+
+    async def prune_expired_events(
+        self,
+        *,
+        retention_days: int = 20,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        days = max(1, int(retention_days))
+        now_dt = now_utc or datetime.now(timezone.utc)
+        cutoff = now_dt - timedelta(days=days)
+        expired: list[dict[str, Any]] = []
+        for ev in list(self.store.events.values()):
+            end_at = ev.get("end_at")
+            if not isinstance(end_at, datetime):
+                continue
+            end_utc = end_at.astimezone(timezone.utc) if end_at.tzinfo else end_at.replace(tzinfo=timezone.utc)
+            locked = list(ev.get("locked_fields") or [])
+            if "retention_exempt" in locked:
+                continue
+            if end_utc <= cutoff:
+                expired.append(ev)
+
+        if not expired:
+            return {
+                "deleted_events": 0,
+                "deleted_event_ids": [],
+                "deleted_notifications": 0,
+                "tombstones_recorded": 0,
+                "retention_days": days,
+                "cutoff_utc": cutoff.isoformat(),
+            }
+
+        del_ids = {str(ev["id"]) for ev in expired}
+        for ev in expired:
+            await self.record_event_tombstone(
+                ev["source"],
+                ev["source_event_id"],
+                official_url=ev.get("official_url"),
+                event_type=ev.get("event_type"),
+                ended_at=ev.get("end_at"),
+                deleted_at=now_dt,
+            )
+
+        before_notifs = len(self.store.notifications_log)
+        self.store.notifications_log = [
+            n for n in self.store.notifications_log if str(n.get("event_id") or "") not in del_ids
+        ]
+        deleted_notifs = before_notifs - len(self.store.notifications_log)
+
+        for eid in del_ids:
+            self.store.events.pop(eid, None)
+            self.store.defi_vaults.pop(eid, None)
+        for k in [k for k in self.store.event_details if k[0] in del_ids]:
+            self.store.event_details.pop(k, None)
+        for k in [k for k in self.store.defi_mints if k[0] in del_ids]:
+            self.store.defi_mints.pop(k, None)
+        self.store.leaderboard_snapshots = [
+            s for s in self.store.leaderboard_snapshots if str(s.get("event_id") or "") not in del_ids
+        ]
+
+        return {
+            "deleted_events": len(del_ids),
+            "deleted_event_ids": sorted(del_ids),
+            "deleted_notifications": deleted_notifs,
+            "tombstones_recorded": len(del_ids),
+            "retention_days": days,
+            "cutoff_utc": cutoff.isoformat(),
+        }
+
+    async def prune_expired_sessions(self, now_utc: datetime | None = None) -> int:
+        now_dt = now_utc or datetime.now(timezone.utc)
+        del_cutoff = now_dt - timedelta(hours=48)
+        stale = []
+        for uid, row in self.store.user_sessions.items():
+            exp = row.get("expires_at")
+            mts = row.get("screen_message_sent_at")
+            if isinstance(exp, datetime) and exp < now_dt and (not isinstance(mts, datetime) or mts < del_cutoff):
+                stale.append(uid)
+        for uid in stale:
+            self.store.user_sessions.pop(uid, None)
+        return len(stale)
+
+    async def prune_old_rate_penalties(
+        self, keep_days: int = 7, now_utc: datetime | None = None
+    ) -> int:
+        now_dt = now_utc or datetime.now(timezone.utc)
+        cutoff = now_dt - timedelta(days=max(2, int(keep_days)))
+        stale = []
+        for uid, row in self.store.rate_penalties.items():
+            pu = row.get("paused_until")
+            lv = row.get("last_violation_at")
+            pd = row.get("penalties_today_date")
+            if (
+                (not isinstance(pu, datetime) or pu < cutoff)
+                and (not isinstance(lv, datetime) or lv < cutoff)
+                and (pd is None or pd < cutoff.date())
+            ):
+                stale.append(uid)
+        for uid in stale:
+            self.store.rate_penalties.pop(uid, None)
+        return len(stale)
+
+    async def prune_old_leaderboard_snapshots(self, keep_per_event: int = 5) -> int:
+        keep_n = max(1, int(keep_per_event))
+        by_ev: dict[str, list[dict[str, Any]]] = {}
+        for s in self.store.leaderboard_snapshots:
+            by_ev.setdefault(str(s["event_id"]), []).append(s)
+        kept: list[dict[str, Any]] = []
+        removed = 0
+        for snaps in by_ev.values():
+            if len(snaps) > keep_n:
+                removed += len(snaps) - keep_n
+                kept.extend(snaps[-keep_n:])
+            else:
+                kept.extend(snaps)
+        self.store.leaderboard_snapshots = kept
+        return removed
+
+    async def get_rate_penalty_stats(
+        self, now_utc: datetime | None = None
+    ) -> dict[str, int]:
+        now_dt = now_utc or datetime.now(timezone.utc)
+        today_d = now_dt.date()
+        paused = 0
+        today_total = 0
+        for row in self.store.rate_penalties.values():
+            pu = row.get("paused_until")
+            if isinstance(pu, datetime) and pu > now_dt:
+                paused += 1
+            if row.get("penalties_today_date") == today_d:
+                today_total += int(row.get("penalties_today") or 0)
+        return {"currently_paused": paused, "penalties_today": today_total}
+
 
 # ------------------------------------------------------------------
 # Lightweight Fake Telegram Harness for Handler & Broadcast Testing
@@ -961,9 +1363,15 @@ class InMemoryDatabase:
 class FakeBot:
     sent_messages: list[dict[str, Any]] = field(default_factory=list)
     sent_documents: list[dict[str, Any]] = field(default_factory=list)
+    deleted_messages: list[tuple[int, int]] = field(default_factory=list)
+    edited_messages: list[dict[str, Any]] = field(default_factory=list)
     blocked_user_ids: set[int] = field(default_factory=set)
     retry_once_user_ids: set[int] = field(default_factory=set)
     chats_by_username: dict[str, Any] = field(default_factory=dict)
+    missing_delete_ids: set[int] = field(default_factory=set)
+    undeletable_ids: set[int] = field(default_factory=set)
+    uneditable_ids: set[int] = field(default_factory=set)
+    not_modified_ids: set[int] = field(default_factory=set)
 
     async def send_message(self, chat_id: int, text: str, **kwargs: Any) -> dict[str, Any]:
         if chat_id in self.blocked_user_ids:
@@ -971,9 +1379,31 @@ class FakeBot:
         if chat_id in self.retry_once_user_ids:
             self.retry_once_user_ids.remove(chat_id)
             raise RetryAfter(0.01)
-        msg = {"chat_id": chat_id, "text": text, **kwargs}
+        mid = _alloc_fake_msg_id()
+        msg = {"chat_id": chat_id, "message_id": mid, "text": text, **kwargs}
         self.sent_messages.append(msg)
         return msg
+
+    async def delete_message(self, chat_id: int, message_id: int) -> bool:
+        mid = int(message_id)
+        if mid in self.missing_delete_ids:
+            raise BadRequest("Message to delete not found")
+        if mid in self.undeletable_ids:
+            raise BadRequest("Message can't be deleted for everyone")
+        self.deleted_messages.append((int(chat_id), mid))
+        return True
+
+    async def edit_message_text(
+        self, chat_id: int, message_id: int, text: str, **kwargs: Any
+    ) -> FakeSentMessage:
+        mid = int(message_id)
+        if mid in self.uneditable_ids:
+            raise BadRequest("Message to edit not found")
+        if mid in self.not_modified_ids:
+            raise BadRequest("Message is not modified")
+        rec = {"chat_id": int(chat_id), "message_id": mid, "text": text, **kwargs}
+        self.edited_messages.append(rec)
+        return FakeSentMessage(rec)
 
     async def send_document(
         self, chat_id: int, document: Any, filename: str | None = None, **kwargs: Any
@@ -1004,9 +1434,18 @@ class FakeUser:
     username: str | None = None
 
 
+@dataclass
+class FakeChat:
+    id: int
+    type: str = "private"
+
+
 class FakeSentMessage:
     def __init__(self, record: dict[str, Any]) -> None:
         self.record = record
+        self.message_id: int = int(record.get("message_id") or _alloc_fake_msg_id())
+        self.record["message_id"] = self.message_id
+        self.chat_id: int | None = record.get("chat_id")
         self.edits: list[str] = []
 
     async def edit_text(self, text: str, **kwargs: Any) -> None:
@@ -1015,12 +1454,15 @@ class FakeSentMessage:
 
 
 class FakeMessage:
-    def __init__(self, text: str = "") -> None:
+    def __init__(self, text: str = "", chat_id: int | None = None) -> None:
         self.text = text
+        self.chat_id = chat_id
+        self.message_id: int = _alloc_fake_msg_id()
         self.replies: list[dict[str, Any]] = []
 
     async def reply_text(self, text: str, **kwargs: Any) -> FakeSentMessage:
-        rec = {"text": text, **kwargs}
+        mid = _alloc_fake_msg_id()
+        rec = {"chat_id": self.chat_id, "message_id": mid, "text": text, **kwargs}
         self.replies.append(rec)
         return FakeSentMessage(rec)
 
@@ -1047,7 +1489,12 @@ class FakeUpdate:
         callback_data: str | None = None,
     ) -> None:
         self.effective_user = FakeUser(id=user_id, username=username)
-        self.effective_message = FakeMessage(text or "") if text is not None else FakeMessage("")
+        self.effective_chat = FakeChat(id=user_id)
+        self.effective_message = (
+            FakeMessage(text or "", chat_id=user_id)
+            if text is not None
+            else FakeMessage("", chat_id=user_id)
+        )
         self.callback_query = FakeCallbackQuery(callback_data) if callback_data else None
 
 
@@ -1087,7 +1534,12 @@ async def tap_button(
     """Simulate a user tapping a Reply Keyboard button (sends its exact label as text)."""
     from bot.handlers import start as start_handlers
 
+    edits_before = len(getattr(ctx.bot, "edited_messages", []))
     upd = FakeUpdate(user_id=user_id, username=username, text=label)
     await start_handlers.dispatch_text_message(upd, ctx)
-    assert upd.effective_message.replies, f"No reply produced for tap '{label}'"
-    return upd.effective_message.replies[-1]
+    if upd.effective_message.replies:
+        return upd.effective_message.replies[-1]
+    edits_after = getattr(ctx.bot, "edited_messages", [])
+    if len(edits_after) > edits_before:
+        return edits_after[-1]
+    raise AssertionError(f"No reply or in-place edit produced for tap '{label}'")

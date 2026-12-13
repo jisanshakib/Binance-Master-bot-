@@ -376,13 +376,13 @@ async def test_acceptance_05_alpha_trading_strn() -> None:
     ev, action = await svc.ingest_candidate(cand, now_utc=NOW_REF, notify=False)
     assert action == "created"
     det = await db.get_event_detail(ev["id"], "en")
-    rendered = render_event_detail(ev, det, "en")
+    rendered = render_event_detail(ev, det, "en", now_utc=NOW_REF)
+    assert "🔺 <b>Alpha Trading — STRN</b>" in rendered
     assert "1,000,000 STRN" in rendered
-    assert "500 STRN" in rendered
-    assert "Day 1-2" in rendered and "2.0x" in rendered
-    assert "Day 7" in rendered and "1.0x" in rendered
-    assert "Binance does NOT publish the Top 2,000 cutoff" in rendered
-    assert "Leaderboard not published by Binance" in rendered
+    assert "500 STRN each" in rendered
+    assert "days 1–2 <b>2x</b>, then down to 1x" in rendered
+    assert "Finish in Top 2,000 to win" in rendered
+    assert "cutoff" not in rendered.lower()
 
 
 # ------------------------------------------------------------------
@@ -983,8 +983,8 @@ async def test_all_remaining_templates_and_7day_ended_rule() -> None:
     ap_ev, act = await svc.ingest_candidate(ap_cand, now_utc=NOW_REF, notify=False)
     assert act == "created"
     ap_text = render_event_detail(ap_ev, await db.get_event_detail(ap_ev["id"], "en"), "en")
-    assert "What are Alpha Points?" in ap_text
-    assert "240" in ap_text
+    assert "Alpha Points Airdrop — CYS" in ap_text
+    assert "240+ points" in ap_text
 
     booster_cand = EventCandidate(
         source="binance_web3_booster",
@@ -1069,13 +1069,13 @@ async def test_all_remaining_templates_and_7day_ended_rule() -> None:
     bot = FakeBot()
     notifier = NotificationService(db=db, bot=bot)
     await notifier.process_lifecycle_notifications(now_utc=NOW_REF)
-    assert len([m for m in bot.sent_messages if "24 Hours" in m["text"]]) == 1
+    assert len([m for m in bot.sent_messages if "Claim is LIVE now" in m["text"]]) == 1
     await notifier.process_lifecycle_notifications(now_utc=NOW_REF)
-    assert len([m for m in bot.sent_messages if "24 Hours" in m["text"]]) == 1
+    assert len([m for m in bot.sent_messages if "Claim is LIVE now" in m["text"]]) == 1
 
     await notifier.process_lifecycle_notifications(now_utc=NOW_REF + timedelta(hours=25))
     assert (await db.get_event(ap_ev["id"]))["status"] == "ended"
-    assert len([m for m in bot.sent_messages if "Event Ended" in m["text"]]) == 1
+    assert len([m for m in bot.sent_messages if "Has Ended" in m["text"]]) == 1
 
     cfg = Settings(
         bot_token="123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi",

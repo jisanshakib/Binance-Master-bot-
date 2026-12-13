@@ -184,8 +184,8 @@ def _non_spot_candidates() -> list[EventCandidate]:
 
 def test_parse_volume_bengali_digits_commas_invalid_and_version_148() -> None:
     """Volume parser accepts Bengali digits, commas, $, USD and rejects invalid/negative/zero/huge inputs."""
-    assert BOT_VERSION == "1.6.0"
-    assert HealthState().build_payload()["version"] == "1.6.0"
+    assert BOT_VERSION == "1.11.0"
+    assert HealthState().build_payload()["version"] == "1.11.0"
 
     assert parse_calculator_volume_usd("5000") == (Decimal("5000"), None)
     assert parse_calculator_volume_usd("5,000") == (Decimal("5000"), None)
@@ -465,7 +465,7 @@ async def test_internal_only_visibility_end_to_end_bn_en_flow_invalid_timeout_an
     await tap_button(USER_EN, "🏠 Main Menu", ctx)
     sess_after = await db.get_user_session(USER_EN)
     assert sess_after["screen"] == "main_menu"
-    assert start_handlers.USER_TEXT_INPUT_SCREENS == frozenset({"spot_calc_input"})
+    assert start_handlers.USER_TEXT_INPUT_SCREENS == frozenset({"spot_calc_input", "alpha_calc_vol"})
 
 
 @pytest.mark.asyncio
