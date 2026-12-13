@@ -179,6 +179,7 @@ def build_application(settings: Settings) -> Application:
         health_state.set_gemini(gemini)
         price_service = TokenPriceService(
             http_client=http_client,
+            coingecko_api_key=settings.coingecko_api_key,
             error_log=error_log,
             cache=cache,
         )

@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlparse
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, field_validator
 
-BOT_VERSION = "1.4.3"
+BOT_VERSION = "1.4.4"
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_LEADERBOARD_PROBE_SECONDS = 300
 MIN_LEADERBOARD_PROBE_SECONDS = 120
@@ -48,6 +48,7 @@ class Settings(BaseModel):
     bsc_rpc_url: str = Field(default="")
     gemini_api_key: str = Field(default="")
     gemini_model: str = Field(default=DEFAULT_GEMINI_MODEL)
+    coingecko_api_key: str = Field(default="")
     tz: str = Field(default="Asia/Dhaka")
     log_level: str = Field(default="INFO")
 
@@ -199,6 +200,8 @@ class Settings(BaseModel):
         items: list[str] = [self.bot_token, self.database_url]
         if self.gemini_api_key:
             items.append(self.gemini_api_key)
+        if self.coingecko_api_key:
+            items.append(self.coingecko_api_key)
         for url in (self.eth_rpc_url, self.bsc_rpc_url):
             if url:
                 items.append(url)
@@ -322,6 +325,7 @@ def load_settings(env_file: str | None = ".env") -> Settings:
         bsc_rpc_url=os.getenv("BSC_RPC_URL", "").strip(),
         gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
         gemini_model=os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL,
+        coingecko_api_key=os.getenv("COINGECKO_API_KEY", "").strip(),
         leaderboard_probe_seconds=lb_probe,
         leaderboard_poll_seconds=lb_probe,
         tz=os.getenv("TZ", "Asia/Dhaka").strip() or "Asia/Dhaka",
