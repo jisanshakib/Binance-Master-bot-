@@ -170,6 +170,25 @@ python -m bot.main
 
 ---
 
+## Leaderboard 5-Minute Light Probe (Low-Risk Design & Load Math)
+
+Spot Trading Tournament leaderboards are checked every **5 minutes** (`LEADERBOARD_PROBE_SECONDS=300`, enforced minimum `>= 120s` so accidental hammering is prevented) using a two-stage polite design:
+
+1. **Light Signal Probe (`pageIndex=1, pageSize=10`):**
+   - Runs once every 5 minutes per running Spot Tournament that has a verified Event ID (events without an Event ID are skipped and counted in admin stats).
+   - Reads only `updatedTime`, `eligibleUserCount`, and `resourceSummaryList.total` (falls back to `pageSize=100` with a warning log if Binance ever rejects `pageSize=10`).
+   - If `updatedTime` and counts are unchanged, the checker stops immediately: **1 tiny request, 0 DB writes, 0 notifications** (debug log only).
+   - Multiple running tournaments (e.g. Season 15 and Season 16) are deterministically staggered (`0–60s` hash-based offset) so they never hit Binance in the same second.
+2. **Full Paginated Fetch (Signal-Only):**
+   - Runs **only** when the light probe detects a new `updatedTime` or participant count (plus on manual **🔄 Update Leaderboard**, Owner Full Scan, or immediate startup catch-up if changed while offline).
+   - Paginates with `pageSize=100`, bounded concurrency `2`, jittered inter-page delay, and a global fetch lock; aborts the entire snapshot on any failed page and keeps the last good data.
+   - After any block/error (`429/403/202/5xx`/network), probes for that event pause for **30 minutes** (or longer if `Retry-After` requests it) and log to **Error Logs** once per incident.
+3. **Expected Request Load:**
+   - **12 tiny probes/hour/event** (`60 min / 5 min = 12` single `pageSize=10` requests).
+   - **~1 full fetch/hour/event** when Binance refreshes its hourly `:59:59 UTC` leaderboard snapshot.
+
+---
+
 ## How to Test the Deployed Bot
 
 1. **Language & Main Menu:** Send `/start` to your bot. Choose **বাংলা** — confirm the Main Menu appears in Bengali with 3 categories (`বাইন্যান্স ইন্টারনাল`, `বাইন্যান্স ওয়েব৩`, `বাইন্যান্স আলফা`) + Settings. Open **প্রোফাইল / সেটিংস → ভাষা** and switch to **English**.
