@@ -10,12 +10,15 @@ from telegram import Update
 from telegram.constants import ParseMode
 from telegram.ext import Application, ContextTypes
 
+from bot.checkers.leaderboard import extract_proportional_tier
 from bot.formatting import (
     _render_leaderboard_block,
     escape,
+    format_official_hyperlink,
     format_usd_amount,
     render_event_button_label,
     render_event_detail,
+    render_event_join_guide_view,
 )
 from bot.handlers.start import (
     get_cached_categories,
@@ -24,7 +27,12 @@ from bot.handlers.start import (
     show_main_menu,
 )
 from bot.i18n import normalize_lang, t
-from bot.ui import build_reply_keyboard, make_unique_button_labels, show_screen
+from bot.ui import (
+    build_reply_keyboard,
+    make_unique_button_labels,
+    send_html_reply_safe,
+    show_screen,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -262,6 +270,7 @@ async def _trigger_event_refresh(
 def _build_detail_rows_and_map(
     lang: str, event_id: str, subcategory_id: int
 ) -> tuple[list[list[str]], dict[str, dict[str, Any]]]:
+    guide_lbl = t(lang, "btn_how_to_join_guide")
     off_lbl = t(lang, "btn_official_link")
     lb_lbl = t(lang, "btn_leaderboard")
     ref_lbl = t(lang, "btn_refresh")
@@ -269,11 +278,13 @@ def _build_detail_rows_and_map(
     main_lbl = t(lang, "btn_main_menu")
 
     rows = [
+        [guide_lbl],
         [off_lbl, lb_lbl],
         [ref_lbl],
         [back_lbl, main_lbl],
     ]
     bmap = {
+        guide_lbl: {"action": "ev_guide", "event_id": event_id},
         off_lbl: {"action": "ev_official", "event_id": event_id},
         lb_lbl: {"action": "ev_leaderboard", "event_id": event_id},
         ref_lbl: {"action": "ev_ref", "event_id": event_id},
@@ -372,6 +383,15 @@ async def show_event_detail(
                 if cache is not None:
                     cache.set_onchain_stats(event_id, onchain_stats)
 
+    price_quote = None
+    price_service = context.bot_data.get("price_service")
+    if price_service is not None and event.get("event_type") == "spot_tournament":
+        _, prop_tok, _ = extract_proportional_tier(detail, event)
+        tok = prop_tok or event.get("prize_token")
+        if tok:
+            # Pure in-memory cache read — user taps NEVER trigger price fetches!
+            price_quote = price_service.get_cached_quote(tok)
+
     text = render_event_detail(
         event=event,
         detail=detail,
@@ -379,6 +399,7 @@ async def show_event_detail(
         snapshot=snapshot,
         vault=vault,
         onchain_stats=onchain_stats,
+        price_quote=price_quote,
     )
 
     if cache is not None:
@@ -428,11 +449,67 @@ async def show_event_official_link(
         return
 
     rows, _ = _build_detail_rows_and_map(lang, event_id, int(ev["subcategory_id"]))
-    await update.effective_message.reply_text(
-        text=t(lang, "official_link_reply", url=escape(ev["official_url"])),
+    await send_html_reply_safe(
+        update.effective_message,
+        t(
+            lang,
+            "official_link_reply",
+            url=format_official_hyperlink(ev["official_url"], lang, with_icon=False),
+        ),
         parse_mode=ParseMode.HTML,
         reply_markup=build_reply_keyboard(rows),
-        disable_web_page_preview=False,
+        error_log=context.bot_data.get("error_log"),
+        component="telegram",
+    )
+
+
+async def show_event_join_guide(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, event_id: str
+) -> None:
+    """Display compact user-friendly BN/EN 'How to Join & Earn' view (keeps Spot card short!)."""
+    lang = await _get_user_lang_or_prompt(update, context)
+    if not lang:
+        return
+    db = context.bot_data["db"]
+    pair = await db.get_event_with_detail(event_id, lang)
+    if not pair:
+        await show_main_menu(
+            update, context, lang=lang, prefix_note=t(lang, "event_not_found")
+        )
+        return
+    ev, det = pair
+    if (
+        ev.get("is_hidden")
+        or ev.get("needs_review")
+        or ev.get("status") in ("hidden", "deleted")
+    ):
+        await show_main_menu(
+            update, context, lang=lang, prefix_note=t(lang, "event_not_found")
+        )
+        return
+
+    snapshot = None
+    price_quote = None
+    if ev.get("event_type") == "spot_tournament":
+        snapshot = await db.get_latest_leaderboard(event_id)
+        price_service = context.bot_data.get("price_service")
+        if price_service is not None:
+            _, prop_tok, _ = extract_proportional_tier(det, ev)
+            tok = prop_tok or ev.get("prize_token")
+            if tok:
+                price_quote = price_service.get_cached_quote(tok)
+
+    text = render_event_join_guide_view(
+        ev, det, lang, snapshot=snapshot, price_quote=price_quote
+    )
+    rows, _ = _build_detail_rows_and_map(lang, event_id, int(ev["subcategory_id"]))
+    await send_html_reply_safe(
+        update.effective_message,
+        text,
+        parse_mode=ParseMode.HTML,
+        reply_markup=build_reply_keyboard(rows),
+        error_log=context.bot_data.get("error_log"),
+        component="telegram",
     )
 
 
@@ -485,11 +562,13 @@ async def show_event_leaderboard(
             )
 
     rows, _ = _build_detail_rows_and_map(lang, event_id, int(ev["subcategory_id"]))
-    await update.effective_message.reply_text(
-        text="\n".join(lines),
+    await send_html_reply_safe(
+        update.effective_message,
+        "\n".join(lines),
         parse_mode=ParseMode.HTML,
         reply_markup=build_reply_keyboard(rows),
-        disable_web_page_preview=True,
+        error_log=context.bot_data.get("error_log"),
+        component="telegram",
     )
 
 

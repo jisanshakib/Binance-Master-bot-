@@ -442,12 +442,16 @@ class OfficialBinanceClient:
                     raise FetchError(f"Timeout fetching {backoff_key}: {exc}") from exc
                 return None
             except httpx.HTTPError as exc:
-                logger.warning("HTTP error fetching %s: %s", backoff_key, exc)
+                status_code = getattr(getattr(exc, "response", None), "status_code", None)
+                logger.warning("HTTP error fetching %s (status=%s): %s", backoff_key, status_code, exc)
                 self._neg_cache_until[cache_key] = time.monotonic() + self._negative_ttl
                 if not bypass_cache and cached and time.monotonic() < cached.stale_until:
                     return (200, cached.body) if return_status else cached.body
                 if raise_on_error:
-                    raise FetchError(f"HTTP error fetching {backoff_key}: {exc}") from exc
+                    raise FetchError(
+                        f"HTTP error fetching {backoff_key}: {exc}",
+                        status_code=status_code,
+                    ) from exc
                 return None
 
     async def get_json(

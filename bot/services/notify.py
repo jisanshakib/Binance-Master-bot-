@@ -9,9 +9,16 @@ from typing import Any
 
 from telegram import Bot, ReplyKeyboardMarkup
 from telegram.constants import ParseMode
-from telegram.error import Forbidden, RetryAfter, TelegramError
+from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 
-from bot.formatting import escape, format_utc_dhaka
+from bot.checkers.leaderboard import extract_proportional_tier
+from bot.formatting import (
+    escape,
+    format_official_hyperlink,
+    format_utc_dhaka,
+    render_leaderboard_notification_short,
+    strip_html_to_plain_text,
+)
 from bot.handlers.start import build_main_menu_layout
 from bot.i18n import normalize_lang, t
 from bot.ui import build_reply_keyboard, load_user_session
@@ -31,12 +38,16 @@ class NotificationService:
         rate_per_second: int = MAX_MESSAGES_PER_SECOND,
         cache: Any | None = None,
         error_log: Any | None = None,
+        owner_telegram_id: int | None = None,
+        price_service: Any | None = None,
     ) -> None:
         self.db = db
         self.bot = bot
         self.rate_per_second = max(1, min(rate_per_second, 30))
         self.cache = cache
         self.error_log = error_log
+        self.owner_telegram_id = int(owner_telegram_id) if owner_telegram_id else None
+        self.price_service = price_service
         self._broadcast_lock = asyncio.Lock()
 
     def _is_notifiable_event(self, event: dict[str, Any]) -> bool:
@@ -125,6 +136,52 @@ class NotificationService:
             await self.db.mark_user_blocked(user_id)
             if self.cache is not None:
                 self.cache.invalidate_user(user_id)
+            return False
+        except BadRequest as exc:
+            err_low = str(exc).lower()
+            is_entity_err = any(
+                k in err_low for k in ("parse entities", "can't parse", "entity", "html")
+            )
+            if is_entity_err:
+                logger.warning(
+                    "Telegram HTML entity error for user_id=%s (%s); falling back to plain text without raw URL",
+                    user_id,
+                    exc,
+                )
+                if self.error_log is not None:
+                    await self.error_log.log(
+                        severity="WARNING",
+                        component="notify",
+                        error_type="TelegramHtmlEntityError",
+                        message=f"Telegram HTML entity error; sent plain-text fallback without raw URL: {exc}",
+                        exc=exc,
+                        bot_action="stripped HTML tags and retried plain text (no raw URL)",
+                    )
+                plain_text = strip_html_to_plain_text(text)
+                try:
+                    await self.bot.send_message(
+                        chat_id=user_id,
+                        text=plain_text,
+                        parse_mode=None,
+                        reply_markup=reply_markup,
+                        disable_web_page_preview=True,
+                    )
+                    return True
+                except Forbidden:
+                    if counters is not None:
+                        counters["blocked_403"] += 1
+                    await self.db.mark_user_blocked(user_id)
+                    if self.cache is not None:
+                        self.cache.invalidate_user(user_id)
+                    return False
+                except TelegramError as fb_err:
+                    if counters is not None:
+                        counters["other_err"] += 1
+                    logger.warning("Plain-text fallback failed for user_id=%s: %s", user_id, fb_err)
+                    return False
+            if counters is not None:
+                counters["other_err"] += 1
+            logger.warning("Telegram BadRequest sending to user_id=%s: %s", user_id, exc)
             return False
         except TelegramError as exc:
             if counters is not None:
@@ -229,7 +286,7 @@ class NotificationService:
     async def notify_new_event(self, event: dict[str, Any]) -> tuple[int, int]:
         event_id = str(event["id"])
         subcat = await self.db.get_subcategory(event["subcategory_id"])
-        official_url = escape(event.get("official_url") or "")
+        raw_official_url = event.get("official_url") or ""
 
         async def _build(lang: str) -> str:
             detail = await self.db.get_event_detail(event_id, lang) or await self.db.get_event_detail(
@@ -250,50 +307,123 @@ class NotificationService:
                 category=escape(cat_label),
                 prize_pool=escape(event.get("prize_pool_text") or t(lang, "not_published")),
                 end_time=escape(format_utc_dhaka(event.get("end_at"), lang)),
-                official_url=official_url,
+                official_url=format_official_hyperlink(raw_official_url, lang, with_icon=False),
             )
 
         return await self.broadcast(event, "new_event", "new_event", _build)
+
+    async def notify_owner_missing_event_id(self, event: dict[str, Any]) -> bool:
+        """Alert the owner when a new Spot Tournament is detected without a Leaderboard Resource ID.
+
+        Uses Reply Keyboard deep-link button (ZERO inline buttons) and never hijacks an
+        active admin text-input/wizard/confirm session. Deduplicated via notifications_log.
+        """
+        if not self.owner_telegram_id or self.bot is None:
+            return False
+        if not self._is_notifiable_event(event) or event.get("event_type") != "spot_tournament":
+            return False
+
+        event_id = str(event["id"])
+        dedupe_key = "owner_missing_event_id"
+        if await self.db.has_notification_been_sent(event_id, "new_event", dedupe_key):
+            return False
+
+        owner_user = await self.db.get_user(self.owner_telegram_id)
+        lang = normalize_lang(owner_user.get("language") if owner_user else "en")
+        detail = await self.db.get_event_detail(event_id, lang) or await self.db.get_event_detail(
+            event_id, "en"
+        )
+        title = (detail or {}).get("title") or "Spot Trading Tournament"
+        short_title = ((detail or {}).get("short_title") or title)[:28].strip()
+        extra = (detail or {}).get("extra_json") or {}
+        landing_url = extra.get("landing_url") or event.get("official_url") or ""
+
+        text = t(
+            lang,
+            "owner_alert_missing_event_id",
+            title=escape(title),
+            prize_pool=escape(event.get("prize_pool_text") or t(lang, "not_published")),
+            end_time=escape(format_utc_dhaka(event.get("end_at"), lang)),
+            landing_url=escape(landing_url),
+        )
+
+        # Build Reply Keyboard deep-link without disrupting active admin input/wizard/confirm screens
+        session = await load_user_session(self.db, self.owner_telegram_id, cache=self.cache)
+        active_screen = str((session or {}).get("screen") or "")
+        busy_prefixes = ("wiz_", "adm_edit_", "adm_evid_", "adm_del_", "adm_add_admin", "adm_after1000")
+        is_busy = any(active_screen.startswith(p) for p in busy_prefixes)
+
+        if is_busy and session and session.get("keyboard_rows"):
+            kb = build_reply_keyboard(session["keyboard_rows"])
+        else:
+            setup_btn = t(lang, "btn_owner_alert_set_event_id", short_title=short_title)
+            existing_rows = list((session or {}).get("keyboard_rows") or [])
+            existing_map = dict((session or {}).get("button_map") or {})
+            if not existing_rows:
+                panel_lbl = t(lang, "btn_admin_panel")
+                existing_rows = [[panel_lbl]]
+                existing_map[panel_lbl] = {"action": "adm_menu"}
+            new_rows = [[setup_btn]] + [r for r in existing_rows if setup_btn not in r]
+            existing_map[setup_btn] = {"action": "adm_evid_open", "event_id": event_id, "return_to": "list"}
+            saved = await self.db.save_user_session(
+                self.owner_telegram_id,
+                screen=active_screen or "owner_menu",
+                language=lang,
+                button_map=existing_map,
+                keyboard_rows=new_rows,
+                state_json=dict((session or {}).get("state_json") or {}),
+            )
+            if self.cache is not None:
+                self.cache.set_session(self.owner_telegram_id, saved)
+            kb = build_reply_keyboard(new_rows)
+
+        ok = await self._send_one(self.owner_telegram_id, text, kb)
+        if ok:
+            await self.db.log_notification(event_id, "new_event", dedupe_key, 1, 0)
+        return ok
 
     async def notify_leaderboard_update(
         self,
         event: dict[str, Any],
         snapshot_hash: str,
         top_10: list[dict[str, Any]],
+        *,
+        binance_updated_at: datetime | None = None,
+        after_1000_count: int | None = None,
+        after_1000_total_volume: Any | None = None,
+        ranked_total: int | None = None,
     ) -> tuple[int, int]:
+        """Broadcast compact <=5-line short leaderboard update card (same for auto + manual updates)."""
         event_id = str(event["id"])
-        top1 = top_10[0] if top_10 else None
-        official_url = escape(event.get("official_url") or "")
+        snap = await self.db.get_latest_leaderboard(event_id)
 
         async def _build(lang: str) -> str:
             detail = await self.db.get_event_detail(event_id, lang) or await self.db.get_event_detail(
                 event_id, "en"
             )
-            title = (detail or {}).get("title") or "Spot Tournament"
-            if top1:
-                user_m = escape(str(top1.get("user_masked", "***")))
-                vol = escape(str(top1.get("volume", "")))
-                if lang == "bn":
-                    summary = f"নতুন শীর্ষ ১: <code>{user_m}</code> ({vol}), শীর্ষ তালিকা আপডেট হয়েছে।"
-                else:
-                    summary = f"new Top 1 is <code>{user_m}</code> ({vol}), Top 3/Top 10 updated."
-            else:
-                summary = (
-                    "লিডারবোর্ড আপডেট হয়েছে।" if lang == "bn" else "leaderboard rankings changed."
-                )
-            return t(
+            price_quote = None
+            if self.price_service is not None:
+                _, prop_tok, _ = extract_proportional_tier(detail, event)
+                tok = prop_tok or event.get("prize_token")
+                if tok:
+                    price_quote = self.price_service.get_cached_quote(tok)
+            return render_leaderboard_notification_short(
+                event,
+                detail,
                 lang,
-                "notif_leaderboard",
-                title=escape(title),
-                summary=summary,
-                official_url=official_url,
+                snapshot=snap,
+                binance_updated_at=binance_updated_at,
+                after_1000_count=after_1000_count,
+                after_1000_total_volume=after_1000_total_volume,
+                ranked_total=ranked_total,
+                price_quote=price_quote,
             )
 
         return await self.broadcast(event, "leaderboard", snapshot_hash, _build)
 
     async def notify_ending_soon(self, event: dict[str, Any]) -> tuple[int, int]:
         event_id = str(event["id"])
-        official_url = escape(event.get("official_url") or "")
+        raw_official_url = event.get("official_url") or ""
 
         async def _build(lang: str) -> str:
             detail = await self.db.get_event_detail(event_id, lang) or await self.db.get_event_detail(
@@ -306,7 +436,7 @@ class NotificationService:
                 title=escape(title),
                 prize_pool=escape(event.get("prize_pool_text") or t(lang, "not_published")),
                 end_time=escape(format_utc_dhaka(event.get("end_at"), lang)),
-                official_url=official_url,
+                official_url=format_official_hyperlink(raw_official_url, lang, with_icon=False),
             )
 
         return await self.broadcast(event, "ending_soon", "ending_soon_24h", _build)
@@ -314,7 +444,7 @@ class NotificationService:
     async def notify_event_ended(self, event: dict[str, Any]) -> tuple[int, int]:
         event_id = str(event["id"])
         snap = await self.db.get_latest_leaderboard(event_id)
-        official_url = escape(event.get("official_url") or "")
+        raw_official_url = event.get("official_url") or ""
 
         async def _build(lang: str) -> str:
             detail = await self.db.get_event_detail(event_id, lang) or await self.db.get_event_detail(
@@ -339,7 +469,7 @@ class NotificationService:
                 "notif_ended",
                 title=escape(title),
                 final_summary=final_summary,
-                official_url=official_url,
+                official_url=format_official_hyperlink(raw_official_url, lang, with_icon=False),
             )
 
         return await self.broadcast(event, "ended", "ended", _build)

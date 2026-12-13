@@ -57,6 +57,7 @@ class HealthState:
         self.bot_polling: bool = False
         self._db_status: str = "unknown"  # "ok" | "error" | "unknown"
         self._checkers: dict[str, dict[str, str | None]] = {}
+        self._gemini: Any | None = None
         self._last_refresh_monotonic: float = 0.0
         self._refresh_lock = asyncio.Lock()
 
@@ -65,6 +66,9 @@ class HealthState:
 
     def set_db(self, db: Any | None) -> None:
         self.db = db
+
+    def set_gemini(self, gemini: Any | None) -> None:
+        self._gemini = gemini
 
     def set_database_status(self, status: str) -> None:
         if status in ("ok", "error", "unknown"):
@@ -122,6 +126,21 @@ class HealthState:
             or any_checker_error
         )
 
+        gemini_payload: dict[str, Any] = {
+            "configured": False,
+            "model": None,
+            "last_success_utc": None,
+            "last_error_utc": None,
+        }
+        if self._gemini is not None and hasattr(self._gemini, "status_summary"):
+            g_sum = self._gemini.status_summary()
+            gemini_payload = {
+                "configured": bool(g_sum.get("configured")),
+                "model": g_sum.get("model"),
+                "last_success_utc": _iso_utc(g_sum.get("last_success_at")),
+                "last_error_utc": _iso_utc(g_sum.get("last_error_at")),
+            }
+
         return {
             "status": "degraded" if is_degraded else "ok",
             "service": SERVICE_NAME,
@@ -130,6 +149,7 @@ class HealthState:
             "bot_polling": self.bot_polling,
             "database": self._db_status,
             "checkers": dict(self._checkers),
+            "gemini": gemini_payload,
             "version": self.version,
         }
 

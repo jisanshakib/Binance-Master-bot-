@@ -392,11 +392,13 @@ class EventService:
         notifier: Any | None = None,
         cache: Any | None = None,
         error_log: Any | None = None,
+        explanation_service: Any | None = None,
     ) -> None:
         self.db = db
         self.notifier = notifier
         self.cache = cache
         self.error_log = error_log
+        self.explanation_service = explanation_service
         self._ingest_locks: dict[str, asyncio.Lock] = {}
 
     def _get_ingest_lock(self, key: str) -> asyncio.Lock:
@@ -656,6 +658,9 @@ class EventService:
             # Silent detail update unless admin marked notify_on_change (§5.3)
             if notify and self.notifier and updated.get("notify_on_change"):
                 await self.notifier.notify_new_event(updated)
+            if self.explanation_service is not None and updated.get("status") in ("running", "upcoming"):
+                await self.explanation_service.mark_pending(str(updated["id"]), reason="en_updated")
+                self.explanation_service.enqueue_event(str(updated["id"]))
             return updated, "updated"
 
         # Insert brand new validated event
@@ -713,6 +718,17 @@ class EventService:
 
         if notify and self.notifier and status in ("running", "upcoming"):
             await self.notifier.notify_new_event(created)
+            if (
+                created.get("event_type") == "spot_tournament"
+                and hasattr(self.notifier, "notify_owner_missing_event_id")
+            ):
+                from bot.checkers.leaderboard import extract_resource_id_from_event
+
+                if extract_resource_id_from_event(created, candidate_with_bn.detail_en) is None:
+                    await self.notifier.notify_owner_missing_event_id(created)
+        if self.explanation_service is not None and status in ("running", "upcoming"):
+            await self.explanation_service.mark_pending(str(created["id"]), reason="new_event")
+            self.explanation_service.enqueue_event(str(created["id"]))
         return created, "created"
 
     async def ingest_ai_review_draft(
@@ -850,6 +866,7 @@ class EventService:
                         upd_det = dict(det)
                         ex = dict(det.get("extra_json") or {})
                         ex["leaderboard_resource_id"] = rid
+                        ex["leaderboard_resource_id_verified"] = True
                         upd_det["extra_json"] = ex
                         await self.db.upsert_event_detail(event_id, dlang, upd_det)
                 if "leaderboard_url" not in locked:
@@ -908,6 +925,22 @@ class EventService:
         if field_name in ("title", "short_title", "how_to_join", "reward_text"):
             old_val = detail.get(field_name)
             updated_detail[field_name] = str(new_value).strip()
+        elif field_name == "join_guide":
+            clean_guide = str(new_value).strip()
+            if not clean_guide:
+                return False, "Join guide text cannot be empty."
+            extra = dict(detail.get("extra_json") or {})
+            old_val = extra.get("join_guide_text")
+            extra["join_guide_text"] = clean_guide
+            prev_meta = dict(extra.get("join_guide_meta") or {})
+            extra["join_guide_meta"] = {
+                **prev_meta,
+                "status": "ready",
+                "edited_by_admin": True,
+                "edited_at": datetime.now(timezone.utc).isoformat(),
+            }
+            updated_detail["extra_json"] = extra
+            lock_key = f"{lang}.join_guide"
         elif field_name == "rank_table":
             # Must re-validate sum against prize pool (§0.4, §11.5)
             rows = new_value if isinstance(new_value, list) else []
@@ -946,6 +979,73 @@ class EventService:
             "edit_field",
             event_id,
             {"field": field_name, "language": lang, "old": old_val, "new": new_value},
+        )
+        if (
+            self.explanation_service is not None
+            and lang == "en"
+            and field_name != "join_guide"
+            and event.get("status") in ("running", "upcoming")
+        ):
+            await self.explanation_service.mark_pending(str(event_id), reason=f"admin_edit_en_{field_name}")
+            self.explanation_service.enqueue_event(str(event_id))
+        return True, "OK"
+
+    async def admin_save_event_id(
+        self,
+        admin_id: int,
+        event_id: str,
+        resource_id: int,
+        *,
+        verified: bool = True,
+        override: bool = False,
+        probe_summary: dict[str, Any] | None = None,
+    ) -> tuple[bool, str]:
+        """Save & lock Main leaderboard_resource_id consistently with Edit Details + audit log."""
+        event = await self.db.get_event(event_id)
+        if not event:
+            return False, "Event not found."
+        rid = int(resource_id)
+        if rid <= 0:
+            return False, "Leaderboard Resource ID must be a positive numeric ID."
+
+        old_val = event.get("leaderboard_url")
+        locked = list(event.get("locked_fields") or [])
+        for lk in ("leaderboard_resource_id", "leaderboard_url"):
+            if lk not in locked:
+                locked.append(lk)
+
+        updates = {
+            "leaderboard_url": (
+                f"https://www.binance.com/bapi/growth/v1/friendly/growth-paas/resource/summary/list?resourceId={rid}"
+            ),
+            "locked_fields": locked,
+        }
+        now_iso = datetime.now(timezone.utc).isoformat()
+        for dlang in ("en", "bn"):
+            det = await self.db.get_event_detail(event_id, dlang)
+            if det:
+                upd_det = dict(det)
+                ex = dict(det.get("extra_json") or {})
+                ex["leaderboard_resource_id"] = rid
+                ex["leaderboard_resource_id_verified"] = bool(verified)
+                ex["leaderboard_resource_id_set_at"] = now_iso
+                upd_det["extra_json"] = ex
+                await self.db.upsert_event_detail(event_id, dlang, upd_det)
+
+        await self.db.update_event_fields(event_id, updates)
+        self._invalidate_event_cache(event_id, event.get("subcategory_id"))
+        await self.db.log_audit(
+            admin_id,
+            "save_event_id",
+            event_id,
+            {
+                "field": "leaderboard_resource_id",
+                "old": str(old_val),
+                "new": str(rid),
+                "verified": bool(verified),
+                "override": bool(override),
+                "probe": probe_summary or {},
+            },
         )
         return True, "OK"
 

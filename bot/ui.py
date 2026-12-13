@@ -8,8 +8,65 @@ from typing import Any
 
 from telegram import ReplyKeyboardMarkup, Update
 from telegram.constants import ParseMode
+from telegram.error import BadRequest
+
+from bot.formatting import strip_html_to_plain_text
 
 logger = logging.getLogger(__name__)
+
+
+def _is_html_entity_error(exc: Exception) -> bool:
+    err_low = str(exc).lower()
+    return any(k in err_low for k in ("parse entities", "can't parse", "entity", "html"))
+
+
+async def send_html_reply_safe(
+    message: Any,
+    text: str,
+    *,
+    reply_markup: ReplyKeyboardMarkup | None = None,
+    parse_mode: str | None = ParseMode.HTML,
+    error_log: Any | None = None,
+    component: str = "telegram",
+) -> Any:
+    """Send Telegram HTML reply with preview disabled; on entity error, fall back to plain text without raw URL."""
+    try:
+        return await message.reply_text(
+            text=text,
+            parse_mode=parse_mode,
+            reply_markup=reply_markup,
+            disable_web_page_preview=True,
+        )
+    except BadRequest as exc:
+        if parse_mode == ParseMode.HTML and _is_html_entity_error(exc):
+            logger.warning(
+                "Telegram HTML entity error in %s (%s); falling back to plain text without raw URL",
+                component,
+                exc,
+            )
+            if error_log is not None:
+                try:
+                    await error_log.log(
+                        severity="WARNING",
+                        component=component,
+                        error_type="TelegramHtmlEntityError",
+                        message=(
+                            f"Telegram HTML entity error in {component}; "
+                            f"sent plain-text fallback without raw URL: {exc}"
+                        ),
+                        exc=exc,
+                        bot_action="stripped HTML tags and retried plain text (no raw URL)",
+                    )
+                except Exception:  # noqa: BLE001
+                    logger.debug("Could not write TelegramHtmlEntityError to error_log")
+            plain_text = strip_html_to_plain_text(text)
+            return await message.reply_text(
+                text=plain_text,
+                parse_mode=None,
+                reply_markup=reply_markup,
+                disable_web_page_preview=True,
+            )
+        raise
 
 
 def build_reply_keyboard(
@@ -125,9 +182,12 @@ async def show_screen(
         cache.set_session(user_id, session)
 
     kb = build_reply_keyboard(rows, one_time=one_time)
-    return await update.effective_message.reply_text(
-        text=text,
+    error_log = context.bot_data.get("error_log") if hasattr(context, "bot_data") else None
+    return await send_html_reply_safe(
+        update.effective_message,
+        text,
         parse_mode=parse_mode,
         reply_markup=kb,
-        disable_web_page_preview=True,
+        error_log=error_log,
+        component="telegram",
     )

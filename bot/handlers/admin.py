@@ -15,16 +15,26 @@ from telegram import Update
 from telegram.constants import ParseMode
 from telegram.ext import Application, CommandHandler, ContextTypes
 
+from bot.checkers.leaderboard import (
+    EventIdProbeResult,
+    extract_proportional_tier,
+    extract_resource_id_from_event,
+    validate_event_id_format,
+)
 from bot.formatting import (
     escape,
     format_decimal,
+    format_dhaka_time_short,
+    format_per_1000_reward_text,
     format_reward_estimate,
+    format_short_date,
     format_usd_amount,
+    format_usd_value,
     format_utc_dhaka,
     render_event_detail,
 )
 from bot.handlers.start import show_main_menu
-from bot.i18n import normalize_lang, t
+from bot.i18n import normalize_lang, t, to_bn_digits
 from bot.security import invalidate_role_session, resolve_user_role, sanitize_text
 from bot.services.error_log import (
     ERROR_LOGS_TXT_MAX_ENTRIES,
@@ -40,6 +50,7 @@ from bot.services.events import (
     sum_rank_table_rewards,
     validate_event_candidate,
 )
+from bot.services.gemini import format_gemini_failure_message
 from bot.services.scanner import format_scan_summary
 from bot.ui import (
     load_user_session,
@@ -51,6 +62,7 @@ logger = logging.getLogger(__name__)
 
 ERROR_LOGS_PER_PAGE = 10
 ADMIN_EVENTS_PER_PAGE = 10
+EVENT_ID_EVENTS_PER_PAGE = 8
 ERROR_TXT_DOWNLOAD_COOLDOWN_SECONDS = 10.0
 
 _ERROR_TXT_LAST_DOWNLOAD: dict[int, float] = {}
@@ -90,6 +102,7 @@ EDIT_FIELDS_BY_TYPE: dict[str, list[tuple[str, str]]] = {
         ("rank_table", "Rank Table"),
         ("leaderboard_resource_id", "Leaderboard Resource ID"),
         ("how_to_join", "How to Join"),
+        ("join_guide", "Join Guide (BN/EN)"),
         ("official_url", "Official Link"),
     ],
     "alpha_trading": [
@@ -101,6 +114,7 @@ EDIT_FIELDS_BY_TYPE: dict[str, list[tuple[str, str]]] = {
         ("pool_per_round", "Pool per Round"),
         ("per_winner", "Per Winner"),
         ("how_to_join", "How to Join"),
+        ("join_guide", "Join Guide (BN/EN)"),
         ("official_url", "Official Link"),
     ],
     "alpha_points": [
@@ -112,6 +126,7 @@ EDIT_FIELDS_BY_TYPE: dict[str, list[tuple[str, str]]] = {
         ("threshold", "Threshold"),
         ("cost_points", "Cost in Points"),
         ("how_to_join", "How to Claim"),
+        ("join_guide", "Join Guide (BN/EN)"),
         ("official_url", "Official Link"),
     ],
     "defi": [
@@ -125,6 +140,7 @@ EDIT_FIELDS_BY_TYPE: dict[str, list[tuple[str, str]]] = {
         ("lock_period", "Hold / Lock Period"),
         ("redemption_rules", "Redemption Rules"),
         ("how_to_join", "How to Subscribe"),
+        ("join_guide", "Join Guide (BN/EN)"),
         ("official_url", "Official Link"),
     ],
     "booster": [
@@ -137,6 +153,7 @@ EDIT_FIELDS_BY_TYPE: dict[str, list[tuple[str, str]]] = {
         ("unlock_date", "Unlock Date"),
         ("quests", "Quests"),
         ("how_to_join", "How to Claim"),
+        ("join_guide", "Join Guide (BN/EN)"),
         ("official_url", "Official Link"),
     ],
 }
@@ -287,6 +304,8 @@ async def show_admin_menu(
         is_owner = role == "owner"
         lang = await _get_admin_lang(db, user_id)
         counts = await db.count_events_by_state()
+        missing_evid, _ = await _split_spot_events_by_event_id(db, lang)
+        evid_lbl = _event_id_home_button_label(lang, len(missing_evid))
 
         all_ev_lbl = t(lang, "btn_admin_all_events")
         rev_lbl = t(lang, "btn_admin_needs_review", count=counts["review_events"])
@@ -296,10 +315,12 @@ async def show_admin_menu(
         lang_lbl = t(lang, "btn_panel_lang")
 
         rows: list[list[str]] = [
+            [evid_lbl],
             [all_ev_lbl, rev_lbl],
             [add_lbl, err_lbl],
         ]
         bmap: dict[str, dict[str, Any]] = {
+            evid_lbl: {"action": "adm_evid_list", "page": 0},
             all_ev_lbl: {"action": "adm_events"},
             rev_lbl: {"action": "adm_list", "filter": "review", "page": 0},
             add_lbl: {"action": "wiz_start"},
@@ -457,10 +478,50 @@ async def _dispatch_admin_action(
         await _admin_update_leaderboard(update, context, str(action_obj["event_id"]))
     elif act == "adm_ai_bn_draft":
         await _admin_ai_bn_draft(update, context, str(action_obj["event_id"]))
+    elif act == "adm_guide_view":
+        await _show_admin_join_guide_view(update, context, str(action_obj["event_id"]))
+    elif act == "adm_preview_card":
+        await _show_admin_preview_card(
+            update,
+            context,
+            str(action_obj["event_id"]),
+            preview_lang=str(action_obj.get("lang") or ""),
+        )
+    elif act == "adm_guide_regen":
+        await _admin_regenerate_join_guide(update, context, str(action_obj["event_id"]))
     elif act == "adm_after1000_ask":
         await _admin_after_1000_prompt(update, context, str(action_obj["event_id"]))
     elif act == "adm_scan_all":
         await _owner_scan_all(update, context)
+    # Event ID Setup (Owner Panel home + Edit Details shared flow)
+    elif act == "adm_evid_list":
+        await _show_event_id_setup_list(
+            update, context, page=int(action_obj.get("page", 0))
+        )
+    elif act == "adm_evid_open":
+        await _show_event_id_entry(
+            update,
+            context,
+            str(action_obj["event_id"]),
+            return_to=str(action_obj.get("return_to", "list")),
+        )
+    elif act == "adm_evid_guide":
+        await _show_event_id_guide(
+            update,
+            context,
+            str(action_obj["event_id"]),
+            return_to=str(action_obj.get("return_to", "list")),
+        )
+    elif act == "adm_evid_retry_probe":
+        await _event_id_retry_probe(update, context, session, action_obj)
+    elif act == "adm_evid_confirm":
+        await _event_id_confirm_save(
+            update, context, session, action_obj, verified=True
+        )
+    elif act == "adm_evid_save_unverified":
+        await _event_id_confirm_save(
+            update, context, session, action_obj, verified=False
+        )
     # Manage Admins (Owner ONLY)
     elif act == "adm_admins":
         await _show_manage_admins(update, context)
@@ -564,6 +625,8 @@ async def handle_admin_text_input(
         await _edit_receive_value(update, context, session)
     elif screen == "adm_after1000_input":
         await _admin_after_1000_receive(update, context, session)
+    elif screen == "adm_evid_input":
+        await _event_id_receive_input(update, context, session)
     elif screen == "wiz_title_bn":
         await _wiz_receive_title_bn(update, context, session)
     elif screen == "wiz_title_en":
@@ -599,6 +662,7 @@ async def _show_admin_stats(
     ustats = await db.get_user_stats()
     estats = await db.count_events_by_state()
     last_check = await db.get_last_check_time()
+    missing_evid, configured_evid = await _split_spot_events_by_event_id(db, lang)
     text = t(
         lang,
         "admin_stats_text",
@@ -609,6 +673,29 @@ async def _show_admin_stats(
         review_events=estats["review_events"],
         last_check=escape(format_utc_dhaka(last_check, lang)),
     )
+    if lang == "bn":
+        text += (
+            f"\n🆔 স্পট ইভেন্ট আইডি: <b>{len(configured_evid)}</b>টি সেট | "
+            f"<b>{len(missing_evid)}</b>টি বাকি (প্রোব করা হয় না)"
+        )
+    else:
+        text += (
+            f"\n🆔 Spot Event IDs: <b>{len(configured_evid)}</b> set | "
+            f"<b>{len(missing_evid)}</b> missing (not probed)"
+        )
+    exp_svc = context.bot_data.get("explanation_service")
+    if exp_svc is not None and hasattr(exp_svc, "count_pending_explanations"):
+        p_counts = await exp_svc.count_pending_explanations()
+        if lang == "bn":
+            text += (
+                f"\n📘 জয়েন গাইড পেন্ডিং: BN=<b>{p_counts['pending_bn']}</b> | "
+                f"EN=<b>{p_counts['pending_en']}</b>"
+            )
+        else:
+            text += (
+                f"\n📘 Join guides pending: BN=<b>{p_counts['pending_bn']}</b> | "
+                f"EN=<b>{p_counts['pending_en']}</b>"
+            )
     back_lbl = t(lang, "btn_back")
     panel_lbl = t(lang, "btn_admin_panel")
     await show_screen(
@@ -752,12 +839,80 @@ async def _show_admin_event_actions(
     if ev.get("event_type") == "spot_tournament":
         checkers = context.bot_data.get("checkers") or {}
         lb_chk = checkers.get("leaderboard")
-        meta = lb_chk.get_last_fetch_meta(event_id) if lb_chk and hasattr(lb_chk, "get_last_fetch_meta") else None
-        if meta:
-            fetch_line = (
-                f"\n📊 Last leaderboard fetch: <code>{escape(str(meta.get('status', '-')))}</code> "
-                f"at {escape(str(meta.get('last_fetch_at', '-'))[:19])} UTC"
+        if lb_chk is not None and hasattr(lb_chk, "get_probe_status"):
+            pstat = lb_chk.get_probe_status(event_id, event=ev, detail=det)
+            last_probe = (
+                f"{str(pstat['last_probe_at'])[:19]} UTC ({pstat['last_probe_status']})"
+                if pstat.get("last_probe_at")
+                else ("এখনো হয়নি" if lang == "bn" else "not probed yet")
             )
+            last_sig = (
+                f"{str(pstat['last_signal_at'])[:19]} UTC"
+                if pstat.get("last_signal_at")
+                else ("এখনো নেই" if lang == "bn" else "none yet")
+            )
+            last_fetch = (
+                f"{pstat['last_fetch_status']} ({str(pstat['last_fetch_at'])[:19]} UTC)"
+                if pstat.get("last_fetch_at")
+                else ("এখনো হয়নি" if lang == "bn" else "not fetched yet")
+            )
+            if not pstat.get("has_verified_id"):
+                next_probe = (
+                    "শিডিউল করা নেই (ইভেন্ট আইডি বাকি)"
+                    if lang == "bn"
+                    else "not scheduled (missing Event ID)"
+                )
+            elif pstat.get("paused"):
+                mins = pstat["paused_remaining_minutes"]
+                next_probe = (
+                    f"বিরতিতে (~{to_bn_digits(mins)} মিনিট পর)"
+                    if lang == "bn"
+                    else f"paused (~{mins} min)"
+                )
+            else:
+                mins = pstat.get("next_probe_in_minutes") or 5
+                next_probe = (
+                    f"~{to_bn_digits(mins)} মিনিটে"
+                    if lang == "bn"
+                    else f"in ~{mins} min"
+                )
+            if lang == "bn":
+                fetch_line = (
+                    f"\n🔎 সর্বশেষ লাইট প্রোব: <code>{escape(last_probe)}</code>"
+                    f"\n⚡ সর্বশেষ পরিবর্তন/সিগন্যাল: <code>{escape(last_sig)}</code>"
+                    f"\n📊 সর্বশেষ পূর্ণ লিডারবোর্ড ফেচ: <code>{escape(last_fetch)}</code>"
+                    f"\n⏱️ পরবর্তী প্রোব: <b>{escape(next_probe)}</b>"
+                )
+            else:
+                fetch_line = (
+                    f"\n🔎 Last probe: <code>{escape(last_probe)}</code>"
+                    f"\n⚡ Last signal/change: <code>{escape(last_sig)}</code>"
+                    f"\n📊 Last full fetch: <code>{escape(last_fetch)}</code>"
+                    f"\n⏱️ Next probe: <b>{escape(next_probe)}</b>"
+                )
+        else:
+            meta = lb_chk.get_last_fetch_meta(event_id) if lb_chk and hasattr(lb_chk, "get_last_fetch_meta") else None
+            if meta:
+                fetch_line = (
+                    f"\n📊 Last leaderboard fetch: <code>{escape(str(meta.get('status', '-')))}</code> "
+                    f"at {escape(str(meta.get('last_fetch_at', '-'))[:19])} UTC"
+                )
+    det_en_g = await db.get_event_detail(event_id, "en") or {}
+    det_bn_g = await db.get_event_detail(event_id, "bn") or {}
+    g_en_meta = (det_en_g.get("extra_json") or {}).get("join_guide_meta") or {}
+    g_bn_meta = (det_bn_g.get("extra_json") or {}).get("join_guide_meta") or {}
+    g_en_stat = (
+        "🔒 locked"
+        if "en.join_guide" in locked
+        else ("ready ✅" if (det_en_g.get("extra_json") or {}).get("join_guide_text") else str(g_en_meta.get("status") or "pending"))
+    )
+    g_bn_stat = (
+        "🔒 locked"
+        if "bn.join_guide" in locked
+        else ("ready ✅" if (det_bn_g.get("extra_json") or {}).get("join_guide_text") else str(g_bn_meta.get("status") or "pending"))
+    )
+    guide_line = f"\n📘 Join Guide: EN=<code>{escape(g_en_stat)}</code> | BN=<code>{escape(g_bn_stat)}</code>"
+
     text = (
         t(
             lang,
@@ -771,6 +926,7 @@ async def _show_admin_event_actions(
         )
         + reason_line
         + fetch_line
+        + guide_line
     )
     if prefix_note:
         text = f"{prefix_note}\n\n{text}"
@@ -811,6 +967,12 @@ async def _show_admin_event_actions(
         a1000_lbl = t(lang, "btn_admin_set_after_1000")
         rows.append([a1000_lbl])
         bmap[a1000_lbl] = {"action": "adm_after1000_ask", "event_id": event_id}
+    if ev["status"] != "deleted":
+        guide_adm_lbl = t(lang, "btn_admin_join_guide")
+        prev_adm_lbl = t(lang, "btn_admin_preview_card")
+        rows.append([prev_adm_lbl, guide_adm_lbl])
+        bmap[prev_adm_lbl] = {"action": "adm_preview_card", "event_id": event_id}
+        bmap[guide_adm_lbl] = {"action": "adm_guide_view", "event_id": event_id}
     gemini = context.bot_data.get("gemini")
     if gemini is not None and getattr(gemini, "enabled", False) and ev["status"] != "deleted":
         ai_bn_lbl = t(lang, "btn_admin_ai_bn_draft")
@@ -832,6 +994,76 @@ async def _show_admin_event_actions(
         button_map=bmap,
         lang=lang,
         state_json={"event_id": event_id},
+    )
+
+
+async def _show_admin_preview_card(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    event_id: str,
+    preview_lang: str = "",
+) -> None:
+    """Preview the EXACT user-facing event card in BN or EN directly from Admin Event Actions."""
+    db = context.bot_data["db"]
+    admin_lang = await _get_admin_lang(db, update.effective_user.id)
+    eff_lang = normalize_lang(preview_lang or admin_lang)
+
+    pair = await db.get_event_with_detail(event_id, eff_lang)
+    if not pair:
+        await _show_admin_events_filter(update, context)
+        return
+    ev, det = pair
+    snapshot = await db.get_latest_leaderboard(event_id)
+    vault = None
+    onchain_stats = None
+    if ev.get("event_type") == "defi":
+        vault = await db.get_defi_vault(event_id)
+        if vault:
+            onchain_stats = await db.get_defi_onchain_stats(event_id)
+
+    price_quote = None
+    price_service = context.bot_data.get("price_service")
+    if price_service is not None and ev.get("event_type") == "spot_tournament":
+        _, prop_tok, _ = extract_proportional_tier(det, ev)
+        tok = prop_tok or ev.get("prize_token")
+        if tok:
+            price_quote = price_service.get_cached_quote(tok)
+
+    card_text = render_event_detail(
+        event=ev,
+        detail=det,
+        lang=eff_lang,
+        snapshot=snapshot,
+        vault=vault,
+        onchain_stats=onchain_stats,
+        price_quote=price_quote,
+    )
+    switch_lbl = (
+        t(admin_lang, "wiz_btn_preview_en")
+        if eff_lang == "bn"
+        else t(admin_lang, "wiz_btn_preview_bn")
+    )
+    back_lbl = t(admin_lang, "btn_back")
+    panel_lbl = t(admin_lang, "btn_admin_panel")
+    rows = [[switch_lbl], [back_lbl, panel_lbl]]
+    bmap = {
+        switch_lbl: {
+            "action": "adm_preview_card",
+            "event_id": event_id,
+            "lang": "en" if eff_lang == "bn" else "bn",
+        },
+        back_lbl: {"action": "adm_ev", "event_id": event_id},
+        panel_lbl: {"action": "adm_menu"},
+    }
+    await show_screen(
+        update,
+        context,
+        screen="adm_preview_card",
+        text=card_text,
+        rows=rows,
+        button_map=bmap,
+        lang=admin_lang,
+        state_json={"event_id": event_id, "lang": eff_lang},
     )
 
 
@@ -1051,15 +1283,28 @@ async def _admin_update_leaderboard(
                 )
                 if pool_amt is not None and pool_amt > 0 and token:
                     per_1000 = (pool_amt / a1000_vol) * Decimal("1000")
-                    cap_part = (
-                        t(lang, "spot_cap_suffix", cap=format_decimal(cap), token=token)
-                        if cap is not None
-                        else ""
+                    price_service = context.bot_data.get("price_service")
+                    p_quote = (
+                        price_service.get_cached_quote(token)
+                        if price_service is not None
+                        else None
+                    )
+                    val_str = format_per_1000_reward_text(
+                        per_1000,
+                        str(token),
+                        cap_per_user=cap,
+                        price_quote=p_quote,
+                        include_cap_usd=True,
                     )
                     lines.append(
-                        f"• <b>{t(lang, 'label_per_1000_volume')}:</b> "
-                        f"~{escape(format_reward_estimate(per_1000))} {escape(token)}{escape(cap_part)}"
+                        f"• <b>{t(lang, 'label_per_1000_volume')}:</b> {escape(val_str)}"
                     )
+                    if p_quote is not None and not p_quote.is_stable and p_quote.price_usdt > 0:
+                        p_time = escape(format_dhaka_time_short(p_quote.fetched_at, lang))
+                        lines.append(
+                            f"• <b>{escape(p_quote.token)} price:</b> "
+                            f"{escape(format_usd_value(p_quote.price_usdt))} ({p_time})"
+                        )
             else:
                 lines.append(
                     f"• <b>{t(lang, 'label_after_1000')}:</b> "
@@ -1087,11 +1332,15 @@ async def _admin_ai_bn_draft(
     """Generate a guarded AI Bengali translation draft labelled 'AI সাজেশন — অ্যাডমিন রিভিউ'."""
     db = context.bot_data["db"]
     user_id = update.effective_user.id
+    lang = await _get_admin_lang(db, user_id)
     gemini = context.bot_data.get("gemini")
     if gemini is None or not getattr(gemini, "enabled", False):
-        await _show_admin_event_actions(
-            update, context, event_id, prefix_note="ℹ️ Gemini AI advisor is OFF (GEMINI_API_KEY not set)."
-        )
+        if gemini is not None and hasattr(gemini, "record_not_configured"):
+            failure = await gemini.record_not_configured("bn_draft", event_id=event_id)
+            note = escape(format_gemini_failure_message(failure, lang))
+        else:
+            note = escape(t(lang, "gemini_err_not_configured"))
+        await _show_admin_event_actions(update, context, event_id, prefix_note=note)
         return
     det_en = await db.get_event_detail(event_id, "en")
     if not det_en:
@@ -1099,9 +1348,13 @@ async def _admin_ai_bn_draft(
         return
     draft = await gemini.draft_bengali_translation(det_en, admin_id=user_id, event_id=event_id)
     if draft is None:
-        await _show_admin_event_actions(
-            update, context, event_id, prefix_note="⚠️ AI Bengali draft unavailable right now (non-blocking)."
+        failure = gemini.get_last_failure("bn_draft") if hasattr(gemini, "get_last_failure") else None
+        note = escape(
+            format_gemini_failure_message(
+                failure, lang, model=getattr(gemini, "model", "")
+            )
         )
+        await _show_admin_event_actions(update, context, event_id, prefix_note=note)
         return
     lines = [
         f"🤖 <b>{escape(draft.label_en)} / {escape(draft.label_bn)}</b>",
@@ -1113,6 +1366,979 @@ async def _admin_ai_bn_draft(
     if draft.discarded_unverified:
         lines.append(f"<i>Discarded unverified fields: {escape(', '.join(draft.discarded_unverified))}</i>")
     await _show_admin_event_actions(update, context, event_id, prefix_note="\n".join(lines))
+
+
+async def _show_admin_join_guide_view(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    event_id: str,
+    prefix_note: str | None = None,
+) -> None:
+    """Admin view for BN + EN 'How to Join & Earn' explanations with separate edit + regenerate."""
+    user_id = update.effective_user.id
+    if not await _is_live_admin(context, user_id):
+        await show_main_menu(update, context)
+        return
+
+    db = context.bot_data["db"]
+    lang = await _get_admin_lang(db, user_id)
+    ev = await db.get_event(event_id)
+    if not ev:
+        await show_admin_menu(update, context)
+        return
+
+    det_en = await db.get_event_detail(event_id, "en") or {}
+    det_bn = await db.get_event_detail(event_id, "bn") or {}
+    locked = set(ev.get("locked_fields") or [])
+    en_ex = det_en.get("extra_json") or {}
+    bn_ex = det_bn.get("extra_json") or {}
+    en_txt = str(en_ex.get("join_guide_text") or "").strip()
+    bn_txt = str(bn_ex.get("join_guide_text") or "").strip()
+    meta = en_ex.get("join_guide_meta") or bn_ex.get("join_guide_meta") or {}
+
+    en_lock = " 🔒" if "en.join_guide" in locked else ""
+    bn_lock = " 🔒" if "bn.join_guide" in locked else ""
+    model_str = escape(str(meta.get("model") or "-"))
+    gen_str = escape(str(meta.get("generated_at") or "-")[:19])
+    err_str = f"\n⚠️ Last error: <i>{escape(str(meta['last_error'])[:180])}</i>" if meta.get("last_error") else ""
+
+    lines = [
+        f"📘 <b>Join Guide (BN/EN)</b> — {escape(det_en.get('short_title') or det_en.get('title') or 'Event')}",
+        f"Model: <code>{model_str}</code> | Generated: <code>{gen_str}</code>{err_str}",
+        "",
+        f"<b>🇬🇧 English{en_lock}:</b>",
+        escape(en_txt[:1400]) if en_txt else "<i>(Pending / not generated yet)</i>",
+        "",
+        f"<b>🇧🇩 বাংলা{bn_lock}:</b>",
+        escape(bn_txt[:1400]) if bn_txt else "<i>(অপেক্ষমাণ / এখনো তৈরি হয়নি)</i>",
+    ]
+    body = "\n".join(lines)
+    if prefix_note:
+        body = f"{prefix_note}\n\n{body}"
+
+    ed_bn = t(lang, "btn_admin_edit_guide_bn")
+    ed_en = t(lang, "btn_admin_edit_guide_en")
+    regen = t(lang, "btn_admin_regen_guide")
+    back_lbl = t(lang, "btn_back")
+    panel_lbl = t(lang, "btn_admin_panel")
+
+    await show_screen(
+        update,
+        context,
+        screen="adm_guide_view",
+        text=body,
+        rows=[[ed_bn, ed_en], [regen], [back_lbl, panel_lbl]],
+        button_map={
+            ed_bn: {"action": "adm_edit_lang", "event_id": event_id, "field": "join_guide", "lang": "bn"},
+            ed_en: {"action": "adm_edit_lang", "event_id": event_id, "field": "join_guide", "lang": "en"},
+            regen: {"action": "adm_guide_regen", "event_id": event_id},
+            back_lbl: {"action": "adm_ev", "event_id": event_id},
+            panel_lbl: {"action": "adm_menu"},
+        },
+        lang=lang,
+        state_json={"event_id": event_id},
+    )
+
+
+async def _admin_regenerate_join_guide(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, event_id: str
+) -> None:
+    user_id = update.effective_user.id
+    if not await _is_live_admin(context, user_id):
+        await show_main_menu(update, context)
+        return
+
+    db = context.bot_data["db"]
+    lang = await _get_admin_lang(db, user_id)
+    exp_svc = context.bot_data.get("explanation_service")
+    if exp_svc is None:
+        note = "⚠️ Join guide service is not initialized."
+        await _show_admin_join_guide_view(update, context, event_id, prefix_note=note)
+        return
+
+    res = await exp_svc.generate_for_event(event_id, force=True, admin_id=user_id)
+    status = res.get("status")
+    if status == "generated":
+        langs_str = ", ".join(res.get("updated_langs") or [])
+        locked_note = (
+            f" (locked preserved: {', '.join(res['locked_langs'])})"
+            if res.get("locked_langs")
+            else ""
+        )
+        note = f"✅ Regenerated join guide ({escape(langs_str)}){escape(locked_note)}."
+    elif status == "locked":
+        note = "🔒 Both BN and EN join guides are admin-locked and were preserved."
+    else:
+        gemini = context.bot_data.get("gemini")
+        failure = res.get("failure") or (
+            gemini.get_last_failure("join_guide") if gemini and hasattr(gemini, "get_last_failure") else None
+        )
+        note = escape(
+            format_gemini_failure_message(
+                failure, lang, model=getattr(gemini, "model", "")
+            )
+        )
+    await _show_admin_join_guide_view(update, context, event_id, prefix_note=note)
+
+
+# ------------------------------------------------------------------
+# Event ID Setup (Home Entry + Wrong-ID Detection + Guided BN/EN Flow)
+# ------------------------------------------------------------------
+def _event_id_home_button_label(lang: str, missing_count: int) -> str:
+    if missing_count > 0:
+        return t(
+            lang,
+            "btn_event_id_setup_missing",
+            count=missing_count,
+            count_bn=to_bn_digits(missing_count),
+        )
+    return t(lang, "btn_event_id_setup")
+
+
+async def _split_spot_events_by_event_id(
+    db: Any, lang: str
+) -> tuple[
+    list[tuple[dict[str, Any], dict[str, Any]]],
+    list[tuple[dict[str, Any], dict[str, Any], int]],
+]:
+    """Return (missing_id_events, configured_events_with_rid) for running/upcoming Spot Tournaments."""
+    if not hasattr(db, "list_spot_events_for_event_id_setup"):
+        return [], []
+    pairs = await db.list_spot_events_for_event_id_setup(lang)
+    missing: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    configured: list[tuple[dict[str, Any], dict[str, Any], int]] = []
+    for ev, det in pairs:
+        rid = extract_resource_id_from_event(ev, det)
+        if rid is None:
+            missing.append((ev, det))
+        else:
+            configured.append((ev, det, rid))
+    return missing, configured
+
+
+def _format_evid_button_label(
+    ev: dict[str, Any], det: dict[str, Any], lang: str
+) -> str:
+    extra = det.get("extra_json") or {}
+    short_name = (det.get("short_title") or det.get("title") or "Spot Tournament").strip()
+    season = str(extra.get("season") or "").strip()
+    season_tag = ""
+    if season:
+        m = re.search(r"(\d+)", season)
+        if m:
+            snum = m.group(1)
+            if f"s{snum}" not in short_name.lower() and f"season {snum}" not in short_name.lower():
+                season_tag = f" S{snum}"
+        elif season.lower() not in short_name.lower():
+            season_tag = f" {season}"
+    title_part = f"{short_name}{season_tag}"
+    if len(title_part) > 26:
+        title_part = title_part[:23].rstrip() + "..."
+    status_icon = "🟢" if ev.get("status") == "running" else "🟡"
+    end_str = format_short_date(ev.get("end_at"))
+    end_lbl = t(lang, "ends_label")
+    return f"{status_icon} {title_part} • {end_lbl} {end_str}"
+
+
+def _resolve_landing_url(ev: dict[str, Any], det: dict[str, Any]) -> str:
+    extra = det.get("extra_json") or {}
+    landing = str(extra.get("landing_url") or "").strip()
+    if landing:
+        return landing
+    return str(ev.get("official_url") or "").strip()
+
+
+def _format_probe_summary_block(probe: EventIdProbeResult, lang: str) -> str:
+    ranked_str = (
+        f"{int(probe.ranked_total):,}"
+        if probe.ranked_total is not None
+        else t(lang, "not_published")
+    )
+    top_vol_str = (
+        format_usd_amount(probe.top_volume)
+        if probe.top_volume is not None
+        else t(lang, "not_published")
+    )
+    upd_str = (
+        format_utc_dhaka(probe.binance_updated_at, lang)
+        if probe.binance_updated_at is not None
+        else t(lang, "not_published")
+    )
+    return t(
+        lang,
+        "evid_probe_summary_block",
+        ranked=escape(ranked_str),
+        top_vol=escape(top_vol_str),
+        updated=escape(upd_str),
+    )
+
+
+def _format_wrong_reason(probe: EventIdProbeResult, lang: str) -> str:
+    key = f"evid_reason_{probe.reason_code}"
+    detail = escape(probe.reason_detail or "unknown")
+    return t(lang, key, detail=detail)
+
+
+def _format_probe_warnings(probe: EventIdProbeResult, lang: str) -> str:
+    lines: list[str] = []
+    for code, detail in probe.warnings:
+        key = f"evid_warn_{code}"
+        lines.append(f"• {t(lang, key, detail=escape(detail or ''))}")
+    return "\n".join(lines)
+
+
+async def _collect_known_main_ids(
+    db: Any, exclude_event_id: str
+) -> dict[int, str]:
+    """Collect Main resourceIds already configured on other Spot Tournament events."""
+    known: dict[int, str] = {}
+    if not hasattr(db, "list_spot_events_for_event_id_setup"):
+        return known
+    for ev, det in await db.list_spot_events_for_event_id_setup("en"):
+        if str(ev.get("id")) == str(exclude_event_id):
+            continue
+        rid = extract_resource_id_from_event(ev, det)
+        if rid is not None:
+            known[rid] = (det.get("short_title") or det.get("title") or "Other Spot Event")[:40]
+    return known
+
+
+async def _show_event_id_setup_list(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    page: int = 0,
+    prefix_note: str | None = None,
+) -> None:
+    user_id = update.effective_user.id
+    if not await _is_live_admin(context, user_id):
+        await show_main_menu(update, context)
+        return
+
+    db = context.bot_data["db"]
+    lang = await _get_admin_lang(db, user_id)
+    missing, configured = await _split_spot_events_by_event_id(db, lang)
+    back_lbl = t(lang, "btn_back")
+    panel_lbl = t(lang, "btn_admin_panel")
+
+    rows: list[list[str]] = []
+    bmap: dict[str, dict[str, Any]] = {
+        back_lbl: {"action": "adm_menu"},
+        panel_lbl: {"action": "adm_menu"},
+    }
+
+    if missing:
+        raw_pairs = [
+            (_format_evid_button_label(ev, det, lang), str(ev["id"]))
+            for ev, det in missing
+        ]
+        unique_pairs = make_unique_button_labels(raw_pairs)
+        total_pages = max(
+            1, (len(unique_pairs) + EVENT_ID_EVENTS_PER_PAGE - 1) // EVENT_ID_EVENTS_PER_PAGE
+        )
+        page = max(0, min(page, total_pages - 1))
+        page_items = unique_pairs[
+            page * EVENT_ID_EVENTS_PER_PAGE : (page + 1) * EVENT_ID_EVENTS_PER_PAGE
+        ]
+
+        for lbl, ev_id in page_items:
+            rows.append([lbl])
+            bmap[lbl] = {"action": "adm_evid_open", "event_id": ev_id, "return_to": "list"}
+
+        if total_pages > 1:
+            nav: list[str] = []
+            if page > 0:
+                p_lbl = t(lang, "btn_prev_page")
+                nav.append(p_lbl)
+                bmap[p_lbl] = {"action": "adm_evid_list", "page": page - 1}
+            if page + 1 < total_pages:
+                n_lbl = t(lang, "btn_next_page")
+                nav.append(n_lbl)
+                bmap[n_lbl] = {"action": "adm_evid_list", "page": page + 1}
+            if nav:
+                rows.append(nav)
+
+        text = t(
+            lang,
+            "evid_list_missing_header",
+            count=len(missing),
+            count_bn=to_bn_digits(len(missing)),
+        )
+        if total_pages > 1:
+            text += f"\n(Page {page + 1}/{total_pages})"
+    elif configured:
+        checkers = context.bot_data.get("checkers") or {}
+        lb_chk = checkers.get("leaderboard")
+        summary_lines: list[str] = []
+        raw_pairs = []
+        for ev, det, rid in configured:
+            ev_id = str(ev["id"])
+            extra = det.get("extra_json") or {}
+            verified_flag = extra.get("leaderboard_resource_id_verified", True)
+            v_badge = "✅" if verified_flag else "⚠️ Unverified"
+            meta = (
+                lb_chk.get_last_fetch_meta(ev_id)
+                if lb_chk is not None and hasattr(lb_chk, "get_last_fetch_meta")
+                else None
+            )
+            if meta:
+                fetch_status = f"{meta.get('status', '-')} ({str(meta.get('last_fetch_at', ''))[:19]} UTC)"
+            elif isinstance(extra.get("leaderboard_after_1000"), dict):
+                a1 = extra["leaderboard_after_1000"]
+                fetch_status = f"saved (ranked={a1.get('ranked_total', '?')})"
+            else:
+                fetch_status = "not fetched yet"
+            short_t = (det.get("short_title") or det.get("title") or "Event")[:34]
+            summary_lines.append(
+                f"• <b>{escape(short_t)}</b> — ID <code>{rid}</code> {v_badge} | "
+                f"<i>{escape(fetch_status)}</i>"
+            )
+            raw_pairs.append((_format_evid_button_label(ev, det, lang), ev_id))
+
+        unique_pairs = make_unique_button_labels(raw_pairs)
+        total_pages = max(
+            1, (len(unique_pairs) + EVENT_ID_EVENTS_PER_PAGE - 1) // EVENT_ID_EVENTS_PER_PAGE
+        )
+        page = max(0, min(page, total_pages - 1))
+        page_items = unique_pairs[
+            page * EVENT_ID_EVENTS_PER_PAGE : (page + 1) * EVENT_ID_EVENTS_PER_PAGE
+        ]
+        for lbl, ev_id in page_items:
+            rows.append([lbl])
+            bmap[lbl] = {"action": "adm_evid_open", "event_id": ev_id, "return_to": "list"}
+
+        if total_pages > 1:
+            nav = []
+            if page > 0:
+                p_lbl = t(lang, "btn_prev_page")
+                nav.append(p_lbl)
+                bmap[p_lbl] = {"action": "adm_evid_list", "page": page - 1}
+            if page + 1 < total_pages:
+                n_lbl = t(lang, "btn_next_page")
+                nav.append(n_lbl)
+                bmap[n_lbl] = {"action": "adm_evid_list", "page": page + 1}
+            if nav:
+                rows.append(nav)
+
+        text = t(
+            lang,
+            "evid_list_all_set_header",
+            events_summary="\n".join(summary_lines),
+        )
+    else:
+        text = t(lang, "evid_list_no_spot_events")
+
+    rows.append([back_lbl, panel_lbl])
+    if prefix_note:
+        text = f"{prefix_note}\n\n{text}"
+
+    await show_screen(
+        update,
+        context,
+        screen="adm_evid_list",
+        text=text,
+        rows=rows,
+        button_map=bmap,
+        lang=lang,
+        state_json={"page": page, "missing_count": len(missing)},
+    )
+
+
+async def _show_event_id_entry(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    event_id: str,
+    *,
+    return_to: str = "list",
+    prefix_note: str | None = None,
+) -> None:
+    user_id = update.effective_user.id
+    if not await _is_live_admin(context, user_id):
+        await show_main_menu(update, context)
+        return
+
+    db = context.bot_data["db"]
+    lang = await _get_admin_lang(db, user_id)
+    pair = await db.get_event_with_detail(event_id, lang)
+    if not pair:
+        await _show_event_id_setup_list(
+            update, context, prefix_note=t(lang, "evid_stale_notice")
+        )
+        return
+
+    ev, det = pair
+    extra = det.get("extra_json") or {}
+    cur_rid = extract_resource_id_from_event(ev, det)
+    if cur_rid is None:
+        current_status = t(lang, "evid_status_not_set")
+    elif extra.get("leaderboard_resource_id_verified", True):
+        current_status = t(lang, "evid_status_verified", rid=cur_rid)
+    else:
+        current_status = t(lang, "evid_status_unverified", rid=cur_rid)
+
+    landing_url = _resolve_landing_url(ev, det)
+    text = t(
+        lang,
+        "evid_entry_prompt",
+        title=escape(det.get("title") or det.get("short_title") or "Spot Tournament"),
+        landing_url=escape(landing_url),
+        current_status=current_status,
+    )
+    if prefix_note:
+        text = f"{prefix_note}\n\n{text}"
+
+    guide_lbl = t(lang, "btn_evid_guide")
+    back_lbl = t(lang, "btn_back")
+    cancel_lbl = t(lang, "btn_cancel")
+    back_action = (
+        {"action": "adm_ev", "event_id": event_id}
+        if return_to == "event_actions"
+        else {"action": "adm_evid_list", "page": 0}
+    )
+
+    await show_screen(
+        update,
+        context,
+        screen="adm_evid_input",
+        text=text,
+        rows=[[guide_lbl], [back_lbl, cancel_lbl]],
+        button_map={
+            guide_lbl: {"action": "adm_evid_guide", "event_id": event_id, "return_to": return_to},
+            back_lbl: back_action,
+            cancel_lbl: {"action": "adm_menu"},
+        },
+        lang=lang,
+        state_json={"event_id": str(event_id), "return_to": return_to},
+    )
+
+
+async def _show_event_id_guide(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    event_id: str,
+    *,
+    return_to: str = "list",
+) -> None:
+    user_id = update.effective_user.id
+    if not await _is_live_admin(context, user_id):
+        await show_main_menu(update, context)
+        return
+
+    db = context.bot_data["db"]
+    lang = await _get_admin_lang(db, user_id)
+    pair = await db.get_event_with_detail(event_id, lang)
+    if not pair:
+        await _show_event_id_setup_list(
+            update, context, prefix_note=t(lang, "evid_stale_notice")
+        )
+        return
+
+    ev, det = pair
+    landing_url = _resolve_landing_url(ev, det)
+    text = t(
+        lang,
+        "evid_full_guide",
+        title=escape(det.get("title") or det.get("short_title") or "Spot Tournament"),
+        landing_url=escape(landing_url),
+    )
+
+    enter_lbl = t(lang, "btn_evid_enter_now")
+    back_lbl = t(lang, "btn_back")
+    cancel_lbl = t(lang, "btn_cancel")
+    await show_screen(
+        update,
+        context,
+        screen="adm_evid_guide",
+        text=text,
+        rows=[[enter_lbl], [back_lbl, cancel_lbl]],
+        button_map={
+            enter_lbl: {"action": "adm_evid_open", "event_id": event_id, "return_to": return_to},
+            back_lbl: {"action": "adm_evid_open", "event_id": event_id, "return_to": return_to},
+            cancel_lbl: {"action": "adm_menu"},
+        },
+        lang=lang,
+        state_json={"event_id": str(event_id), "return_to": return_to},
+    )
+
+
+async def _event_id_receive_input(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    session: dict[str, Any],
+) -> None:
+    user_id = update.effective_user.id
+    if not await _is_live_admin(context, user_id):
+        await show_main_menu(update, context)
+        return
+
+    db = context.bot_data["db"]
+    lang = await _get_admin_lang(db, user_id)
+    state = session.get("state_json") or {}
+    event_id = str(state.get("event_id") or "")
+    return_to = str(state.get("return_to") or "list")
+    if not event_id:
+        await _show_event_id_setup_list(
+            update, context, prefix_note=t(lang, "evid_stale_notice")
+        )
+        return
+
+    raw = sanitize_text(update.effective_message.text, max_length=64, allow_newlines=False)
+    rid, fmt_err = validate_event_id_format(raw)
+    if fmt_err is not None or rid is None:
+        await db.log_audit(
+            user_id,
+            "event_id_attempt",
+            event_id,
+            {"outcome": "invalid_format", "reason": fmt_err or "invalid"},
+        )
+        err_key = f"evid_bad_format_{fmt_err or 'not_digits'}"
+        await _show_event_id_entry(
+            update,
+            context,
+            event_id,
+            return_to=return_to,
+            prefix_note=t(lang, err_key),
+        )
+        return
+
+    await _run_event_id_probe_and_render(
+        update, context, event_id, rid, return_to=return_to
+    )
+
+
+async def _event_id_retry_probe(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    session: dict[str, Any],
+    action_obj: dict[str, Any],
+) -> None:
+    user_id = update.effective_user.id
+    if not await _is_live_admin(context, user_id):
+        await show_main_menu(update, context)
+        return
+
+    db = context.bot_data["db"]
+    lang = await _get_admin_lang(db, user_id)
+    state = session.get("state_json") or {}
+    if (
+        session.get("screen") != "adm_evid_blocked"
+        or state.get("token") != action_obj.get("token")
+        or str(state.get("event_id")) != str(action_obj.get("event_id"))
+        or int(state.get("resource_id") or 0) != int(action_obj.get("resource_id") or -1)
+    ):
+        await _show_event_id_setup_list(
+            update, context, prefix_note=t(lang, "evid_stale_notice")
+        )
+        return
+
+    await _run_event_id_probe_and_render(
+        update,
+        context,
+        str(state["event_id"]),
+        int(state["resource_id"]),
+        return_to=str(state.get("return_to") or "list"),
+    )
+
+
+async def _run_event_id_probe_and_render(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    event_id: str,
+    rid: int,
+    *,
+    return_to: str = "list",
+) -> None:
+    db = context.bot_data["db"]
+    user_id = update.effective_user.id
+    lang = await _get_admin_lang(db, user_id)
+    pair = await db.get_event_with_detail(event_id, lang)
+    if not pair:
+        await _show_event_id_setup_list(
+            update, context, prefix_note=t(lang, "evid_stale_notice")
+        )
+        return
+
+    ev, det = pair
+    title = det.get("title") or det.get("short_title") or "Spot Tournament"
+
+    if update.effective_message is not None:
+        try:
+            await update.effective_message.reply_text(
+                text=t(lang, "evid_probing", rid=rid),
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    checkers = context.bot_data.get("checkers") or {}
+    lb_chk = checkers.get("leaderboard")
+    known_main_ids = await _collect_known_main_ids(db, event_id)
+
+    if lb_chk is not None and hasattr(lb_chk, "probe_resource_id"):
+        probe = await lb_chk.probe_resource_id(
+            rid, ev, det, known_main_ids=known_main_ids
+        )
+    else:
+        probe = EventIdProbeResult(
+            outcome="blocked",
+            resource_id=rid,
+            reason_code="probe_blocked",
+            reason_detail="leaderboard checker unavailable",
+        )
+
+    probe_summary_dict = {
+        "outcome": probe.outcome,
+        "reason_code": probe.reason_code,
+        "warnings": probe.warning_codes,
+        "ranked_total": probe.ranked_total,
+        "top_volume": str(probe.top_volume) if probe.top_volume is not None else None,
+        "binance_updated_at": (
+            probe.binance_updated_at.astimezone(timezone.utc).isoformat()
+            if probe.binance_updated_at is not None
+            else None
+        ),
+        "http_status": probe.http_status,
+    }
+    await db.log_audit(
+        user_id,
+        "event_id_attempt",
+        event_id,
+        {"resource_id": rid, **probe_summary_dict},
+    )
+
+    try_lbl = t(lang, "btn_evid_try_another")
+    guide_lbl = t(lang, "btn_evid_guide")
+    back_lbl = t(lang, "btn_back")
+    cancel_lbl = t(lang, "btn_cancel")
+    back_action = (
+        {"action": "adm_ev", "event_id": event_id}
+        if return_to == "event_actions"
+        else {"action": "adm_evid_list", "page": 0}
+    )
+
+    if probe.outcome == "wrong":
+        reason_text = _format_wrong_reason(probe, lang)
+        text = t(lang, "evid_wrong_id", reason=reason_text)
+        await show_screen(
+            update,
+            context,
+            screen="adm_evid_wrong",
+            text=text,
+            rows=[[try_lbl], [guide_lbl], [back_lbl, cancel_lbl]],
+            button_map={
+                try_lbl: {"action": "adm_evid_open", "event_id": event_id, "return_to": return_to},
+                guide_lbl: {"action": "adm_evid_guide", "event_id": event_id, "return_to": return_to},
+                back_lbl: back_action,
+                cancel_lbl: {"action": "adm_menu"},
+            },
+            lang=lang,
+            state_json={"event_id": event_id, "return_to": return_to},
+        )
+        return
+
+    token = uuid.uuid4().hex[:12]
+
+    if probe.outcome == "warning":
+        save_unv_lbl = t(lang, "btn_evid_save_unverified")
+        text = t(
+            lang,
+            "evid_warning_screen",
+            warnings_block=_format_probe_warnings(probe, lang),
+            title=escape(title),
+            rid=rid,
+            probe_summary=_format_probe_summary_block(probe, lang),
+        )
+        await show_screen(
+            update,
+            context,
+            screen="adm_evid_warning",
+            text=text,
+            rows=[[try_lbl, guide_lbl], [save_unv_lbl], [back_lbl, cancel_lbl]],
+            button_map={
+                try_lbl: {"action": "adm_evid_open", "event_id": event_id, "return_to": return_to},
+                guide_lbl: {"action": "adm_evid_guide", "event_id": event_id, "return_to": return_to},
+                save_unv_lbl: {
+                    "action": "adm_evid_save_unverified",
+                    "event_id": event_id,
+                    "resource_id": rid,
+                    "token": token,
+                    "return_to": return_to,
+                },
+                back_lbl: back_action,
+                cancel_lbl: {"action": "adm_menu"},
+            },
+            lang=lang,
+            state_json={
+                "pending": "event_id_unverified",
+                "event_id": event_id,
+                "resource_id": rid,
+                "token": token,
+                "return_to": return_to,
+                "probe_summary": probe_summary_dict,
+            },
+            ttl_seconds=600,
+        )
+        return
+
+    if probe.outcome == "blocked":
+        retry_lbl = t(lang, "btn_evid_retry_probe")
+        save_unv_lbl = t(lang, "btn_evid_save_unverified")
+        text = t(
+            lang,
+            "evid_blocked_screen",
+            title=escape(title),
+            rid=rid,
+            detail=escape(probe.reason_detail or "network/rate-limit"),
+        )
+        await show_screen(
+            update,
+            context,
+            screen="adm_evid_blocked",
+            text=text,
+            rows=[[retry_lbl], [save_unv_lbl], [back_lbl, cancel_lbl]],
+            button_map={
+                retry_lbl: {
+                    "action": "adm_evid_retry_probe",
+                    "event_id": event_id,
+                    "resource_id": rid,
+                    "token": token,
+                    "return_to": return_to,
+                },
+                save_unv_lbl: {
+                    "action": "adm_evid_save_unverified",
+                    "event_id": event_id,
+                    "resource_id": rid,
+                    "token": token,
+                    "return_to": return_to,
+                },
+                back_lbl: back_action,
+                cancel_lbl: {"action": "adm_menu"},
+            },
+            lang=lang,
+            state_json={
+                "pending": "event_id_blocked",
+                "event_id": event_id,
+                "resource_id": rid,
+                "token": token,
+                "return_to": return_to,
+                "probe_summary": probe_summary_dict,
+            },
+            ttl_seconds=600,
+        )
+        return
+
+    # Valid probe -> show honest summary and ask owner/admin to confirm before final save
+    confirm_lbl = t(lang, "btn_evid_confirm_save")
+    text = t(
+        lang,
+        "evid_confirm_screen",
+        title=escape(title),
+        rid=rid,
+        probe_summary=_format_probe_summary_block(probe, lang),
+    )
+    await show_screen(
+        update,
+        context,
+        screen="adm_evid_confirm",
+        text=text,
+        rows=[[confirm_lbl], [try_lbl, cancel_lbl]],
+        button_map={
+            confirm_lbl: {
+                "action": "adm_evid_confirm",
+                "event_id": event_id,
+                "resource_id": rid,
+                "token": token,
+                "return_to": return_to,
+            },
+            try_lbl: {"action": "adm_evid_open", "event_id": event_id, "return_to": return_to},
+            cancel_lbl: back_action,
+        },
+        lang=lang,
+        state_json={
+            "pending": "event_id_confirm",
+            "event_id": event_id,
+            "resource_id": rid,
+            "token": token,
+            "return_to": return_to,
+            "probe_summary": probe_summary_dict,
+        },
+        ttl_seconds=600,
+    )
+
+
+async def _event_id_confirm_save(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    session: dict[str, Any],
+    action_obj: dict[str, Any],
+    *,
+    verified: bool,
+) -> None:
+    user_id = update.effective_user.id
+    if not await _is_live_admin(context, user_id):
+        await show_main_menu(update, context)
+        return
+
+    db = context.bot_data["db"]
+    lang = await _get_admin_lang(db, user_id)
+    state = session.get("state_json") or {}
+    expected_screens = ("adm_evid_confirm",) if verified else ("adm_evid_warning", "adm_evid_blocked")
+    if (
+        session.get("screen") not in expected_screens
+        or not state.get("token")
+        or state.get("token") != action_obj.get("token")
+        or str(state.get("event_id")) != str(action_obj.get("event_id"))
+        or int(state.get("resource_id") or 0) != int(action_obj.get("resource_id") or -1)
+    ):
+        await _show_event_id_setup_list(
+            update, context, prefix_note=t(lang, "evid_stale_notice")
+        )
+        return
+
+    event_id = str(state["event_id"])
+    rid = int(state["resource_id"])
+    event_service = context.bot_data["event_service"]
+    ok, msg = await event_service.admin_save_event_id(
+        admin_id=user_id,
+        event_id=event_id,
+        resource_id=rid,
+        verified=verified,
+        override=(not verified),
+        probe_summary=state.get("probe_summary"),
+    )
+    if not ok:
+        await _show_event_id_setup_list(
+            update, context, prefix_note=f"❌ {escape(msg)}"
+        )
+        return
+
+    pair = await db.get_event_with_detail(event_id, lang)
+    ev, det = pair if pair else (await db.get_event(event_id), {})
+    title = (det or {}).get("title") or (det or {}).get("short_title") or "Spot Tournament"
+
+    lb_summary_lines: list[str] = []
+    checkers = context.bot_data.get("checkers") or {}
+    lb_chk = checkers.get("leaderboard")
+    if verified and ev and lb_chk is not None and hasattr(lb_chk, "manual_update_event"):
+        res = await lb_chk.manual_update_event(ev, bypass_cooldown=True)
+        status = res.get("status")
+        if status in ("updated", "unchanged"):
+            _invalidate_event_cache(context, event_id, ev.get("subcategory_id"))
+            det_fresh = (
+                await db.get_event_detail(event_id, lang)
+                or await db.get_event_detail(event_id, "en")
+                or det
+                or {}
+            )
+            pool_amt, token_sym, cap = extract_proportional_tier(det_fresh, ev)
+            ranked = res.get("ranked_total")
+            a1000_cnt = res.get("after_1000_count")
+            a1000_vol = res.get("after_1000_total_volume")
+            if ranked is not None:
+                if a1000_cnt and a1000_vol and a1000_vol > 0:
+                    lb_summary_lines.append(
+                        f"• <b>{t(lang, 'label_after_1000')}:</b> "
+                        f"{escape(t(lang, 'spot_after_1000_users', count=f'{int(a1000_cnt):,}'))}"
+                        f"{escape(t(lang, 'spot_ranked_suffix', ranked=f'{int(ranked):,}'))}"
+                    )
+                    lb_summary_lines.append(
+                        f"• <b>{t(lang, 'label_after_1000_volume')}:</b> {escape(format_usd_amount(a1000_vol))}"
+                    )
+                    if pool_amt is not None and pool_amt > 0 and token_sym:
+                        per_1000 = (pool_amt / a1000_vol) * Decimal("1000")
+                        price_service = context.bot_data.get("price_service")
+                        p_quote = (
+                            price_service.get_cached_quote(token_sym)
+                            if price_service is not None
+                            else None
+                        )
+                        val_str = format_per_1000_reward_text(
+                            per_1000,
+                            str(token_sym),
+                            cap_per_user=cap,
+                            price_quote=p_quote,
+                            include_cap_usd=True,
+                        )
+                        lb_summary_lines.append(
+                            f"• <b>{t(lang, 'label_per_1000_volume')}:</b> {escape(val_str)}"
+                        )
+                        if p_quote is not None and not p_quote.is_stable and p_quote.price_usdt > 0:
+                            p_time = escape(format_dhaka_time_short(p_quote.fetched_at, lang))
+                            lb_summary_lines.append(
+                                f"• <b>{escape(p_quote.token)} price:</b> "
+                                f"{escape(format_usd_value(p_quote.price_usdt))} ({p_time})"
+                            )
+                else:
+                    lb_summary_lines.append(
+                        f"• <b>{t(lang, 'label_after_1000')}:</b> "
+                        f"{escape(t(lang, 'spot_under_1000_notice', ranked=f'{int(ranked):,}'))}"
+                    )
+            pages = int(res.get("pages_fetched") or 0)
+            dur = float(res.get("duration_seconds") or 0.0)
+            lb_summary_lines.append(f"• Pages: <b>{pages}</b> | Duration: <b>{dur:.2f}s</b>")
+        else:
+            lb_summary_lines.append(
+                f"• <i>{escape(t(lang, 'lb_update_failed'))}</i>"
+            )
+
+    remaining_missing, _ = await _split_spot_events_by_event_id(db, lang)
+    rows: list[list[str]] = []
+    bmap: dict[str, dict[str, Any]] = {}
+
+    if remaining_missing:
+        next_ev, next_det = remaining_missing[0]
+        next_short = (next_det.get("short_title") or next_det.get("title") or "Event")[:28].strip()
+        next_lbl = t(lang, "btn_evid_next_missing", short_title=next_short)
+        rows.append([next_lbl])
+        bmap[next_lbl] = {
+            "action": "adm_evid_open",
+            "event_id": str(next_ev["id"]),
+            "return_to": "list",
+        }
+        next_note = t(
+            lang,
+            "evid_remaining_prompt",
+            remaining=len(remaining_missing),
+            remaining_bn=to_bn_digits(len(remaining_missing)),
+        )
+    else:
+        next_note = t(lang, "evid_all_remaining_done")
+
+    setup_list_lbl = _event_id_home_button_label(lang, len(remaining_missing))
+    panel_lbl = t(lang, "btn_admin_panel")
+    rows.append([setup_list_lbl])
+    rows.append([panel_lbl])
+    bmap[setup_list_lbl] = {"action": "adm_evid_list", "page": 0}
+    bmap[panel_lbl] = {"action": "adm_menu"}
+
+    if verified:
+        text = t(
+            lang,
+            "evid_saved_verified_summary",
+            title=escape(title),
+            rid=rid,
+            lb_summary="\n".join(lb_summary_lines),
+            next_note=next_note,
+        )
+    else:
+        text = t(
+            lang,
+            "evid_saved_unverified_summary",
+            title=escape(title),
+            rid=rid,
+            next_note=next_note,
+        )
+
+    await show_screen(
+        update,
+        context,
+        screen="adm_evid_done",
+        text=text,
+        rows=rows,
+        button_map=bmap,
+        lang=lang,
+        state_json={"event_id": event_id, "resource_id": rid},
+    )
 
 
 # ------------------------------------------------------------------
@@ -1489,6 +2715,11 @@ async def _edit_after_field_picked(
 ) -> None:
     db = context.bot_data["db"]
     lang = await _get_admin_lang(db, update.effective_user.id)
+    if fkey == "leaderboard_resource_id":
+        await _show_event_id_entry(
+            update, context, event_id, return_to="event_actions"
+        )
+        return
     if fkey in SHARED_EDIT_FIELDS:
         await _edit_prompt_value(update, context, event_id, fkey, None)
         return
@@ -1710,11 +2941,16 @@ async def _admin_after_1000_receive(
     per_1000_part = ""
     if summary.get("reward_per_1000") is not None and summary.get("token"):
         tok = str(summary["token"])
-        per_fmt = format_reward_estimate(summary["reward_per_1000"])
-        cap_part = ""
-        if summary.get("cap_per_user") is not None:
-            cap_part = t(lang, "spot_cap_suffix", cap=format_decimal(summary["cap_per_user"]), token=tok)
-        per_1000_part = f" (~{per_fmt} {tok}{cap_part})"
+        price_service = context.bot_data.get("price_service")
+        p_quote = price_service.get_cached_quote(tok) if price_service is not None else None
+        val_str = format_per_1000_reward_text(
+            summary["reward_per_1000"],
+            tok,
+            cap_per_user=summary.get("cap_per_user"),
+            price_quote=p_quote,
+            include_cap_usd=True,
+        )
+        per_1000_part = f" ({val_str})"
 
     note = t(
         lang,
@@ -1768,8 +3004,32 @@ async def _show_error_logs_list(
         )
         status_mark = "❌" if st.get("last_error") else "✅"
         checker_lines.append(f"  {status_mark} <code>{cname}</code>: ok={escape(ok_time)}")
+    gemini = context.bot_data.get("gemini")
+    gemini_line = ""
+    if gemini is not None and hasattr(gemini, "status_summary"):
+        g_sum = gemini.status_summary()
+        g_cfg = "yes" if g_sum.get("configured") else "no"
+        g_model = escape(str(g_sum.get("model") or "-"))
+        g_ok = (
+            escape(format_utc_dhaka(g_sum["last_success_at"], lang))
+            if g_sum.get("last_success_at")
+            else "-"
+        )
+        g_err = (
+            escape(format_utc_dhaka(g_sum["last_error_at"], lang))
+            if g_sum.get("last_error_at")
+            else "-"
+        )
+        gemini_line = (
+            f"<b>Gemini:</b> configured=<code>{g_cfg}</code> (<code>{g_model}</code>) | "
+            f"ok={g_ok} | err={g_err}\n"
+        )
+    else:
+        gemini_line = "<b>Gemini:</b> configured=<code>no</code>\n"
+
     checkers_block = (
         f"<b>Last Error:</b> {last_err}\n"
+        + gemini_line
         + ("<b>Checkers:</b>\n" + "\n".join(checker_lines) if checker_lines else "")
     )
 
@@ -1877,12 +3137,19 @@ async def _download_error_logs_txt(
         return
 
     redactor = _get_redactor(context)
+    gemini = context.bot_data.get("gemini")
+    gemini_status = (
+        gemini.status_summary()
+        if (gemini is not None and hasattr(gemini, "status_summary"))
+        else {"configured": False, "model": None, "last_success_at": None, "last_error_at": None}
+    )
     filename, content_bytes, included_count, truncated = format_error_logs_txt_report(
         entries,
         summary=summary,
         total_in_db=total,
         max_entries=capped_limit,
         redactor=redactor,
+        gemini_status=gemini_status,
     )
     doc_buf = io.BytesIO(content_bytes)
     doc_buf.name = filename
@@ -1921,11 +3188,15 @@ async def _admin_explain_latest_error_bn(
         await show_main_menu(update, context)
         return
     db = context.bot_data["db"]
+    lang = await _get_admin_lang(db, user_id)
     gemini = context.bot_data.get("gemini")
     if gemini is None or not getattr(gemini, "enabled", False):
-        await _show_error_logs_list(
-            update, context, prefix_note="ℹ️ Gemini AI advisor is OFF."
-        )
+        if gemini is not None and hasattr(gemini, "record_not_configured"):
+            failure = await gemini.record_not_configured("explain")
+            note = escape(format_gemini_failure_message(failure, lang))
+        else:
+            note = escape(t(lang, "gemini_err_not_configured"))
+        await _show_error_logs_list(update, context, prefix_note=note)
         return
     entries, _ = await db.list_error_logs(filter_key="all", limit=1, offset=0)
     if not entries:
@@ -1934,9 +3205,13 @@ async def _admin_explain_latest_error_bn(
     latest = entries[0]
     exp = await gemini.explain_error_log_bn(latest, admin_id=user_id)
     if exp is None:
-        await _show_error_logs_list(
-            update, context, prefix_note="⚠️ AI explanation unavailable right now."
+        failure = gemini.get_last_failure("explain") if hasattr(gemini, "get_last_failure") else None
+        note = escape(
+            format_gemini_failure_message(
+                failure, lang, model=getattr(gemini, "model", "")
+            )
         )
+        await _show_error_logs_list(update, context, prefix_note=note)
         return
     note = (
         f"🤖 <b>{escape(exp.label_bn)}</b> (<code>{escape(latest['log_id'])}</code>)\n"

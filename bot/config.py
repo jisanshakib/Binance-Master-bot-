@@ -11,7 +11,9 @@ from urllib.parse import parse_qs, urlparse
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, field_validator
 
-BOT_VERSION = "1.2.0"
+BOT_VERSION = "1.4.0"
+DEFAULT_LEADERBOARD_PROBE_SECONDS = 300
+MIN_LEADERBOARD_PROBE_SECONDS = 120
 
 
 def parse_owner_telegram_id(raw: Any) -> int:
@@ -53,13 +55,36 @@ class Settings(BaseModel):
     def validate_owner_id(cls, value: Any) -> int:
         return parse_owner_telegram_id(value)
 
-    # Polling intervals (seconds) — modest polite defaults (Spot leaderboards update roughly daily)
+    # Polling intervals (seconds) — 5-minute light probe (pageSize=10), full fetch only on signal
     announcement_poll_seconds: int = Field(default=60, ge=15)
     alpha_poll_seconds: int = Field(default=60, ge=15)
-    leaderboard_poll_seconds: int = Field(default=3600, ge=60)
+    leaderboard_probe_seconds: int = Field(
+        default=DEFAULT_LEADERBOARD_PROBE_SECONDS, ge=MIN_LEADERBOARD_PROBE_SECONDS
+    )
+    leaderboard_poll_seconds: int = Field(default=DEFAULT_LEADERBOARD_PROBE_SECONDS, ge=60)
     defi_onchain_poll_seconds: int = Field(default=900, ge=60)
     web3_poll_seconds: int = Field(default=600, ge=60)
     heartbeat_seconds: int = Field(default=300, ge=30)
+
+    @field_validator("leaderboard_probe_seconds", mode="before")
+    @classmethod
+    def enforce_min_leaderboard_probe_seconds(cls, value: Any) -> int:
+        """Enforce sane minimum (>=120s) so nobody configures hammering by accident."""
+        if value is None or value == "":
+            return DEFAULT_LEADERBOARD_PROBE_SECONDS
+        try:
+            parsed = int(str(value).strip())
+        except (TypeError, ValueError):
+            return DEFAULT_LEADERBOARD_PROBE_SECONDS
+        if parsed < MIN_LEADERBOARD_PROBE_SECONDS:
+            logging.getLogger(__name__).warning(
+                "LEADERBOARD_PROBE_SECONDS=%d is below minimum %ds; clamping to %ds",
+                parsed,
+                MIN_LEADERBOARD_PROBE_SECONDS,
+                MIN_LEADERBOARD_PROBE_SECONDS,
+            )
+            return MIN_LEADERBOARD_PROBE_SECONDS
+        return parsed
 
     # DB pool sizing — single Render/Railway worker behind Supabase Transaction Pooler:
     # min=1 keeps 1 warm client slot; max=5 bounds concurrent queries (3 bounded
@@ -268,8 +293,25 @@ def load_settings(env_file: str | None = ".env") -> Settings:
     except ValueError as exc:
         raise RuntimeError(str(exc)) from exc
 
-    lb_poll_raw = os.getenv("LEADERBOARD_POLL_SECONDS", "").strip()
-    lb_poll = int(lb_poll_raw) if lb_poll_raw.isdigit() else 3600
+    lb_probe_raw = (
+        os.getenv("LEADERBOARD_PROBE_SECONDS", "").strip()
+        or os.getenv("LEADERBOARD_POLL_SECONDS", "").strip()
+    )
+    if lb_probe_raw:
+        try:
+            lb_probe = int(lb_probe_raw)
+        except ValueError:
+            lb_probe = DEFAULT_LEADERBOARD_PROBE_SECONDS
+    else:
+        lb_probe = DEFAULT_LEADERBOARD_PROBE_SECONDS
+    if lb_probe < MIN_LEADERBOARD_PROBE_SECONDS:
+        logging.getLogger(__name__).warning(
+            "LEADERBOARD_PROBE_SECONDS=%d is below minimum %ds; clamping to %ds",
+            lb_probe,
+            MIN_LEADERBOARD_PROBE_SECONDS,
+            MIN_LEADERBOARD_PROBE_SECONDS,
+        )
+        lb_probe = MIN_LEADERBOARD_PROBE_SECONDS
 
     return Settings(
         bot_token=os.environ["BOT_TOKEN"].strip(),
@@ -279,7 +321,8 @@ def load_settings(env_file: str | None = ".env") -> Settings:
         bsc_rpc_url=os.getenv("BSC_RPC_URL", "").strip(),
         gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
         gemini_model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash",
-        leaderboard_poll_seconds=lb_poll,
+        leaderboard_probe_seconds=lb_probe,
+        leaderboard_poll_seconds=lb_probe,
         tz=os.getenv("TZ", "Asia/Dhaka").strip() or "Asia/Dhaka",
         log_level=os.getenv("LOG_LEVEL", "INFO").strip() or "INFO",
     )

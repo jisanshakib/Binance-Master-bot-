@@ -6,6 +6,7 @@ Non-negotiable guardrails:
 - Secret + PII redaction BEFORE sending any text to Gemini; API key sent in header (never URL).
 - Low temperature (0.1), structured JSON output, strict Pydantic schema validation.
 - Timeout + retry cap (max 1) + bounded TTL cache; failure NEVER blocks checker or publishing.
+- Every Gemini failure is classified and written to ErrorLogService (component="gemini", redacted).
 - Every AI-extracted number/date/pair is verified against the original source text; unverified
   values are DISCARDED and never saved or published.
 - Every AI output is explicitly labelled "AI suggestion — admin review" / "AI সাজেশন — অ্যাডমিন রিভিউ"
@@ -21,12 +22,14 @@ import logging
 import re
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, Literal
 from urllib.parse import urlparse
 
 import httpx
 from pydantic import BaseModel, Field, ValidationError
 
+from bot.i18n import normalize_lang, t
 from bot.services.error_log import ErrorSecretRedactor
 
 logger = logging.getLogger(__name__)
@@ -45,8 +48,85 @@ ALLOWED_EVENT_TYPES = (
 
 _NUMBER_RE = re.compile(r"\b\d+(?:,\d{3})*(?:\.\d+)?\b")
 _DATE_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2}(?::\d{2})?)?\b")
+_PAIR_RE = re.compile(r"\b[A-Z0-9]{2,10}/[A-Z0-9]{2,10}\b")
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _TG_USER_ID_RE = re.compile(r"\b(?:user_id|chat_id|telegram_id)\s*[=:]\s*\d{5,15}\b", re.IGNORECASE)
+_BN_TO_ASCII_DIGITS = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
+
+_FORBIDDEN_PROMISE_RE = re.compile(
+    r"(?:"
+    r"\b(?:guaranteed|guarantee|guarantees|risk[- ]?free|100%\s*(?:profit|safe|win|return)|"
+    r"sure\s*(?:profit|win|return)|promise[ds]?\s*(?:profit|reward|return)|"
+    r"can'?t\s*lose|cannot\s*lose|free\s*money|assured\s*(?:profit|return)|no\s*risk)\b"
+    r"|নিশ্চিত\s*(?:লাভ|আয়|প্রফিট|রিওয়ার্ড)"
+    r"|গ্যারান্টি(?:ড)?"
+    r"|ঝুঁকিমুক্ত"
+    r"|কোনো\s*ঝুঁকি\s*নেই"
+    r"|১০০%\s*(?:লাভ|নিরাপদ|প্রফিট)"
+    r"|ফ্রি\s*টাকা"
+    r")",
+    re.IGNORECASE,
+)
+
+_INVENTED_CONDITION_PATTERNS: tuple[tuple[str, re.Pattern[str], tuple[str, ...]], ...] = (
+    (
+        "invented_referral",
+        re.compile(r"\b(?:refer\s+a?\s*friend|referral\s+code|invite\s+friends?)\b|রেফার\s*কর|বন্ধু(?:দের)?\s*ইনভাইট", re.IGNORECASE),
+        ("refer", "referral", "invite"),
+    ),
+    (
+        "invented_futures",
+        re.compile(r"\b(?:trade\s+futures|futures\s+market|perpetual\s+contract)\b|ফিউচার্স\s*ট্রেড", re.IGNORECASE),
+        ("futures", "perpetual", "tradfi"),
+    ),
+    (
+        "invented_staking",
+        re.compile(r"\b(?:stake\s+[A-Z0-9]+|staking\s+pool)\b|স্টেক\s*কর", re.IGNORECASE),
+        ("stake", "staking"),
+    ),
+    (
+        "invented_margin",
+        re.compile(r"\b(?:margin\s+trading|borrow\s+on\s+margin)\b|মার্জিন\s*ট্রেড", re.IGNORECASE),
+        ("margin",),
+    ),
+)
+
+_CATEGORY_GUIDE_HINTS: dict[str, str] = {
+    "spot_tournament": (
+        "Category: Binance Spot Trading Tournament. Explain clearly: go to Binance Spot landing page, "
+        "tap Join Now BEFORE trading (volume before joining does not count), trade eligible Spot pairs "
+        "(volume = total buy + sell amount), meet minimum volume if stated, and how rewards work "
+        "(ranked tiers + After Top 1,000 proportional pool if present, or Team split if team tournament)."
+    ),
+    "alpha_trading": (
+        "Category: Binance Alpha Trading Competition. Explain clearly: trade ONLY via Binance Wallet "
+        "(Keyless) or Binance Alpha (third-party dApps/bridging excluded), tap Join first, PURCHASES ONLY "
+        "(selling does NOT count), rounds/Early Bird or Rising Trader boost if stated, Top N equal share, "
+        "and mention claim deadline and that Binance does not publish the exact cutoff volume."
+    ),
+    "alpha_points": (
+        "Category: Binance Alpha Points Event (Airdrop / TGE / Alpha Box). Explain clearly: Alpha Points "
+        "= Balance points + Alpha purchase Volume points (daily 23:59:59 UTC snapshot, 15-day rolling expiry), "
+        "check Phase 1 threshold / Phase 2 dropping rule if stated, point cost to claim (spent only on confirm), "
+        "24h confirm window, and fixed allocation per claim."
+    ),
+    "defi": (
+        "Category: Binance Web3 DeFi Event. Explain clearly: open Binance Wallet > Discover > DeFi, deposit "
+        "at least the minimum deposit token into the named vault to receive the receipt token, hold for the "
+        "required period, explain APY is estimated/variable + reward pool sharing, and clearly warn about "
+        "lock/redemption waiting time and that principal is NOT protected (losses are possible)."
+    ),
+    "booster": (
+        "Category: Binance Web3 Booster Campaign (Pre-TGE). Explain clearly: open Binance Wallet > Discover > "
+        "Booster, check Alpha Points threshold (usually checked, not spent), complete the listed on-chain/social "
+        "quests, explain rewards are locked until the project unlocks them (vesting/TGE), and users must claim "
+        "manually on-chain (small BNB gas needed)."
+    ),
+}
+
+MAX_JOIN_GUIDE_LENGTH = 1400
+GEMINI_429_BACKOFF_STEPS = (60.0, 300.0, 900.0, 1800.0)
+DEFAULT_GEMINI_DAILY_QUOTA = 200
 
 
 # ------------------------------------------------------------------
@@ -79,6 +159,51 @@ class _ErrorExplainSchema(BaseModel):
     summary_bn: str = Field(..., min_length=1, max_length=600)
     likely_cause_bn: str = Field(..., min_length=1, max_length=400)
     suggested_check_bn: str = Field(..., min_length=1, max_length=400)
+
+
+class _JoinGuideLangSchema(BaseModel):
+    what_is_it: str = Field(..., min_length=4, max_length=240)
+    steps: list[str] = Field(..., min_length=1, max_length=5)
+    how_reward_works: str = Field(..., min_length=4, max_length=340)
+    warnings: list[str] = Field(default_factory=list, max_length=4)
+
+
+class _JoinGuideBundleSchema(BaseModel):
+    en: _JoinGuideLangSchema
+    bn: _JoinGuideLangSchema
+    title_bn: str | None = Field(default=None, max_length=250)
+    short_title_bn: str | None = Field(default=None, max_length=80)
+
+
+@dataclass
+class GeminiJoinGuideBundle:
+    """Validated user-friendly BN + EN 'How to Join & Earn' guide + optional BN title translation."""
+
+    explanation_en: str
+    explanation_bn: str
+    title_bn: str | None = None
+    short_title_bn: str | None = None
+    model: str = ""
+    source_hash: str = ""
+    generated_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    label_en: str = AI_LABEL_EN
+    label_bn: str = AI_LABEL_BN
+
+
+@dataclass
+class GeminiFailure:
+    """Secret-free structured diagnostic for any Gemini API or validation failure."""
+
+    category: str  # not_configured | auth_invalid | model_not_found | quota_rate_limit | bad_request | server_error | timeout_network | schema_validation | numbers_unverified
+    feature: str  # bn_draft | classify | extract | explain
+    model: str
+    error_type: str
+    http_status: int | None = None
+    google_status: str | None = None
+    google_message: str | None = None
+    duration_ms: int = 0
+    retry_count: int = 0
+    occurred_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
 
 @dataclass
@@ -122,6 +247,83 @@ class GeminiErrorExplanation:
     label_bn: str = AI_LABEL_BN
 
 
+def format_gemini_failure_message(
+    failure: GeminiFailure | None,
+    lang: str = "en",
+    *,
+    model: str = "",
+) -> str:
+    """Format a clear localized BN/EN admin message naming the exact Gemini failure category."""
+    norm = normalize_lang(lang)
+    if failure is None:
+        return t(norm, "gemini_err_unknown")
+
+    eff_model = failure.model or model or "gemini-2.5-flash"
+    status_str = str(failure.http_status) if failure.http_status is not None else "?"
+    cat = failure.category
+
+    if cat == "not_configured":
+        return t(norm, "gemini_err_not_configured")
+    if cat == "auth_invalid":
+        return t(norm, "gemini_err_auth_invalid", status=status_str)
+    if cat == "model_not_found":
+        return t(norm, "gemini_err_model_not_found", model=eff_model, status=status_str)
+    if cat == "quota_rate_limit":
+        return t(norm, "gemini_err_quota", status=status_str)
+    if cat == "timeout_network":
+        return t(norm, "gemini_err_timeout_network")
+    if cat == "schema_validation":
+        return t(norm, "gemini_err_schema")
+    if cat == "numbers_unverified":
+        return t(norm, "gemini_err_numbers_unverified")
+    if cat in ("bad_request", "server_error"):
+        return t(norm, "gemini_err_http", status=status_str, model=eff_model)
+    return t(norm, "gemini_err_unknown")
+
+
+def _extract_google_error_info(resp: httpx.Response) -> tuple[str | None, str | None]:
+    """Extract (google_status, google_message) from a Gemini error response safely."""
+    try:
+        body = resp.json()
+        if isinstance(body, dict):
+            err = body.get("error")
+            if isinstance(err, dict):
+                g_status = str(err.get("status") or "").strip() or None
+                g_msg = str(err.get("message") or "").strip() or None
+                return g_status, g_msg
+    except Exception:  # noqa: BLE001
+        pass
+    raw = (resp.text or "").strip()
+    return None, (raw[:300] if raw else None)
+
+
+def _classify_http_failure(
+    status_code: int, google_status: str | None, google_message: str | None
+) -> tuple[str, str, str]:
+    """Map HTTP status + Google error body -> (category, error_type, severity)."""
+    g_stat_u = (google_status or "").upper()
+    g_msg_l = (google_message or "").lower()
+
+    if status_code == 429 or g_stat_u == "RESOURCE_EXHAUSTED" or "quota" in g_msg_l or "rate limit" in g_msg_l:
+        return "quota_rate_limit", "GeminiQuotaRateLimit", "WARNING"
+    if status_code == 404 or g_stat_u == "NOT_FOUND" or (
+        "model" in g_msg_l and ("not found" in g_msg_l or "not supported" in g_msg_l)
+    ):
+        return "model_not_found", "GeminiModelNotFound", "ERROR"
+    if (
+        status_code in (401, 403)
+        or g_stat_u in ("UNAUTHENTICATED", "PERMISSION_DENIED")
+        or "api key" in g_msg_l
+        or "api_key" in g_msg_l
+    ):
+        return "auth_invalid", "GeminiAuthError", "ERROR"
+    if status_code == 400 or g_stat_u == "INVALID_ARGUMENT":
+        return "bad_request", "GeminiBadRequest", "ERROR"
+    if 500 <= status_code <= 599:
+        return "server_error", "GeminiServerError", "ERROR"
+    return "server_error", f"GeminiHTTP{status_code}", "ERROR"
+
+
 def _normalize_number_token(num_str: str) -> str:
     cleaned = num_str.replace(",", "").strip()
     if "." in cleaned:
@@ -130,7 +332,196 @@ def _normalize_number_token(num_str: str) -> str:
 
 
 def _extract_normalized_numbers(text: str) -> set[str]:
-    return {_normalize_number_token(m.group(0)) for m in _NUMBER_RE.finditer(text or "")}
+    ascii_text = (text or "").translate(_BN_TO_ASCII_DIGITS)
+    return {_normalize_number_token(m.group(0)) for m in _NUMBER_RE.finditer(ascii_text)}
+
+
+def build_verified_source_facts(
+    event: dict[str, Any], detail_en: dict[str, Any]
+) -> dict[str, Any]:
+    """Collect ONLY verified, deterministic event fields to feed Gemini (zero secrets/PII)."""
+    extra = dict(detail_en.get("extra_json") or {})
+    # Exclude volatile/internal/AI metadata so hash & prompt stay deterministic
+    excluded_extra_keys = {
+        "leaderboard_after_1000",
+        "leaderboard_resource_id",
+        "leaderboard_resource_id_verified",
+        "leaderboard_resource_id_set_at",
+        "join_guide_text",
+        "join_guide_meta",
+        "bn_translation_pending",
+        "landing_url",
+    }
+    clean_extra = {
+        k: v
+        for k, v in extra.items()
+        if k not in excluded_extra_keys and v not in (None, "", [], {})
+    }
+    start_at = event.get("start_at")
+    end_at = event.get("end_at")
+    return {
+        "event_type": str(event.get("event_type") or ""),
+        "status": str(event.get("status") or ""),
+        "title": str(detail_en.get("title") or ""),
+        "short_title": str(detail_en.get("short_title") or ""),
+        "prize_pool_text": str(event.get("prize_pool_text") or ""),
+        "start_utc": start_at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        if isinstance(start_at, datetime)
+        else str(start_at or ""),
+        "end_utc": end_at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        if isinstance(end_at, datetime)
+        else str(end_at or ""),
+        "how_to_join": str(detail_en.get("how_to_join") or ""),
+        "reward_text": str(detail_en.get("reward_text") or ""),
+        "rank_table": list(detail_en.get("rank_table_json") or [])[:12],
+        "rules": clean_extra,
+    }
+
+
+def compute_join_guide_source_hash(
+    event: dict[str, Any], detail_en: dict[str, Any]
+) -> str:
+    """Deterministic SHA256 hash of verified EN source fields for caching & change detection."""
+    facts = build_verified_source_facts(event, detail_en)
+    raw = json.dumps(facts, sort_keys=True, default=str, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def format_join_guide_section(
+    guide: _JoinGuideLangSchema,
+    event: dict[str, Any],
+    lang: str,
+) -> str:
+    """Format the 5-part compact user-friendly 'How to Join & Earn' explanation (deterministic deadline)."""
+    from bot.formatting import format_utc_dhaka
+
+    norm = normalize_lang(lang)
+    lines: list[str] = []
+    if norm == "bn":
+        lines.append(f"📌 কী ইভেন্ট: {guide.what_is_it.strip()}")
+        lines.append("🪜 কীভাবে অংশ নেবেন:")
+        for idx, step in enumerate(guide.steps[:5], start=1):
+            clean_step = re.sub(r"^\s*[\d০-৯]+[.)।:\-]\s*", "", step.strip())
+            lines.append(f"  {idx}. {clean_step}")
+        lines.append(f"🎁 রিওয়ার্ড কীভাবে পাবেন: {guide.how_reward_works.strip()}")
+        if guide.warnings:
+            lines.append("⚠️ জরুরি সতর্কতা:")
+            for w in guide.warnings[:4]:
+                lines.append(f"  • {w.strip()}")
+        lines.append(f"⏰ শেষ সময়: {format_utc_dhaka(event.get('end_at'), 'bn')}")
+    else:
+        lines.append(f"📌 What it is: {guide.what_is_it.strip()}")
+        lines.append("🪜 How to join:")
+        for idx, step in enumerate(guide.steps[:5], start=1):
+            clean_step = re.sub(r"^\s*\d+[.):\-]\s*", "", step.strip())
+            lines.append(f"  {idx}. {clean_step}")
+        lines.append(f"🎁 How rewards work: {guide.how_reward_works.strip()}")
+        if guide.warnings:
+            lines.append("⚠️ Important warnings:")
+            for w in guide.warnings[:4]:
+                lines.append(f"  • {w.strip()}")
+        lines.append(f"⏰ Deadline: {format_utc_dhaka(event.get('end_at'), 'en')}")
+    return "\n".join(lines)
+
+
+def validate_join_guide_bundle(
+    bundle: _JoinGuideBundleSchema,
+    event: dict[str, Any],
+    detail_en: dict[str, Any],
+) -> tuple[bool, list[str]]:
+    """Strictly validate Gemini's BN + EN join guide against verified source facts.
+
+    Rejects:
+      - Forbidden profit promises ('guaranteed', 'risk-free', 'নিশ্চিত লাভ', etc.)
+      - Any altered or invented number not present in verified source facts
+      - Any invented trading pair not present in verified source facts
+      - Invented join conditions/steps not grounded in source (referral, futures, staking, etc.)
+      - Category contradictions (e.g. telling Alpha Trading users that selling counts)
+      - Excessively long text exceeding compact bounds
+    """
+    from bot.formatting import format_utc_dhaka
+
+    reasons: list[str] = []
+    facts = build_verified_source_facts(event, detail_en)
+    facts_blob = json.dumps(facts, ensure_ascii=False, default=str)
+    # Include both UTC and Dhaka formatted timestamps as allowed date/time numbers
+    extra_time_blob = (
+        f" {format_utc_dhaka(event.get('start_at'), 'en')} "
+        f"{format_utc_dhaka(event.get('end_at'), 'en')} "
+    )
+    allowed_blob = facts_blob + extra_time_blob
+    allowed_lower = allowed_blob.lower()
+    allowed_numbers = _extract_normalized_numbers(allowed_blob)
+    # Standard structural numbers intrinsic to Binance rules / step explanations
+    etype = str(event.get("event_type") or "")
+    if etype == "spot_tournament":
+        allowed_numbers.update({"1", "1000"})
+    elif etype == "alpha_points":
+        allowed_numbers.update({"1", "2", "15", "24", "23", "59", "100"})
+    elif etype == "alpha_trading":
+        allowed_numbers.update({"1", "2", "14"})
+
+    allowed_pairs = {m.group(0).upper() for m in _PAIR_RE.finditer(facts_blob)}
+    # Also include explicit pairs from rules
+    raw_pairs = (facts.get("rules") or {}).get("pairs")
+    if isinstance(raw_pairs, list):
+        for p in raw_pairs:
+            allowed_pairs.add(str(p).strip().upper())
+
+    for lang_key, guide in (("en", bundle.en), ("bn", bundle.bn)):
+        all_parts = [
+            guide.what_is_it,
+            *guide.steps,
+            guide.how_reward_works,
+            *guide.warnings,
+        ]
+        joined = "\n".join(all_parts)
+
+        # 1. Forbidden profit/guarantee promises
+        m_prom = _FORBIDDEN_PROMISE_RE.search(joined)
+        if m_prom:
+            reasons.append(f"{lang_key}:forbidden_promise:{m_prom.group(0)}")
+
+        # 2. Length bounds
+        if not guide.steps or len(guide.steps) > 5:
+            reasons.append(f"{lang_key}:invalid_step_count:{len(guide.steps)}")
+        if any(not s.strip() or len(s.strip()) > 240 for s in guide.steps):
+            reasons.append(f"{lang_key}:step_length_out_of_bounds")
+        rendered = format_join_guide_section(guide, event, lang_key)
+        if len(rendered) > MAX_JOIN_GUIDE_LENGTH:
+            reasons.append(f"{lang_key}:too_long:{len(rendered)}")
+
+        # 3. Every number in explanation must come from verified source facts
+        # Strip leading step numbers if model accidentally put "1. ..." inside a step
+        cleaned_parts = [
+            re.sub(r"^\s*[\d০-৯]+[.)।:\-]\s*", "", p) for p in all_parts
+        ]
+        cand_nums = _extract_normalized_numbers("\n".join(cleaned_parts))
+        unverified_nums = sorted(cand_nums - allowed_numbers)
+        if unverified_nums:
+            reasons.append(f"{lang_key}:unverified_numbers:{','.join(unverified_nums[:5])}")
+
+        # 4. No invented trading pairs
+        cand_pairs = {m.group(0).upper() for m in _PAIR_RE.finditer(joined)}
+        invented_pairs = sorted(cand_pairs - allowed_pairs)
+        if invented_pairs:
+            reasons.append(f"{lang_key}:invented_pairs:{','.join(invented_pairs[:4])}")
+
+        # 5. No invented join steps/conditions ungrounded in source
+        for cond_name, pat, required_src_tokens in _INVENTED_CONDITION_PATTERNS:
+            if pat.search(joined) and not any(tok in allowed_lower for tok in required_src_tokens):
+                reasons.append(f"{lang_key}:{cond_name}")
+
+        # 6. Category contradiction guard for Alpha Trading (purchases only!)
+        if etype == "alpha_trading":
+            if re.search(
+                r"\b(?:buy\s+and\s+sell\s+volume\s+count|selling\s+also\s+counts)\b|বিক্রি\s*করলেও\s*ভলিউম",
+                joined,
+                re.IGNORECASE,
+            ):
+                reasons.append(f"{lang_key}:alpha_trading_sell_contradiction")
+
+    return len(reasons) == 0, reasons
 
 
 def _all_numbers_present_in_source(candidate_text: str | None, source_numbers: set[str]) -> bool:
@@ -220,10 +611,12 @@ class GeminiAdvisor:
         model: str = "gemini-2.5-flash",
         redactor: ErrorSecretRedactor | None = None,
         db: Any | None = None,
+        error_log: Any | None = None,
         timeout: float = 15.0,
         max_retries: int = 1,
         cache_ttl: float = 1800.0,
         max_cache_entries: int = 256,
+        daily_quota_limit: int = DEFAULT_GEMINI_DAILY_QUOTA,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self._api_key = (api_key or "").strip()
@@ -232,20 +625,69 @@ class GeminiAdvisor:
             [self._api_key] if self._api_key else ()
         )
         self._db = db
+        self.error_log = error_log
         self._timeout = timeout
         self._max_retries = max(0, min(max_retries, 1))
         self._cache_ttl = cache_ttl
         self._max_cache_entries = max_cache_entries
+        self._daily_quota_limit = max(1, int(daily_quota_limit))
+        self._calls_today: int = 0
+        self._quota_day: str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        self._rate_limit_backoff_until: float = 0.0
+        self._rate_limit_streak: int = 0
+        self._last_rate_limit_info: tuple[str | None, str | None] = (
+            "RESOURCE_EXHAUSTED",
+            "Gemini rate-limit backoff active",
+        )
         self._cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._owns_client = http_client is None
         self._client = http_client or httpx.AsyncClient(
             timeout=timeout,
             follow_redirects=False,
         )
+        self.last_failure: GeminiFailure | None = None
+        self._last_failure_by_feature: dict[str, GeminiFailure] = {}
+        self.last_success_at: datetime | None = None
+        self.last_error_at: datetime | None = None
+
+    @property
+    def calls_today(self) -> int:
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        if today != self._quota_day:
+            self._quota_day = today
+            self._calls_today = 0
+        return self._calls_today
+
+    def quota_remaining(self) -> int:
+        return max(0, self._daily_quota_limit - self.calls_today)
+
+    def rate_limit_backoff_remaining(self) -> float:
+        return max(0.0, self._rate_limit_backoff_until - time.monotonic())
 
     @property
     def enabled(self) -> bool:
         return bool(self._api_key)
+
+    @property
+    def model(self) -> str:
+        return self._model
+
+    def get_last_failure(self, feature: str | None = None) -> GeminiFailure | None:
+        if feature and feature in self._last_failure_by_feature:
+            return self._last_failure_by_feature[feature]
+        return self.last_failure
+
+    def status_summary(self) -> dict[str, Any]:
+        """Secret-free status snapshot for /healthz, Error Logs header, and .txt exports."""
+        return {
+            "configured": self.enabled,
+            "model": self._model,
+            "last_success_at": self.last_success_at,
+            "last_error_at": self.last_error_at,
+            "last_error_category": (
+                self.last_failure.category if self.last_failure is not None else None
+            ),
+        }
 
     async def close(self) -> None:
         if self._owns_client:
@@ -280,29 +722,162 @@ class GeminiAdvisor:
         except Exception:  # noqa: BLE001
             pass
 
+    async def _record_failure(
+        self,
+        *,
+        feature: str,
+        category: str,
+        error_type: str,
+        severity: str,
+        http_status: int | None = None,
+        google_status: str | None = None,
+        google_message: str | None = None,
+        duration_ms: int = 0,
+        retry_count: int = 0,
+        exc: BaseException | None = None,
+        event_id: str | None = None,
+        log_to_error_db: bool = True,
+    ) -> GeminiFailure:
+        safe_g_msg = self._redactor.redact(google_message or "")[:400] or None
+        safe_g_stat = self._redactor.redact(google_status or "")[:80] or None
+        now = datetime.now(timezone.utc)
+        failure = GeminiFailure(
+            category=category,
+            feature=feature,
+            model=self._model,
+            error_type=error_type,
+            http_status=http_status,
+            google_status=safe_g_stat,
+            google_message=safe_g_msg,
+            duration_ms=duration_ms,
+            retry_count=retry_count,
+            occurred_at=now,
+        )
+        self.last_failure = failure
+        self._last_failure_by_feature[feature] = failure
+        self.last_error_at = now
+
+        parts = [
+            f"feature={feature}",
+            f"model={self._model}",
+            f"category={category}",
+        ]
+        if http_status is not None:
+            parts.append(f"http={http_status}")
+        if safe_g_stat:
+            parts.append(f"google_status={safe_g_stat}")
+        if safe_g_msg:
+            parts.append(f"detail={safe_g_msg}")
+        parts.append(f"duration={duration_ms}ms")
+        parts.append(f"retries={retry_count}")
+        msg = " | ".join(parts)
+
+        if log_to_error_db and self.error_log is not None:
+            try:
+                await self.error_log.log(
+                    severity=severity,
+                    component="gemini",
+                    error_type=error_type,
+                    message=msg,
+                    exc=exc,
+                    event_id=event_id,
+                    bot_action=f"non-blocking; returned fallback for AI {feature}",
+                    retry_count=retry_count,
+                )
+            except Exception as log_exc:  # noqa: BLE001
+                logger.warning(
+                    "Failed writing Gemini error log: %s",
+                    self._redactor.redact(str(log_exc)),
+                )
+        else:
+            logger.warning("Gemini failure (%s): %s", error_type, msg)
+        return failure
+
+    async def record_not_configured(
+        self, feature: str, *, event_id: str | None = None
+    ) -> GeminiFailure:
+        """Record an explicit admin attempt when GEMINI_API_KEY is not configured."""
+        return await self._record_failure(
+            feature=feature,
+            category="not_configured",
+            error_type="GeminiNotConfigured",
+            severity="WARNING",
+            google_message="GEMINI_API_KEY is not set in environment",
+            event_id=event_id,
+            log_to_error_db=True,
+        )
+
     async def _call_json(
-        self, task_name: str, system_instruction: str, user_prompt: str
+        self,
+        feature: str,
+        system_instruction: str,
+        user_prompt: str,
+        *,
+        event_id: str | None = None,
+        max_output_tokens: int = 1500,
     ) -> dict[str, Any] | None:
+        self._last_failure_by_feature.pop(feature, None)
         if not self.enabled:
+            self.last_failure = GeminiFailure(
+                category="not_configured",
+                feature=feature,
+                model=self._model,
+                error_type="GeminiNotConfigured",
+            )
+            self._last_failure_by_feature[feature] = self.last_failure
             return None
 
         safe_prompt = self.sanitize_for_gemini(user_prompt)[:6000]
         cache_key = hashlib.sha256(
-            f"{task_name}|{self._model}|{safe_prompt}".encode("utf-8")
+            f"{feature}|{self._model}|{safe_prompt}".encode("utf-8")
         ).hexdigest()
         now = time.monotonic()
         cached = self._cache.get(cache_key)
         if cached and now < cached[0]:
+            self.last_success_at = datetime.now(timezone.utc)
             return dict(cached[1])
+
+        # Enforce 429 cooldown backoff and daily quota counter
+        if now < self._rate_limit_backoff_until:
+            g_stat_prev, g_msg_prev = self._last_rate_limit_info
+            await self._record_failure(
+                feature=feature,
+                category="quota_rate_limit",
+                error_type="GeminiQuotaRateLimit",
+                severity="WARNING",
+                http_status=429,
+                google_status=g_stat_prev,
+                google_message=g_msg_prev,
+                event_id=event_id,
+            )
+            return None
+
+        if self.calls_today >= self._daily_quota_limit:
+            await self._record_failure(
+                feature=feature,
+                category="quota_rate_limit",
+                error_type="GeminiDailyQuotaCap",
+                severity="WARNING",
+                http_status=429,
+                google_message=f"Local daily Gemini call cap ({self._daily_quota_limit}) reached",
+                event_id=event_id,
+            )
+            return None
+
+        gen_config: dict[str, Any] = {
+            "temperature": 0.1,
+            "maxOutputTokens": max(800, int(max_output_tokens)),
+            "responseMimeType": "application/json",
+        }
+        # Disable internal thinking budget on Gemini 2.5 reasoning models so structured JSON
+        # output is never truncated by hidden thought tokens.
+        if "2.5" in self._model:
+            gen_config["thinkingConfig"] = {"thinkingBudget": 0}
 
         payload = {
             "systemInstruction": {"parts": [{"text": system_instruction}]},
             "contents": [{"role": "user", "parts": [{"text": safe_prompt}]}],
-            "generationConfig": {
-                "temperature": 0.1,
-                "maxOutputTokens": 700,
-                "responseMimeType": "application/json",
-            },
+            "generationConfig": gen_config,
         }
         headers = {
             "Content-Type": "application/json",
@@ -310,39 +885,194 @@ class GeminiAdvisor:
         }
 
         url = self._endpoint_url()
+        started = time.monotonic()
+        retries_used = 0
+
         for attempt in range(self._max_retries + 1):
             try:
+                self._calls_today += 1
                 resp = await self._client.post(url, json=payload, headers=headers)
                 if resp.status_code in (429, 503) and attempt < self._max_retries:
+                    retries_used += 1
                     await asyncio.sleep(0.5)
                     continue
+
+                dur_ms = int((time.monotonic() - started) * 1000)
                 if resp.status_code != 200:
-                    logger.warning(
-                        "Gemini %s returned HTTP %d (non-blocking)",
-                        task_name,
-                        resp.status_code,
+                    g_stat, g_msg = _extract_google_error_info(resp)
+                    category, err_type, sev = _classify_http_failure(
+                        resp.status_code, g_stat, g_msg
+                    )
+                    if category == "quota_rate_limit":
+                        step = GEMINI_429_BACKOFF_STEPS[
+                            min(self._rate_limit_streak, len(GEMINI_429_BACKOFF_STEPS) - 1)
+                        ]
+                        self._rate_limit_streak += 1
+                        self._rate_limit_backoff_until = time.monotonic() + step
+                        self._last_rate_limit_info = (g_stat, g_msg)
+                    await self._record_failure(
+                        feature=feature,
+                        category=category,
+                        error_type=err_type,
+                        severity=sev,
+                        http_status=resp.status_code,
+                        google_status=g_stat,
+                        google_message=g_msg,
+                        duration_ms=dur_ms,
+                        retry_count=retries_used,
+                        event_id=event_id,
                     )
                     return None
-                data = resp.json()
+
+                try:
+                    data = resp.json()
+                except ValueError as exc:
+                    await self._record_failure(
+                        feature=feature,
+                        category="schema_validation",
+                        error_type="GeminiInvalidEnvelopeJSON",
+                        severity="WARNING",
+                        http_status=200,
+                        google_message=f"HTTP 200 response was not valid JSON: {exc}",
+                        duration_ms=dur_ms,
+                        retry_count=retries_used,
+                        exc=exc,
+                        event_id=event_id,
+                    )
+                    return None
+
                 candidates = data.get("candidates") or []
                 if not candidates:
+                    block_reason = (data.get("promptFeedback") or {}).get("blockReason")
+                    await self._record_failure(
+                        feature=feature,
+                        category="schema_validation",
+                        error_type="GeminiEmptyCandidates",
+                        severity="WARNING",
+                        http_status=200,
+                        google_status=str(block_reason) if block_reason else None,
+                        google_message="Gemini returned no candidates",
+                        duration_ms=dur_ms,
+                        retry_count=retries_used,
+                        event_id=event_id,
+                    )
                     return None
-                parts = (candidates[0].get("content") or {}).get("parts") or []
-                if not parts:
+
+                cand0 = candidates[0]
+                finish_reason = cand0.get("finishReason")
+                parts = (cand0.get("content") or {}).get("parts") or []
+                # Prefer non-thought text part if reasoning parts are present
+                raw_text = ""
+                for p in parts:
+                    if isinstance(p, dict) and not p.get("thought") and p.get("text"):
+                        raw_text = str(p["text"]).strip()
+                        break
+                if not raw_text and parts and isinstance(parts[0], dict):
+                    raw_text = str(parts[0].get("text") or "").strip()
+
+                if not raw_text:
+                    await self._record_failure(
+                        feature=feature,
+                        category="schema_validation",
+                        error_type="GeminiEmptyOutput",
+                        severity="WARNING",
+                        http_status=200,
+                        google_status=str(finish_reason) if finish_reason else None,
+                        google_message=f"Empty text part (finishReason={finish_reason})",
+                        duration_ms=dur_ms,
+                        retry_count=retries_used,
+                        event_id=event_id,
+                    )
                     return None
-                raw_text = str(parts[0].get("text") or "").strip()
-                parsed = json.loads(raw_text)
+
+                # Strip accidental markdown code fences if a model wraps JSON
+                if raw_text.startswith("```"):
+                    raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.DOTALL).strip()
+
+                try:
+                    parsed = json.loads(raw_text)
+                except ValueError as exc:
+                    await self._record_failure(
+                        feature=feature,
+                        category="schema_validation",
+                        error_type="GeminiInvalidOutputJSON",
+                        severity="WARNING",
+                        http_status=200,
+                        google_status=str(finish_reason) if finish_reason else None,
+                        google_message=f"Model output JSON parse error (finishReason={finish_reason}): {exc}",
+                        duration_ms=dur_ms,
+                        retry_count=retries_used,
+                        exc=exc,
+                        event_id=event_id,
+                    )
+                    return None
+
                 if not isinstance(parsed, dict):
+                    await self._record_failure(
+                        feature=feature,
+                        category="schema_validation",
+                        error_type="GeminiNonObjectJSON",
+                        severity="WARNING",
+                        http_status=200,
+                        google_message="Model returned JSON non-object instead of dict",
+                        duration_ms=dur_ms,
+                        retry_count=retries_used,
+                        event_id=event_id,
+                    )
                     return None
+
                 if len(self._cache) >= self._max_cache_entries:
                     self._cache.clear()
                 self._cache[cache_key] = (now + self._cache_ttl, parsed)
+                self._rate_limit_streak = 0
+                self._rate_limit_backoff_until = 0.0
+                self.last_success_at = datetime.now(timezone.utc)
                 return dict(parsed)
+
+            except httpx.TimeoutException as exc:
+                if attempt < self._max_retries:
+                    retries_used += 1
+                    await asyncio.sleep(0.5)
+                    continue
+                dur_ms = int((time.monotonic() - started) * 1000)
+                await self._record_failure(
+                    feature=feature,
+                    category="timeout_network",
+                    error_type=type(exc).__name__,
+                    severity="WARNING",
+                    google_message=f"Request timed out after {dur_ms}ms: {exc}",
+                    duration_ms=dur_ms,
+                    retry_count=retries_used,
+                    exc=exc,
+                    event_id=event_id,
+                )
+                return None
+            except httpx.HTTPError as exc:
+                dur_ms = int((time.monotonic() - started) * 1000)
+                await self._record_failure(
+                    feature=feature,
+                    category="timeout_network",
+                    error_type=type(exc).__name__,
+                    severity="WARNING",
+                    google_message=str(exc),
+                    duration_ms=dur_ms,
+                    retry_count=retries_used,
+                    exc=exc,
+                    event_id=event_id,
+                )
+                return None
             except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "Gemini %s failed (non-blocking): %s",
-                    task_name,
-                    self._redactor.redact(str(exc)),
+                dur_ms = int((time.monotonic() - started) * 1000)
+                await self._record_failure(
+                    feature=feature,
+                    category="timeout_network",
+                    error_type=type(exc).__name__,
+                    severity="ERROR",
+                    google_message=str(exc),
+                    duration_ms=dur_ms,
+                    retry_count=retries_used,
+                    exc=exc,
+                    event_id=event_id,
                 )
                 return None
         return None
@@ -360,12 +1090,21 @@ class GeminiAdvisor:
             "Never invent facts."
         )
         user_prompt = f"Title: {title}\n\nBody excerpt:\n{body[:3000]}"
-        raw = await self._call_json("classify_announcement", sys_prompt, user_prompt)
+        raw = await self._call_json("classify", sys_prompt, user_prompt)
         if not raw:
             return None
         try:
             validated = _ClassifySchema.model_validate(raw)
-        except ValidationError:
+        except ValidationError as exc:
+            await self._record_failure(
+                feature="classify",
+                category="schema_validation",
+                error_type="GeminiSchemaValidationError",
+                severity="WARNING",
+                http_status=200,
+                google_message=str(exc),
+                exc=exc,
+            )
             return None
         if validated.event_type == "none" or validated.event_type not in ALLOWED_EVENT_TYPES:
             return None
@@ -400,7 +1139,7 @@ class GeminiAdvisor:
         )
         source_text = f"{title}\n\n{body}"
         raw = await self._call_json(
-            "extract_draft_fields",
+            "extract",
             sys_prompt,
             f"Event type: {event_type}\n\n{source_text[:3500]}",
         )
@@ -408,7 +1147,16 @@ class GeminiAdvisor:
             return None
         try:
             validated = _FieldDraftSchema.model_validate(raw)
-        except ValidationError:
+        except ValidationError as exc:
+            await self._record_failure(
+                feature="extract",
+                category="schema_validation",
+                error_type="GeminiSchemaValidationError",
+                severity="WARNING",
+                http_status=200,
+                google_message=str(exc),
+                exc=exc,
+            )
             return None
 
         verified = verify_draft_against_source(validated, source_text)
@@ -431,6 +1179,7 @@ class GeminiAdvisor:
     ) -> GeminiBengaliDraft | None:
         """Produce a Bengali translation draft for admin review; discards any field with altered numbers."""
         if not self.enabled:
+            await self.record_not_configured("bn_draft", event_id=event_id)
             return None
         title_en = str(detail_en.get("title") or "").strip()
         short_en = str(detail_en.get("short_title") or "").strip()
@@ -444,15 +1193,26 @@ class GeminiAdvisor:
             "Return JSON ONLY: {\"title_bn\": ..., \"short_title_bn\": ..., \"how_to_join_bn\": ...}."
         )
         raw = await self._call_json(
-            "draft_bn_translation",
+            "bn_draft",
             sys_prompt,
             f"title: {title_en}\nshort_title: {short_en}\nhow_to_join:\n{how_en[:2000]}",
+            event_id=event_id,
         )
         if not raw:
             return None
         try:
             validated = _BengaliDraftSchema.model_validate(raw)
-        except ValidationError:
+        except ValidationError as exc:
+            await self._record_failure(
+                feature="bn_draft",
+                category="schema_validation",
+                error_type="GeminiSchemaValidationError",
+                severity="WARNING",
+                http_status=200,
+                google_message=str(exc),
+                exc=exc,
+                event_id=event_id,
+            )
             return None
 
         discarded: list[str] = []
@@ -478,6 +1238,23 @@ class GeminiAdvisor:
                 discarded.append("how_to_join_bn:number_mismatch")
 
         out.discarded_unverified = discarded
+        if (
+            out.title_bn is None
+            and out.short_title_bn is None
+            and out.how_to_join_bn is None
+            and discarded
+        ):
+            await self._record_failure(
+                feature="bn_draft",
+                category="numbers_unverified",
+                error_type="GeminiNumbersUnverified",
+                severity="WARNING",
+                http_status=200,
+                google_message=f"All translated fields discarded: {', '.join(discarded)}",
+                event_id=event_id,
+            )
+            return None
+
         await self._audit(
             "gemini_bn_draft",
             {"discarded": discarded, "label": AI_LABEL_BN},
@@ -491,6 +1268,7 @@ class GeminiAdvisor:
     ) -> GeminiErrorExplanation | None:
         """Explain an Error Log entry in simple Bengali for admin/owner only (redacted before send)."""
         if not self.enabled:
+            await self.record_not_configured("explain")
             return None
         safe_payload = {
             "severity": str(error_entry.get("severity") or "ERROR"),
@@ -505,7 +1283,7 @@ class GeminiAdvisor:
             "Return JSON ONLY: {\"summary_bn\": ..., \"likely_cause_bn\": ..., \"suggested_check_bn\": ...}."
         )
         raw = await self._call_json(
-            "explain_error_bn",
+            "explain",
             sys_prompt,
             json.dumps(safe_payload, ensure_ascii=False),
         )
@@ -513,7 +1291,16 @@ class GeminiAdvisor:
             return None
         try:
             validated = _ErrorExplainSchema.model_validate(raw)
-        except ValidationError:
+        except ValidationError as exc:
+            await self._record_failure(
+                feature="explain",
+                category="schema_validation",
+                error_type="GeminiSchemaValidationError",
+                severity="WARNING",
+                http_status=200,
+                google_message=str(exc),
+                exc=exc,
+            )
             return None
         res = GeminiErrorExplanation(
             summary_bn=self.sanitize_for_gemini(validated.summary_bn),
@@ -524,5 +1311,142 @@ class GeminiAdvisor:
             "gemini_explain_error_bn",
             {"log_id": str(error_entry.get("log_id") or "-"), "label": AI_LABEL_BN},
             admin_id=admin_id,
+        )
+        return res
+
+    async def generate_join_guide_bundle(
+        self,
+        event: dict[str, Any],
+        detail_en: dict[str, Any],
+        *,
+        source_hash: str | None = None,
+        admin_id: int = 0,
+        event_id: str | None = None,
+    ) -> GeminiJoinGuideBundle | None:
+        """Generate batched BN + EN 'How to Join & Earn' explanations + BN title translation in ONE call.
+
+        Validates every number, pair, forbidden promise word, and ungrounded join step against
+        verified source facts; rejects and logs any violation.
+        """
+        eff_event_id = event_id or (str(event["id"]) if event.get("id") else None)
+        if not self.enabled:
+            await self.record_not_configured("join_guide", event_id=eff_event_id)
+            return None
+
+        facts = build_verified_source_facts(event, detail_en)
+        eff_hash = source_hash or compute_join_guide_source_hash(event, detail_en)
+        etype = str(event.get("event_type") or "")
+        cat_hint = _CATEGORY_GUIDE_HINTS.get(
+            etype,
+            "Explain clearly how to join and how rewards work using ONLY the verified facts provided.",
+        )
+
+        sys_prompt = (
+            "You explain verified Binance event join rules very simply and clearly for everyday users, "
+            "in BOTH English (en) and everyday Bangladeshi Bengali (bn), plus optional Bengali title translation.\n"
+            f"{cat_hint}\n"
+            "STRICT RULES:\n"
+            "1. Use ONLY the verified JSON facts provided. NEVER invent numbers, dates, pairs, minimums, "
+            "steps, referrals, futures, or extra conditions.\n"
+            "2. Keep ALL numbers, token symbols, and trading pairs EXACTLY identical to the source.\n"
+            "3. Short sentences. Explain any jargon inline (e.g. 'volume = মোট কেনা+বেচার পরিমাণ').\n"
+            "4. NEVER promise profit or use words like 'guaranteed', 'risk-free', '100% safe', 'নিশ্চিত লাভ', 'গ্যারান্টি'.\n"
+            "5. If any detail is unclear in the source, say 'check official page' / 'official page-এ দেখুন'.\n"
+            "6. Steps: numbered plain steps (1 to 5 items max, do not prefix with numbers inside strings).\n"
+            "7. Warnings: ONLY warnings grounded in the source (0 to 4 items max).\n"
+            "Return JSON ONLY with exact schema:\n"
+            "{\n"
+            '  "title_bn": "<Bengali title keeping exact numbers/symbols or null>",\n'
+            '  "short_title_bn": "<short Bengali title <=60 chars or null>",\n'
+            '  "en": {"what_is_it": "...", "steps": ["..."], "how_reward_works": "...", "warnings": ["..."]},\n'
+            '  "bn": {"what_is_it": "...", "steps": ["..."], "how_reward_works": "...", "warnings": ["..."]}\n'
+            "}"
+        )
+        raw = await self._call_json(
+            "join_guide",
+            sys_prompt,
+            json.dumps(facts, ensure_ascii=False, default=str),
+            event_id=eff_event_id,
+            max_output_tokens=2200,
+        )
+        if not raw:
+            return None
+
+        try:
+            validated = _JoinGuideBundleSchema.model_validate(raw)
+        except ValidationError as exc:
+            await self._record_failure(
+                feature="join_guide",
+                category="schema_validation",
+                error_type="GeminiSchemaValidationError",
+                severity="WARNING",
+                http_status=200,
+                google_message=str(exc),
+                exc=exc,
+                event_id=eff_event_id,
+            )
+            return None
+
+        ok, reasons = validate_join_guide_bundle(validated, event, detail_en)
+        if not ok:
+            await self._record_failure(
+                feature="join_guide",
+                category="numbers_unverified",
+                error_type="GeminiExplanationRejected",
+                severity="WARNING",
+                http_status=200,
+                google_message=f"Rejected join guide: {'; '.join(reasons[:6])}",
+                event_id=eff_event_id,
+            )
+            return None
+
+        # Verify optional BN title translation numbers match EN title verbatim
+        src_title_nums = _extract_normalized_numbers(str(detail_en.get("title") or ""))
+        src_short_nums = _extract_normalized_numbers(
+            str(detail_en.get("short_title") or detail_en.get("title") or "")
+        )
+        safe_title_bn: str | None = None
+        if validated.title_bn and validated.title_bn.strip():
+            if (
+                _extract_normalized_numbers(validated.title_bn) == src_title_nums
+                and not _FORBIDDEN_PROMISE_RE.search(validated.title_bn)
+            ):
+                safe_title_bn = self.sanitize_for_gemini(validated.title_bn.strip())
+        safe_short_bn: str | None = None
+        if validated.short_title_bn and validated.short_title_bn.strip():
+            if (
+                _all_numbers_present_in_source(validated.short_title_bn, src_short_nums)
+                and not _FORBIDDEN_PROMISE_RE.search(validated.short_title_bn)
+            ):
+                safe_short_bn = self.sanitize_for_gemini(validated.short_title_bn.strip())
+
+        explanation_en = self.sanitize_for_gemini(
+            format_join_guide_section(validated.en, event, "en")
+        )
+        explanation_bn = self.sanitize_for_gemini(
+            format_join_guide_section(validated.bn, event, "bn")
+        )
+        now = datetime.now(timezone.utc)
+        res = GeminiJoinGuideBundle(
+            explanation_en=explanation_en,
+            explanation_bn=explanation_bn,
+            title_bn=safe_title_bn,
+            short_title_bn=safe_short_bn,
+            model=self._model,
+            source_hash=eff_hash,
+            generated_at=now,
+        )
+        await self._audit(
+            "gemini_join_guide_generated",
+            {
+                "event_type": etype,
+                "source_hash": eff_hash[:12],
+                "model": self._model,
+                "len_en": len(explanation_en),
+                "len_bn": len(explanation_bn),
+                "translated_title_bn": bool(safe_title_bn),
+            },
+            admin_id=admin_id,
+            event_id=eff_event_id,
         )
         return res

@@ -25,6 +25,8 @@ ADMIN_TEXT_INPUT_SCREENS = frozenset(
     {
         "adm_add_admin_target",
         "adm_edit_value",
+        "adm_after1000_input",
+        "adm_evid_input",
         "wiz_title_bn",
         "wiz_title_en",
         "wiz_start_at",
@@ -354,6 +356,11 @@ async def _execute_mapped_action(
         return
     if act == "ev_official":
         await browse_handlers.show_event_official_link(
+            update, context, str(action_obj["event_id"])
+        )
+        return
+    if act == "ev_guide":
+        await browse_handlers.show_event_join_guide(
             update, context, str(action_obj["event_id"])
         )
         return

@@ -120,7 +120,8 @@ def compute_error_dedupe_hash(
     component: str, error_type: str, redacted_message: str
 ) -> str:
     """Dedupe key for identical repeating errors: component + error_type + normalized message."""
-    norm_msg = re.sub(r"\s+", " ", redacted_message.strip())[:300]
+    norm_msg = re.sub(r"\bduration=\d+ms\b", "duration=<ms>", redacted_message.strip())
+    norm_msg = re.sub(r"\s+", " ", norm_msg)[:300]
     raw = f"{component}|{error_type.strip()}|{norm_msg}".encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
@@ -281,6 +282,7 @@ def format_error_logs_txt_report(
     redactor: ErrorSecretRedactor | None = None,
     now_utc: datetime | None = None,
     bot_version: str = BOT_VERSION,
+    gemini_status: dict[str, Any] | None = None,
 ) -> tuple[str, bytes, int, bool]:
     """Generate a secret-redacted downloadable .txt error report sorted newest first.
 
@@ -346,6 +348,26 @@ def format_error_logs_txt_report(
             f"Last 24h counts: CRITICAL={summary.get('critical_24h', 0)} | "
             f"ERROR={summary.get('error_24h', 0)} | WARNING={summary.get('warning_24h', 0)} | "
             f"INFO={summary.get('info_24h', 0)}"
+        )
+    if gemini_status is not None:
+        g_cfg = "yes" if gemini_status.get("configured") else "no"
+        g_model = str(gemini_status.get("model") or "-")
+        g_ok_dt = gemini_status.get("last_success_at")
+        g_err_dt = gemini_status.get("last_error_at")
+        g_ok = (
+            f"{ensure_utc(g_ok_dt).astimezone(DHAKA_TZ).strftime('%Y-%m-%d %H:%M')} Dhaka"
+            if isinstance(g_ok_dt, datetime)
+            else "-"
+        )
+        g_err = (
+            f"{ensure_utc(g_err_dt).astimezone(DHAKA_TZ).strftime('%Y-%m-%d %H:%M')} Dhaka"
+            if isinstance(g_err_dt, datetime)
+            else "-"
+        )
+        g_cat = str(gemini_status.get("last_error_category") or "")
+        err_part = f"{g_err} ({g_cat})" if (g_err != "-" and g_cat) else g_err
+        header_lines.append(
+            f"Gemini: configured={g_cfg} (model={g_model}) | last ok: {g_ok} | last error: {err_part}"
         )
     if checker_lines:
         header_lines.append("Checker status summary:")

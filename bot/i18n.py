@@ -20,6 +20,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "btn_back_to_list": "⬅️ Back to list",
         "btn_refresh": "🔄 Refresh",
         "btn_official_link": "📢 Official Page",
+        "btn_how_to_join_guide": "📘 How to Join & Earn",
         "btn_leaderboard": "🏆 Leaderboard",
         "btn_settings": "⚙️ Profile / Settings",
         "btn_cancel": "❌ Cancel",
@@ -200,7 +201,7 @@ STRINGS: dict[str, dict[str, str]] = {
             "📂 Category: {category}\n"
             "🎁 Prize Pool: {prize_pool}\n"
             "⏰ Ends: {end_time}\n"
-            "📢 Official link: {official_url}\n\n"
+            "📢 {official_url}\n\n"
             "Open this category from your menu to view full details."
         ),
         "notif_leaderboard": (
@@ -214,14 +215,14 @@ STRINGS: dict[str, dict[str, str]] = {
             "<b>{title}</b>\n"
             "🎁 Prize Pool: {prize_pool}\n"
             "⏰ Ends: {end_time}\n"
-            "📢 Official link: {official_url}\n\n"
+            "📢 {official_url}\n\n"
             "Open this event from your menu for full details."
         ),
         "notif_ended": (
             "🏁 <b>Event Ended</b>\n\n"
             "<b>{title}</b> has ended.\n"
             "{final_summary}\n"
-            "📢 Official link: {official_url}\n"
+            "📢 {official_url}\n"
             "Open this event from your menu to view details."
         ),
         # Admin Panel (§11)
@@ -238,6 +239,132 @@ STRINGS: dict[str, dict[str, str]] = {
         "btn_admin_stats": "📊 Stats",
         "btn_owner_scan_all": "🔍 Check All Events & Add",
         "btn_admin_error_logs": "🧾 Error Logs",
+        "btn_event_id_setup": "🆔 Event ID Setup",
+        "btn_event_id_setup_missing": "🆔 Event ID Setup ({count} missing)",
+        "owner_alert_missing_event_id": (
+            "🆔 <b>New Spot Tournament Needs Event ID</b>\n\n"
+            "<b>{title}</b>\n"
+            "🎁 Prize Pool: {prize_pool}\n"
+            "⏰ Ends: {end_time}\n"
+            "🔗 Landing Page: {landing_url}\n\n"
+            "Tap the button below to add its Main Leaderboard Resource ID."
+        ),
+        "btn_owner_alert_set_event_id": "🆔 Set Event ID: {short_title}",
+        "evid_list_missing_header": (
+            "🆔 <b>Event ID Setup</b> — <b>{count}</b> Spot Tournament event(s) missing an Event ID\n"
+            "<i>Running events first, then upcoming (newest first). Tap an event to set its Main Leaderboard Resource ID:</i>"
+        ),
+        "evid_list_all_set_header": (
+            "✅ <b>All Spot Tournaments Have Event IDs!</b>\n"
+            "No running or upcoming Spot Tournament is missing a Leaderboard Resource ID.\n\n"
+            "{events_summary}\n\n"
+            "<i>Tap an event below if you want to inspect or replace its Event ID.</i>"
+        ),
+        "evid_list_no_spot_events": (
+            "ℹ️ <b>Event ID Setup</b>\n\n"
+            "There are no running or upcoming Spot Trading Tournament events right now."
+        ),
+        "evid_status_not_set": "Not set yet",
+        "evid_status_verified": "<code>{rid}</code> (Verified ✅)",
+        "evid_status_unverified": "<code>{rid}</code> (Unverified ⚠️)",
+        "evid_entry_prompt": (
+            "🆔 <b>Set Event ID (Main Leaderboard Resource ID)</b>\n\n"
+            "<b>Event:</b> {title}\n"
+            "<b>Landing Page:</b> {landing_url}\n"
+            "<b>Current Event ID:</b> {current_status}\n\n"
+            "<b>Quick steps:</b> Open the landing page on a PC in Chrome → F12 → Network → filter <code>summary/list</code> → click <b>Main Reward Pool</b> → open <code>list</code> Payload → copy <code>resourceId</code>.\n"
+            "<i>Need step-by-step help? Tap 📖 How to collect Event ID below.</i>\n\n"
+            "Paste the <b>digits-only</b> Main <code>resourceId</code> now (example: <code>100048970</code>).\n"
+            "<i>Do NOT paste a Sprint Round ID.</i>"
+        ),
+        "evid_full_guide": (
+            "📖 <b>How to Collect Event ID (Main Leaderboard Resource ID)</b>\n\n"
+            "<b>Event:</b> {title}\n"
+            "<b>Landing Page:</b> {landing_url}\n\n"
+            "1. Open the event landing page on a PC in Chrome (link above).\n"
+            "2. Press <b>F12</b>, open the <b>Network</b> tab.\n"
+            "3. Filter: <code>summary/list</code>\n"
+            "4. Reload the page, click <b>\"Main Reward Pool\"</b>.\n"
+            "5. Click the <b>\"list\"</b> request, open <b>Payload</b>.\n"
+            "6. Copy the <code>resourceId</code> number (digits only, e.g. <code>100048970</code>) and paste it here.\n\n"
+            "<b>Note:</b> Use the <b>Main Reward Pool</b> ID, NOT a Sprint Round ID. Mobile cannot do this easily; a PC is needed. One ID per season — set once."
+        ),
+        "btn_evid_guide": "📖 How to collect Event ID",
+        "btn_evid_enter_now": "🆔 Enter Event ID Now",
+        "btn_evid_try_another": "🔄 Try Another ID",
+        "btn_evid_retry_probe": "🔄 Retry Verification",
+        "btn_evid_confirm_save": "✅ Confirm & Save",
+        "btn_evid_save_unverified": "⚠️ Save as Unverified",
+        "btn_evid_next_missing": "➡️ Next: {short_title}",
+        "evid_bad_format_empty": "❌ Event ID cannot be empty. Paste digits only (example: <code>100048970</code>). Nothing was saved.",
+        "evid_bad_format_not_digits": "❌ Invalid format: Event ID must contain <b>digits only</b> (no letters, spaces, or URLs — example: <code>100048970</code>). Nothing was saved.",
+        "evid_bad_format_out_of_range": "❌ Invalid length/range: Event ID must be 6–15 digits (example: <code>100048970</code>). Nothing was saved.",
+        "evid_probing": "🔍 <b>Checking Event ID</b> <code>{rid}</code> politely with Binance (1 page probe)…",
+        "evid_wrong_id": (
+            "❌ <b>This Event ID looks wrong:</b> {reason}.\n"
+            "Please check and try another ID.\n\n"
+            "<i>Nothing was saved.</i>"
+        ),
+        "evid_reason_http_illegal_param": "Binance rejected this ID (HTTP error / illegal parameter: {detail})",
+        "evid_reason_api_rejected": "Binance API rejected this ID ({detail})",
+        "evid_reason_empty_data": "Binance returned empty data for this ID ({detail})",
+        "evid_reason_row_resource_id_mismatch": "Returned rows belong to a different resourceId ({detail})",
+        "evid_warn_zero_eligible_running": "0 eligible/ranked users returned for an already-running event ({detail}) — likely wrong or empty ID",
+        "evid_warn_upcoming_empty": "0 ranked users so far (event is upcoming and has not populated yet)",
+        "evid_warn_updated_time_missing": "Leaderboard updatedTime is missing or 0 — may be wrong/inactive ID",
+        "evid_warn_updated_time_before_start": "Leaderboard updatedTime is BEFORE this event's start ({detail}) — likely a different event's ID",
+        "evid_warn_updated_time_after_end": "Leaderboard updatedTime is far outside this event's period ({detail}) — likely a different event's ID",
+        "evid_warn_duplicate_other_event": "This ID is already assigned to another event ({detail})",
+        "evid_warn_sprint_pattern_proximity": "Warning (heuristic): this ID is very close to a known Main ID ({detail}) — it may be a Sprint Round ID, not Main Reward Pool",
+        "evid_warn_sprint_scale_heuristic": "Warning (heuristic): row/reward pattern looks like a Sprint Round (Top-5 only), not Main Reward Pool",
+        "evid_warn_low_ranked_for_age": "Warning (heuristic): unusually low ranked count for event age ({detail}) — may be Sprint or another event",
+        "evid_warn_top_vol_below_min": "Cross-check warning: Top 1 volume is below this event's stated minimum volume ({detail})",
+        "evid_warn_volumes_not_descending": "Cross-check warning: ranked volumes are not in descending order ({detail})",
+        "evid_warning_screen": (
+            "❌ <b>This Event ID looks wrong / has strong warnings:</b>\n"
+            "{warnings_block}\n\n"
+            "<b>Event:</b> {title}\n"
+            "<b>Submitted ID:</b> <code>{rid}</code>\n"
+            "{probe_summary}\n\n"
+            "<i>Nothing was saved. Please check and try another ID (or only tap \"Save as Unverified\" if you are certain and want to override).</i>"
+        ),
+        "evid_blocked_screen": (
+            "⚠️ <b>Verification Could Not Complete</b> (NOT marked as wrong ID)\n\n"
+            "<b>Event:</b> {title}\n"
+            "<b>Submitted ID:</b> <code>{rid}</code>\n"
+            "<b>Reason:</b> Binance probe was rate-limited, blocked, or unreachable (<code>{detail}</code>). Details logged in Error Logs.\n\n"
+            "You can retry verification shortly or save this ID as <b>Unverified</b> for now."
+        ),
+        "evid_confirm_screen": (
+            "✅ <b>Live Probe Passed — Please Confirm Match</b>\n\n"
+            "<b>Event:</b> {title}\n"
+            "<b>Submitted ID:</b> <code>{rid}</code>\n"
+            "{probe_summary}\n\n"
+            "ℹ️ <i>Note: A valid Binance ID from a DIFFERENT tournament can still pass technical checks. "
+            "Please confirm the ranked count, top volume, and updated time above match THIS event before saving.</i>"
+        ),
+        "evid_probe_summary_block": (
+            "• Ranked count: <b>{ranked}</b>\n"
+            "• Top 1 volume: <b>{top_vol}</b>\n"
+            "• Leaderboard updated: <b>{updated}</b>"
+        ),
+        "evid_saved_verified_summary": (
+            "✅ <b>Event ID Saved & Locked 🔒</b>\n\n"
+            "<b>Event:</b> {title}\n"
+            "<b>Event ID:</b> <code>{rid}</code> (Verified)\n"
+            "{lb_summary}\n"
+            "{next_note}"
+        ),
+        "evid_saved_unverified_summary": (
+            "⚠️ <b>Event ID Saved as Unverified 🔒</b>\n\n"
+            "<b>Event:</b> {title}\n"
+            "<b>Event ID:</b> <code>{rid}</code> (<b>Unverified</b>)\n"
+            "<i>Saved by explicit override. You can run 🔄 Update Leaderboard or re-verify anytime.</i>\n"
+            "{next_note}"
+        ),
+        "evid_all_remaining_done": "\n🎉 All running/upcoming Spot Tournaments now have an Event ID!",
+        "evid_remaining_prompt": "\n📌 <b>{remaining}</b> Spot Tournament event(s) still missing an Event ID. Tap <b>Next</b> below to continue.",
+        "evid_stale_notice": "⚠️ That Event ID screen expired or belonged to another event. Nothing was saved.",
         "generic_user_error": "Something went wrong while processing your request. Please try again in a moment.",
         "err_logs_header": (
             "🧾 <b>Error Logs</b> (Filter: <b>{filter}</b>)\n\n"
@@ -261,6 +388,15 @@ STRINGS: dict[str, dict[str, str]] = {
         "err_download_empty": "No error logs to export yet.",
         "err_clear_confirm": "Clear ALL error logs from the database? This cannot be undone.",
         "err_cleared_ok": "🗑 Cleared <b>{count}</b> error log entries.",
+        "gemini_err_not_configured": "⚠️ Gemini AI is not configured (set GEMINI_API_KEY in Render Environment). Bot continues without AI.",
+        "gemini_err_auth_invalid": "⚠️ Gemini API key invalid or permission denied (HTTP {status}). Check GEMINI_API_KEY in Render Environment. Details logged in Error Logs.",
+        "gemini_err_model_not_found": "⚠️ Gemini model '{model}' not found or not available for your API key/tier (HTTP {status}). Check GEMINI_MODEL in Render Environment. Details logged in Error Logs.",
+        "gemini_err_quota": "⚠️ Gemini quota exhausted or rate-limited (HTTP {status}). Wait and try again later. Details logged in Error Logs.",
+        "gemini_err_timeout_network": "⚠️ Gemini request timed out or network failed. Try again shortly. Details logged in Error Logs.",
+        "gemini_err_schema": "⚠️ Gemini response failed JSON/schema validation. Details logged in Error Logs.",
+        "gemini_err_numbers_unverified": "⚠️ Gemini draft discarded because numbers did not match the official source text. Details logged in Error Logs.",
+        "gemini_err_http": "⚠️ Gemini request failed (HTTP {status}, model '{model}'). Details logged in Error Logs.",
+        "gemini_err_unknown": "⚠️ Gemini request failed (see Error Logs for details). Bot continues without AI.",
         "rate_limited_toast": "Please wait a moment before tapping again.",
         "invalid_callback_toast": "This button is outdated or invalid.",
         "btn_prev_page": "◀️ Previous",
@@ -313,6 +449,11 @@ STRINGS: dict[str, dict[str, str]] = {
         ),
         "lb_update_failed": "⚠️ Leaderboard update failed — kept last good snapshot (logged in Error Logs).",
         "btn_admin_ai_bn_draft": "🤖 AI Bengali Draft",
+        "btn_admin_join_guide": "📘 Join Guide (BN/EN)",
+        "btn_admin_preview_card": "👁️ Preview User Card",
+        "btn_admin_edit_guide_bn": "✏️ Edit BN Guide",
+        "btn_admin_edit_guide_en": "✏️ Edit EN Guide",
+        "btn_admin_regen_guide": "🔄 Regenerate Guide",
         "btn_admin_set_after_1000": "📊 Set After-1,000 Stats",
         "btn_admin_approve_publish": "✅ Approve & Publish",
         "admin_after_1000_prompt": (
@@ -512,6 +653,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "btn_back_to_list": "⬅️ তালিকায় ফিরুন",
         "btn_refresh": "🔄 রিফ্রেশ",
         "btn_official_link": "📢 অফিসিয়াল পেজ",
+        "btn_how_to_join_guide": "📘 কীভাবে অংশ নেবেন ও আয় করবেন",
         "btn_leaderboard": "🏆 লিডারবোর্ড",
         "btn_settings": "⚙️ প্রোফাইল / সেটিংস",
         "btn_cancel": "❌ বাতিল",
@@ -583,7 +725,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "spot_cap_suffix": " (সর্বোচ্চ {cap} {token} প্রতি ব্যবহারকারী)",
         "label_leaderboard_updated": "লিডারবোর্ড আপডেট",
         "label_tier_cutoffs": "টিয়ার কাটঅফ (ন্যূনতম ভলিউম)",
-        "label_official_link": "অফিসিয়াল বাইন্যান্স লিংক",
+        "label_official_link": "অফিসিয়াল Binance লিংক",
         # Team Tournament labels
         "label_team_pool": "ডায়নামিক প্রাইজ পুল",
         "label_team_split": "টিম রিওয়ার্ড বিভাজন",
@@ -691,7 +833,7 @@ STRINGS: dict[str, dict[str, str]] = {
             "📂 ক্যাটাগরি: {category}\n"
             "🎁 প্রাইজ পুল: {prize_pool}\n"
             "⏰ শেষ: {end_time}\n"
-            "📢 অফিসিয়াল লিংক: {official_url}\n\n"
+            "📢 {official_url}\n\n"
             "বিস্তারিত দেখতে আপনার মেনু থেকে এই ক্যাটাগরি খুলুন।"
         ),
         "notif_leaderboard": (
@@ -705,14 +847,14 @@ STRINGS: dict[str, dict[str, str]] = {
             "<b>{title}</b>\n"
             "🎁 প্রাইজ পুল: {prize_pool}\n"
             "⏰ শেষ: {end_time}\n"
-            "📢 অফিসিয়াল লিংক: {official_url}\n\n"
+            "📢 {official_url}\n\n"
             "বিস্তারিত দেখতে আপনার মেনু থেকে ইভেন্টটি খুলুন।"
         ),
         "notif_ended": (
             "🏁 <b>ইভেন্ট শেষ হয়েছে</b>\n\n"
             "<b>{title}</b> শেষ হয়েছে।\n"
             "{final_summary}\n"
-            "📢 অফিসিয়াল লিংক: {official_url}\n"
+            "📢 {official_url}\n"
             "বিস্তারিত দেখতে আপনার মেনু থেকে ইভেন্টটি খুলুন।"
         ),
         # Admin Panel
@@ -729,6 +871,132 @@ STRINGS: dict[str, dict[str, str]] = {
         "btn_admin_stats": "📊 পরিসংখ্যান",
         "btn_owner_scan_all": "🔍 সব ইভেন্ট চেক করে যোগ করো",
         "btn_admin_error_logs": "🧾 এরর লগ",
+        "btn_event_id_setup": "🆔 ইভেন্ট আইডি সেটআপ",
+        "btn_event_id_setup_missing": "🆔 ইভেন্ট আইডি সেটআপ ({count_bn}টি বাকি)",
+        "owner_alert_missing_event_id": (
+            "🆔 <b>নতুন স্পট টুর্নামেন্টে ইভেন্ট আইডি নেই</b>\n\n"
+            "<b>{title}</b>\n"
+            "🎁 প্রাইজ পুল: {prize_pool}\n"
+            "⏰ শেষ: {end_time}\n"
+            "🔗 ল্যান্ডিং পেজ: {landing_url}\n\n"
+            "মূল লিডারবোর্ডের রিসোর্স আইডি যোগ করতে নিচের বাটনে ট্যাপ করুন।"
+        ),
+        "btn_owner_alert_set_event_id": "🆔 ইভেন্ট আইডি সেট করুন: {short_title}",
+        "evid_list_missing_header": (
+            "🆔 <b>ইভেন্ট আইডি সেটআপ</b> — <b>{count_bn}টি</b> স্পট টুর্নামেন্টে ইভেন্ট আইডি বাকি আছে\n"
+            "<i>চলমান ইভেন্ট আগে, তারপর আসন্ন (নতুনগুলো উপরে)। ইভেন্ট আইডি যোগ করতে যেকোনো ইভেন্টে ট্যাপ করুন:</i>"
+        ),
+        "evid_list_all_set_header": (
+            "✅ <b>সব স্পট টুর্নামেন্টে ইভেন্ট আইডি সেট করা আছে!</b>\n"
+            "কোনো চলমান বা আসন্ন স্পট টুর্নামেন্টের ইভেন্ট আইডি বাকি নেই।\n\n"
+            "{events_summary}\n\n"
+            "<i>কোনো ইভেন্টের আইডি দেখতে বা বদলাতে নিচে ট্যাপ করুন।</i>"
+        ),
+        "evid_list_no_spot_events": (
+            "ℹ️ <b>ইভেন্ট আইডি সেটআপ</b>\n\n"
+            "এই মুহূর্তে কোনো চলমান বা আসন্ন স্পট ট্রেডিং টুর্নামেন্ট নেই।"
+        ),
+        "evid_status_not_set": "এখনো সেট করা হয়নি",
+        "evid_status_verified": "<code>{rid}</code> (যাচাইকৃত ✅)",
+        "evid_status_unverified": "<code>{rid}</code> (অযাচাইকৃত ⚠️)",
+        "evid_entry_prompt": (
+            "🆔 <b>ইভেন্ট আইডি সেট করুন (Main Leaderboard Resource ID)</b>\n\n"
+            "<b>ইভেন্ট:</b> {title}\n"
+            "<b>ল্যান্ডিং পেজ:</b> {landing_url}\n"
+            "<b>বর্তমান ইভেন্ট আইডি:</b> {current_status}\n\n"
+            "<b>সংক্ষিপ্ত নিয়ম:</b> পিসিতে Chrome-এ ল্যান্ডিং পেজ খুলুন → F12 → Network → <code>summary/list</code> ফিল্টার করুন → <b>Main Reward Pool</b> ক্লিক করুন → <code>list</code>-এর Payload থেকে <code>resourceId</code> কপি করুন।\n"
+            "<i>ধাপে ধাপে নির্দেশনা দেখতে নিচের 📖 ইভেন্ট আইডি কোথা থেকে পাবেন বাটনে ট্যাপ করুন।</i>\n\n"
+            "এখন <b>শুধু সংখ্যার</b> মূল <code>resourceId</code> পেস্ট করুন (উদাহরণ: <code>100048970</code>)।\n"
+            "<i>স্প্রিন্ট রাউন্ডের আইডি দেবেন না।</i>"
+        ),
+        "evid_full_guide": (
+            "📖 <b>ইভেন্ট আইডি (Main Leaderboard Resource ID) কোথা থেকে পাবেন</b>\n\n"
+            "<b>ইভেন্ট:</b> {title}\n"
+            "<b>ল্যান্ডিং পেজ:</b> {landing_url}\n\n"
+            "১. পিসিতে Chrome ব্রাউজারে উপরের ইভেন্ট ল্যান্ডিং পেজটি খুলুন।\n"
+            "২. কীবোর্ডে <b>F12</b> চাপুন এবং <b>Network</b> ট্যাব খুলুন।\n"
+            "৩. ফিল্টার বক্সে লিখুন: <code>summary/list</code>\n"
+            "৪. পেজ রিলোড করুন এবং <b>\"Main Reward Pool\"</b>-এ ক্লিক করুন।\n"
+            "৫. <b>\"list\"</b> রিকোয়েস্টে ক্লিক করে <b>Payload</b> ট্যাব খুলুন।\n"
+            "৬. <code>resourceId</code> নম্বরটি কপি করে (শুধু সংখ্যা, যেমন <code>100048970</code>) এখানে পেস্ট করুন।\n\n"
+            "<b>মনে রাখবেন:</b> অবশ্যই <b>Main Reward Pool</b>-এর আইডি ব্যবহার করবেন, Sprint Round-এর নয়। মোবাইলে এটি করা কঠিন — পিসি প্রয়োজন। প্রতি সিজনের জন্য একটি আইডি একবারই সেট করতে হয়।"
+        ),
+        "btn_evid_guide": "📖 ইভেন্ট আইডি কোথা থেকে পাবেন",
+        "btn_evid_enter_now": "🆔 এখন ইভেন্ট আইডি দিন",
+        "btn_evid_try_another": "🔄 অন্য আইডি চেষ্টা করুন",
+        "btn_evid_retry_probe": "🔄 আবার যাচাই করুন",
+        "btn_evid_confirm_save": "✅ নিশ্চিত ও সেভ করুন",
+        "btn_evid_save_unverified": "⚠️ অযাচাইকৃত হিসেবে সেভ করুন",
+        "btn_evid_next_missing": "➡️ পরবর্তী: {short_title}",
+        "evid_bad_format_empty": "❌ ইভেন্ট আইডি খালি রাখা যাবে না। শুধু সংখ্যা দিন (উদাহরণ: <code>100048970</code>)। কিছু সেভ হয়নি।",
+        "evid_bad_format_not_digits": "❌ অবৈধ ফরম্যাট: ইভেন্ট আইডিতে <b>শুধু ইংরেজি সংখ্যা</b> থাকতে হবে (অক্ষর, স্পেস বা লিংক নয় — উদাহরণ: <code>100048970</code>)। কিছু সেভ হয়নি।",
+        "evid_bad_format_out_of_range": "❌ দৈর্ঘ্য সঠিক নয়: ইভেন্ট আইডি ৬–১৫ সংখ্যার হতে হবে (উদাহরণ: <code>100048970</code>)। কিছু সেভ হয়নি।",
+        "evid_probing": "🔍 বাইন্যান্সে ইভেন্ট আইডি <code>{rid}</code> যাচাই করা হচ্ছে (১ পেজ প্রোব)…",
+        "evid_wrong_id": (
+            "❌ <b>এই ইভেন্ট আইডিটি ভুল মনে হচ্ছে:</b> {reason}।\n"
+            "অনুগ্রহ করে যাচাই করে অন্য আইডি চেষ্টা করুন।\n\n"
+            "<i>কিছু সেভ করা হয়নি।</i>"
+        ),
+        "evid_reason_http_illegal_param": "বাইন্যান্স এই আইডিটি প্রত্যাখ্যান করেছে (HTTP এরর / অবৈধ প্যারামিটার: {detail})",
+        "evid_reason_api_rejected": "বাইন্যান্স API এই আইডিটি গ্রহণ করেনি ({detail})",
+        "evid_reason_empty_data": "বাইন্যান্স এই আইডির জন্য কোনো ডেটা ফেরত দেয়নি ({detail})",
+        "evid_reason_row_resource_id_mismatch": "প্রাপ্ত লিডারবোর্ড সারির resourceId এই আইডির সাথে মেলেনি ({detail})",
+        "evid_warn_zero_eligible_running": "চলমান ইভেন্টে ০ জন যোগ্য/র‍্যাংকড অংশগ্রহণকারী দেখাচ্ছে ({detail}) — আইডি ভুল বা খালি হতে পারে",
+        "evid_warn_upcoming_empty": "এখনো ০ জন র‍্যাংকড (আসন্ন ইভেন্ট এখনো শুরু হয়নি)",
+        "evid_warn_updated_time_missing": "লিডারবোর্ডের updatedTime নেই বা ০ — আইডি ভুল বা নিষ্ক্রিয় হতে পারে",
+        "evid_warn_updated_time_before_start": "লিডারবোর্ডের updatedTime এই ইভেন্ট শুরুর আগের ({detail}) — সম্ভবত অন্য ইভেন্টের আইডি",
+        "evid_warn_updated_time_after_end": "লিডারবোর্ডের updatedTime এই ইভেন্টের সময়কালের অনেক বাইরে ({detail}) — সম্ভবত অন্য ইভেন্টের আইডি",
+        "evid_warn_duplicate_other_event": "এই আইডি ইতিমধ্যেই অন্য একটি ইভেন্টে ব্যবহৃত হয়েছে ({detail})",
+        "evid_warn_sprint_pattern_proximity": "সতর্কতা (আনুমানিক): এই আইডিটি আরেকটি Main ID-র খুব কাছাকাছি ({detail}) — এটি Sprint Round-এর আইডি হতে পারে, Main Reward Pool নয়",
+        "evid_warn_sprint_scale_heuristic": "সতর্কতা (আনুমানিক): ডেটা/রিওয়ার্ড ধরন Sprint Round (শুধু Top 5)-এর মতো দেখাচ্ছে, Main Reward Pool নয়",
+        "evid_warn_low_ranked_for_age": "সতর্কতা (আনুমানিক): ইভেন্টের সময়ের তুলনায় র‍্যাংকড সংখ্যা অস্বাভাবিক কম ({detail}) — Sprint বা অন্য ইভেন্ট হতে পারে",
+        "evid_warn_top_vol_below_min": "ক্রস-চেক সতর্কতা: Top 1 ভলিউম এই ইভেন্টের সর্বনিম্ন ভলিউমের চেয়ে কম ({detail})",
+        "evid_warn_volumes_not_descending": "ক্রস-চেক সতর্কতা: র‍্যাংক অনুযায়ী ভলিউম বড় থেকে ছোট ক্রমে নেই ({detail})",
+        "evid_warning_screen": (
+            "❌ <b>এই ইভেন্ট আইডিটি ভুল মনে হচ্ছে / গুরুতর সতর্কতা আছে:</b>\n"
+            "{warnings_block}\n\n"
+            "<b>ইভেন্ট:</b> {title}\n"
+            "<b>প্রদত্ত আইডি:</b> <code>{rid}</code>\n"
+            "{probe_summary}\n\n"
+            "<i>কিছু সেভ করা হয়নি। অনুগ্রহ করে যাচাই করে অন্য আইডি চেষ্টা করুন (নিশ্চিত হলে কেবল \"অযাচাইকৃত হিসেবে সেভ করুন\" চাপুন)।</i>"
+        ),
+        "evid_blocked_screen": (
+            "⚠️ <b>যাচাইকরণ সম্পূর্ণ করা যায়নি</b> (এটি \"ভুল আইডি\" নয়)\n\n"
+            "<b>ইভেন্ট:</b> {title}\n"
+            "<b>প্রদত্ত আইডি:</b> <code>{rid}</code>\n"
+            "<b>কারণ:</b> বাইন্যান্স প্রোব রেট-লিমিট, ব্লক বা নেটওয়ার্ক সমস্যায় পড়েছে (<code>{detail}</code>)। বিস্তারিত এরর লগে সংরক্ষিত।\n\n"
+            "একটু পরে আবার যাচাই করুন অথবা আপাতত <b>অযাচাইকৃত</b> হিসেবে সেভ করুন।"
+        ),
+        "evid_confirm_screen": (
+            "✅ <b>লাইভ যাচাই সফল — অনুগ্রহ করে ইভেন্টটি মিলিয়ে নিশ্চিত করুন</b>\n\n"
+            "<b>ইভেন্ট:</b> {title}\n"
+            "<b>প্রদত্ত আইডি:</b> <code>{rid}</code>\n"
+            "{probe_summary}\n\n"
+            "ℹ️ <i>সতর্কতা: অন্য কোনো টুর্নামেন্টের বৈধ বাইন্যান্স আইডিও প্রযুক্তিগত যাচাইয়ে পাস করতে পারে। "
+            "সেভ করার আগে উপরের র‍্যাংকড সংখ্যা, Top 1 ভলিউম এবং আপডেট সময় এই ইভেন্টের সাথে মেলে কিনা নিশ্চিত করুন।</i>"
+        ),
+        "evid_probe_summary_block": (
+            "• র‍্যাংকড অংশগ্রহণকারী: <b>{ranked}</b>\n"
+            "• Top 1 ভলিউম: <b>{top_vol}</b>\n"
+            "• লিডারবোর্ড আপডেট: <b>{updated}</b>"
+        ),
+        "evid_saved_verified_summary": (
+            "✅ <b>ইভেন্ট আইডি সেভ ও লক হয়েছে 🔒</b>\n\n"
+            "<b>ইভেন্ট:</b> {title}\n"
+            "<b>ইভেন্ট আইডি:</b> <code>{rid}</code> (যাচাইকৃত)\n"
+            "{lb_summary}\n"
+            "{next_note}"
+        ),
+        "evid_saved_unverified_summary": (
+            "⚠️ <b>ইভেন্ট আইডি অযাচাইকৃত হিসেবে সেভ ও লক হয়েছে 🔒</b>\n\n"
+            "<b>ইভেন্ট:</b> {title}\n"
+            "<b>ইভেন্ট আইডি:</b> <code>{rid}</code> (<b>অযাচাইকৃত</b>)\n"
+            "<i>অ্যাডমিন ওভাররাইডে সেভ হয়েছে। যেকোনো সময় 🔄 লিডারবোর্ড আপডেট বা পুনরায় যাচাই করতে পারবেন।</i>\n"
+            "{next_note}"
+        ),
+        "evid_all_remaining_done": "\n🎉 সব চলমান/আসন্ন স্পট টুর্নামেন্টে এখন ইভেন্ট আইডি সেট করা হয়েছে!",
+        "evid_remaining_prompt": "\n📌 আরও <b>{remaining_bn}টি</b> স্পট টুর্নামেন্টে ইভেন্ট আইডি বাকি আছে। চালিয়ে যেতে নিচে <b>পরবর্তী</b> ট্যাপ করুন।",
+        "evid_stale_notice": "⚠️ এই ইভেন্ট আইডি স্ক্রিনটি পুরানো বা অন্য ইভেন্টের ছিল। কিছু সেভ করা হয়নি।",
         "generic_user_error": "দুঃখিত, আপনার অনুরোধ প্রসেস করতে সাময়িক সমস্যা হয়েছে। একটু পরে আবার চেষ্টা করুন।",
         "err_logs_header": (
             "🧾 <b>এরর লগ</b> (ফিল্টার: <b>{filter}</b>)\n\n"
@@ -752,6 +1020,15 @@ STRINGS: dict[str, dict[str, str]] = {
         "err_download_empty": "ডাউনলোড করার মতো কোনো এরর লগ এখনো নেই।",
         "err_clear_confirm": "ডাটাবেস থেকে সব এরর লগ মুছে ফেলবেন? এটি আর ফেরানো যাবে না।",
         "err_cleared_ok": "🗑 মোট <b>{count}</b> টি এরর লগ মুছে ফেলা হয়েছে।",
+        "gemini_err_not_configured": "⚠️ Gemini AI কনফিগার করা নেই (Render Environment-এ GEMINI_API_KEY সেট করুন)। AI ছাড়াই বট চলবে।",
+        "gemini_err_auth_invalid": "⚠️ Gemini API কী অবৈধ বা অনুমতি নেই (HTTP {status})। Render Environment-এ GEMINI_API_KEY যাচাই করুন। বিস্তারিত এরর লগে আছে।",
+        "gemini_err_model_not_found": "⚠️ Gemini মডেল '{model}' পাওয়া যায়নি বা আপনার API কী/টিয়ারে সমর্থিত নয় (HTTP {status})। Render Environment-এ GEMINI_MODEL যাচাই করুন। বিস্তারিত এরর লগে আছে।",
+        "gemini_err_quota": "⚠️ Gemini কোটা শেষ বা রেট লিমিট হয়েছে (HTTP {status})। কিছুক্ষণ পর আবার চেষ্টা করুন। বিস্তারিত এরর লগে আছে।",
+        "gemini_err_timeout_network": "⚠️ Gemini অনুরোধে টাইমআউট বা নেটওয়ার্ক ত্রুটি হয়েছে। একটু পরে আবার চেষ্টা করুন। বিস্তারিত এরর লগে আছে।",
+        "gemini_err_schema": "⚠️ Gemini-র উত্তর JSON/স্কিমা যাচাইয়ে ব্যর্থ হয়েছে। বিস্তারিত এরর লগে আছে।",
+        "gemini_err_numbers_unverified": "⚠️ অফিসিয়াল তথ্যের সংখ্যার সাথে না মেলায় Gemini ড্রাফট বাতিল করা হয়েছে। বিস্তারিত এরর লগে আছে।",
+        "gemini_err_http": "⚠️ Gemini অনুরোধ ব্যর্থ হয়েছে (HTTP {status}, মডেল '{model}')। বিস্তারিত এরর লগে আছে।",
+        "gemini_err_unknown": "⚠️ Gemini অনুরোধ ব্যর্থ হয়েছে (বিস্তারিত এরর লগে দেখুন)। AI ছাড়াই বট চলবে।",
         "rate_limited_toast": "অনুগ্রহ করে একটু অপেক্ষা করে আবার চাপুন।",
         "invalid_callback_toast": "এই বাটনটি পুরানো বা অবৈধ।",
         "btn_prev_page": "◀️ আগের",
@@ -804,6 +1081,11 @@ STRINGS: dict[str, dict[str, str]] = {
         ),
         "lb_update_failed": "⚠️ লিডারবোর্ড আপডেট ব্যর্থ — আগের সঠিক ডেটা রাখা হয়েছে (এরর লগে সংরক্ষিত)।",
         "btn_admin_ai_bn_draft": "🤖 AI বাংলা ড্রাফট",
+        "btn_admin_join_guide": "📘 জয়েন গাইড (BN/EN)",
+        "btn_admin_preview_card": "👁️ ইউজার কার্ড প্রিভিউ",
+        "btn_admin_edit_guide_bn": "✏️ বাংলা গাইড এডিট",
+        "btn_admin_edit_guide_en": "✏️ ইংরেজি গাইড এডিট",
+        "btn_admin_regen_guide": "🔄 গাইড রিজেনারেট",
         "btn_admin_set_after_1000": "📊 Top 1,000-পরবর্তী ডেটা সেট",
         "btn_admin_approve_publish": "✅ অনুমোদন ও পাবলিশ",
         "admin_after_1000_prompt": (
@@ -993,6 +1275,13 @@ STRINGS: dict[str, dict[str, str]] = {
         "wiz_validation_failed": "❌ যাচাই ব্যর্থ হয়েছে:\n{errors}",
     },
 }
+
+
+_BN_DIGITS = str.maketrans("0123456789", "০১২৩৪৫৬৭৮৯")
+
+
+def to_bn_digits(value: int | str) -> str:
+    return str(value).translate(_BN_DIGITS)
 
 
 def normalize_lang(lang: str | None) -> str:

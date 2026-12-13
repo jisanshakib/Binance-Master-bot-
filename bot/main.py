@@ -16,7 +16,7 @@ from bot.checkers.announcements import AnnouncementChecker
 from bot.checkers.http_client import OfficialBinanceClient
 from bot.checkers.leaderboard import LeaderboardChecker
 from bot.checkers.onchain import OnChainChecker, RpcPool
-from bot.config import Settings, configure_logging, load_settings
+from bot.config import BOT_VERSION, Settings, configure_logging, load_settings
 from bot.db import Database
 from bot.formatting import format_utc_dhaka
 from bot.handlers.admin import register_admin_handlers
@@ -28,8 +28,10 @@ from bot.i18n import normalize_lang, t
 from bot.security import RateLimiter
 from bot.services.error_log import ErrorLogService
 from bot.services.events import EventService
+from bot.services.explanation import EventExplanationService
 from bot.services.gemini import GeminiAdvisor
 from bot.services.notify import NotificationService
+from bot.services.prices import TokenPriceService
 from bot.services.scanner import FullScanService
 
 logger = logging.getLogger(__name__)
@@ -122,6 +124,11 @@ def build_application(settings: Settings) -> Application:
                 "owner configured: %s",
                 "yes" if settings.owner_telegram_id > 0 else "no",
             )
+            logger.info(
+                "gemini configured: %s | model=%s",
+                "yes" if bool(settings.gemini_api_key) else "no",
+                settings.gemini_model,
+            )
             logger.info("Connecting to Supabase PostgreSQL via %s", settings.safe_db_target())
             await db.open()
             await db.verify_connection_and_schema()
@@ -165,19 +172,44 @@ def build_application(settings: Settings) -> Application:
             model=settings.gemini_model,
             redactor=error_log.redactor,
             db=db,
+            error_log=error_log,
+        )
+        health_state.set_gemini(gemini)
+        price_service = TokenPriceService(
+            http_client=http_client,
+            error_log=error_log,
+            cache=cache,
         )
         notifier = NotificationService(
-            db=db, bot=app.bot, cache=cache, error_log=error_log
+            db=db,
+            bot=app.bot,
+            cache=cache,
+            error_log=error_log,
+            owner_telegram_id=settings.owner_telegram_id,
+            price_service=price_service,
+        )
+        explanation_service = EventExplanationService(
+            db=db, gemini=gemini, cache=cache, error_log=error_log
         )
         event_service = EventService(
-            db=db, notifier=notifier, cache=cache, error_log=error_log
+            db=db,
+            notifier=notifier,
+            cache=cache,
+            error_log=error_log,
+            explanation_service=explanation_service,
         )
 
         ann_checker = AnnouncementChecker(
             http_client, event_service, db, error_log=error_log, gemini=gemini
         )
         lb_checker = LeaderboardChecker(
-            http_client, db, notifier, cache=cache, error_log=error_log
+            http_client,
+            db,
+            notifier,
+            cache=cache,
+            error_log=error_log,
+            price_service=price_service,
+            probe_interval_seconds=settings.leaderboard_probe_seconds,
         )
         onchain_checker = OnChainChecker(
             rpc_pool, db, cache=cache, error_log=error_log
@@ -207,6 +239,8 @@ def build_application(settings: Settings) -> Application:
         app.bot_data["rate_limiter"] = rate_limiter
         app.bot_data["error_log"] = error_log
         app.bot_data["gemini"] = gemini
+        app.bot_data["price_service"] = price_service
+        app.bot_data["explanation_service"] = explanation_service
         app.bot_data["notifier"] = notifier
         app.bot_data["event_service"] = event_service
         app.bot_data["checkers"] = checkers
@@ -233,8 +267,8 @@ def build_application(settings: Settings) -> Application:
         scheduler.add_job(
             _bounded,
             "interval",
-            args=[lb_checker.run_once],
-            seconds=settings.leaderboard_poll_seconds,
+            args=[lb_checker.run_probe_cycle],
+            seconds=settings.leaderboard_probe_seconds,
             id="leaderboard",
             max_instances=1,
             coalesce=True,
@@ -265,6 +299,15 @@ def build_application(settings: Settings) -> Application:
             coalesce=True,
         )
         scheduler.add_job(
+            _bounded,
+            "interval",
+            args=[explanation_service.process_pending_and_backfill],
+            seconds=300,
+            id="join_guide_backfill",
+            max_instances=1,
+            coalesce=True,
+        )
+        scheduler.add_job(
             log_heartbeat,
             "interval",
             seconds=settings.heartbeat_seconds,
@@ -273,22 +316,37 @@ def build_application(settings: Settings) -> Application:
             coalesce=True,
         )
         scheduler.start()
+        # Immediate non-blocking startup catch-up light probe so restarts pick up changes right away
+        app.bot_data["startup_probe_task"] = asyncio.create_task(
+            _bounded(lb_checker.run_startup_catchup_probe)
+        )
+        if gemini.enabled:
+            app.bot_data["startup_guide_backfill_task"] = asyncio.create_task(
+                _bounded(explanation_service.process_pending_and_backfill)
+            )
         health_state.set_bot_polling(True)
         await health_state.refresh_if_stale(force=True)
         await error_log.log(
             severity="INFO",
             component="main",
             error_type="WorkerStarted",
-            message="Worker initialized and background scheduler started",
+            message=f"Worker v{BOT_VERSION} initialized and background scheduler started",
             bot_action="resumed from Supabase without duplicate notifications",
         )
         logger.info(
-            "Worker started at %s (no re-notification of old events; resuming from Supabase)",
+            "Worker v%s started at %s (no re-notification of old events; resuming from Supabase)",
+            BOT_VERSION,
             datetime.now(timezone.utc).isoformat(),
         )
 
     async def post_shutdown(app: Application) -> None:
         health_state.set_bot_polling(False)
+        startup_task = app.bot_data.get("startup_probe_task")
+        if startup_task is not None and not startup_task.done():
+            startup_task.cancel()
+        guide_task = app.bot_data.get("startup_guide_backfill_task")
+        if guide_task is not None and not guide_task.done():
+            guide_task.cancel()
         if scheduler.running:
             scheduler.shutdown(wait=False)
         await health_server.stop()

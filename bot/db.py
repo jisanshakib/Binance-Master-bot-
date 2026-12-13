@@ -638,6 +638,51 @@ class Database:
             )
             return [dict(r) for r in await cur.fetchall()]
 
+    async def list_spot_events_for_event_id_setup(
+        self, language: str = "en"
+    ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+        """Return running + upcoming published Spot Tournament events (running first, newest first)."""
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                """
+                SELECT e.*,
+                       COALESCE(d_req.title, d_en.title) AS d_title,
+                       COALESCE(d_req.short_title, d_en.short_title) AS d_short_title,
+                       COALESCE(d_req.how_to_join, d_en.how_to_join) AS d_how_to_join,
+                       COALESCE(d_req.reward_text, d_en.reward_text) AS d_reward_text,
+                       COALESCE(d_req.rank_table_json, d_en.rank_table_json) AS d_rank_table_json,
+                       COALESCE(d_req.extra_json, d_en.extra_json) AS d_extra_json
+                FROM events e
+                LEFT JOIN event_details d_req
+                    ON d_req.event_id = e.id AND d_req.language = %s
+                LEFT JOIN event_details d_en
+                    ON d_en.event_id = e.id AND d_en.language = 'en'
+                WHERE e.event_type = 'spot_tournament'
+                  AND e.status IN ('running', 'upcoming')
+                  AND e.is_hidden = false
+                  AND e.needs_review = false
+                ORDER BY
+                    CASE e.status WHEN 'running' THEN 0 ELSE 1 END,
+                    e.start_at DESC,
+                    e.created_at DESC
+                """,
+                (language,),
+            )
+            results: list[tuple[dict[str, Any], dict[str, Any]]] = []
+            for row in await cur.fetchall():
+                detail = {
+                    "event_id": row["id"],
+                    "language": language,
+                    "title": row.pop("d_title") or "",
+                    "short_title": row.pop("d_short_title") or "",
+                    "how_to_join": row.pop("d_how_to_join") or "",
+                    "reward_text": row.pop("d_reward_text") or "",
+                    "rank_table_json": row.pop("d_rank_table_json") or [],
+                    "extra_json": row.pop("d_extra_json") or {},
+                }
+                results.append((dict(row), detail))
+            return results
+
     async def list_published_non_ended_events(self) -> list[dict[str, Any]]:
         async with self._tx() as conn:
             cur = await conn.execute(
