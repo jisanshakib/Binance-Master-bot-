@@ -163,11 +163,12 @@ async def test_acceptance_02_exact_category_tree() -> None:
     u_menu = FakeUpdate(user_id=2002, text="/menu")
     await start_handlers.menu_command(u_menu, ctx)
     btns = extract_button_texts(u_menu.effective_message.replies[0]["reply_markup"])
-    assert len(btns) == 4
+    assert len(btns) == 5
     assert btns == [
         "🏦 Binance Internal",
         "🌐 Binance Web3",
         "⚡ Binance Alpha",
+        "🧮 Reward Calculator",
         "⚙️ Profile / Settings",
     ]
 
@@ -217,6 +218,7 @@ async def test_acceptance_03_no_typed_search_returns_main_menu() -> None:
         "🏦 Binance Internal",
         "🌐 Binance Web3",
         "⚡ Binance Alpha",
+        "🧮 Reward Calculator",
         "⚙️ Profile / Settings",
     ]
 

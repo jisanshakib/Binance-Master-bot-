@@ -395,9 +395,9 @@ async def test_html_escaping_and_entity_error_plain_fallback_without_raw_url() -
 
 def test_version_bumped_and_dhaka_compact_time_formatting() -> None:
     """Verify BOT_VERSION bumped to 1.4.5 for deploy verification and exact BN/EN Dhaka formatting."""
-    assert BOT_VERSION == "1.4.7"
+    assert BOT_VERSION == "1.5.0"
     hs = HealthState()
-    assert hs.build_payload()["version"] == "1.4.7"
+    assert hs.build_payload()["version"] == "1.5.0"
 
     dt_afternoon = datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc)
     dt_morning = datetime(2026, 12, 13, 0, 59, tzinfo=timezone.utc)

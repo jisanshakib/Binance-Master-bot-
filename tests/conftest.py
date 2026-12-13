@@ -408,6 +408,45 @@ class InMemoryDatabase:
         pairs.sort(key=_sort_key)
         return pairs
 
+    async def list_running_spot_events_with_details(
+        self, language: str
+    ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+        pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        for ev in self.store.events.values():
+            if (
+                ev["event_type"] == "spot_tournament"
+                and ev["status"] == "running"
+                and not ev["is_hidden"]
+                and not ev["needs_review"]
+            ):
+                det = (
+                    self.store.event_details.get((str(ev["id"]), language))
+                    or self.store.event_details.get((str(ev["id"]), "en"))
+                )
+                pairs.append(
+                    (
+                        copy.deepcopy(ev),
+                        copy.deepcopy(det)
+                        if det
+                        else {
+                            "event_id": ev["id"],
+                            "language": language,
+                            "title": "",
+                            "short_title": "",
+                            "how_to_join": "",
+                            "reward_text": "",
+                            "rank_table_json": [],
+                            "extra_json": {},
+                        },
+                    )
+                )
+        pairs.sort(
+            key=lambda p: p[0]["end_at"].timestamp()
+            if isinstance(p[0].get("end_at"), datetime)
+            else float("inf")
+        )
+        return pairs
+
     async def list_published_non_ended_events(self) -> list[dict[str, Any]]:
         return [
             copy.deepcopy(e)
@@ -416,6 +455,30 @@ class InMemoryDatabase:
             and not e["is_hidden"]
             and not e["needs_review"]
         ]
+
+    async def list_published_non_ended_events_with_both_details(
+        self,
+    ) -> list[tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]]:
+        out: list[tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]] = []
+        evs = [
+            e
+            for e in self.store.events.values()
+            if e["status"] in ("running", "upcoming")
+            and not e["is_hidden"]
+            and not e["needs_review"]
+        ]
+        for ev in evs:
+            ev_id = str(ev["id"])
+            det_en = self.store.event_details.get((ev_id, "en"))
+            det_bn = self.store.event_details.get((ev_id, "bn"))
+            out.append(
+                (
+                    copy.deepcopy(ev),
+                    copy.deepcopy(det_en) if det_en else None,
+                    copy.deepcopy(det_bn) if det_bn else None,
+                )
+            )
+        return out
 
     async def insert_event_with_details(
         self,
@@ -823,6 +886,16 @@ class InMemoryDatabase:
     async def get_user_session(self, user_id: int) -> dict[str, Any] | None:
         row = self.store.user_sessions.get(int(user_id))
         return copy.deepcopy(row) if row else None
+
+    async def get_user_sessions_batch(
+        self, user_ids: list[int] | set[int] | tuple[int, ...]
+    ) -> dict[int, dict[str, Any]]:
+        out: dict[int, dict[str, Any]] = {}
+        for uid in user_ids:
+            row = self.store.user_sessions.get(int(uid))
+            if row is not None:
+                out[int(uid)] = copy.deepcopy(row)
+        return out
 
     async def delete_user_session(self, user_id: int) -> None:
         self.store.user_sessions.pop(int(user_id), None)

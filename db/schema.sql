@@ -1,7 +1,7 @@
 -- ============================================================================
 -- Binance Events Telegram Bot — ONE Complete Database SQL File (db/schema.sql)
 -- ============================================================================
--- Schema Version : 1.4.3
+-- Schema Version : 1.5.0
 -- Last Updated   : 2026-12-13
 --
 -- WHAT THIS FILE IS (Simple Guide):
@@ -342,11 +342,17 @@ CREATE INDEX IF NOT EXISTS idx_events_status_subcat_end
 CREATE INDEX IF NOT EXISTS idx_events_status_hidden_subcat_end
     ON public.events (status, is_hidden, subcategory_id, end_at);
 
+CREATE INDEX IF NOT EXISTS idx_events_type_status_hidden_end
+    ON public.events (event_type, status, is_hidden, end_at);
+
 CREATE INDEX IF NOT EXISTS idx_events_source_id
     ON public.events (source, source_event_id);
 
 CREATE INDEX IF NOT EXISTS idx_events_official_url
     ON public.events (official_url);
+
+CREATE INDEX IF NOT EXISTS idx_events_official_url_rtrim
+    ON public.events (rtrim(official_url, '/'));
 
 CREATE INDEX IF NOT EXISTS idx_leaderboard_event_fetched
     ON public.leaderboard_snapshots (event_id, fetched_at DESC);
@@ -359,6 +365,10 @@ CREATE INDEX IF NOT EXISTS idx_defi_mints_event_recipient
 
 CREATE INDEX IF NOT EXISTS idx_users_notifications_on
     ON public.users (notifications_on);
+
+CREATE INDEX IF NOT EXISTS idx_users_notifiable
+    ON public.users (id)
+    WHERE notifications_on = true AND is_blocked = false;
 
 CREATE INDEX IF NOT EXISTS idx_users_username_lower
     ON public.users (lower(username));

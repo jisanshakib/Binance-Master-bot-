@@ -262,17 +262,28 @@ async def test_multi_statement_methods_use_single_checkout_and_single_transactio
     assert pool2.checkouts == 1
     assert pool2.log.count("BEGIN") == 1
 
-    # 3. get_event_with_detail: event + detail in 1 checkout, 1 tx
+    # 3. get_event_with_detail: single-JOIN event + detail in 1 checkout, 1 tx, 1 query
     pool3 = _SpyPool(
         [
             _SpyCursor(),
-            _SpyCursor({"id": "00000000-0000-0000-0000-000000000001"}),
-            _SpyCursor({"event_id": "00000000-0000-0000-0000-000000000001", "language": "en"}),
+            _SpyCursor(
+                {
+                    "id": "00000000-0000-0000-0000-000000000001",
+                    "d_language": "en",
+                    "d_title": "Test Event",
+                    "d_short_title": "Test",
+                    "d_how_to_join": "Join",
+                    "d_reward_text": "100 BNB",
+                    "d_rank_table_json": [],
+                    "d_extra_json": {},
+                }
+            ),
         ]
     )
     db._pool = pool3  # type: ignore[assignment]
     ev, det = await db.get_event_with_detail("00000000-0000-0000-0000-000000000001", "en")
     assert ev["id"] == det["event_id"]
+    assert det["language"] == "en"
     assert pool3.checkouts == 1
 
     # 4. get_error_logs_summary: error_logs aggregate + checker_state in 1 checkout, 1 tx

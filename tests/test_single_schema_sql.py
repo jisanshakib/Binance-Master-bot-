@@ -33,8 +33,8 @@ def _strip_sql_comments(sql: str) -> str:
 
 def test_single_schema_sql_contains_all_tables_columns_constraints_indexes_and_header() -> None:
     """Audit code vs db/schema.sql: every required table, column, component, and unique/dedupe index is present."""
-    assert BOT_VERSION == "1.4.7"
-    assert HealthState().build_payload()["version"] == "1.4.7"
+    assert BOT_VERSION == "1.5.0"
+    assert HealthState().build_payload()["version"] == "1.5.0"
     assert SCHEMA_PATH.exists()
 
     raw_sql = SCHEMA_PATH.read_text(encoding="utf-8")
@@ -42,7 +42,7 @@ def test_single_schema_sql_contains_all_tables_columns_constraints_indexes_and_h
 
     # 1. Clear owner-friendly header comment with version, date, safe re-run, no data loss
     header = "\n".join(raw_sql.splitlines()[:25])
-    assert "1.4.3" in header
+    assert "1.5.0" in header
     assert "2026-12-13" in header
     assert "Supabase" in header
     assert "NO DATA LOSS" in header or "no data loss" in header.lower()
