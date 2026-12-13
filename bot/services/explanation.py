@@ -7,6 +7,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from bot.services.events import get_shared_event_detail_lock
 from bot.services.gemini import (
     GeminiAdvisor,
     compute_join_guide_source_hash,
@@ -56,6 +57,7 @@ class EventExplanationService:
         self.error_log = error_log
         self._event_locks: dict[str, asyncio.Lock] = {}
         self._queued_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._needs_rerun: set[str] = set()
 
     def _get_lock(self, event_id: str) -> asyncio.Lock:
         lock = self._event_locks.get(event_id)
@@ -91,40 +93,42 @@ class EventExplanationService:
         now_utc: datetime | None = None,
     ) -> None:
         """Mark unlocked BN/EN explanation metadata as pending without clobbering locked text."""
-        ev = await self.db.get_event(event_id)
-        if not ev:
-            return
-        det_en = await self.db.get_event_detail(event_id, "en")
-        if not det_en:
-            return
-        eff_hash = source_hash or compute_join_guide_source_hash(ev, det_en)
-        locked = list(ev.get("locked_fields") or [])
-        now_dt = now_utc or datetime.now(timezone.utc)
+        ev_id = str(event_id)
+        async with get_shared_event_detail_lock(ev_id):
+            ev = await self.db.get_event(ev_id)
+            if not ev:
+                return
+            det_en = await self.db.get_event_detail(ev_id, "en")
+            if not det_en:
+                return
+            eff_hash = source_hash or compute_join_guide_source_hash(ev, det_en)
+            locked = list(ev.get("locked_fields") or [])
+            now_dt = now_utc or datetime.now(timezone.utc)
 
-        for lang in ("en", "bn"):
-            if _is_guide_locked(locked, lang):
-                continue
-            det = det_en if lang == "en" else await self.db.get_event_detail(event_id, "bn")
-            if not det:
-                continue
-            extra = dict(det.get("extra_json") or {})
-            prev_meta = dict(extra.get("join_guide_meta") or {})
-            if (
-                prev_meta.get("status") == "ready"
-                and prev_meta.get("source_hash") == eff_hash
-                and (extra.get("join_guide_text") or "").strip()
-            ):
-                continue
-            extra["join_guide_meta"] = {
-                **prev_meta,
-                "status": "pending",
-                "source_hash": eff_hash,
-                "queued_at": now_dt.astimezone(timezone.utc).isoformat(),
-                "reason": reason[:120],
-            }
-            upd = dict(det)
-            upd["extra_json"] = extra
-            await self.db.upsert_event_detail(event_id, lang, upd)
+            for lang in ("en", "bn"):
+                if _is_guide_locked(locked, lang):
+                    continue
+                det = det_en if lang == "en" else await self.db.get_event_detail(ev_id, "bn")
+                if not det:
+                    continue
+                extra = dict(det.get("extra_json") or {})
+                prev_meta = dict(extra.get("join_guide_meta") or {})
+                if (
+                    prev_meta.get("status") == "ready"
+                    and prev_meta.get("source_hash") == eff_hash
+                    and (extra.get("join_guide_text") or "").strip()
+                ):
+                    continue
+                extra["join_guide_meta"] = {
+                    **prev_meta,
+                    "status": "pending",
+                    "source_hash": eff_hash,
+                    "queued_at": now_dt.astimezone(timezone.utc).isoformat(),
+                    "reason": reason[:120],
+                }
+                upd = dict(det)
+                upd["extra_json"] = extra
+                await self.db.upsert_event_detail(ev_id, lang, upd)
 
     def enqueue_event(self, event_id: str) -> bool:
         """Schedule non-blocking background explanation generation (deduplicated per event_id)."""
@@ -133,6 +137,7 @@ class EventExplanationService:
         ev_id = str(event_id)
         existing = self._queued_tasks.get(ev_id)
         if existing is not None and not existing.done():
+            self._needs_rerun.add(ev_id)
             return False
         try:
             loop = asyncio.get_running_loop()
@@ -141,10 +146,15 @@ class EventExplanationService:
 
         async def _runner() -> None:
             try:
-                await self.generate_for_event(ev_id)
+                for _ in range(2):
+                    self._needs_rerun.discard(ev_id)
+                    await self.generate_for_event(ev_id)
+                    if ev_id not in self._needs_rerun:
+                        break
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Background join-guide task failed for event_id=%s: %s", ev_id, exc)
             finally:
+                self._needs_rerun.discard(ev_id)
                 self._queued_tasks.pop(ev_id, None)
 
         self._queued_tasks[ev_id] = loop.create_task(_runner())
@@ -195,7 +205,7 @@ class EventExplanationService:
             # Check source-hash cache for unlocked languages
             if not force:
                 en_ready = lock_en or self._is_lang_ready(det_en, source_hash)
-                bn_ready = lock_bn or (det_bn is not None and self._is_lang_ready(det_bn, source_hash))
+                bn_ready = lock_bn or det_bn is None or self._is_lang_ready(det_bn, source_hash)
                 if en_ready and bn_ready:
                     return {"status": "cached", "source_hash": source_hash}
 
@@ -211,13 +221,23 @@ class EventExplanationService:
                 )
                 return {"status": "pending", "reason": "not_configured"}
 
-            bundle = await self.gemini.generate_join_guide_bundle(
-                ev,
-                det_en,
-                source_hash=source_hash,
-                admin_id=admin_id,
-                event_id=ev_id,
-            )
+            try:
+                bundle = await self.gemini.generate_join_guide_bundle(
+                    ev,
+                    det_en,
+                    source_hash=source_hash,
+                    admin_id=admin_id,
+                    event_id=ev_id,
+                    bypass_cache=force,
+                )
+            except TypeError:
+                bundle = await self.gemini.generate_join_guide_bundle(
+                    ev,
+                    det_en,
+                    source_hash=source_hash,
+                    admin_id=admin_id,
+                    event_id=ev_id,
+                )
             if bundle is None:
                 failure = (
                     self.gemini.get_last_failure("join_guide")
@@ -229,6 +249,11 @@ class EventExplanationService:
                     if failure
                     else "generation_failed"
                 )
+                extra_delay = 0.0
+                if hasattr(self.gemini, "rate_limit_backoff_remaining"):
+                    extra_delay = max(extra_delay, float(self.gemini.rate_limit_backoff_remaining()))
+                if hasattr(self.gemini, "model_unavailable_remaining"):
+                    extra_delay = max(extra_delay, float(self.gemini.model_unavailable_remaining()))
                 await self._record_pending_failure(
                     ev_id,
                     det_en,
@@ -237,6 +262,7 @@ class EventExplanationService:
                     source_hash=source_hash,
                     reason=reason,
                     now_dt=now_dt,
+                    min_delay_seconds=extra_delay,
                 )
                 return {"status": "pending", "reason": reason, "failure": failure}
 
@@ -252,40 +278,46 @@ class EventExplanationService:
                 "next_retry_at": None,
             }
 
-            if not lock_en:
-                upd_en = dict(det_en)
-                ex_en = dict(det_en.get("extra_json") or {})
-                ex_en["join_guide_text"] = bundle.explanation_en
-                ex_en["join_guide_meta"] = dict(ready_meta)
-                upd_en["extra_json"] = ex_en
-                await self.db.upsert_event_detail(ev_id, "en", upd_en)
-                updated_langs.append("en")
+            # Re-read fresh EN/BN rows under shared detail lock so concurrent BN translations are NEVER clobbered!
+            async with get_shared_event_detail_lock(ev_id):
+                fresh_ev = await self.db.get_event(ev_id) or ev
+                fresh_locked = list(fresh_ev.get("locked_fields") or [])
+                fresh_lock_en = _is_guide_locked(fresh_locked, "en")
+                fresh_lock_bn = _is_guide_locked(fresh_locked, "bn")
 
-            if not lock_bn and det_bn is not None:
-                upd_bn = dict(det_bn)
-                ex_bn = dict(det_bn.get("extra_json") or {})
-                ex_bn["join_guide_text"] = bundle.explanation_bn
-                ex_bn["join_guide_meta"] = dict(ready_meta)
-                # Also fulfill pending BN title translation in the same batched call (respecting locks!)
-                if (
-                    ex_bn.get("bn_translation_pending")
-                    and bundle.title_bn
-                    and "bn.title" not in locked
-                    and "title" not in locked
-                ):
-                    upd_bn["title"] = bundle.title_bn
+                if not fresh_lock_en:
+                    fresh_en = await self.db.get_event_detail(ev_id, "en") or det_en
+                    upd_en = dict(fresh_en)
+                    ex_en = dict(fresh_en.get("extra_json") or {})
+                    ex_en["join_guide_text"] = bundle.explanation_en
+                    ex_en["join_guide_meta"] = dict(ready_meta)
+                    upd_en["extra_json"] = ex_en
+                    await self.db.upsert_event_detail(ev_id, "en", upd_en)
+                    updated_langs.append("en")
+
+                fresh_bn = await self.db.get_event_detail(ev_id, "bn") if det_bn is not None else None
+                if not fresh_lock_bn and fresh_bn is not None:
+                    upd_bn = dict(fresh_bn)
+                    ex_bn = dict(fresh_bn.get("extra_json") or {})
+                    ex_bn["join_guide_text"] = bundle.explanation_bn
+                    ex_bn["join_guide_meta"] = dict(ready_meta)
                     if (
-                        bundle.short_title_bn
-                        and "bn.short_title" not in locked
-                        and "short_title" not in locked
+                        ex_bn.get("bn_translation_pending")
+                        and not ex_bn.get("bn_translation_meta")
+                        and bundle.title_bn
+                        and "bn.title" not in fresh_locked
+                        and "title" not in fresh_locked
                     ):
-                        upd_bn["short_title"] = bundle.short_title_bn
-                    # Only mark full BN translation complete if dedicated full-field translation is not tracking it
-                    if not ex_bn.get("bn_translation_meta"):
-                        ex_bn["bn_translation_pending"] = False
-                upd_bn["extra_json"] = ex_bn
-                await self.db.upsert_event_detail(ev_id, "bn", upd_bn)
-                updated_langs.append("bn")
+                        upd_bn["title"] = bundle.title_bn
+                        if (
+                            bundle.short_title_bn
+                            and "bn.short_title" not in fresh_locked
+                            and "short_title" not in fresh_locked
+                        ):
+                            upd_bn["short_title"] = bundle.short_title_bn
+                    upd_bn["extra_json"] = ex_bn
+                    await self.db.upsert_event_detail(ev_id, "bn", upd_bn)
+                    updated_langs.append("bn")
 
             if self.cache is not None:
                 self.cache.invalidate_event(ev_id, ev.get("subcategory_id"))
@@ -318,26 +350,34 @@ class EventExplanationService:
         source_hash: str,
         reason: str,
         now_dt: datetime,
+        min_delay_seconds: float = 0.0,
     ) -> None:
-        for lang, det in (("en", det_en), ("bn", det_bn)):
-            if det is None or _is_guide_locked(locked, lang):
-                continue
-            extra = dict(det.get("extra_json") or {})
-            prev_meta = dict(extra.get("join_guide_meta") or {})
-            retries = int(prev_meta.get("retry_count") or 0) + 1
-            delay_s = RETRY_BACKOFF_SECONDS[min(retries - 1, len(RETRY_BACKOFF_SECONDS) - 1)]
-            next_retry = (now_dt + timedelta(seconds=delay_s)).astimezone(timezone.utc).isoformat()
-            extra["join_guide_meta"] = {
-                **prev_meta,
-                "status": "pending",
-                "source_hash": source_hash,
-                "retry_count": retries,
-                "last_error": str(reason)[:240],
-                "next_retry_at": next_retry,
-            }
-            upd = dict(det)
-            upd["extra_json"] = extra
-            await self.db.upsert_event_detail(event_id, lang, upd)
+        async with get_shared_event_detail_lock(str(event_id)):
+            for lang, fallback_det in (("en", det_en), ("bn", det_bn)):
+                if fallback_det is None or _is_guide_locked(locked, lang):
+                    continue
+                det = await self.db.get_event_detail(str(event_id), lang) or fallback_det
+                extra = dict(det.get("extra_json") or {})
+                prev_meta = dict(extra.get("join_guide_meta") or {})
+                retries = (
+                    int(prev_meta.get("retry_count") or 0) + 1
+                    if prev_meta.get("source_hash") == source_hash
+                    else 1
+                )
+                base_delay = float(RETRY_BACKOFF_SECONDS[min(retries - 1, len(RETRY_BACKOFF_SECONDS) - 1)])
+                delay_s = max(base_delay, float(min_delay_seconds))
+                next_retry = (now_dt + timedelta(seconds=delay_s)).astimezone(timezone.utc).isoformat()
+                extra["join_guide_meta"] = {
+                    **prev_meta,
+                    "status": "pending",
+                    "source_hash": source_hash,
+                    "retry_count": retries,
+                    "last_error": str(reason)[:240],
+                    "next_retry_at": next_retry,
+                }
+                upd = dict(det)
+                upd["extra_json"] = extra
+                await self.db.upsert_event_detail(event_id, lang, upd)
 
     async def process_pending_and_backfill(
         self, *, limit: int = 5, now_utc: datetime | None = None
@@ -376,15 +416,19 @@ class EventExplanationService:
 
             source_hash = compute_join_guide_source_hash(ev, det_en)
             en_ready = lock_en or self._is_lang_ready(det_en, source_hash)
-            bn_ready = lock_bn or (det_bn is not None and self._is_lang_ready(det_bn, source_hash))
+            bn_ready = lock_bn or det_bn is None or self._is_lang_ready(det_bn, source_hash)
             if en_ready and bn_ready:
                 stats["cached"] += 1
                 continue
 
-            # Check per-event retry backoff
-            meta_en = (det_en.get("extra_json") or {}).get("join_guide_meta") or {}
-            next_retry_dt = _parse_dt(meta_en.get("next_retry_at"))
-            if next_retry_dt is not None and now_dt < next_retry_dt and meta_en.get("source_hash") == source_hash:
+            # Check per-event retry backoff from whichever unlocked language carries it
+            meta_ref = (
+                (det_en.get("extra_json") or {}).get("join_guide_meta") or {}
+                if not lock_en
+                else ((det_bn.get("extra_json") or {}).get("join_guide_meta") or {} if det_bn else {})
+            )
+            next_retry_dt = _parse_dt(meta_ref.get("next_retry_at"))
+            if next_retry_dt is not None and now_dt < next_retry_dt and meta_ref.get("source_hash") == source_hash:
                 stats["skipped_backoff"] += 1
                 continue
 
@@ -410,13 +454,17 @@ class EventExplanationService:
                     break
         return stats
 
-    async def count_pending_explanations(self) -> dict[str, int]:
+    async def count_pending_explanations(
+        self,
+        *,
+        rows: list[tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]] | None = None,
+    ) -> dict[str, int]:
         """Return counts of active published events missing/pending BN or EN explanations."""
-        rows = await self._load_active_events_with_details()
+        eff_rows = rows if rows is not None else await self._load_active_events_with_details()
         pending_bn = 0
         pending_en = 0
         pending_events = 0
-        for ev, det_en, det_bn in rows:
+        for ev, det_en, det_bn in eff_rows:
             if not det_en:
                 continue
             locked = list(ev.get("locked_fields") or [])

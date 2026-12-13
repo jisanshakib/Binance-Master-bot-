@@ -42,6 +42,8 @@ def _safe_rpc_label(url: str) -> str:
 
 def decode_mint_log(log: dict[str, Any]) -> dict[str, Any] | None:
     """Decode an ERC-20 Transfer-from-zero log into a mint record (§7)."""
+    if not isinstance(log, dict) or log.get("removed") is True:
+        return None
     topics = log.get("topics") or []
     if len(topics) < 3:
         return None
@@ -56,13 +58,18 @@ def decode_mint_log(log: dict[str, Any]) -> dict[str, Any] | None:
 
     raw_log_index = log.get("logIndex")
     raw_block = log.get("blockNumber")
-    raw_data = log.get("data") or "0x0"
+    raw_data = log.get("data")
     if raw_log_index is None or raw_block is None:
         return None
+    if raw_data is None or (isinstance(raw_data, str) and raw_data.strip().lower() in ("", "0x")):
+        raw_data = "0x0"
 
-    log_index = int(raw_log_index, 16) if isinstance(raw_log_index, str) else int(raw_log_index)
-    block_number = int(raw_block, 16) if isinstance(raw_block, str) else int(raw_block)
-    amount_raw = int(raw_data, 16) if isinstance(raw_data, str) else int(raw_data)
+    try:
+        log_index = int(raw_log_index, 16) if isinstance(raw_log_index, str) else int(raw_log_index)
+        block_number = int(raw_block, 16) if isinstance(raw_block, str) else int(raw_block)
+        amount_raw = int(raw_data, 16) if isinstance(raw_data, str) else int(raw_data)
+    except (TypeError, ValueError):
+        return None
 
     recipient_hex = str(topics[2]).lower().removeprefix("0x")
     recipient = "0x" + recipient_hex[-40:].zfill(40)
@@ -118,7 +125,7 @@ class RpcPool:
         if not endpoints:
             raise RuntimeError(f"No healthy RPC endpoints available for chain_id={chain_id}")
 
-        last_err: Exception | None = None
+        last_err_safe: str | None = None
         for url in endpoints:
             self._req_id += 1
             payload = {
@@ -127,47 +134,64 @@ class RpcPool:
                 "method": method,
                 "params": params,
             }
+            host_label = _safe_rpc_label(url)
             try:
                 resp = await self._client.post(url, json=payload)
                 if resp.status_code == 429:
                     self._mark_rate_limited(url)
+                    last_err_safe = f"HTTP 429 on {host_label}"
                     continue
                 resp.raise_for_status()
                 body = resp.json()
+                if not isinstance(body, dict):
+                    last_err_safe = f"Non-dict JSON-RPC response on {host_label}"
+                    continue
                 if "error" in body and body["error"] is not None:
                     err_obj = body["error"]
-                    msg = str(err_obj.get("message", err_obj))
-                    code = err_obj.get("code")
+                    msg = str(err_obj.get("message", err_obj) if isinstance(err_obj, dict) else err_obj)
+                    code = err_obj.get("code") if isinstance(err_obj, dict) else None
                     if code == 429 or "rate limit" in msg.lower() or "too many requests" in msg.lower():
                         self._mark_rate_limited(url)
+                        last_err_safe = f"RPC 429 rate-limit on {host_label}"
                         continue
-                    raise RuntimeError(f"RPC error ({_safe_rpc_label(url)}): {msg}")
+                    raise RuntimeError(f"RPC error ({host_label}): {msg}")
                 return body.get("result")
             except httpx.HTTPError as exc:
-                last_err = exc
+                status_c = getattr(getattr(exc, "response", None), "status_code", None)
+                last_err_safe = (
+                    f"{type(exc).__name__}(status={status_c}) on {host_label}"
+                    if status_c is not None
+                    else f"{type(exc).__name__} on {host_label}"
+                )
                 logger.warning(
                     "RPC HTTP failure on %s (%s): %s",
-                    _safe_rpc_label(url),
+                    host_label,
                     method,
-                    type(exc).__name__,
+                    last_err_safe,
                 )
                 continue
             except Exception as exc:  # noqa: BLE001
-                last_err = exc
+                # Never embed raw RPC URL/path/query (which may carry API keys) in raised RuntimeError
+                safe_msg = str(exc)
+                if url and url in safe_msg:
+                    safe_msg = safe_msg.replace(url, host_label)
+                last_err_safe = f"{type(exc).__name__} on {host_label}: {safe_msg[:180]}"
                 logger.warning(
                     "RPC call failed on %s (%s): %s",
-                    _safe_rpc_label(url),
+                    host_label,
                     method,
-                    exc,
+                    last_err_safe,
                 )
                 continue
 
         raise RuntimeError(
-            f"All RPC endpoints failed for chain_id={chain_id} method={method}: {last_err}"
+            f"All RPC endpoints failed for chain_id={chain_id} method={method}: {last_err_safe or 'unknown'}"
         )
 
     async def get_latest_block(self, chain_id: int) -> int:
         res = await self.call(chain_id, "eth_blockNumber", [])
+        if not isinstance(res, str) or not res.strip():
+            raise RuntimeError(f"Invalid eth_blockNumber result for chain_id={chain_id}")
         return int(res, 16)
 
     async def get_mint_logs(
@@ -223,8 +247,22 @@ class OnChainChecker:
                 chain_id, token_address, start_block, end_block
             )
         except RuntimeError as exc:
+            err_low = str(exc).lower()
+            is_range_limit = any(
+                kw in err_low
+                for kw in (
+                    "block range",
+                    "too many",
+                    "limit",
+                    "exceed",
+                    "10000",
+                    "query returned more",
+                    "log response size",
+                    "max range",
+                )
+            )
             span = end_block - start_block + 1
-            if span <= 250:
+            if not is_range_limit or span <= 250:
                 raise
             mid = start_block + (span // 2) - 1
             logger.info(
@@ -245,13 +283,17 @@ class OnChainChecker:
         self,
         vault: dict[str, Any],
         target_block: int | None = None,
+        *,
+        max_chunks_per_run: int = 40,
     ) -> dict[str, Any]:
         """Incrementally scan a single vault and persist new mints + last_scanned_block."""
         event_id = vault["event_id"]
         chain_id = int(vault["chain_id"])
         token = str(vault["receipt_token"]).lower()
-        start_block = int(vault["start_block"])
+        start_block = int(vault.get("start_block") or 0)
         last_scanned = int(vault.get("last_scanned_block") or 0)
+        if start_block <= 0:
+            raise ValueError(f"Vault event_id={event_id} has invalid start_block={start_block}")
 
         if target_block is None:
             latest = await self.rpc.get_latest_block(chain_id)
@@ -266,7 +308,9 @@ class OnChainChecker:
 
         cursor = scan_from
         total_inserted = 0
-        while cursor <= safe_head:
+        chunks_done = 0
+        chunk_cap = max(1, int(max_chunks_per_run))
+        while cursor <= safe_head and chunks_done < chunk_cap:
             chunk_end = min(cursor + self.max_block_chunk - 1, safe_head)
             raw_logs = await self._fetch_chunk_resilient(
                 chain_id, token, cursor, chunk_end
@@ -276,6 +320,7 @@ class OnChainChecker:
                 total_inserted += await self.db.insert_defi_mints_batch(event_id, decoded)
             await self.db.update_vault_last_scanned_block(event_id, chunk_end)
             cursor = chunk_end + 1
+            chunks_done += 1
 
         if self.cache is not None:
             self.cache.invalidate_event(str(event_id))
@@ -334,4 +379,16 @@ class OnChainChecker:
         except Exception as exc:  # noqa: BLE001
             logger.exception("On-chain checker failed: %s", exc)
             await self.db.record_checker_run("onchain", False, str(exc))
+            if self.error_log is not None:
+                try:
+                    await self.error_log.log(
+                        severity="ERROR",
+                        component="onchain",
+                        error_type=type(exc).__name__,
+                        message=str(exc),
+                        exc=exc,
+                        bot_action="kept last good vault state, stopped onchain cycle",
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
         return scanned

@@ -5,16 +5,18 @@ from __future__ import annotations
 import logging
 import os
 import re
+import time
 from typing import Any, Iterable
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from dotenv import load_dotenv
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
-BOT_VERSION = "1.6.0"
+BOT_VERSION = "1.11.0"
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_LEADERBOARD_PROBE_SECONDS = 300
 MIN_LEADERBOARD_PROBE_SECONDS = 120
+EVENT_RETENTION_DAYS = 20
 
 
 def parse_owner_telegram_id(raw: Any) -> int:
@@ -63,7 +65,7 @@ class Settings(BaseModel):
     leaderboard_probe_seconds: int = Field(
         default=DEFAULT_LEADERBOARD_PROBE_SECONDS, ge=MIN_LEADERBOARD_PROBE_SECONDS
     )
-    leaderboard_poll_seconds: int = Field(default=DEFAULT_LEADERBOARD_PROBE_SECONDS, ge=60)
+    legacy_leaderboard_poll_env_value: str | None = Field(default=None)
     defi_onchain_poll_seconds: int = Field(default=900, ge=60)
     web3_poll_seconds: int = Field(default=600, ge=60)
     heartbeat_seconds: int = Field(default=300, ge=30)
@@ -123,7 +125,7 @@ class Settings(BaseModel):
 
         qs = parse_qs(parsed.query)
         sslmode = (qs.get("sslmode") or [""])[0].lower()
-        if sslmode != "require":
+        if sslmode not in ("require", "verify-ca", "verify-full"):
             raise ValueError(
                 "DATABASE_URL must include ?sslmode=require for encrypted Supabase connections."
             )
@@ -195,6 +197,12 @@ class Settings(BaseModel):
             raise ValueError(f"Unsupported LOG_LEVEL: {value}")
         return lvl
 
+    @model_validator(mode="after")
+    def validate_pool_bounds(self) -> Settings:
+        if self.db_pool_min > self.db_pool_max:
+            raise ValueError("db_pool_min must be <= db_pool_max")
+        return self
+
     def secrets_for_redaction(self) -> list[str]:
         """Return raw secret strings that must never appear in logs or exports."""
         items: list[str] = [self.bot_token, self.database_url]
@@ -206,21 +214,34 @@ class Settings(BaseModel):
             if url:
                 items.append(url)
                 parsed = urlparse(url)
-                # Also redact the API key path segment (e.g. /v2/<key>)
+                # Redact API key path segments (e.g. /v2/<key>) and query param values (?apikey=...)
                 for part in parsed.path.split("/"):
-                    if len(part) >= 16:
+                    if len(part) >= 12:
                         items.append(part)
-        # Also redact DB password component if present
+                for vals in parse_qs(parsed.query).values():
+                    for val in vals:
+                        if len(val) >= 8:
+                            items.append(val)
+        # Redact both raw (percent-encoded) and decoded DB password components
         parsed_db = urlparse(self.database_url)
         if parsed_db.password:
             items.append(parsed_db.password)
+            decoded_pw = unquote(parsed_db.password)
+            if decoded_pw and decoded_pw != parsed_db.password:
+                items.append(decoded_pw)
         return [s for s in items if s]
 
 
 class SecretRedactingFilter(logging.Filter):
-    """Logging filter that strips BOT_TOKEN, DATABASE_URL, and RPC keys."""
+    """Logging filter that strips BOT_TOKEN, DATABASE_URL, RPC keys, API keys, and tracebacks."""
 
     _TOKEN_RE = re.compile(r"\b\d{6,15}:[A-Za-z0-9_-]{25,}\b")
+    _DB_URI_RE = re.compile(r"(postgres(?:ql)?://[^:\s/@]+:)([^@\s/]+)(@)")
+    _GEMINI_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b")
+    _BEARER_RE = re.compile(r"(?i)(\bBearer\s+)([A-Za-z0-9._~+/-]{12,}=*)")
+    _KV_SECRET_RE = re.compile(
+        r"""(?i)(["']?\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|bot[_-]?token|gemini[_-]?api[_-]?key|private[_-]?key|seed[_-]?phrase|token)\b["']?\s*[=:]\s*["']?)([^\s,;\"'&}\]]+)"""
+    )
 
     def __init__(self, secrets: Iterable[str] = ()) -> None:
         super().__init__()
@@ -232,34 +253,61 @@ class SecretRedactingFilter(logging.Filter):
             if secret in out:
                 out = out.replace(secret, "[REDACTED]")
         out = self._TOKEN_RE.sub("[REDACTED_BOT_TOKEN]", out)
+        out = self._DB_URI_RE.sub(r"\1[REDACTED]\3", out)
+        out = self._GEMINI_KEY_RE.sub("[REDACTED_API_KEY]", out)
+        out = self._BEARER_RE.sub(r"\1[REDACTED]", out)
+        out = self._KV_SECRET_RE.sub(r"\1[REDACTED]", out)
         return out
+
+    def _redact_arg(self, arg: Any) -> Any:
+        if isinstance(arg, str):
+            return self._redact(arg)
+        if isinstance(arg, BaseException):
+            return self._redact(str(arg))
+        if isinstance(arg, (int, float, bool)) or arg is None:
+            return arg
+        return self._redact(str(arg))
 
     def filter(self, record: logging.LogRecord) -> bool:
         if isinstance(record.msg, str):
             record.msg = self._redact(record.msg)
+        else:
+            record.msg = self._redact(str(record.msg))
         if record.args:
             if isinstance(record.args, dict):
-                record.args = {
-                    k: self._redact(str(v)) if isinstance(v, str) else v
-                    for k, v in record.args.items()
-                }
+                record.args = {k: self._redact_arg(v) for k, v in record.args.items()}
             elif isinstance(record.args, tuple):
-                record.args = tuple(
-                    self._redact(str(a)) if isinstance(a, str) else a
-                    for a in record.args
-                )
+                record.args = tuple(self._redact_arg(a) for a in record.args)
+            else:
+                record.args = self._redact_arg(record.args)
+        if record.exc_text:
+            record.exc_text = self._redact(record.exc_text)
         return True
 
 
+class _RedactingUTCFormatter(logging.Formatter):
+    """UTC formatter (`Z` suffix = real UTC via time.gmtime) that redacts final lines including tracebacks."""
+
+    converter = time.gmtime  # type: ignore[assignment]
+
+    def __init__(self, fmt: str, datefmt: str, redactor: SecretRedactingFilter) -> None:
+        super().__init__(fmt=fmt, datefmt=datefmt)
+        self._redactor = redactor
+
+    def format(self, record: logging.LogRecord) -> str:
+        return self._redactor._redact(super().format(record))
+
+
 def configure_logging(level: str = "INFO", secrets: Iterable[str] = ()) -> None:
-    """Configure structured logging with secret redaction across all handlers."""
+    """Configure structured UTC logging with secret redaction across all handlers."""
     root = logging.getLogger()
     root.setLevel(getattr(logging, level.upper(), logging.INFO))
-    formatter = logging.Formatter(
+    redactor = SecretRedactingFilter(secrets)
+    formatter = _RedactingUTCFormatter(
         fmt="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
         datefmt="%Y-%m-%dT%H:%M:%SZ",
+        redactor=redactor,
     )
-    redactor = SecretRedactingFilter(secrets)
 
     if not root.handlers:
         handler = logging.StreamHandler()
@@ -269,6 +317,10 @@ def configure_logging(level: str = "INFO", secrets: Iterable[str] = ()) -> None:
     else:
         for handler in root.handlers:
             handler.setFormatter(formatter)
+            # Deduplicate any previously attached SecretRedactingFilter
+            handler.filters = [
+                f for f in handler.filters if not isinstance(f, SecretRedactingFilter)
+            ]
             handler.addFilter(redactor)
 
     # Silence noisy httpx/httpcore URL logging that could contain bot token or RPC keys
@@ -298,7 +350,7 @@ def load_settings(env_file: str | None = ".env") -> Settings:
         raise RuntimeError(str(exc)) from exc
 
     lb_probe_raw = os.getenv("LEADERBOARD_PROBE_SECONDS", "").strip()
-    legacy_poll_raw = os.getenv("LEADERBOARD_POLL_SECONDS", "").strip()
+    legacy_poll_raw = os.getenv("LEADERBOARD_POLL_SECONDS", "").strip() or None
     if lb_probe_raw:
         try:
             lb_probe = int(lb_probe_raw)
@@ -306,13 +358,14 @@ def load_settings(env_file: str | None = ".env") -> Settings:
             lb_probe = DEFAULT_LEADERBOARD_PROBE_SECONDS
     else:
         lb_probe = DEFAULT_LEADERBOARD_PROBE_SECONDS
-        if legacy_poll_raw:
-            logging.getLogger(__name__).warning(
-                "Ignoring legacy LEADERBOARD_POLL_SECONDS=%s for light probe; "
-                "using default %ds (set LEADERBOARD_PROBE_SECONDS to override).",
-                legacy_poll_raw,
-                DEFAULT_LEADERBOARD_PROBE_SECONDS,
-            )
+    if legacy_poll_raw:
+        logging.getLogger(__name__).warning(
+            "Legacy env var LEADERBOARD_POLL_SECONDS=%s is deprecated and IGNORED; "
+            "remove it from your environment. Effective light probe interval: %ds "
+            "(override with LEADERBOARD_PROBE_SECONDS).",
+            legacy_poll_raw,
+            max(lb_probe, MIN_LEADERBOARD_PROBE_SECONDS),
+        )
     if lb_probe < MIN_LEADERBOARD_PROBE_SECONDS:
         logging.getLogger(__name__).warning(
             "LEADERBOARD_PROBE_SECONDS=%d is below minimum %ds; clamping to %ds",
@@ -332,7 +385,7 @@ def load_settings(env_file: str | None = ".env") -> Settings:
         gemini_model=os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL,
         coingecko_api_key=os.getenv("COINGECKO_API_KEY", "").strip(),
         leaderboard_probe_seconds=lb_probe,
-        leaderboard_poll_seconds=lb_probe,
+        legacy_leaderboard_poll_env_value=legacy_poll_raw,
         tz=os.getenv("TZ", "Asia/Dhaka").strip() or "Asia/Dhaka",
         log_level=os.getenv("LOG_LEVEL", "INFO").strip() or "INFO",
     )

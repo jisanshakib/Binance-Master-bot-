@@ -5,9 +5,15 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import urljoin
 
 from bot.checkers.http_client import OfficialBinanceClient
-from bot.services.events import EventCandidate, EventService, parse_money_amount_and_token
+from bot.services.events import (
+    EventCandidate,
+    EventService,
+    is_past_retention_window,
+    parse_money_amount_and_token,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -21,14 +27,16 @@ ALPHA_AIRDROP_API = (
 
 
 def _ms_to_utc(ms: Any) -> datetime | None:
-    if ms is None:
+    if ms is None or isinstance(ms, bool):
         return None
     try:
         val = float(ms)
+        if val <= 0:
+            return None
         if val > 1e12:
             val /= 1000.0
         return datetime.fromtimestamp(val, tz=timezone.utc)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError, OSError):
         return None
 
 
@@ -48,7 +56,7 @@ class AlphaChecker:
         self.error_log = error_log
 
     async def discover_candidates(
-        self, *, bypass_cache: bool = False
+        self, *, bypass_cache: bool = False, now_utc: datetime | None = None
     ) -> list[EventCandidate]:
         """Fetch Alpha Points airdrop/TGE candidates; raises on source failure."""
         payload = await self.http.get_json(
@@ -68,8 +76,19 @@ class AlphaChecker:
                 title = str(item.get("title") or item.get("name") or "").strip()
                 start_at = _ms_to_utc(item.get("startTime"))
                 end_at = _ms_to_utc(item.get("endTime"))
-                official_url = str(item.get("detailUrl") or item.get("url") or "").strip()
+                raw_url = str(item.get("detailUrl") or item.get("url") or "").strip()
+                official_url = urljoin("https://www.binance.com/", raw_url) if raw_url.startswith("/") else raw_url
                 if not (ev_id and title and start_at and end_at and official_url):
+                    continue
+                if is_past_retention_window(end_at, now_utc=now_utc):
+                    continue
+                if (
+                    self.db is not None
+                    and hasattr(self.db, "is_event_tombstoned")
+                    and await self.db.is_event_tombstoned(
+                        "binance_alpha", ev_id, official_url=official_url
+                    )
+                ):
                     continue
                 token = str(item.get("tokenSymbol") or item.get("asset") or "").upper()
                 alloc = item.get("perUserAmount") or item.get("allocation")
@@ -79,12 +98,13 @@ class AlphaChecker:
                     else str(item.get("prizePool") or "")
                 )
                 amt, tok = parse_money_amount_and_token(prize_text)
+                raw_cost = item.get("consumePoints")
                 extra = {
                     "token": token or tok,
                     "event_kind": str(item.get("type") or "Airdrop"),
                     "threshold": item.get("initialThreshold") or item.get("pointsThreshold"),
                     "current_threshold": item.get("currentThreshold"),
-                    "cost_points": item.get("consumePoints") or 15,
+                    "cost_points": raw_cost if raw_cost is not None else None,
                     "allocation": prize_text or None,
                     "confirm_window": "24 hours",
                     "threshold_drop_rule": item.get("dropRule"),
@@ -123,8 +143,11 @@ class AlphaChecker:
         candidates = await self.discover_candidates(bypass_cache=False)
         processed = 0
         for cand in candidates:
-            await self.events.ingest_candidate(cand)
-            processed += 1
+            try:
+                await self.events.ingest_candidate(cand)
+                processed += 1
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed ingesting Alpha airdrop %s: %s", cand.source_event_id, exc)
         return processed
 
     async def run_once(self) -> int:

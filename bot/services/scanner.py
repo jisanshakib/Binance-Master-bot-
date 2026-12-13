@@ -91,9 +91,12 @@ def format_scan_summary(report: ScanReport, lang: str) -> str:
 
     if report.newly_added:
         lines.append(f"\n<b>{t(norm, 'scan_section_added')}:</b>")
-        for item in report.newly_added:
+        for item in report.newly_added[:15]:
             cat = item["category_bn"] if norm == "bn" else item["category_en"]
             lines.append(f"  ✅ <b>{escape(item['title'])}</b> — <i>{escape(cat)}</i>")
+        if len(report.newly_added) > 15:
+            extra_n = len(report.newly_added) - 15
+            lines.append(f"  <i>...and {extra_n} more</i>")
 
     lines.append(
         f"\n<b>{t(norm, 'scan_section_defi')}:</b> "
@@ -198,6 +201,21 @@ class FullScanService:
                         msg = f"timed out after {self.source_timeout:.0f}s"
                         logger.warning("Owner scan source %s %s", source_name, msg)
                         report.failed_sources.append({"source": source_name, "error": msg})
+                        if self.error_log is not None:
+                            comp = (
+                                "alpha"
+                                if "alpha" in source_name.lower()
+                                else "web3"
+                                if "web3" in source_name.lower()
+                                else "announcements"
+                            )
+                            await self.error_log.log(
+                                severity="WARNING",
+                                component=comp,
+                                error_type="TimeoutError",
+                                message=f"Owner scan source '{source_name}' {msg}",
+                                bot_action="reported timeout in owner scan summary, continued other sources",
+                            )
                         return []
                     except Exception as exc:  # noqa: BLE001
                         logger.warning("Owner scan source %s failed: %s", source_name, exc)
@@ -352,11 +370,35 @@ class FullScanService:
                 async with sem:
                     try:
                         await asyncio.wait_for(coro, timeout=self.source_timeout)
+                    except asyncio.TimeoutError:
+                        msg = f"timed out after {self.source_timeout:.0f}s"
+                        logger.warning("Owner scan aux %s %s", name, msg)
+                        report.failed_sources.append({"source": name, "error": msg})
+                        if self.error_log is not None:
+                            comp = "onchain" if "on-chain" in name.lower() else "leaderboard"
+                            await self.error_log.log(
+                                severity="WARNING",
+                                component=comp,
+                                error_type="TimeoutError",
+                                message=f"Owner scan aux '{name}' {msg}",
+                                bot_action="reported timeout in owner scan summary",
+                            )
                     except Exception as exc:  # noqa: BLE001
-                        logger.warning("Owner scan aux %s failed: %s", name, exc)
+                        err_txt = str(exc).strip() or type(exc).__name__
+                        logger.warning("Owner scan aux %s failed: %s", name, err_txt)
                         report.failed_sources.append(
-                            {"source": name, "error": str(exc)[:180]}
+                            {"source": name, "error": err_txt[:180]}
                         )
+                        if self.error_log is not None:
+                            comp = "onchain" if "on-chain" in name.lower() else "leaderboard"
+                            await self.error_log.log(
+                                severity="ERROR",
+                                component=comp,
+                                error_type=type(exc).__name__,
+                                message=f"Owner scan aux '{name}' failed: {err_txt}",
+                                exc=exc,
+                                bot_action="reported in owner scan summary, existing events untouched",
+                            )
 
             lb = self.checkers.get("leaderboard")
             if lb is not None:
@@ -386,10 +428,13 @@ class FullScanService:
             report.duration_seconds = time.monotonic() - started
             self._last_finished_monotonic = time.monotonic()
 
-            await self.db.log_audit(
-                owner_id,
-                "owner_full_scan",
-                None,
-                report.to_audit_dict(),
-            )
+            try:
+                await self.db.log_audit(
+                    owner_id,
+                    "owner_full_scan",
+                    None,
+                    report.to_audit_dict(),
+                )
+            except Exception as audit_exc:  # noqa: BLE001
+                logger.warning("Owner scan audit log write failed: %s", type(audit_exc).__name__)
             return report

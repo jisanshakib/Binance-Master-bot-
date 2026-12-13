@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime, timezone
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal, InvalidOperation, localcontext
 from html import escape as _html_escape
 from html import unescape as _html_unescape
 from typing import Any
@@ -110,6 +110,40 @@ def format_dhaka_short_date_time(dt: datetime | None, lang: str = "en") -> str:
     if norm == "bn":
         return f"{date_part}, {clock_part}"
     return f"{date_part}, {clock_part} Dhaka"
+
+
+def format_dhaka_date_clock_alpha(dt: datetime | None, lang: str = "en") -> str:
+    """Short Asia/Dhaka date + clock for locked Alpha Trading cards (no comma).
+
+    EN: '15 Dec 19:00 Dhaka'
+    BN: '15 Dec সন্ধ্যা ৭:০০'
+    """
+    norm = normalize_lang(lang)
+    if dt is None:
+        return t(norm, "not_published")
+    dhaka_dt = ensure_utc(dt).astimezone(DHAKA_TZ)
+    date_part = dhaka_dt.strftime("%d %b").lstrip("0")
+    clock_part = format_dhaka_clock_only(dt, norm)
+    if norm == "bn":
+        return f"{date_part} {clock_part}"
+    return f"{date_part} {clock_part} Dhaka"
+
+
+def format_dhaka_date_only(dt: datetime | None) -> str:
+    """Short Asia/Dhaka calendar date, e.g. '5 Jan' or '15 Dec'."""
+    if dt is None:
+        return ""
+    dhaka_dt = ensure_utc(dt).astimezone(DHAKA_TZ)
+    return dhaka_dt.strftime("%d %b").lstrip("0")
+
+
+def format_dhaka_date_range_short(start_dt: datetime, end_dt: datetime) -> str:
+    """Short Asia/Dhaka date range for Alpha rounds: '15–22 Dec' or '28 Dec–4 Jan'."""
+    s_dhaka = ensure_utc(start_dt).astimezone(DHAKA_TZ)
+    e_dhaka = ensure_utc(end_dt).astimezone(DHAKA_TZ)
+    if s_dhaka.year == e_dhaka.year and s_dhaka.month == e_dhaka.month:
+        return f"{s_dhaka.day}–{e_dhaka.day} {e_dhaka.strftime('%b')}"
+    return f"{s_dhaka.day} {s_dhaka.strftime('%b')}–{e_dhaka.day} {e_dhaka.strftime('%b')}"
 
 
 def format_dhaka_datetime_compact(dt: datetime | None, lang: str = "en") -> str:
@@ -232,6 +266,8 @@ def render_leaderboard_notification_short(
     after_1000_total_volume: Decimal | int | float | str | None = None,
     ranked_total: int | None = None,
     price_quote: TokenPriceQuote | None = None,
+    is_final: bool = False,
+    detail_en: dict[str, Any] | None = None,
 ) -> str:
     """Render the locked Style A leaderboard update notification (BN + EN).
 
@@ -264,9 +300,20 @@ def render_leaderboard_notification_short(
     eff_ranked = ranked_total
     eff_updated = binance_updated_at
     pool_amt, token_sym, cap = extract_proportional_tier(det, event)
+    if (pool_amt is None or not token_sym) and detail_en is not None and detail_en is not det:
+        en_pool, en_tok, en_cap = extract_proportional_tier(detail_en, event)
+        if pool_amt is None:
+            pool_amt = en_pool
+        if not token_sym:
+            token_sym = en_tok
+        if cap is None:
+            cap = en_cap
     under_1000 = False
 
     cached_stats = get_cached_after_1000_stats(snapshot, det, event)
+    if cached_stats is None and detail_en is not None and detail_en is not det:
+        cached_stats = get_cached_after_1000_stats(snapshot, detail_en, event)
+    cached_per_1000: Decimal | None = None
     if cached_stats is not None:
         if cached_stats.get("status") == "under_1000" and (eff_count is None or eff_count == 0):
             under_1000 = True
@@ -284,7 +331,8 @@ def render_leaderboard_notification_short(
                 eff_ranked = cached_stats.get("ranked_total")
         if eff_updated is None:
             eff_updated = cached_stats.get("leaderboard_updated_at")
-        if pool_amt is None and cached_stats.get("reward_per_1000") is not None:
+        if cached_stats.get("reward_per_1000") is not None:
+            cached_per_1000 = cached_stats.get("reward_per_1000")
             token_sym = token_sym or cached_stats.get("token")
             cap = cap if cap is not None else cached_stats.get("cap_per_user")
 
@@ -299,7 +347,9 @@ def render_leaderboard_notification_short(
     ):
         under_1000 = True
 
-    if norm == "bn":
+    if is_final:
+        header_line = f"🏆 <b>{short_name} Final Leaderboard Update</b>"
+    elif norm == "bn":
         header_line = f"🏆 <b>{short_name} লিডারবোর্ড আপডেট</b>"
     else:
         header_line = f"🏆 <b>{short_name} Leaderboard Updated</b>"
@@ -316,11 +366,16 @@ def render_leaderboard_notification_short(
             stats_lines.append(f"👥 After Top 1,000: <b>{cnt_int:,} users</b>")
             stats_lines.append(f"📈 Total volume: <b>{vol_str}</b>")
 
+        per_1000_val: Decimal | None = None
         if pool_amt is not None and pool_amt > 0 and token_sym:
-            per_1000 = (pool_amt / eff_vol) * Decimal("1000")
+            per_1000_val = (pool_amt / eff_vol) * Decimal("1000")
+        elif cached_per_1000 is not None and cached_per_1000 > 0 and token_sym:
+            per_1000_val = cached_per_1000
+
+        if per_1000_val is not None and token_sym:
             per_val = escape(
                 format_per_1000_value_only(
-                    per_1000,
+                    per_1000_val,
                     str(token_sym),
                     price_quote=price_quote,
                 )
@@ -362,9 +417,240 @@ def render_leaderboard_notification_short(
         with_icon=True,
         label=link_label,
     )
-    footer_line = f"🕐 {upd_str} · {link_html}"
+    if is_final:
+        footer_line = f"🕐 Final update: {upd_str} · {link_html}"
+    else:
+        footer_line = f"🕐 {upd_str} · {link_html}"
 
     return "\n\n".join([header_line, "\n".join(stats_lines), footer_line])
+
+
+def render_spot_countdown_alert(
+    event: dict[str, Any],
+    detail: dict[str, Any] | None,
+    lang: str,
+    remaining_minutes: int,
+    *,
+    snapshot: dict[str, Any] | None = None,
+    price_quote: TokenPriceQuote | None = None,
+    now_utc: datetime | None = None,
+    detail_en: dict[str, Any] | None = None,
+) -> str:
+    """Locked Internal (Spot) Ending Countdown alert template (2:00, 1:30, 1:00, 0:30 remaining).
+
+    Latest snapshot & price at send time; hides $ if stale/unlisted;
+    omits after-1,000 lines honestly if snapshot unavailable or under 1,000.
+    """
+    norm = normalize_lang(lang)
+    det = detail or {}
+    short_name = escape(extract_short_event_label(det, event))
+
+    rem_labels_bn = {
+        120: "২ ঘণ্টা",
+        90: "১ ঘণ্টা ৩০ মিনিট",
+        60: "১ ঘণ্টা",
+        30: "৩০ মিনিট",
+    }
+    rem_labels_en = {
+        120: "2 hours",
+        90: "1 hour 30 minutes",
+        60: "1 hour",
+        30: "30 minutes",
+    }
+    rem_str = (
+        rem_labels_bn.get(int(remaining_minutes), f"{to_bn_digits(int(remaining_minutes))} মিনিট")
+        if norm == "bn"
+        else rem_labels_en.get(int(remaining_minutes), f"{int(remaining_minutes)} minutes")
+    )
+
+    if norm == "bn":
+        group1 = [f"⏰ <b>{short_name} শেষ হতে আর মাত্র {escape(rem_str)}!</b>"]
+    else:
+        group1 = [f"⏰ <b>Only {escape(rem_str)} left until {short_name} ends!</b>"]
+
+    group2: list[str] = []
+    after_stats = get_cached_after_1000_stats(snapshot, det, event)
+    if (
+        (after_stats is None or after_stats.get("reward_per_1000") is None)
+        and detail_en is not None
+        and detail_en is not det
+    ):
+        en_stats = get_cached_after_1000_stats(snapshot, detail_en, event)
+        if en_stats is not None:
+            after_stats = en_stats
+    if (
+        after_stats is not None
+        and after_stats.get("status") != "under_1000"
+        and after_stats.get("after_1000_count") is not None
+        and int(after_stats["after_1000_count"]) > 0
+        and after_stats.get("after_1000_total_volume") is not None
+        and after_stats["after_1000_total_volume"] > 0
+    ):
+        cnt_int = int(after_stats["after_1000_count"])
+        vol_str = escape(format_usd_compact(after_stats["after_1000_total_volume"]))
+        if after_stats.get("reward_per_1000") is not None and after_stats.get("token"):
+            tok_str = str(after_stats["token"])
+            per_val = escape(
+                format_per_1000_value_only(
+                    after_stats["reward_per_1000"],
+                    tok_str,
+                    price_quote=price_quote,
+                )
+            )
+            if norm == "bn":
+                group2.append(f"🎁 প্রতি 1,000 volume-এ এখন <b>{per_val}</b>")
+            else:
+                group2.append(f"🎁 Per 1,000 volume now: <b>{per_val}</b>")
+            cap = after_stats.get("cap_per_user")
+            if cap is not None:
+                cap_val = escape(
+                    format_cap_value_only(cap, tok_str, price_quote=price_quote)
+                )
+                group2.append(f"🔒 Cap: {cap_val}")
+        if norm == "bn":
+            cnt_bn = escape(to_bn_digits(f"{cnt_int:,}"))
+            group2.append(f"👥 Top 1,000-এর পরে: {cnt_bn} জন · {vol_str} volume")
+        else:
+            group2.append(f"👥 After Top 1,000: {cnt_int:,} users · {vol_str} volume")
+
+    end_at = event.get("end_at")
+    now_dt = ensure_utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
+    if isinstance(end_at, datetime):
+        end_dhaka = ensure_utc(end_at).astimezone(DHAKA_TZ)
+        now_dhaka = now_dt.astimezone(DHAKA_TZ)
+        clock_str = escape(format_dhaka_clock_only(end_at, norm))
+        if end_dhaka.date() == now_dhaka.date():
+            if norm == "bn":
+                group2.append(f"🟢 শেষ: আজ {clock_str} Dhaka")
+            else:
+                group2.append(f"🟢 Ends: Today {clock_str} Dhaka")
+        else:
+            date_str = escape(end_dhaka.strftime("%d %b").lstrip("0"))
+            if norm == "bn":
+                group2.append(f"🟢 শেষ: {date_str} {clock_str} Dhaka")
+            else:
+                group2.append(f"🟢 Ends: {date_str} {clock_str} Dhaka")
+
+    link_html = format_official_hyperlink(event.get("official_url"), norm, with_icon=True)
+    if norm == "bn":
+        group3 = [
+            "⚡ দ্রুত Join করে volume বাড়াও, সময় শেষ হলেই হিসাব বন্ধ!",
+            link_html,
+        ]
+    else:
+        group3 = [
+            "⚡ Join now and boost your volume before tracking closes!",
+            link_html,
+        ]
+
+    return "\n\n".join("\n".join(g) for g in (group1, group2, group3) if g)
+
+
+def render_event_ended_notification(
+    event: dict[str, Any],
+    detail: dict[str, Any] | None,
+    lang: str,
+    *,
+    snapshot: dict[str, Any] | None = None,
+    price_quote: TokenPriceQuote | None = None,
+    now_utc: datetime | None = None,
+    detail_en: dict[str, Any] | None = None,
+) -> str:
+    """Immediate event-ended notification (all categories; shows ≈$ on non-stablecoin amounts when fresh)."""
+    norm = normalize_lang(lang)
+    det = detail or {}
+    if event.get("event_type") == "alpha_trading":
+        return render_alpha_trading_notification_short(
+            event, det, norm, kind="ended", price_quote=price_quote, now_utc=now_utc
+        )
+
+    is_spot = event.get("event_type") == "spot_tournament"
+    display_name = escape(
+        extract_short_event_label(det, event)
+        if is_spot
+        else str(det.get("title") or det.get("short_title") or "Binance Event").strip()
+    )
+    prize_raw = str(event.get("prize_pool_text") or "").strip() or t(norm, "not_published")
+    prize_disp = escape(prize_raw)
+    prize_tok = str(event.get("prize_token") or "").strip().upper()
+    prize_amt_raw = event.get("prize_pool_amount")
+    if (
+        prize_amt_raw is not None
+        and prize_tok
+        and _is_fresh_non_stable_price_quote(price_quote, prize_tok)
+        and price_quote is not None
+    ):
+        try:
+            p_amt = (
+                prize_amt_raw
+                if isinstance(prize_amt_raw, Decimal)
+                else Decimal(str(prize_amt_raw))
+            )
+            if p_amt > 0:
+                usd_pool = escape(format_usd_value(p_amt * price_quote.price_usdt))
+                prize_disp = f"{prize_disp} ≈ {usd_pool}"
+        except InvalidOperation:
+            pass
+
+    end_str = escape(format_dhaka_date_clock_alpha(event.get("end_at"), norm))
+
+    after_lines: list[str] = []
+    if is_spot:
+        after_stats = get_cached_after_1000_stats(snapshot, det, event)
+        if (
+            (after_stats is None or after_stats.get("reward_per_1000") is None)
+            and detail_en is not None
+            and detail_en is not det
+        ):
+            en_stats = get_cached_after_1000_stats(snapshot, detail_en, event)
+            if en_stats is not None:
+                after_stats = en_stats
+        if (
+            after_stats is not None
+            and after_stats.get("status") != "under_1000"
+            and after_stats.get("reward_per_1000") is not None
+            and after_stats.get("token")
+        ):
+            tok_s = str(after_stats["token"])
+            per_v = escape(
+                format_per_1000_value_only(
+                    after_stats["reward_per_1000"], tok_s, price_quote=price_quote
+                )
+            )
+            if norm == "bn":
+                after_lines.append(f"🎁 প্রতি 1,000 volume-এ: <b>{per_v}</b>")
+            else:
+                after_lines.append(f"🎁 Per 1,000 volume: <b>{per_v}</b>")
+            cap_v = after_stats.get("cap_per_user")
+            if cap_v is not None:
+                cap_fmt = escape(format_cap_value_only(cap_v, tok_s, price_quote=price_quote))
+                after_lines.append(f"🔒 Cap: {cap_fmt}")
+
+    if norm == "bn":
+        group1 = [f"🏁 <b>{display_name} শেষ হয়ে গেছে</b>"]
+        group2 = [
+            f"💰 প্রাইজ পুল: <b>{prize_disp}</b>",
+            *after_lines,
+            f"🕐 শেষ সময়: {end_str}",
+        ]
+        if is_spot:
+            group2.append(
+                "ℹ️ চূড়ান্ত লিডারবোর্ড এখনো আপডেট হতে পারে — চূড়ান্ত আপডেট এলে জানিয়ে দেওয়া হবে।"
+            )
+    else:
+        group1 = [f"🏁 <b>{display_name} Has Ended</b>"]
+        group2 = [
+            f"💰 Prize Pool: <b>{prize_disp}</b>",
+            *after_lines,
+            f"🕐 Ended: {end_str}",
+        ]
+        if is_spot:
+            group2.append(
+                "ℹ️ Final leaderboard may still update — we'll notify you once it settles."
+            )
+
+    group3 = [format_official_hyperlink(event.get("official_url"), norm, with_icon=True)]
+    return "\n\n".join("\n".join(g) for g in (group1, group2, group3) if g)
 
 
 def ensure_utc(dt: datetime) -> datetime:
@@ -408,16 +694,25 @@ def format_short_date(dt: datetime | None) -> str:
 def format_decimal(value: Decimal | int | float | str | None, max_decimals: int = 6) -> str:
     if value is None:
         return ""
-    dec = value if isinstance(value, Decimal) else Decimal(str(value))
-    quant = Decimal(10) ** (-max_decimals)
-    if dec == dec.to_integral_value():
-        return f"{int(dec):,}"
-    normalized = dec.quantize(quant).normalize()
+    try:
+        dec = value if isinstance(value, Decimal) else Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return str(value)
+    if not dec.is_finite():
+        return ""
+    sign = "-" if dec < 0 else ""
+    abs_dec = abs(dec)
+    with localcontext() as ctx:
+        ctx.prec = 50
+        quant = Decimal(10) ** (-max_decimals)
+        if abs_dec == abs_dec.to_integral_value():
+            return f"{sign}{int(abs_dec):,}"
+        normalized = abs_dec.quantize(quant).normalize()
     s = format(normalized, "f")
     if "." in s:
         whole, frac = s.split(".", 1)
-        return f"{int(whole):,}.{frac}"
-    return f"{int(s):,}"
+        return f"{sign}{int(whole):,}.{frac}"
+    return f"{sign}{int(s):,}"
 
 
 def format_money(amount: Decimal | int | float | str | None, token: str | None, lang: str = "en") -> str:
@@ -430,14 +725,20 @@ def format_money(amount: Decimal | int | float | str | None, token: str | None, 
 def format_usd_amount(value: Decimal | int | float | str) -> str:
     """Format USD total volume cleanly with commas and zero scientific notation (e.g. $267,000)."""
     dec = value if isinstance(value, Decimal) else Decimal(str(value))
-    if dec == dec.to_integral_value():
-        return f"${int(dec):,}"
-    rounded = dec.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    if not dec.is_finite():
+        return "$0"
+    sign = "-" if dec < 0 else ""
+    abs_dec = abs(dec)
+    with localcontext() as ctx:
+        ctx.prec = 50
+        if abs_dec == abs_dec.to_integral_value():
+            return f"{sign}${int(abs_dec):,}"
+        rounded = abs_dec.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     if rounded == rounded.to_integral_value():
-        return f"${int(rounded):,}"
+        return f"{sign}${int(rounded):,}"
     s = format(rounded, "f")
     whole, frac = s.split(".", 1)
-    return f"${int(whole):,}.{frac}"
+    return f"{sign}${int(whole):,}.{frac}"
 
 
 def format_usd_value(value: Decimal | int | float | str) -> str:
@@ -594,20 +895,26 @@ def format_per_1000_reward_text(
 def format_reward_estimate(value: Decimal | int | float | str) -> str:
     """Format per-1,000-volume reward with sensible rounding and zero scientific notation."""
     dec = value if isinstance(value, Decimal) else Decimal(str(value))
-    if dec >= Decimal("100"):
-        rounded = dec.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
-        return f"{int(rounded):,}"
-    if dec >= Decimal("1"):
-        rounded = dec.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-        s = format(rounded, "f")
-    else:
-        rounded = dec.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
-        s = format(rounded, "f")
+    if not dec.is_finite():
+        return "0"
+    sign = "-" if dec < 0 else ""
+    abs_dec = abs(dec)
+    with localcontext() as ctx:
+        ctx.prec = 50
+        if abs_dec >= Decimal("100"):
+            rounded = abs_dec.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+            return f"{sign}{int(rounded):,}"
+        if abs_dec >= Decimal("1"):
+            rounded = abs_dec.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            s = format(rounded, "f")
+        else:
+            rounded = abs_dec.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+            s = format(rounded, "f")
     if "." in s:
         whole, frac = s.split(".", 1)
         frac = frac.rstrip("0")
-        return f"{int(whole):,}.{frac}" if frac else f"{int(whole):,}"
-    return f"{int(s):,}"
+        return f"{sign}{int(whole):,}.{frac}" if frac else f"{sign}{int(whole):,}"
+    return f"{sign}{int(s):,}"
 
 
 def _val(value: Any, lang: str) -> str:
@@ -836,24 +1143,27 @@ def render_spot_tournament(
             group3.append("👥 After Top 1,000: not published yet")
 
     # Group 4: Leaderboard + Price time (drop price-time when stable or price stale/missing) + Official link
+    is_ended_spot = str(event.get("status") or "").lower() == "ended"
+    lb_lbl_bn = "Final লিডারবোর্ড" if is_ended_spot else "লিডারবোর্ড"
+    lb_lbl_en = "Final leaderboard" if is_ended_spot else "Leaderboard"
     group4: list[str] = []
     if lb_ts is not None and showed_fresh_non_stable_price and price_quote is not None:
         lb_clock = escape(format_dhaka_clock_only(lb_ts, norm))
         price_clock = escape(format_dhaka_clock_only(price_quote.fetched_at, norm))
         if norm == "bn":
             group4.append(
-                f"🕐 লিডারবোর্ড: {lb_clock}{escape(manual_suffix)} · দাম: {price_clock}"
+                f"🕐 {lb_lbl_bn}: {lb_clock}{escape(manual_suffix)} · দাম: {price_clock}"
             )
         else:
             group4.append(
-                f"🕐 Leaderboard: {lb_clock}{escape(manual_suffix)} · Price: {price_clock} Dhaka"
+                f"🕐 {lb_lbl_en}: {lb_clock}{escape(manual_suffix)} · Price: {price_clock} Dhaka"
             )
     elif lb_ts is not None:
         lb_clock = escape(format_dhaka_clock_only(lb_ts, norm))
         if norm == "bn":
-            group4.append(f"🕐 লিডারবোর্ড: {lb_clock}{escape(manual_suffix)}")
+            group4.append(f"🕐 {lb_lbl_bn}: {lb_clock}{escape(manual_suffix)}")
         else:
-            group4.append(f"🕐 Leaderboard: {lb_clock}{escape(manual_suffix)} Dhaka")
+            group4.append(f"🕐 {lb_lbl_en}: {lb_clock}{escape(manual_suffix)} Dhaka")
     elif showed_fresh_non_stable_price and price_quote is not None:
         price_clock = escape(format_dhaka_clock_only(price_quote.fetched_at, norm))
         if norm == "bn":
@@ -868,143 +1178,1507 @@ def render_spot_tournament(
     )
 
 
+_ALPHA_PERIOD_RE = re.compile(
+    r"(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?)\s*(?:\(?UTC\)?)?\s*"
+    r"(?:to|-|–|—|until)\s*"
+    r"(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?)\s*(?:\(?UTC\)?)?",
+    re.IGNORECASE,
+)
+_ALPHA_DAY_SPAN_RE = re.compile(
+    r"^(?:days?\s+)?(\d+)(?:\s*[-–—]\s*(?:days?\s+)?(\d+))?$",
+    re.IGNORECASE,
+)
+_ALPHA_MONEY_RE = re.compile(
+    r"^\$?\s*([0-9][0-9,]*(?:\.[0-9]+)?)\s*([A-Za-z][A-Za-z0-9._-]{0,19})?\b"
+)
+
+
+def _parse_iso_or_utc_dt(raw: Any) -> datetime | None:
+    if isinstance(raw, datetime):
+        return ensure_utc(raw)
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    try:
+        dt = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
+        return ensure_utc(dt)
+    except ValueError:
+        pass
+    no_utc = cleaned.replace("(UTC)", "").replace("UTC", "").strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(no_utc, fmt).replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+    return None
+
+
+def _normalize_alpha_mult(raw: str) -> tuple[Decimal | None, str]:
+    """Normalize multiplier string ('2.0x' -> (Decimal('2'), '2x'), '1.8x' -> (Decimal('1.8'), '1.8x'))."""
+    s = str(raw or "").strip().lower()
+    m = re.search(r"([0-9]+(?:\.[0-9]+)?)x", s)
+    if not m:
+        return None, s
+    try:
+        dec = Decimal(m.group(1))
+    except InvalidOperation:
+        return None, s
+    if dec == dec.to_integral_value():
+        return dec, f"{int(dec)}x"
+    cleaned = format(dec.normalize(), "f").rstrip("0").rstrip(".")
+    return dec, f"{cleaned}x"
+
+
+def compress_alpha_early_bird_schedule(
+    rows: list[Any] | None, lang: str = "en"
+) -> str | None:
+    """Compress parsed Early Bird multiplier table into concise BN/EN HTML summary.
+
+    Examples (actual parsed values only):
+      - Day 1-2: 2.0x, Day 3-4: 1.8x, Day 5: 1.5x, Day 6: 1.3x, Day 7: 1.0x
+        EN: 'days 1–2 <b>2x</b>, then down to 1x'
+        BN: 'দিন ১–২ <b>2x</b>, তারপর কমে 1x'
+      - Day 1-3: 3.0x, Day 4-7: 1.0x
+        EN: 'days 1–3 <b>3x</b>, days 4–7 1x'
+        BN: 'দিন ১–৩ <b>3x</b>, দিন ৪–৭ 1x'
+      - Day 1-2: 2.0x, Day 3-4: 1.0x, Day 5: 3.0x (non-monotonic -> reflects actual)
+        EN: 'days 1–2 <b>2x</b>, days 3–4 1x, day 5 <b>3x</b>'
+    """
+    if not rows:
+        return None
+    norm = normalize_lang(lang)
+
+    parsed_spans: list[tuple[int, int, Decimal, str]] = []
+    fallback_parts: list[str] = []
+    all_numeric = True
+
+    for item in rows:
+        if isinstance(item, dict):
+            day_raw = str(item.get("day") or "").strip()
+            mult_raw = str(item.get("multiplier") or "").strip()
+        else:
+            raw_s = str(item or "").strip()
+            if not raw_s:
+                continue
+            m_pair = re.match(r"^(.*?)\s*[:|\-–—]\s*([0-9]+(?:\.[0-9]+)?x)$", raw_s, re.IGNORECASE)
+            if m_pair:
+                day_raw = m_pair.group(1).strip()
+                mult_raw = m_pair.group(2).strip()
+            else:
+                all_numeric = False
+                fallback_parts.append(escape(raw_s))
+                continue
+
+        if not day_raw or not mult_raw:
+            continue
+        mult_dec, mult_norm = _normalize_alpha_mult(mult_raw)
+        fallback_parts.append(f"{escape(day_raw)} <b>{escape(mult_norm)}</b>")
+
+        dm = _ALPHA_DAY_SPAN_RE.match(day_raw)
+        if dm and mult_dec is not None:
+            d1 = int(dm.group(1))
+            d2 = int(dm.group(2)) if dm.group(2) else d1
+            if d1 <= d2:
+                parsed_spans.append((d1, d2, mult_dec, mult_norm))
+                continue
+        all_numeric = False
+
+    if not parsed_spans or not all_numeric:
+        return ", ".join(fallback_parts) if fallback_parts else None
+
+    # Merge contiguous spans that share the exact same multiplier
+    merged: list[tuple[int, int, Decimal, str]] = []
+    for d1, d2, m_dec, m_str in parsed_spans:
+        if merged and merged[-1][2] == m_dec and d1 == merged[-1][1] + 1:
+            prev_s, _, _, prev_m = merged[-1]
+            merged[-1] = (prev_s, d2, m_dec, prev_m)
+        else:
+            merged.append((d1, d2, m_dec, m_str))
+
+    def _fmt_span(s_day: int, e_day: int) -> str:
+        if norm == "bn":
+            if s_day == e_day:
+                return f"দিন {to_bn_digits(s_day)}"
+            return f"দিন {to_bn_digits(s_day)}–{to_bn_digits(e_day)}"
+        if s_day == e_day:
+            return f"day {s_day}"
+        return f"days {s_day}–{e_day}"
+
+    def _fmt_mult_html(m_dec: Decimal, m_str: str) -> str:
+        esc_m = escape(m_str)
+        return f"<b>{esc_m}</b>" if m_dec > Decimal("1") else esc_m
+
+    if len(merged) == 1:
+        s1, e1, m_dec, m_str = merged[0]
+        return f"{_fmt_span(s1, e1)} {_fmt_mult_html(m_dec, m_str)}"
+
+    # Strictly descending multi-step schedule (3+ merged steps) -> compact "days 1–2 2x, then down to 1x"
+    is_strictly_descending = all(
+        merged[i][2] > merged[i + 1][2] for i in range(len(merged) - 1)
+    )
+    if len(merged) >= 3 and is_strictly_descending:
+        s1, e1, high_dec, high_str = merged[0]
+        _, _, _, low_str = merged[-1]
+        if norm == "bn":
+            return f"{_fmt_span(s1, e1)} {_fmt_mult_html(high_dec, high_str)}, তারপর কমে {escape(low_str)}"
+        return f"{_fmt_span(s1, e1)} {_fmt_mult_html(high_dec, high_str)}, then down to {escape(low_str)}"
+
+    # 2-step or non-monotonic schedule -> reflect actual segments explicitly
+    seg_parts = [
+        f"{_fmt_span(s_d, e_d)} {_fmt_mult_html(m_dec, m_str)}"
+        for s_d, e_d, m_dec, m_str in merged
+    ]
+    return ", ".join(seg_parts)
+
+
+def resolve_alpha_top_n(extra: dict[str, Any]) -> int | None:
+    raw_top_n = extra.get("top_n")
+    if raw_top_n is not None:
+        try:
+            n = int(str(raw_top_n).replace(",", "").strip())
+            if n > 0:
+                return n
+        except ValueError:
+            pass
+    wc = str(extra.get("winners_count") or "").strip()
+    if wc:
+        m = re.search(r"([0-9][0-9,]*)", wc)
+        if m:
+            try:
+                n = int(m.group(1).replace(",", ""))
+                if n > 0:
+                    return n
+            except ValueError:
+                pass
+    return None
+
+
+def resolve_alpha_per_winner(
+    event: dict[str, Any], detail: dict[str, Any]
+) -> tuple[Decimal | None, str | None]:
+    """Verify and resolve per-winner reward arithmetic (pool / top_n). Never invent."""
+    extra = detail.get("extra_json") or {}
+    if extra.get("per_winner_mismatch"):
+        return None, None
+
+    tok = str(extra.get("token") or event.get("prize_token") or "").strip().upper() or None
+
+    # Resolve pool amount
+    pool_amt: Decimal | None = None
+    pool_raw = str(extra.get("pool_per_round") or event.get("prize_pool_text") or "").strip()
+    if pool_raw:
+        pm = _ALPHA_MONEY_RE.match(pool_raw)
+        if pm:
+            try:
+                pool_amt = Decimal(pm.group(1).replace(",", ""))
+                if not tok and pm.group(2):
+                    tok = pm.group(2).strip().upper()
+            except InvalidOperation:
+                pool_amt = None
+    if pool_amt is None and event.get("prize_pool_amount") is not None:
+        try:
+            pool_amt = Decimal(str(event["prize_pool_amount"]))
+        except InvalidOperation:
+            pool_amt = None
+
+    top_n = resolve_alpha_top_n(extra)
+
+    # Resolve stated per_winner amount (if present)
+    stated_dec: Decimal | None = None
+    if extra.get("per_winner_amount") is not None:
+        try:
+            stated_dec = Decimal(str(extra["per_winner_amount"]).replace(",", ""))
+        except InvalidOperation:
+            stated_dec = None
+    if stated_dec is None and extra.get("per_winner"):
+        pwm = _ALPHA_MONEY_RE.match(str(extra["per_winner"]).strip())
+        if pwm:
+            try:
+                stated_dec = Decimal(pwm.group(1).replace(",", ""))
+                if not tok and pwm.group(2):
+                    tok = pwm.group(2).strip().upper()
+            except InvalidOperation:
+                stated_dec = None
+
+    if pool_amt is not None and pool_amt > 0 and top_n is not None and top_n > 0:
+        computed = pool_amt / Decimal(top_n)
+        if stated_dec is not None:
+            if abs(stated_dec - computed) > Decimal("0.01"):
+                return None, tok
+        return computed, tok
+
+    if stated_dec is not None and stated_dec > 0:
+        return stated_dec, tok
+    return None, tok
+
+
+def _format_alpha_prize_line(
+    event: dict[str, Any],
+    detail: dict[str, Any],
+    lang: str,
+    price_quote: TokenPriceQuote | None = None,
+) -> str | None:
+    """Format Alpha Trading prize line:
+    BN: '💰 Prize: 25,000,000 BILL · প্রতি জনে 12,500 BILL ≈ $xx'
+    EN: '💰 Prize: 25,000,000 BILL · 12,500 BILL each ≈ $xx'
+    Stablecoin reward: $ only (no redundant '≈ $').
+    Stale / unlisted price: omits '≈ $'.
+    """
+    norm = normalize_lang(lang)
+    extra = detail.get("extra_json") or {}
+    pool_text = str(extra.get("pool_per_round") or event.get("prize_pool_text") or "").strip()
+    if not pool_text and event.get("prize_pool_amount") is not None and event.get("prize_token"):
+        pool_text = f"{format_decimal(event['prize_pool_amount'])} {str(event['prize_token']).strip()}"
+    if not pool_text:
+        return None
+
+    pw_dec, tok = resolve_alpha_per_winner(event, detail)
+    is_stable = is_stablecoin_token(tok) or (price_quote is not None and price_quote.is_stable)
+
+    # Normalize pool display for stablecoin rewards ($ only)
+    pool_disp = escape(pool_text)
+    if is_stable:
+        pm = _ALPHA_MONEY_RE.match(pool_text)
+        if pm:
+            try:
+                p_dec = Decimal(pm.group(1).replace(",", ""))
+                pool_disp = escape(format_usd_amount(p_dec))
+            except InvalidOperation:
+                pass
+
+    if pw_dec is None or not tok:
+        return f"💰 Prize: {pool_disp}"
+
+    if is_stable:
+        pw_val = (
+            format_usd_amount(pw_dec)
+            if pw_dec == pw_dec.to_integral_value()
+            else format_usd_value(pw_dec)
+        )
+        if norm == "bn":
+            return f"💰 Prize: {pool_disp} · প্রতি জনে {escape(pw_val)}"
+        return f"💰 Prize: {pool_disp} · {escape(pw_val)} each"
+
+    pw_fmt = format_decimal(pw_dec)
+    usd_suffix = ""
+    if _is_fresh_non_stable_price_quote(price_quote, tok) and price_quote is not None:
+        usd_val = format_usd_value(pw_dec * price_quote.price_usdt)
+        usd_suffix = f" ≈ {escape(usd_val)}"
+
+    if norm == "bn":
+        return f"💰 Prize: {pool_disp} · প্রতি জনে {escape(pw_fmt)} {escape(tok)}{usd_suffix}"
+    return f"💰 Prize: {pool_disp} · {escape(pw_fmt)} {escape(tok)} each{usd_suffix}"
+
+
+def _parse_alpha_rounds(extra: dict[str, Any]) -> list[dict[str, Any]]:
+    """Parse rounds_schedule items into sorted dicts with round_number, start_at, end_at."""
+    raw_rounds = extra.get("rounds_schedule") or []
+    parsed: list[dict[str, Any]] = []
+    for idx, r in enumerate(raw_rounds, start=1):
+        if not isinstance(r, dict):
+            continue
+        r_num = int(r.get("round_number") or idx)
+        r_name = str(r.get("name") or f"Round {r_num}").strip()
+        s_dt = _parse_iso_or_utc_dt(r.get("start_at"))
+        e_dt = _parse_iso_or_utc_dt(r.get("end_at"))
+        if (s_dt is None or e_dt is None) and r.get("period"):
+            m = _ALPHA_PERIOD_RE.search(str(r["period"]))
+            if m:
+                s_dt = s_dt or _parse_iso_or_utc_dt(m.group(1))
+                e_dt = e_dt or _parse_iso_or_utc_dt(m.group(2))
+        if s_dt is not None and e_dt is not None and s_dt < e_dt:
+            parsed.append(
+                {
+                    "round_number": r_num,
+                    "name": r_name,
+                    "start_at": s_dt,
+                    "end_at": e_dt,
+                }
+            )
+    parsed.sort(key=lambda x: x["start_at"])
+    return parsed
+
+
+def _format_alpha_claim_deadline(extra: dict[str, Any], lang: str) -> str | None:
+    """Format verified claim deadline concisely (e.g. '5 Jan' or 'within 14 days'), or None to omit."""
+    norm = normalize_lang(lang)
+    cd_at = _parse_iso_or_utc_dt(extra.get("claim_deadline_at"))
+    if cd_at is not None:
+        return format_dhaka_date_only(cd_at)
+
+    cd_txt = str(extra.get("claim_deadline_text") or "").strip()
+    if cd_txt:
+        return cd_txt
+
+    cd_days = extra.get("claim_window_days")
+    if cd_days is not None:
+        try:
+            d_int = int(cd_days)
+            if d_int > 0:
+                if norm == "bn":
+                    return f"পাওয়ার {to_bn_digits(d_int)} দিনের মধ্যে"
+                return f"within {d_int} days"
+        except (TypeError, ValueError):
+            pass
+
+    claim_info = str(extra.get("claim_info") or "").strip()
+    if not claim_info:
+        return None
+
+    m_iso = re.search(
+        r"(?:by|before|until)\s+(\d{4}-\d{2}-\d{2})(?:\s+(\d{2}:\d{2})(?::\d{2})?)?",
+        claim_info,
+        re.IGNORECASE,
+    )
+    if m_iso:
+        dt = _parse_iso_or_utc_dt(f"{m_iso.group(1)} {m_iso.group(2) or '23:59'}")
+        if dt is not None:
+            return format_dhaka_date_only(dt)
+
+    m_days = re.search(r"within\s+(\d{1,3})\s+days?", claim_info, re.IGNORECASE)
+    if m_days:
+        d_int = int(m_days.group(1))
+        if norm == "bn":
+            return f"পাওয়ার {to_bn_digits(d_int)} দিনের মধ্যে"
+        return f"within {d_int} days"
+
+    return claim_info[:60].rstrip()
+
+
+def _format_alpha_rising_trader_line(extra: dict[str, Any], lang: str) -> str | None:
+    """Format Rising Trader boost (+ cap if present) from verified parsed values, or None to omit."""
+    norm = normalize_lang(lang)
+    mult_raw = extra.get("rising_trader_multiplier")
+    cap_raw = extra.get("rising_trader_cap")
+    boost_text = str(extra.get("rising_trader_boost") or "").strip()
+
+    mult_norm: str | None = None
+    if mult_raw:
+        _, mult_norm = _normalize_alpha_mult(str(mult_raw))
+    elif boost_text:
+        mm = re.search(r"([0-9]+(?:\.[0-9]+)?x)\b", boost_text, re.IGNORECASE)
+        if mm:
+            _, mult_norm = _normalize_alpha_mult(mm.group(1))
+
+    cap_str = str(cap_raw or "").strip() or None
+    if not cap_str and boost_text:
+        cm = re.search(
+            r"(?:up\s+to|cap(?:ped)?(?:\s+(?:of|at))?)\s+(\$?[0-9][0-9,]*(?:\.[0-9]+)?(?:\s*(?:USDT|USDC|USD|BUSD|[A-Z]{2,10}))?)",
+            boost_text,
+            re.IGNORECASE,
+        )
+        if cm and any(ch.isdigit() for ch in cm.group(1)):
+            cap_str = cm.group(1).strip()
+
+    if mult_norm:
+        if cap_str:
+            if norm == "bn":
+                return (
+                    f"🌟 Rising Trader হলে আরো <b>{escape(mult_norm)}</b> boost "
+                    f"(সর্বোচ্চ {escape(cap_str)})"
+                )
+            return (
+                f"🌟 Rising Traders get extra <b>{escape(mult_norm)}</b> boost "
+                f"(up to {escape(cap_str)})"
+            )
+        if norm == "bn":
+            return f"🌟 Rising Trader হলে আরো <b>{escape(mult_norm)}</b> boost"
+        return f"🌟 Rising Traders get extra <b>{escape(mult_norm)}</b> boost"
+
+    if boost_text:
+        return f"🌟 {escape(boost_text[:90].rstrip())}"
+    return None
+
+
+def _build_alpha_status_and_round_lines(
+    event: dict[str, Any],
+    extra: dict[str, Any],
+    lang: str,
+    *,
+    now_utc: datetime | None = None,
+) -> tuple[list[str], bool]:
+    """Build clock-aware status & round lines for Alpha Trading.
+
+    Handles: upcoming (starts), running round X, between rounds, ended.
+    Returns (lines, is_ended).
+    """
+    norm = normalize_lang(lang)
+    now_dt = ensure_utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
+    status = str(event.get("status") or "running").lower()
+    rounds = _parse_alpha_rounds(extra)
+    ev_start = _parse_iso_or_utc_dt(event.get("start_at"))
+    ev_end = _parse_iso_or_utc_dt(event.get("end_at"))
+
+    lines: list[str] = []
+
+    # 1. Ended variant
+    if status == "ended" or (
+        rounds and now_dt >= rounds[-1]["end_at"] and status != "upcoming"
+    ):
+        end_ref = rounds[-1]["end_at"] if rounds else ev_end
+        if end_ref is not None:
+            end_str = escape(format_dhaka_date_clock_alpha(end_ref, norm))
+            lines.append(
+                f"⚪ শেষ হয়েছে · {end_str}" if norm == "bn" else f"⚪ Ended · {end_str}"
+            )
+        else:
+            lines.append("⚪ শেষ হয়েছে" if norm == "bn" else "⚪ Ended")
+        return lines, True
+
+    # 2. Rounds-aware variants (upcoming / running round X / between rounds)
+    if rounds:
+        if status == "upcoming" or now_dt < rounds[0]["start_at"]:
+            r1 = rounds[0]
+            start_str = escape(format_dhaka_date_clock_alpha(r1["start_at"], norm))
+            if norm == "bn":
+                lines.append(f"🟡 Round {r1['round_number']} আসছে · শুরু {start_str}")
+            else:
+                lines.append(f"🟡 Round {r1['round_number']} upcoming · Starts {start_str}")
+            for nxt in rounds[1:]:
+                rng = escape(format_dhaka_date_range_short(nxt["start_at"], nxt["end_at"]))
+                lines.append(f"🔄 Round {nxt['round_number']}: {rng}")
+            return lines, False
+
+        active_idx: int | None = None
+        for idx, r in enumerate(rounds):
+            if r["start_at"] <= now_dt < r["end_at"]:
+                active_idx = idx
+                break
+
+        if active_idx is not None:
+            cur = rounds[active_idx]
+            end_str = escape(format_dhaka_date_clock_alpha(cur["end_at"], norm))
+            if norm == "bn":
+                lines.append(f"🟢 Round {cur['round_number']} চলছে · শেষ {end_str}")
+            else:
+                lines.append(f"🟢 Round {cur['round_number']} running · Ends {end_str}")
+            for nxt in rounds[active_idx + 1 :]:
+                rng = escape(format_dhaka_date_range_short(nxt["start_at"], nxt["end_at"]))
+                lines.append(f"🔄 Round {nxt['round_number']}: {rng}")
+            return lines, False
+
+        # Between rounds: previous round ended, next round has not started yet
+        next_idx: int | None = None
+        for idx, r in enumerate(rounds):
+            if now_dt < r["start_at"]:
+                next_idx = idx
+                break
+        if next_idx is not None and next_idx > 0:
+            prev_r = rounds[next_idx - 1]
+            next_r = rounds[next_idx]
+            next_start = escape(format_dhaka_date_clock_alpha(next_r["start_at"], norm))
+            if norm == "bn":
+                lines.append(
+                    f"⏸️ Round {prev_r['round_number']} শেষ · Round {next_r['round_number']} শুরু {next_start}"
+                )
+            else:
+                lines.append(
+                    f"⏸️ Round {prev_r['round_number']} ended · Round {next_r['round_number']} starts {next_start}"
+                )
+            for further in rounds[next_idx + 1 :]:
+                rng = escape(format_dhaka_date_range_short(further["start_at"], further["end_at"]))
+                lines.append(f"🔄 Round {further['round_number']}: {rng}")
+            return lines, False
+
+    # 3. Fallback without parsed round timestamps
+    if status == "upcoming":
+        if ev_start is not None:
+            s_str = escape(format_dhaka_date_clock_alpha(ev_start, norm))
+            lines.append(f"🟡 আসছে · শুরু {s_str}" if norm == "bn" else f"🟡 Upcoming · Starts {s_str}")
+        else:
+            lines.append("🟡 আসছে" if norm == "bn" else "🟡 Upcoming")
+        return lines, False
+
+    if ev_end is not None:
+        e_str = escape(format_dhaka_date_clock_alpha(ev_end, norm))
+        lines.append(f"🟢 চলছে · শেষ {e_str}" if norm == "bn" else f"🟢 Running · Ends {e_str}")
+    else:
+        lines.append("🟢 চলছে" if norm == "bn" else "🟢 Running")
+    return lines, False
+
+
+def _alpha_card_header(
+    event: dict[str, Any], detail: dict[str, Any], lang: str
+) -> tuple[str, str | None]:
+    """Return (header_title_text_escaped, token_or_none) for Alpha Trading card."""
+    norm = normalize_lang(lang)
+    extra = detail.get("extra_json") or {}
+    tok = str(extra.get("token") or event.get("prize_token") or "").strip().upper() or None
+    locked = set(event.get("locked_fields") or [])
+    if f"{norm}.title" in locked or "title" in locked:
+        custom = str(detail.get("title") or "").strip()
+        if custom:
+            if len(custom) > 48:
+                custom = custom[:45].rstrip() + "..."
+            return escape(custom), tok
+    if tok:
+        return f"Alpha Trading — {escape(tok)}", tok
+    raw = str(detail.get("short_title") or detail.get("title") or "Alpha Trading").strip()
+    if len(raw) > 40:
+        raw = raw[:37].rstrip() + "..."
+    return escape(raw), None
+
+
 def render_alpha_trading(
     event: dict[str, Any],
     detail: dict[str, Any],
     snapshot: dict[str, Any] | None,
     lang: str,
+    *,
+    price_quote: TokenPriceQuote | None = None,
+    now_utc: datetime | None = None,
 ) -> str:
-    """§4B Alpha Trading Competition template (consistent emoji + bold values + grouping)."""
-    extra = detail.get("extra_json") or {}
-    group1: list[str] = [
-        f"⚡ <b>{escape(detail.get('title') or '')}</b>",
-        f"🪙 {t(lang, 'label_token')}: <b>{_val(extra.get('token') or event.get('prize_token'), lang)}</b>",
-        f"🔄 {t(lang, 'label_round')}: <b>{_val(extra.get('round_info') or extra.get('rounds'), lang)}</b>",
-        f"{t(lang, 'label_status')}: <b>{_status_label(event['status'], lang)}</b>",
-        f"📅 <b>{t(lang, 'label_period')}:</b>\n"
-        f"  • {t(lang, 'starts_label')}: {escape(format_utc_dhaka(event.get('start_at'), lang))}\n"
-        f"  • {t(lang, 'ends_label')}: {escape(format_utc_dhaka(event.get('end_at'), lang))}",
-    ]
-    rounds_schedule = extra.get("rounds_schedule") or []
-    for r in rounds_schedule:
-        r_name = escape(str(r.get("name", "Round")))
-        r_period = escape(str(r.get("period", "")))
-        group1.append(f"  • {r_name}: {r_period}")
+    """Locked Alpha Trading Competition card (BN + EN, identical compact 3-group layout).
 
-    default_where = (
-        "শুধুমাত্র Binance Wallet (Keyless) বা Binance Alpha"
-        if normalize_lang(lang) == "bn"
-        else "Binance Wallet (Keyless) or Binance Alpha ONLY"
+    Never invents rules/numbers: every field comes from verified announcement parse;
+    any missing/unparsed field is omitted cleanly. Join guide remains separate 📘 view.
+    """
+    _ = snapshot
+    norm = normalize_lang(lang)
+    extra = detail.get("extra_json") or {}
+
+    header_title, tok = _alpha_card_header(event, detail, norm)
+    claim_str = _format_alpha_claim_deadline(extra, norm)
+
+    # Group 1: Title, Prize, Status / Rounds (claim deadline prominent here when ended)
+    group1: list[str] = [f"🔺 <b>{header_title}</b>"]
+    prize_line = _format_alpha_prize_line(event, detail, norm, price_quote=price_quote)
+    if prize_line:
+        group1.append(prize_line)
+
+    status_lines, is_ended = _build_alpha_status_and_round_lines(
+        event, extra, norm, now_utc=now_utc
     )
-    default_what = (
-        "[Join] ক্লিক করার পর শুধুমাত্র কেনা (PURCHASES ONLY) গণনা হবে। বিক্রি, Alpha-to-Alpha পেয়ার এবং ব্রিজিং বাদ।"
-        if normalize_lang(lang) == "bn"
-        else "PURCHASES ONLY after clicking [Join]. Selling, Alpha-to-Alpha pairs, and bridging excluded."
-    )
-    group2: list[str] = [
-        f"📍 <b>{t(lang, 'label_where_to_trade')}:</b> "
-        f"{_val(extra.get('where_to_trade') or default_where, lang)}",
-        f"📋 <b>{t(lang, 'label_what_counts')}:</b> "
-        f"{_val(extra.get('what_counts') or default_what, lang)}",
-    ]
-    early_bird = extra.get("early_bird_multipliers") or []
-    if early_bird:
-        group2.append(f"🔥 <b>{t(lang, 'label_early_bird')}:</b>")
-        for row in early_bird:
-            if isinstance(row, dict):
-                group2.append(
-                    f"  • {escape(str(row.get('day', '')))}: <b>{escape(str(row.get('multiplier', '')))}</b>"
-                )
-            else:
-                group2.append(f"  • {escape(str(row))}")
-    else:
+    group1.extend(status_lines)
+
+    if is_ended and claim_str:
+        if norm == "bn":
+            group1.append(f"⏰ Reward claim শেষ: {escape(claim_str)}")
+        else:
+            group1.append(f"⏰ Reward claim by: {escape(claim_str)}")
+
+    # Group 2: Verified participation rules, multipliers, Rising Trader, Top N, claim deadline
+    group2: list[str] = []
+    has_join_first = bool(extra.get("rule_join_first"))
+    has_alpha_wallet = bool(extra.get("rule_alpha_wallet_only"))
+    has_purchases_only = bool(extra.get("rule_purchases_only"))
+
+    step_num = 1
+    if has_join_first:
+        group2.append("1️⃣ আগে Join চাপো" if norm == "bn" else "1️⃣ Tap Join first")
+        step_num = 2
+
+    if has_alpha_wallet:
+        step_emoji = "1️⃣" if step_num == 1 else "2️⃣"
+        tok_label = escape(tok) if tok else ("টোকেন" if norm == "bn" else "token")
+        if norm == "bn":
+            group2.append(f"{step_emoji} Binance Alpha/Wallet থেকে {tok_label} কেনো")
+        else:
+            group2.append(f"{step_emoji} Buy {tok_label} on Binance Alpha/Wallet")
+
+    if has_purchases_only:
         group2.append(
-            f"🔥 <b>{t(lang, 'label_early_bird')}:</b> {escape(t(lang, 'not_published'))}"
+            "📊 শুধু কেনা count, বেচা বাদ"
+            if norm == "bn"
+            else "📊 Purchases only count, sells excluded"
         )
-    group2.append(
-        f"🚀 <b>{t(lang, 'label_rising_trader')}:</b> {_val(extra.get('rising_trader_boost'), lang)}"
+
+    eb_summary = compress_alpha_early_bird_schedule(
+        extra.get("early_bird_multipliers"), norm
     )
+    if eb_summary:
+        group2.append(f"⚖️ Volume count: {eb_summary}")
+
+    rising_line = _format_alpha_rising_trader_line(extra, norm)
+    if rising_line:
+        group2.append(rising_line)
+
+    top_n = resolve_alpha_top_n(extra)
+    if top_n is not None:
+        top_fmt = escape(f"{top_n:,}")
+        if norm == "bn":
+            group2.append(f"🏆 Top {top_fmt}-এ থাকলেই reward")
+        else:
+            group2.append(f"🏆 Finish in Top {top_fmt} to win")
+
+    if not is_ended and claim_str:
+        if norm == "bn":
+            group2.append(f"⏰ Reward claim শেষ: {escape(claim_str)}")
+        else:
+            group2.append(f"⏰ Reward claim by: {escape(claim_str)}")
+
+    # Group 3: Official Binance hyperlink (no raw URL, preview disabled)
+    group3: list[str] = [
+        format_official_hyperlink(event.get("official_url"), norm, with_icon=True)
+    ]
+
+    return "\n\n".join("\n".join(g) for g in (group1, group2, group3) if g)
+
+
+def render_alpha_trading_notification_short(
+    event: dict[str, Any],
+    detail: dict[str, Any] | None,
+    lang: str = "en",
+    kind: str = "new_event",
+    *,
+    price_quote: TokenPriceQuote | None = None,
+    now_utc: datetime | None = None,
+) -> str:
+    """Compact Alpha Trading short notification matching locked card visual language (BN + EN)."""
+    norm = normalize_lang(lang)
+    det = detail or {}
+    extra = det.get("extra_json") or {}
+    header_title, _ = _alpha_card_header(event, det, norm)
+
+    if kind == "ending_soon":
+        title_line = (
+            f"⏳ <b>{header_title} প্রায় শেষ!</b>"
+            if norm == "bn"
+            else f"⏳ <b>{header_title} Ending Soon!</b>"
+        )
+    elif kind == "ended":
+        title_line = (
+            f"🏁 <b>{header_title} শেষ হয়েছে</b>"
+            if norm == "bn"
+            else f"🏁 <b>{header_title} Ended</b>"
+        )
+    else:
+        title_line = (
+            f"🔺 <b>নতুন {header_title}</b>"
+            if norm == "bn"
+            else f"🔺 <b>New {header_title}</b>"
+        )
+
+    group1: list[str] = [title_line]
+    prize_line = _format_alpha_prize_line(event, det, norm, price_quote=price_quote)
+    if prize_line:
+        group1.append(prize_line)
+
+    claim_str = _format_alpha_claim_deadline(extra, norm)
+    if kind == "ended":
+        if claim_str:
+            group1.append(
+                f"⏰ Reward claim শেষ: {escape(claim_str)}"
+                if norm == "bn"
+                else f"⏰ Reward claim by: {escape(claim_str)}"
+            )
+    else:
+        status_lines, _ = _build_alpha_status_and_round_lines(
+            event, extra, norm, now_utc=now_utc
+        )
+        group1.extend(status_lines)
+
+    group2: list[str] = []
+    if kind == "new_event":
+        eb_summary = compress_alpha_early_bird_schedule(
+            extra.get("early_bird_multipliers"), norm
+        )
+        if eb_summary:
+            group2.append(f"⚖️ Volume count: {eb_summary}")
+        top_n = resolve_alpha_top_n(extra)
+        if top_n is not None:
+            top_fmt = escape(f"{top_n:,}")
+            group2.append(
+                f"🏆 Top {top_fmt}-এ থাকলেই reward"
+                if norm == "bn"
+                else f"🏆 Finish in Top {top_fmt} to win"
+            )
+    elif kind == "ending_soon" and claim_str:
+        group2.append(
+            f"⏰ Reward claim শেষ: {escape(claim_str)}"
+            if norm == "bn"
+            else f"⏰ Reward claim by: {escape(claim_str)}"
+        )
 
     group3: list[str] = [
-        f"💰 {t(lang, 'label_pool_per_round')}: "
-        f"<b>{_val(extra.get('pool_per_round') or event.get('prize_pool_text'), lang)}</b>",
-        f"🎁 {t(lang, 'label_per_winner')}: <b>{_val(extra.get('per_winner'), lang)}</b>",
-        f"👥 {t(lang, 'label_winners_count')}: <b>{_val(extra.get('winners_count'), lang)}</b>",
-        f"⏳ <b>{t(lang, 'label_claim_info')}:</b> {_val(extra.get('claim_info'), lang)}",
+        format_official_hyperlink(event.get("official_url"), norm, with_icon=True)
     ]
+    return "\n\n".join("\n".join(g) for g in (group1, group2, group3) if g)
 
-    group4: list[str] = [
-        f"📘 <b>{t(lang, 'label_how_to_join')}:</b>\n{_val(detail.get('how_to_join'), lang)}",
-    ]
-    allow_lb = bool(snapshot and snapshot.get("top_10_json"))
-    group5 = _render_leaderboard_block(snapshot, lang, allow_leaderboard=allow_lb)
-    group5.append(f"\n{t(lang, 'alpha_trading_cutoff_warning')}")
-    _append_compact_join_guide(group5, detail, lang)
 
-    group6: list[str] = [
-        format_official_hyperlink(event.get("official_url"), lang, with_icon=True),
-        f"🕐 <i>{t(lang, 'label_last_updated')}: "
-        f"{escape(format_utc_dhaka(event.get('updated_at'), lang))}</i>",
-    ]
-    return "\n\n".join(
-        "\n".join(g) for g in (group1, group2, group3, group4, group5, group6) if g
+def get_alpha_early_bird_segments(
+    rows: list[Any] | None,
+) -> list[tuple[int, int, Decimal, str]]:
+    """Return merged contiguous (start_day, end_day, mult_dec, mult_str) segments from Early Bird table."""
+    if not rows:
+        return []
+    raw_spans: list[tuple[int, int, Decimal, str]] = []
+    for item in rows:
+        if isinstance(item, dict):
+            day_raw = str(item.get("day") or "").strip()
+            mult_raw = str(item.get("multiplier") or "").strip()
+        else:
+            m = re.match(
+                r"^(.*?)\s*[:|\-–—]\s*([0-9]+(?:\.[0-9]+)?x)$",
+                str(item or "").strip(),
+                re.IGNORECASE,
+            )
+            if not m:
+                continue
+            day_raw, mult_raw = m.group(1).strip(), m.group(2).strip()
+        dm = _ALPHA_DAY_SPAN_RE.match(day_raw)
+        m_dec, m_str = _normalize_alpha_mult(mult_raw)
+        if dm and m_dec is not None:
+            d1 = int(dm.group(1))
+            d2 = int(dm.group(2)) if dm.group(2) else d1
+            if d1 <= d2:
+                raw_spans.append((d1, d2, m_dec, m_str))
+    merged: list[tuple[int, int, Decimal, str]] = []
+    for d1, d2, m_dec, m_str in raw_spans:
+        if merged and merged[-1][2] == m_dec and d1 == merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], d2, m_dec, merged[-1][3])
+        else:
+            merged.append((d1, d2, m_dec, m_str))
+    return merged
+
+
+def render_alpha_round_start_alert(
+    event: dict[str, Any],
+    detail: dict[str, Any] | None,
+    lang: str,
+    round_info: dict[str, Any],
+    *,
+    price_quote: TokenPriceQuote | None = None,
+) -> str:
+    """Alpha Trading Round Start notification (token, round no, Dhaka end, reward+≈$, active Early Bird, Join-first)."""
+    norm = normalize_lang(lang)
+    det = detail or {}
+    extra = det.get("extra_json") or {}
+    header_title, _ = _alpha_card_header(event, det, norm)
+    r_num = int(round_info.get("round_number") or 1)
+    end_str = escape(format_dhaka_date_clock_alpha(round_info.get("end_at"), norm))
+
+    if norm == "bn":
+        group1 = [f"🚀 <b>{header_title} — Round {r_num} শুরু হয়েছে!</b>"]
+    else:
+        group1 = [f"🚀 <b>{header_title} — Round {r_num} Started!</b>"]
+
+    prize_line = _format_alpha_prize_line(event, det, norm, price_quote=price_quote)
+    if prize_line:
+        group1.append(prize_line)
+    group1.append(
+        f"🟢 শেষ: {end_str}" if norm == "bn" else f"🟢 Ends: {end_str}"
     )
+
+    group2: list[str] = []
+    segs = get_alpha_early_bird_segments(extra.get("early_bird_multipliers"))
+    if segs:
+        s1, e1, _, m_str = segs[0]
+        if norm == "bn":
+            span_txt = (
+                f"দিন {to_bn_digits(s1)}"
+                if s1 == e1
+                else f"দিন {to_bn_digits(s1)}–{to_bn_digits(e1)}"
+            )
+            group2.append(f"⚖️ এখন চালু: {span_txt} <b>{escape(m_str)}</b>")
+        else:
+            span_txt = f"day {s1}" if s1 == e1 else f"days {s1}–{e1}"
+            group2.append(f"⚖️ Active now: {span_txt} <b>{escape(m_str)}</b>")
+    if extra.get("rule_join_first"):
+        group2.append(
+            "1️⃣ ট্রেড শুরু করার আগে অবশ্যই Join চাপো!"
+            if norm == "bn"
+            else "1️⃣ Remember to tap Join first before trading!"
+        )
+
+    group3 = [format_official_hyperlink(event.get("official_url"), norm, with_icon=True)]
+    return "\n\n".join("\n".join(g) for g in (group1, group2, group3) if g)
+
+
+def render_alpha_multiplier_drop_alert(
+    event: dict[str, Any],
+    detail: dict[str, Any] | None,
+    lang: str,
+    round_num: int,
+    current_mult: str,
+    next_mult: str,
+    drop_at: datetime,
+) -> str:
+    """Alpha Trading Early Bird multiplier step-down warning (current x -> next x + Dhaka time)."""
+    norm = normalize_lang(lang)
+    det = detail or {}
+    header_title, _ = _alpha_card_header(event, det, norm)
+    drop_str = escape(format_dhaka_date_clock_alpha(drop_at, norm))
+
+    if norm == "bn":
+        group1 = [f"📉 <b>{header_title} — Round {round_num} মাল্টিপ্লায়ার কমছে!</b>"]
+        group2 = [
+            f"⚖️ পরিবর্তন: <b>{escape(current_mult)} → {escape(next_mult)}</b>",
+            f"⏰ সময়: {drop_str}",
+        ]
+    else:
+        group1 = [f"📉 <b>{header_title} — Round {round_num} Multiplier Dropping Soon!</b>"]
+        group2 = [
+            f"⚖️ Step-down: <b>{escape(current_mult)} → {escape(next_mult)}</b>",
+            f"⏰ Changes at: {drop_str}",
+        ]
+
+    group3 = [format_official_hyperlink(event.get("official_url"), norm, with_icon=True)]
+    return "\n\n".join("\n".join(g) for g in (group1, group2, group3) if g)
+
+
+def render_alpha_round_end_alert(
+    event: dict[str, Any],
+    detail: dict[str, Any] | None,
+    lang: str,
+    round_info: dict[str, Any],
+    hours_left: int,
+    *,
+    price_quote: TokenPriceQuote | None = None,
+) -> str:
+    """Alpha Trading Round End warning (24h or 1h before round end)."""
+    norm = normalize_lang(lang)
+    det = detail or {}
+    header_title, _ = _alpha_card_header(event, det, norm)
+    r_num = int(round_info.get("round_number") or 1)
+    end_str = escape(format_dhaka_date_clock_alpha(round_info.get("end_at"), norm))
+
+    if norm == "bn":
+        h_lbl = f"{to_bn_digits(hours_left)} ঘণ্টা"
+        group1 = [f"⏳ <b>{header_title} — Round {r_num} শেষ হতে {h_lbl} বাকি!</b>"]
+    else:
+        h_lbl = "1 hour" if hours_left == 1 else f"{hours_left} hours"
+        group1 = [f"⏳ <b>{header_title} — Round {r_num} Ends in {h_lbl}!</b>"]
+
+    prize_line = _format_alpha_prize_line(event, det, norm, price_quote=price_quote)
+    if prize_line:
+        group1.append(prize_line)
+    group1.append(
+        f"🟢 শেষ: {end_str}" if norm == "bn" else f"🟢 Ends: {end_str}"
+    )
+
+    group2 = [format_official_hyperlink(event.get("official_url"), norm, with_icon=True)]
+    return "\n\n".join("\n".join(g) for g in (group1, group2) if g)
+
+
+def render_alpha_claim_deadline_alert(
+    event: dict[str, Any],
+    detail: dict[str, Any] | None,
+    lang: str,
+    claim_dt: datetime,
+    hours_left: int,
+    *,
+    price_quote: TokenPriceQuote | None = None,
+) -> str:
+    """Alpha Trading Claim Deadline warning (48h or 24h before parsed claim expiry)."""
+    norm = normalize_lang(lang)
+    det = detail or {}
+    header_title, _ = _alpha_card_header(event, det, norm)
+    claim_str = escape(format_dhaka_date_clock_alpha(claim_dt, norm))
+
+    if norm == "bn":
+        h_lbl = f"{to_bn_digits(hours_left)} ঘণ্টা"
+        group1 = [f"⏰ <b>{header_title} — Reward Claim শেষ হতে {h_lbl} বাকি!</b>"]
+    else:
+        h_lbl = f"{hours_left} hours"
+        group1 = [f"⏰ <b>{header_title} — Reward Claim Expires in {h_lbl}!</b>"]
+
+    prize_line = _format_alpha_prize_line(event, det, norm, price_quote=price_quote)
+    if prize_line:
+        group1.append(prize_line)
+    group1.append(
+        f"⏰ Reward claim শেষ: {claim_str}"
+        if norm == "bn"
+        else f"⏰ Reward claim by: {claim_str}"
+    )
+
+    group2 = [format_official_hyperlink(event.get("official_url"), norm, with_icon=True)]
+    return "\n\n".join("\n".join(g) for g in (group1, group2) if g)
+
+
+def _format_alpha_points_dhaka_clock(
+    dt: datetime | None, norm: str, now_dt: datetime, *, include_tz_suffix: bool = False
+) -> str:
+    """Format Dhaka time as 'আজ রাত ৯:০০' / 'Today 21:00' when same Dhaka date, else '15 Dec রাত ৯:০০'."""
+    if dt is None:
+        return t(norm, "not_published")
+    dt_dhaka = ensure_utc(dt).astimezone(DHAKA_TZ)
+    now_dhaka = ensure_utc(now_dt).astimezone(DHAKA_TZ)
+    clock_str = format_dhaka_clock_only(dt, norm)
+    tz_tail = " Dhaka" if include_tz_suffix else ""
+    if dt_dhaka.date() == now_dhaka.date():
+        return f"আজ {clock_str}{tz_tail}" if norm == "bn" else f"Today {clock_str}{tz_tail}"
+    date_str = dt_dhaka.strftime("%d %b").lstrip("0")
+    return f"{date_str} {clock_str}{tz_tail}"
+
+
+def _parse_alpha_points_per_user(
+    event: dict[str, Any], extra: dict[str, Any]
+) -> tuple[Decimal | None, str | None, str | None]:
+    """Return (per_user_dec, token, fallback_raw_text) for an Alpha Points claim event (never invent)."""
+    tok = str(extra.get("token") or event.get("prize_token") or "").strip().upper() or None
+    raw_amt = extra.get("per_user_amount")
+    if raw_amt is not None and str(raw_amt).strip():
+        try:
+            d = Decimal(str(raw_amt).replace(",", "").strip())
+            if d > 0:
+                return d, tok, str(extra.get("per_user_text") or "").strip() or None
+        except InvalidOperation:
+            pass
+    for key in ("per_user_text", "allocation"):
+        raw_txt = str(extra.get(key) or "").strip()
+        if not raw_txt:
+            continue
+        m = re.match(r"^\$?([0-9][0-9,]*(?:\.[0-9]+)?)\s*([A-Za-z][A-Za-z0-9]{1,12})?\b", raw_txt)
+        if m:
+            try:
+                d = Decimal(m.group(1).replace(",", ""))
+                if d > 0:
+                    parsed_tok = (m.group(2) or tok or "").upper() or None
+                    return d, parsed_tok, raw_txt
+            except InvalidOperation:
+                pass
+        return None, tok, raw_txt
+    return None, tok, None
+
+
+def _resolve_alpha_points_slots(
+    extra: dict[str, Any], per_user_dec: Decimal | None
+) -> int | None:
+    """Resolve pure Decimal floor(total_pool / per_user) estimate, or None if pool/per_user unavailable."""
+    est = extra.get("estimated_slots")
+    if est is not None:
+        try:
+            v = int(est)
+            if v > 0:
+                return v
+        except (TypeError, ValueError):
+            pass
+    raw_pool = extra.get("total_pool_amount")
+    if raw_pool is None and extra.get("total_pool_text"):
+        m = re.match(r"^\$?([0-9][0-9,]*(?:\.[0-9]+)?)", str(extra["total_pool_text"]).strip())
+        if m:
+            raw_pool = m.group(1)
+    if raw_pool is None or per_user_dec is None or per_user_dec <= 0:
+        return None
+    try:
+        pool_d = Decimal(str(raw_pool).replace(",", "").strip())
+    except InvalidOperation:
+        return None
+    if pool_d <= 0 or pool_d < per_user_dec:
+        return None
+    slots = int((pool_d / per_user_dec).to_integral_value(rounding=ROUND_DOWN))
+    return slots if slots > 0 else None
+
+
+def _format_alpha_points_usd(usd_dec: Decimal) -> str:
+    """Format ≈$ concisely ('$42' when exact integer >= $1, else '$42.50')."""
+    if usd_dec >= Decimal("1") and usd_dec == usd_dec.to_integral_value():
+        return f"${int(usd_dec):,}"
+    rounded = usd_dec.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    if rounded >= Decimal("1") and rounded == rounded.to_integral_value():
+        return f"${int(rounded):,}"
+    return format_usd_value(usd_dec)
+
+
+def _format_alpha_points_reward_line(
+    event: dict[str, Any],
+    extra: dict[str, Any],
+    norm: str,
+    *,
+    price_quote: TokenPriceQuote | None = None,
+    include_unlisted_note: bool = True,
+) -> str | None:
+    """Build '🎁 পাবে: 500 XYZ ≈ $42' / unlisted note / stale-hidden line, or None if unknown."""
+    per_dec, tok, raw_txt = _parse_alpha_points_per_user(event, extra)
+    if per_dec is None and not raw_txt:
+        return None
+
+    prefix = "🎁 পাবে:" if norm == "bn" else "🎁 You get:"
+    if per_dec is None:
+        return f"{prefix} {escape(raw_txt or '')}"
+
+    amt_str = escape(format_decimal(per_dec))
+    tok_str = escape(tok) if tok else ""
+    base = f"{amt_str} {tok_str}".strip()
+
+    if tok and is_stablecoin_token(tok):
+        return f"{prefix} {base}"
+
+    if tok and _is_fresh_non_stable_price_quote(price_quote, tok) and price_quote is not None:
+        usd_fmt = escape(_format_alpha_points_usd(per_dec * price_quote.price_usdt))
+        return f"{prefix} {base} ≈ {usd_fmt}"
+
+    if price_quote is not None and price_quote.is_stale:
+        # Stale price -> hide $ completely (no stale USD estimate)
+        return f"{prefix} {base}"
+
+    if include_unlisted_note and tok:
+        if norm == "bn":
+            return f"{prefix} {base} (দাম এখনো নেই, list হলে দেখানো হবে)"
+        return f"{prefix} {base} (no price yet, will show once listed)"
+    return f"{prefix} {base}"
+
+
+def _parse_int_points(raw: Any) -> int | None:
+    if raw is None:
+        return None
+    m = re.search(r"(\d{1,4})", str(raw))
+    return int(m.group(1)) if m else None
+
+
+def _resolve_alpha_points_phase_state(
+    event: dict[str, Any],
+    extra: dict[str, Any],
+    now_dt: datetime,
+) -> dict[str, Any]:
+    """Compute active phase, active threshold, and key UTC timestamps for an Alpha Points claim event."""
+    status = str(event.get("status") or "running").lower()
+    start_at = _parse_iso_or_utc_dt(event.get("start_at"))
+    end_at = _parse_iso_or_utc_dt(event.get("end_at"))
+    p1_end = _parse_iso_or_utc_dt(extra.get("phase1_end_at"))
+    p2_start = _parse_iso_or_utc_dt(extra.get("phase2_start_at"))
+    p2_end = _parse_iso_or_utc_dt(extra.get("phase2_end_at")) or end_at
+    if p1_end is None and p2_start is not None:
+        p1_end = p2_start
+    if p2_start is None and p1_end is not None and extra.get("has_two_phases"):
+        p2_start = p1_end
+
+    p1_thresh = _parse_int_points(extra.get("phase1_threshold")) or _parse_int_points(extra.get("threshold"))
+    p2_thresh = _parse_int_points(extra.get("phase2_threshold"))
+    cur_thresh = _parse_int_points(extra.get("current_threshold"))
+    cost_pts = _parse_int_points(extra.get("cost_points"))
+
+    if status == "ended" or (end_at is not None and now_dt >= end_at and status != "upcoming"):
+        state = "ended"
+        active_thresh = cur_thresh or p2_thresh or p1_thresh
+    elif status == "upcoming" or (start_at is not None and now_dt < start_at):
+        state = "upcoming"
+        active_thresh = cur_thresh or p1_thresh
+    elif p2_start is not None and now_dt >= p2_start:
+        state = "phase2"
+        active_thresh = cur_thresh or p2_thresh or p1_thresh
+    elif p1_end is not None or extra.get("has_two_phases"):
+        state = "phase1"
+        active_thresh = cur_thresh or p1_thresh
+    else:
+        state = "live"
+        active_thresh = cur_thresh or p1_thresh
+
+    return {
+        "state": state,
+        "start_at": start_at,
+        "end_at": end_at,
+        "phase1_end_at": p1_end,
+        "phase2_start_at": p2_start,
+        "phase2_end_at": p2_end,
+        "phase1_threshold": p1_thresh,
+        "phase2_threshold": p2_thresh,
+        "active_threshold": active_thresh,
+        "cost_points": cost_pts,
+    }
+
+
+def _format_alpha_points_threshold_cost_line(
+    active_thresh: int | None, cost_pts: int | None, norm: str
+) -> str | None:
+    """Render '🎯 লাগবে: <b>250+ points</b> · খরচ 15 points' (omit missing parts; None if both missing)."""
+    if active_thresh is not None and cost_pts is not None:
+        if norm == "bn":
+            return f"🎯 লাগবে: <b>{active_thresh}+ points</b> · খরচ {cost_pts} points"
+        return f"🎯 Needed: <b>{active_thresh}+ points</b> · Cost {cost_pts} points"
+    if active_thresh is not None:
+        if norm == "bn":
+            return f"🎯 লাগবে: <b>{active_thresh}+ points</b>"
+        return f"🎯 Needed: <b>{active_thresh}+ points</b>"
+    if cost_pts is not None:
+        if norm == "bn":
+            return f"🎯 খরচ: <b>{cost_pts} points</b>"
+        return f"🎯 Cost: <b>{cost_pts} points</b>"
+    return None
+
+
+def _alpha_points_card_header(
+    event: dict[str, Any], detail: dict[str, Any], norm: str
+) -> tuple[str, str | None]:
+    extra = detail.get("extra_json") or {}
+    tok = str(extra.get("token") or event.get("prize_token") or "").strip().upper() or None
+    locked = set(event.get("locked_fields") or [])
+    raw_title = str(detail.get("title") or detail.get("short_title") or "").strip()
+    if raw_title and (f"{norm}.title" in locked or "title" in locked):
+        return escape(raw_title), tok
+    kind = str(extra.get("event_kind") or "Airdrop").strip()
+    if tok:
+        if kind.lower() == "alpha box":
+            return f"Alpha Box — {escape(tok)}", tok
+        return f"Alpha Points {escape(kind)} — {escape(tok)}", tok
+    return escape(raw_title or "Alpha Points Claim"), None
 
 
 def render_alpha_points(
     event: dict[str, Any],
     detail: dict[str, Any],
     lang: str,
+    *,
+    price_quote: TokenPriceQuote | None = None,
+    now_utc: datetime | None = None,
 ) -> str:
-    """§4C Alpha Points Events template (Airdrop / TGE / Alpha Box; consistent visual language)."""
+    """Owner-locked Binance Alpha Points Airdrop / TGE / Box card (v1.9.0; BN + EN).
+
+    Never invents threshold, cost, slots, or price. Omits unknown lines honestly.
+    """
+    norm = normalize_lang(lang)
+    now_dt = ensure_utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
     extra = detail.get("extra_json") or {}
-    group1: list[str] = [
-        f"🎯 <b>{escape(detail.get('title') or '')}</b>",
-        f"🪙 {t(lang, 'label_token')}: <b>{_val(extra.get('token') or event.get('prize_token'), lang)}</b>",
-        f"📌 {t(lang, 'label_event_kind')}: <b>{_val(extra.get('event_kind'), lang)}</b>",
-        f"{t(lang, 'label_status')}: <b>{_status_label(event['status'], lang)}</b>",
-    ]
+    header_title, _ = _alpha_points_card_header(event, detail, norm)
+    ps = _resolve_alpha_points_phase_state(event, extra, now_dt)
 
-    group2: list[str] = [
-        f"🎯 {t(lang, 'label_threshold')}: <b>{_val(extra.get('threshold'), lang)}</b>",
-    ]
-    if extra.get("current_threshold") is not None:
-        group2.append(
-            f"📉 {t(lang, 'label_current_threshold')}: <b>{escape(str(extra['current_threshold']))}</b>"
-        )
-    group2.extend(
-        [
-            f"🎟️ {t(lang, 'label_cost_points')}: <b>{_val(extra.get('cost_points'), lang)}</b>",
-            f"🎁 {t(lang, 'label_allocation')}: "
-            f"<b>{_val(extra.get('allocation') or event.get('prize_pool_text'), lang)}</b>",
-            f"⏱️ <b>{t(lang, 'label_confirm_window')}:</b> "
-            f"{_val(extra.get('confirm_window') or ('২৪ ঘণ্টা' if normalize_lang(lang) == 'bn' else '24 hours'), lang)}",
-            f"📉 <b>{t(lang, 'label_threshold_drop')}:</b> {_val(extra.get('threshold_drop_rule'), lang)}",
-            f"📅 <b>{t(lang, 'label_claim_window')}:</b>\n"
-            f"  • {t(lang, 'starts_label')}: {escape(format_utc_dhaka(event.get('start_at'), lang))}\n"
-            f"  • {t(lang, 'ends_label')}: {escape(format_utc_dhaka(event.get('end_at'), lang))}",
-        ]
+    lines: list[str] = [f"🔺 <b>{header_title}</b>"]
+
+    reward_line = _format_alpha_points_reward_line(
+        event, extra, norm, price_quote=price_quote, include_unlisted_note=True
     )
-    if extra.get("remaining_pool") is not None:
-        group2.append(
-            f"📦 {t(lang, 'label_remaining_pool')}: <b>{_val(extra.get('remaining_pool'), lang)}</b>"
+    if reward_line:
+        lines.append(reward_line)
+
+    tc_line = _format_alpha_points_threshold_cost_line(
+        ps["active_threshold"], ps["cost_points"], norm
+    )
+    if tc_line:
+        lines.append(tc_line)
+
+    # Status & Phase 1 / Phase 2 lines
+    state = ps["state"]
+    if state == "upcoming":
+        start_str = escape(_format_alpha_points_dhaka_clock(ps["start_at"], norm, now_dt))
+        lines.append(
+            f"🟡 আসছে · শুরু {start_str}"
+            if norm == "bn"
+            else f"🟡 Upcoming · Starts {start_str}"
+        )
+    elif state == "phase1":
+        p1_end = ps["phase1_end_at"] or ps["end_at"]
+        end_str = escape(_format_alpha_points_dhaka_clock(p1_end, norm, now_dt))
+        lines.append(
+            f"🟢 Phase 1 চলছে · শেষ {end_str}"
+            if norm == "bn"
+            else f"🟢 Phase 1 live · Ends {end_str}"
+        )
+    elif state == "phase2":
+        p2_end = ps["phase2_end_at"] or ps["end_at"]
+        end_str = escape(_format_alpha_points_dhaka_clock(p2_end, norm, now_dt))
+        lines.append(
+            f"🟢 Phase 2 চলছে · শেষ {end_str}"
+            if norm == "bn"
+            else f"🟢 Phase 2 live · Ends {end_str}"
+        )
+    elif state == "live":
+        end_str = escape(_format_alpha_points_dhaka_clock(ps["end_at"], norm, now_dt))
+        lines.append(
+            f"🟢 Claim চলছে · শেষ {end_str}"
+            if norm == "bn"
+            else f"🟢 Claim live · Ends {end_str}"
+        )
+    else:
+        end_str = escape(_format_alpha_points_dhaka_clock(ps["end_at"], norm, now_dt))
+        lines.append(
+            f"⚪ শেষ হয়েছে · {end_str}"
+            if norm == "bn"
+            else f"⚪ Ended · {end_str}"
         )
 
-    group3: list[str] = [
-        f"📘 <b>{t(lang, 'label_how_to_claim')}:</b>\n{_val(detail.get('how_to_join'), lang)}",
-        f"\n💡 <b>{t(lang, 'alpha_points_explainer_title')}</b>\n"
-        f"{escape(t(lang, 'alpha_points_explainer'))}",
-    ]
-    _append_compact_join_guide(group3, detail, lang)
+    # Phase 2 upcoming / threshold drop line (when before Phase 2)
+    p2_start = ps["phase2_start_at"]
+    if state in ("upcoming", "phase1") and p2_start is not None:
+        p2_clock = escape(format_dhaka_clock_only(p2_start, norm))
+        p2_dt_d = ensure_utc(p2_start).astimezone(DHAKA_TZ)
+        now_d = now_dt.astimezone(DHAKA_TZ)
+        p2_when = (
+            p2_clock
+            if p2_dt_d.date() == now_d.date()
+            else f"{escape(p2_dt_d.strftime('%d %b').lstrip('0'))} {p2_clock}"
+        )
+        p2_th = ps["phase2_threshold"]
+        if p2_th is not None:
+            if norm == "bn":
+                lines.append(f"🔄 Phase 2: {p2_when} থেকে, threshold {p2_th}+ points")
+            else:
+                lines.append(f"🔄 Phase 2: from {p2_when}, threshold {p2_th}+ points")
+        else:
+            if norm == "bn":
+                lines.append(f"🔄 Phase 2: {p2_when} থেকে, threshold কমবে")
+            else:
+                lines.append(f"🔄 Phase 2: from {p2_when}, threshold drops")
+    elif state != "ended" and extra.get("threshold_drop_rule"):
+        drop_txt = escape(str(extra["threshold_drop_rule"]).strip()[:90])
+        if norm == "bn":
+            lines.append(f"🔄 Threshold কমার নিয়ম: {drop_txt}")
+        else:
+            lines.append(f"🔄 Threshold drop: {drop_txt}")
 
-    group4: list[str] = [
-        format_official_hyperlink(event.get("official_url"), lang, with_icon=True),
-        f"🕐 <i>{t(lang, 'label_last_updated')}: "
-        f"{escape(format_utc_dhaka(event.get('updated_at'), lang))}</i>",
-    ]
-    return "\n\n".join(
-        "\n".join(g) for g in (group1, group2, group3, group4) if g
+    # Estimated total slots (ONLY when both pool & per-user are verified positive Decimals)
+    per_dec, _, _ = _parse_alpha_points_per_user(event, extra)
+    est_slots = _resolve_alpha_points_slots(extra, per_dec)
+    if est_slots is not None:
+        if norm == "bn":
+            lines.append(f"🎟️ মোট slot: আনুমানিক {est_slots:,} জন (pool ÷ প্রতি জনে)")
+        else:
+            lines.append(f"🎟️ Total slots: approx. {est_slots:,} users (pool ÷ per user)")
+
+    # Honest Binance remaining-slot disclaimer (never fake live remaining slots)
+    if norm == "bn":
+        lines.append("⚠️ বাকি slot Binance প্রকাশ করে না — App-এ দেখো")
+    else:
+        lines.append("⚠️ Binance does not publish remaining slots — check in the App")
+
+    lines.append(format_official_hyperlink(event.get("official_url"), norm, with_icon=True))
+    return "\n".join(lines)
+
+
+def render_alpha_points_details_alert(
+    event: dict[str, Any],
+    detail: dict[str, Any] | None,
+    lang: str,
+    *,
+    price_quote: TokenPriceQuote | None = None,
+    now_utc: datetime | None = None,
+) -> str:
+    """Stage 1 Alpha Points notification ('নতুন Alpha Claim আসছে' / 'New Alpha Claim Coming')."""
+    norm = normalize_lang(lang)
+    now_dt = ensure_utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
+    det = detail or {}
+    extra = det.get("extra_json") or {}
+    header_title, tok = _alpha_points_card_header(event, det, norm)
+    ps = _resolve_alpha_points_phase_state(event, extra, now_dt)
+
+    if norm == "bn":
+        title_line = (
+            f"🔺 <b>নতুন Alpha Claim আসছে — {escape(tok)}</b>"
+            if tok
+            else f"🔺 <b>নতুন Alpha Claim আসছে — {header_title}</b>"
+        )
+    else:
+        title_line = (
+            f"🔺 <b>New Alpha Claim Coming — {escape(tok)}</b>"
+            if tok
+            else f"🔺 <b>New Alpha Claim Coming — {header_title}</b>"
+        )
+
+    group1 = [title_line]
+    reward_line = _format_alpha_points_reward_line(
+        event, extra, norm, price_quote=price_quote, include_unlisted_note=True
     )
+    if reward_line:
+        group1.append(reward_line)
+    tc_line = _format_alpha_points_threshold_cost_line(
+        ps["active_threshold"], ps["cost_points"], norm
+    )
+    if tc_line:
+        group1.append(tc_line)
+
+    if ps["start_at"] is not None:
+        live_str = escape(
+            _format_alpha_points_dhaka_clock(
+                ps["start_at"], norm, now_dt, include_tz_suffix=True
+            )
+        )
+        group1.append(
+            f"⏰ Live সময়: {live_str}" if norm == "bn" else f"⏰ Goes live: {live_str}"
+        )
+
+    group2 = [format_official_hyperlink(event.get("official_url"), norm, with_icon=True)]
+    return "\n\n".join("\n".join(g) for g in (group1, group2) if g)
+
+
+def render_alpha_points_live_alert(
+    event: dict[str, Any],
+    detail: dict[str, Any] | None,
+    lang: str,
+    *,
+    price_quote: TokenPriceQuote | None = None,
+    now_utc: datetime | None = None,
+    is_catchup: bool = False,
+) -> str:
+    """Stage 2 Alpha Points notification ('Claim এখন live, দ্রুত করো, slot সীমিত')."""
+    norm = normalize_lang(lang)
+    now_dt = ensure_utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
+    det = detail or {}
+    extra = det.get("extra_json") or {}
+    header_title, tok = _alpha_points_card_header(event, det, norm)
+    ps = _resolve_alpha_points_phase_state(event, extra, now_dt)
+
+    if norm == "bn":
+        hdr = (
+            f"🚨 <b>{escape(tok)} — Claim এখন live, দ্রুত করো, slot সীমিত!</b>"
+            if tok
+            else f"🚨 <b>{header_title} — Claim এখন live, দ্রুত করো, slot সীমিত!</b>"
+        )
+    else:
+        hdr = (
+            f"🚨 <b>{escape(tok)} — Claim is LIVE now, act fast, slots are limited!</b>"
+            if tok
+            else f"🚨 <b>{header_title} — Claim is LIVE now, act fast, slots are limited!</b>"
+        )
+
+    group1 = [hdr]
+    if is_catchup and ps["start_at"] is not None:
+        started_str = escape(
+            _format_alpha_points_dhaka_clock(
+                ps["start_at"], norm, now_dt, include_tz_suffix=True
+            )
+        )
+        group1.append(
+            f"🕐 শুরু হয়েছে: {started_str}"
+            if norm == "bn"
+            else f"🕐 Started: {started_str}"
+        )
+
+    reward_line = _format_alpha_points_reward_line(
+        event, extra, norm, price_quote=price_quote, include_unlisted_note=False
+    )
+    if reward_line:
+        group1.append(reward_line)
+
+    tc_line = _format_alpha_points_threshold_cost_line(
+        ps["active_threshold"], ps["cost_points"], norm
+    )
+    if tc_line:
+        group1.append(tc_line)
+
+    phase_end = ps["phase1_end_at"] if ps["state"] == "phase1" else ps["end_at"]
+    if phase_end is not None:
+        end_str = escape(
+            _format_alpha_points_dhaka_clock(
+                phase_end, norm, now_dt, include_tz_suffix=True
+            )
+        )
+        if ps["state"] == "phase1":
+            group1.append(
+                f"⏳ Phase 1 শেষ: {end_str}" if norm == "bn" else f"⏳ Phase 1 ends: {end_str}"
+            )
+        else:
+            group1.append(
+                f"⏳ Claim শেষ: {end_str}" if norm == "bn" else f"⏳ Claim ends: {end_str}"
+            )
+
+    group2 = [format_official_hyperlink(event.get("official_url"), norm, with_icon=True)]
+    return "\n\n".join("\n".join(g) for g in (group1, group2) if g)
+
+
+def render_alpha_points_phase_alert(
+    event: dict[str, Any],
+    detail: dict[str, Any] | None,
+    lang: str,
+    *,
+    price_quote: TokenPriceQuote | None = None,
+    now_utc: datetime | None = None,
+    is_catchup: bool = False,
+) -> str:
+    """Phase 1 -> Phase 2 threshold drop alert for Alpha Points claim events."""
+    norm = normalize_lang(lang)
+    now_dt = ensure_utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
+    det = detail or {}
+    extra = det.get("extra_json") or {}
+    header_title, tok = _alpha_points_card_header(event, det, norm)
+    ps = _resolve_alpha_points_phase_state(event, extra, now_dt)
+    label = escape(tok) if tok else header_title
+
+    if norm == "bn":
+        hdr = f"🔄 <b>{label} — Phase 2 শুরু! Threshold কমেছে</b>"
+    else:
+        hdr = f"🔄 <b>{label} — Phase 2 Live! Threshold Dropped</b>"
+
+    group1 = [hdr]
+    if is_catchup and ps["phase2_start_at"] is not None:
+        st_str = escape(
+            _format_alpha_points_dhaka_clock(
+                ps["phase2_start_at"], norm, now_dt, include_tz_suffix=True
+            )
+        )
+        group1.append(
+            f"🕐 Phase 2 শুরু হয়েছে: {st_str}"
+            if norm == "bn"
+            else f"🕐 Phase 2 started: {st_str}"
+        )
+
+    p1_th = ps["phase1_threshold"]
+    p2_th = ps["phase2_threshold"]
+    cost_pts = ps["cost_points"]
+    if p1_th is not None and p2_th is not None:
+        if norm == "bn":
+            line = f"🎯 Threshold: {p1_th}+ → <b>{p2_th}+ points</b>"
+        else:
+            line = f"🎯 Threshold: {p1_th}+ → <b>{p2_th}+ points</b>"
+        if cost_pts is not None:
+            line += f" · খরচ {cost_pts} points" if norm == "bn" else f" · Cost {cost_pts} points"
+        group1.append(line)
+    else:
+        if norm == "bn":
+            line = "🎯 Phase 2-এ threshold কমেছে (App-এ লাইভ threshold দেখো)"
+        else:
+            line = "🎯 Phase 2 threshold is dropping (check live threshold in the App)"
+        if cost_pts is not None:
+            line += f" · খরচ {cost_pts} points" if norm == "bn" else f" · Cost {cost_pts} points"
+        group1.append(line)
+
+    reward_line = _format_alpha_points_reward_line(
+        event, extra, norm, price_quote=price_quote, include_unlisted_note=False
+    )
+    if reward_line:
+        group1.append(reward_line)
+
+    p2_end = ps["phase2_end_at"] or ps["end_at"]
+    if p2_end is not None:
+        end_str = escape(
+            _format_alpha_points_dhaka_clock(p2_end, norm, now_dt, include_tz_suffix=True)
+        )
+        group1.append(
+            f"⏳ Claim শেষ: {end_str}" if norm == "bn" else f"⏳ Claim ends: {end_str}"
+        )
+
+    group2 = [format_official_hyperlink(event.get("official_url"), norm, with_icon=True)]
+    return "\n\n".join("\n".join(g) for g in (group1, group2) if g)
+
+
+def render_alpha_points_ending_alert(
+    event: dict[str, Any],
+    detail: dict[str, Any] | None,
+    lang: str,
+    hours_left: int = 1,
+    *,
+    price_quote: TokenPriceQuote | None = None,
+    now_utc: datetime | None = None,
+) -> str:
+    """Alpha Points claim-end warning (e.g. 1h before claim window closes)."""
+    norm = normalize_lang(lang)
+    now_dt = ensure_utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
+    det = detail or {}
+    extra = det.get("extra_json") or {}
+    header_title, tok = _alpha_points_card_header(event, det, norm)
+    ps = _resolve_alpha_points_phase_state(event, extra, now_dt)
+    label = escape(tok) if tok else header_title
+
+    if norm == "bn":
+        hdr = f"⏳ <b>{label} Alpha Claim শেষ হতে আর মাত্র {to_bn_digits(int(hours_left))} ঘণ্টা!</b>"
+    else:
+        h_word = "hour" if int(hours_left) == 1 else "hours"
+        hdr = f"⏳ <b>Only {int(hours_left)} {h_word} left to claim {label} Alpha Points!</b>"
+
+    group1 = [hdr]
+    reward_line = _format_alpha_points_reward_line(
+        event, extra, norm, price_quote=price_quote, include_unlisted_note=False
+    )
+    if reward_line:
+        group1.append(reward_line)
+    tc_line = _format_alpha_points_threshold_cost_line(
+        ps["active_threshold"], ps["cost_points"], norm
+    )
+    if tc_line:
+        group1.append(tc_line)
+    if ps["end_at"] is not None:
+        end_str = escape(
+            _format_alpha_points_dhaka_clock(
+                ps["end_at"], norm, now_dt, include_tz_suffix=True
+            )
+        )
+        group1.append(
+            f"🟢 শেষ: {end_str}" if norm == "bn" else f"🟢 Ends: {end_str}"
+        )
+
+    group2 = [format_official_hyperlink(event.get("official_url"), norm, with_icon=True)]
+    return "\n\n".join("\n".join(g) for g in (group1, group2) if g)
 
 
 def render_defi_event(
@@ -1228,6 +2902,23 @@ def render_event_join_guide_view(
                     "actual reward value at distribution may differ.</i>"
                 )
 
+    if event.get("event_type") == "alpha_points":
+        rules_block = t(norm, "alpha_points_join_guide_rules")
+        # Keep total Join Guide concise (under 1,800 chars even with Gemini text)
+        # Always trim RAW unescaped text before escaping so HTML tags/entities are NEVER sliced!
+        if sum(len(x) for x in lines) + len(rules_block) <= 1650:
+            lines.append("")
+            lines.append(rules_block)
+        else:
+            raw_source = guide_text if guide_text else str(detail.get("how_to_join") or "").strip()
+            body_idx = 2 if len(lines) > 2 else len(lines) - 1
+            other_len = sum(len(x) for idx_i, x in enumerate(lines) if idx_i != body_idx)
+            max_body = max(160, 1550 - other_len - len(rules_block))
+            if raw_source and len(raw_source) > max_body:
+                lines[body_idx] = escape(raw_source[: max_body - 3].rstrip() + "...")
+            lines.append("")
+            lines.append(rules_block)
+
     lines.append("")
     lines.append(format_official_hyperlink(event.get("official_url"), norm, with_icon=True))
     return "\n".join(lines)
@@ -1254,6 +2945,7 @@ def render_event_detail(
     vault: dict[str, Any] | None = None,
     onchain_stats: dict[str, Any] | None = None,
     price_quote: TokenPriceQuote | None = None,
+    now_utc: datetime | None = None,
 ) -> str:
     """Dispatch to the exact event-type template (§4)."""
     norm = normalize_lang(lang)
@@ -1261,9 +2953,13 @@ def render_event_detail(
     if etype == "spot_tournament":
         text = render_spot_tournament(event, detail, snapshot, norm, price_quote=price_quote)
     elif etype == "alpha_trading":
-        text = render_alpha_trading(event, detail, snapshot, norm)
+        text = render_alpha_trading(
+            event, detail, snapshot, norm, price_quote=price_quote, now_utc=now_utc
+        )
     elif etype == "alpha_points":
-        text = render_alpha_points(event, detail, norm)
+        text = render_alpha_points(
+            event, detail, norm, price_quote=price_quote, now_utc=now_utc
+        )
     elif etype == "defi":
         text = render_defi_event(event, detail, vault, onchain_stats, norm)
     elif etype == "booster":
@@ -1272,8 +2968,26 @@ def render_event_detail(
         text = render_spot_tournament(event, detail, snapshot, norm, price_quote=price_quote)
 
     if len(text) > TELEGRAM_MAX_LEN:
-        # Preserve tail (official link + last updated) while truncating middle safely
+        # Preserve tail (official link) while closing any open HTML tags safely
         suffix = f"\n...\n{format_official_hyperlink(event.get('official_url'), norm, with_icon=True)}"
-        limit = TELEGRAM_MAX_LEN - len(suffix) - 20
-        text = text[:limit].rsplit("\n", 1)[0] + suffix
+        limit = TELEGRAM_MAX_LEN - len(suffix) - 36
+        cut = text[:limit]
+        if "\n" in cut:
+            cut = cut.rsplit("\n", 1)[0]
+        last_lt = cut.rfind("<")
+        last_gt = cut.rfind(">")
+        if last_lt > last_gt:
+            cut = cut[:last_lt]
+        cut = re.sub(r"&[A-Za-z0-9#]{0,10}$", "", cut)
+        tag_stack: list[str] = []
+        for m_tag in re.finditer(r"<(/?)(b|i|u|s|code|pre|a)\b[^>]*>", cut, re.IGNORECASE):
+            if m_tag.group(1) != "/":
+                tag_stack.append(m_tag.group(2).lower())
+            elif tag_stack and m_tag.group(2).lower() in tag_stack:
+                while tag_stack:
+                    if tag_stack.pop() == m_tag.group(2).lower():
+                        break
+        if tag_stack:
+            cut += "".join(f"</{tg}>" for tg in reversed(tag_stack))
+        text = cut + suffix
     return text

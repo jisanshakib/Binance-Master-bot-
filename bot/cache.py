@@ -5,12 +5,14 @@ from __future__ import annotations
 import copy
 import time
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
-_IMMUTABLE_TYPES = (str, int, float, bool, bytes, Decimal, datetime, UUID)
+from collections import OrderedDict
+
+_IMMUTABLE_TYPES = (str, int, float, bool, bytes, Decimal, date, datetime, UUID, frozenset)
 
 
 def _fast_clone(value: Any) -> Any:
@@ -56,8 +58,8 @@ class _NamespaceCache:
 
     def __init__(self, default_ttl: float, max_size: int = 1024) -> None:
         self.default_ttl = default_ttl
-        self.max_size = max_size
-        self._data: dict[Any, _Entry] = {}
+        self.max_size = max(1, int(max_size))
+        self._data: OrderedDict[Any, _Entry] = OrderedDict()
         self.hits = 0
         self.misses = 0
 
@@ -70,20 +72,32 @@ class _NamespaceCache:
             del self._data[key]
             self.misses += 1
             return False, None
+        self._data.move_to_end(key)
         self.hits += 1
         return True, _fast_clone(entry.value)
 
     def set(self, key: Any, value: Any, ttl: float | None = None) -> None:
-        now = time.monotonic()
-        if len(self._data) >= self.max_size and key not in self._data:
-            # Evict expired first, otherwise evict soonest-expiring entry
-            expired = [k for k, v in self._data.items() if now >= v.expires_at]
-            for k in expired:
-                del self._data[k]
-            if len(self._data) >= self.max_size:
-                oldest_key = min(self._data.items(), key=lambda kv: kv[1].expires_at)[0]
-                del self._data[oldest_key]
         eff_ttl = self.default_ttl if ttl is None else ttl
+        if eff_ttl <= 0:
+            self._data.pop(key, None)
+            return
+        now = time.monotonic()
+        if key in self._data:
+            self._data[key] = _Entry(value=_fast_clone(value), expires_at=now + eff_ttl)
+            self._data.move_to_end(key)
+            return
+        if len(self._data) >= self.max_size:
+            # Opportunistically prune expired entries at the front, then evict LRU in O(1)
+            checked = 0
+            while self._data and len(self._data) >= self.max_size and checked < 8:
+                first_k = next(iter(self._data))
+                if now >= self._data[first_k].expires_at:
+                    self._data.popitem(last=False)
+                else:
+                    break
+                checked += 1
+            while len(self._data) >= self.max_size:
+                self._data.popitem(last=False)
         self._data[key] = _Entry(value=_fast_clone(value), expires_at=now + eff_ttl)
 
     def delete(self, key: Any) -> None:
@@ -231,5 +245,7 @@ class BotCache:
                 ("users", self.users),
                 ("leaderboards", self.leaderboards),
                 ("onchain", self.onchain),
+                ("sessions", self.sessions),
+                ("calc_home_lists", self.calc_home_lists),
             )
         }

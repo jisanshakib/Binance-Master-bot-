@@ -6,6 +6,7 @@ import hashlib
 import logging
 import os
 import re
+import time
 import traceback
 import uuid
 from datetime import datetime, timezone
@@ -63,10 +64,11 @@ _EXTRA_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         re.compile(r"(Bearer\s+)[A-Za-z0-9._-]{12,}", re.IGNORECASE),
         r"\1[REDACTED]",
     ),
-    # Key/value secret assignments: password=..., secret=..., token=..., api_key=..., apikey=...
+    # Key/value secret assignments including quoted & JSON forms:
+    # password=..., password="...", {"api_key": "..."}, token='...'
     (
         re.compile(
-            r"(\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|bot[_-]?token|gemini[_-]?api[_-]?key|private[_-]?key|seed[_-]?phrase|token)\s*[=:]\s*)([^\s,;\"'&]+)",
+            r"""(["']?\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|bot[_-]?token|gemini[_-]?api[_-]?key|private[_-]?key|seed[_-]?phrase|token)\b["']?\s*[=:]\s*["']?)([^\s,;\"'&}\]]+)""",
             re.IGNORECASE,
         ),
         r"\1[REDACTED]",
@@ -500,6 +502,7 @@ class ErrorLogService:
         # 2) older DB error_logs_component_check rejection (maps to 'main' with [component=<orig>] prefix).
         row: dict[str, Any] | None = None
         is_new = True
+        db_write_failed = False
         max_attempts = 4
         for attempt in range(max_attempts):
             try:
@@ -535,6 +538,7 @@ class ErrorLogService:
                     red_msg = f"[component={orig_comp}] {raw_red_msg}"[:1500]
                     dedupe_hash = compute_error_dedupe_hash("main", red_type, red_msg)
                     continue
+                db_write_failed = True
                 safe_db_err = self.redactor.redact(str(db_exc))
                 logger.error(
                     "ErrorLogService DB write failed (falling back to stdout): %s",
@@ -557,15 +561,26 @@ class ErrorLogService:
                 }
                 break
 
-        # CRITICAL errors notify ONLY the owner immediately (never all users, never warnings)
+        # CRITICAL errors notify ONLY the owner immediately (bounded in-memory cooldown when DB is down!)
         if sev == "CRITICAL" and is_new and self.bot is not None and self.owner_telegram_id:
-            await self._notify_owner_critical(row)
+            if not hasattr(self, "_critical_alert_cooldown"):
+                self._critical_alert_cooldown: dict[str, float] = {}
+            now_m = time.monotonic()
+            last_sent_m = self._critical_alert_cooldown.get(dedupe_hash, 0.0)
+            if not db_write_failed or (now_m - last_sent_m) >= 300.0:
+                if len(self._critical_alert_cooldown) >= 128:
+                    self._critical_alert_cooldown.clear()
+                self._critical_alert_cooldown[dedupe_hash] = now_m
+                await self._notify_owner_critical(row, skip_db_session=db_write_failed)
 
         return row
 
-    async def _notify_owner_critical(self, entry: dict[str, Any]) -> None:
+    async def _notify_owner_critical(
+        self, entry: dict[str, Any], *, skip_db_session: bool = False
+    ) -> None:
         try:
-            one_line = entry["error_message"].splitlines()[0][:180]
+            msg_lines = (entry.get("error_message") or "-").splitlines()
+            one_line = (msg_lines[0] if msg_lines else "-")[:180]
             text = (
                 "🚨 <b>CRITICAL BOT ERROR</b>\n\n"
                 f"<b>Log ID:</b> <code>{escape(str(entry['log_id']))}</code>\n"
@@ -575,12 +590,13 @@ class ErrorLogService:
             )
             # Preserve owner's current reply keyboard if active (ZERO inline buttons!)
             kb = None
-            try:
-                session = await load_user_session(self.db, int(self.owner_telegram_id))
-                if session and session.get("keyboard_rows"):
-                    kb = build_reply_keyboard(session["keyboard_rows"])
-            except Exception:  # noqa: BLE001
-                kb = None
+            if not skip_db_session:
+                try:
+                    session = await load_user_session(self.db, int(self.owner_telegram_id))
+                    if session and session.get("keyboard_rows"):
+                        kb = build_reply_keyboard(session["keyboard_rows"])
+                except Exception:  # noqa: BLE001
+                    kb = None
             await self.bot.send_message(
                 chat_id=self.owner_telegram_id,
                 text=text,

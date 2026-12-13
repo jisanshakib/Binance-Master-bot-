@@ -33,9 +33,12 @@ from bot.handlers.start import (
 from bot.i18n import normalize_lang, t
 from bot.services.calculator import (
     CALCULATOR_SESSION_TTL_SECONDS,
+    calculate_alpha_effective_volume_single,
     calculate_spot_reward,
+    extract_alpha_calculator_context,
     extract_spot_calculator_context,
     parse_calculator_volume_usd,
+    render_alpha_volume_result,
     render_spot_calculator_result,
 )
 from bot.ui import (
@@ -278,11 +281,16 @@ def _build_detail_rows_and_map(
     bmap: dict[str, dict[str, Any]] = {
         guide_lbl: {"action": "ev_guide", "event_id": event_id},
     }
-    # Reward Calculator is strictly Binance Internal (Spot Trading Tournament) ONLY
+    # Reward Calculator is strictly Binance Internal (Spot Trading Tournament) ONLY;
+    # Alpha Trading gets its own Effective Volume Calculator (never promises rank/cutoff).
     if event_type == "spot_tournament":
         calc_lbl = t(lang, "btn_reward_calculator")
         rows.append([calc_lbl])
         bmap[calc_lbl] = {"action": "ev_calc", "event_id": event_id}
+    elif event_type == "alpha_trading":
+        alpha_calc_lbl = t(lang, "btn_alpha_volume_calc")
+        rows.append([alpha_calc_lbl])
+        bmap[alpha_calc_lbl] = {"action": "alpha_calc", "event_id": event_id}
 
     rows.extend(
         [
@@ -409,6 +417,10 @@ async def show_event_detail(
         if tok:
             # Pure in-memory cache read — user taps NEVER trigger price fetches!
             price_quote = price_service.get_cached_quote(tok)
+    elif price_service is not None and event.get("event_type") in ("alpha_trading", "alpha_points"):
+        tok = (detail.get("extra_json") or {}).get("token") or event.get("prize_token")
+        if tok:
+            price_quote = price_service.get_cached_quote(str(tok))
 
     text = render_event_detail(
         event=event,
@@ -459,41 +471,60 @@ async def show_event_official_link(
     if not lang:
         return
     db = context.bot_data["db"]
-    ev = await db.get_event(event_id)
-    if (
-        not ev
-        or ev.get("is_hidden")
-        or ev.get("needs_review")
-        or ev.get("status") in ("hidden", "deleted")
-    ):
-        await show_main_menu(
-            update, context, lang=lang, prefix_note=t(lang, "event_not_found")
-        )
-        return
-    sub = await db.get_subcategory(int(ev["subcategory_id"]))
-    if sub is not None and not sub.get("category_is_visible", True):
-        await show_main_menu(
-            update, context, lang=lang, prefix_note=t(lang, "cat_hidden_notice")
-        )
-        return
+    cache = context.bot_data.get("cache")
 
-    rows, _ = _build_detail_rows_and_map(
+    # Fast cache-hit path (0 DB reads when user just opened the event card; evicted on any hide/edit!)
+    official_url: str | None = None
+    subcat_id: int | None = None
+    ev_type = ""
+    if cache is not None:
+        hit, cached = cache.get_rendered_detail(event_id, lang)
+        if hit and isinstance(cached, dict) and cached.get("official_url"):
+            official_url = str(cached["official_url"])
+            subcat_id = int(cached["subcategory_id"])
+            ev_type = str(cached.get("event_type") or "")
+
+    if official_url is None or subcat_id is None:
+        ev = await db.get_event(event_id)
+        if (
+            not ev
+            or ev.get("is_hidden")
+            or ev.get("needs_review")
+            or ev.get("status") in ("hidden", "deleted")
+        ):
+            await show_main_menu(
+                update, context, lang=lang, prefix_note=t(lang, "event_not_found")
+            )
+            return
+        sub = await db.get_subcategory(int(ev["subcategory_id"]))
+        if sub is not None and not sub.get("category_is_visible", True):
+            await show_main_menu(
+                update, context, lang=lang, prefix_note=t(lang, "cat_hidden_notice")
+            )
+            return
+        official_url = ev["official_url"]
+        subcat_id = int(ev["subcategory_id"])
+        ev_type = str(ev.get("event_type") or "")
+
+    rows, bmap = _build_detail_rows_and_map(
         lang,
         event_id,
-        int(ev["subcategory_id"]),
-        event_type=str(ev.get("event_type") or ""),
+        subcat_id,
+        event_type=ev_type,
     )
-    await send_html_reply_safe(
-        update.effective_message,
-        t(
+    await show_screen(
+        update,
+        context,
+        screen="event_detail",
+        text=t(
             lang,
             "official_link_reply",
-            url=format_official_hyperlink(ev["official_url"], lang, with_icon=False),
+            url=format_official_hyperlink(official_url, lang, with_icon=False),
         ),
-        parse_mode=ParseMode.HTML,
-        reply_markup=build_reply_keyboard(rows),
-        error_log=context.bot_data.get("error_log"),
-        component="telegram",
+        rows=rows,
+        button_map=bmap,
+        lang=lang,
+        state_json={"event_id": event_id, "subcategory_id": subcat_id},
     )
 
 
@@ -541,19 +572,21 @@ async def show_event_join_guide(
     text = render_event_join_guide_view(
         ev, det, lang, snapshot=snapshot, price_quote=price_quote
     )
-    rows, _ = _build_detail_rows_and_map(
+    rows, bmap = _build_detail_rows_and_map(
         lang,
         event_id,
         int(ev["subcategory_id"]),
         event_type=str(ev.get("event_type") or ""),
     )
-    await send_html_reply_safe(
-        update.effective_message,
-        text,
-        parse_mode=ParseMode.HTML,
-        reply_markup=build_reply_keyboard(rows),
-        error_log=context.bot_data.get("error_log"),
-        component="telegram",
+    await show_screen(
+        update,
+        context,
+        screen="event_detail",
+        text=text,
+        rows=rows,
+        button_map=bmap,
+        lang=lang,
+        state_json={"event_id": event_id, "subcategory_id": int(ev["subcategory_id"])},
     )
 
 
@@ -593,6 +626,8 @@ async def show_event_leaderboard(
     )
     lines = [f"🏆 <b>{escape(det.get('title') or '')}</b>\n"]
     lines.extend(_render_leaderboard_block(snapshot, lang, allow_leaderboard=allow_lb))
+    if ev.get("event_type") == "alpha_trading" and not allow_lb:
+        lines.append(f"\n{escape(t(lang, 'alpha_rank_app_only_note'))}")
 
     # Show tier cutoffs (rank 20/50/200/1000 volume) on Leaderboard screen when available
     after_meta = (det.get("extra_json") or {}).get("leaderboard_after_1000")
@@ -603,26 +638,28 @@ async def show_event_leaderboard(
             if rk in cutoffs and cutoffs[rk]:
                 try:
                     cutoff_parts.append(f"#{int(rk):,}: {format_usd_amount(cutoffs[rk])}")
-                except Exception:  # noqa: BLE001
+                except (ValueError, InvalidOperation):
                     continue
         if cutoff_parts:
             lines.append(
                 f"\n<b>{t(lang, 'label_tier_cutoffs')}:</b>\n  • " + " | ".join(cutoff_parts)
             )
 
-    rows, _ = _build_detail_rows_and_map(
+    rows, bmap = _build_detail_rows_and_map(
         lang,
         event_id,
         int(ev["subcategory_id"]),
         event_type=str(ev.get("event_type") or ""),
     )
-    await send_html_reply_safe(
-        update.effective_message,
-        "\n".join(lines),
-        parse_mode=ParseMode.HTML,
-        reply_markup=build_reply_keyboard(rows),
-        error_log=context.bot_data.get("error_log"),
-        component="telegram",
+    await show_screen(
+        update,
+        context,
+        screen="event_detail",
+        text="\n".join(lines),
+        rows=rows,
+        button_map=bmap,
+        lang=lang,
+        state_json={"event_id": event_id, "subcategory_id": int(ev["subcategory_id"])},
     )
 
 
@@ -868,16 +905,18 @@ async def start_spot_reward_calculator(
                 update, context, prefix_note=t(lang, msg_key)
             )
             return
-        rows, _ = _build_detail_rows_and_map(
+        rows, bmap = _build_detail_rows_and_map(
             lang, event_id, int(ev["subcategory_id"]), event_type="spot_tournament"
         )
-        await send_html_reply_safe(
-            update.effective_message,
-            t(lang, msg_key),
-            parse_mode=ParseMode.HTML,
-            reply_markup=build_reply_keyboard(rows),
-            error_log=context.bot_data.get("error_log"),
-            component="telegram",
+        await show_screen(
+            update,
+            context,
+            screen="event_detail",
+            text=t(lang, msg_key),
+            rows=rows,
+            button_map=bmap,
+            lang=lang,
+            state_json={"event_id": event_id, "subcategory_id": int(ev["subcategory_id"])},
         )
         return
 
@@ -955,6 +994,13 @@ async def handle_spot_calculator_input(
             if exp_dt.tzinfo is None:
                 exp_dt = exp_dt.replace(tzinfo=timezone.utc)
             if now_dt >= exp_dt:
+                if eff_origin == "home":
+                    await show_spot_calculator_home_list(
+                        update,
+                        context,
+                        prefix_note=t(lang, "calc_session_timeout"),
+                    )
+                    return
                 await show_event_detail(
                     update,
                     context,
@@ -1090,6 +1136,396 @@ async def handle_spot_calculator_input(
         button_map=bmap,
         lang=lang,
         state_json={"event_id": event_id, "origin": eff_origin},
+    )
+
+
+def _format_alpha_day_button_label(
+    start_day: int, end_day: int, mult_label: str, lang: str
+) -> str:
+    if normalize_lang(lang) == "bn":
+        from bot.i18n import to_bn_digits
+
+        span = (
+            f"দিন {to_bn_digits(start_day)}"
+            if start_day == end_day
+            else f"দিন {to_bn_digits(start_day)}–{to_bn_digits(end_day)}"
+        )
+        return f"📅 {span} ({mult_label})"
+    span = f"Day {start_day}" if start_day == end_day else f"Days {start_day}–{end_day}"
+    return f"📅 {span} ({mult_label})"
+
+
+async def start_alpha_volume_calculator(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    event_id: str,
+    *,
+    prefix_note: str | None = None,
+) -> None:
+    """Step 1 of Alpha Trading Effective Volume Calculator: ask actual purchase volume in USD."""
+    lang = await _get_user_lang_or_prompt(update, context)
+    if not lang:
+        return
+    db = context.bot_data["db"]
+    pair = await db.get_event_with_detail(event_id, lang)
+    if not pair:
+        await show_main_menu(
+            update, context, lang=lang, prefix_note=t(lang, "event_not_found")
+        )
+        return
+    ev, det = pair
+    if not ev.get("category_is_visible", True):
+        await show_main_menu(
+            update, context, lang=lang, prefix_note=t(lang, "cat_hidden_notice")
+        )
+        return
+    if (
+        ev.get("is_hidden")
+        or ev.get("needs_review")
+        or ev.get("status") in ("hidden", "deleted")
+        or ev.get("event_type") != "alpha_trading"
+    ):
+        await show_main_menu(
+            update, context, lang=lang, prefix_note=t(lang, "event_not_found")
+        )
+        return
+
+    tok = str((det.get("extra_json") or {}).get("token") or ev.get("prize_token") or "Alpha").strip()
+    prompt = t(lang, "alpha_calc_vol_prompt", event_label=escape(tok))
+    if prefix_note:
+        prompt = f"{prefix_note}\n\n{prompt}"
+
+    calc_expires = (
+        datetime.now(timezone.utc) + timedelta(seconds=CALCULATOR_SESSION_TTL_SECONDS)
+    ).isoformat()
+    back_ev_lbl = t(lang, "btn_back_to_event")
+    cancel_lbl = t(lang, "btn_cancel")
+    await show_screen(
+        update,
+        context,
+        screen="alpha_calc_vol",
+        text=prompt,
+        rows=[[back_ev_lbl, cancel_lbl]],
+        button_map={
+            back_ev_lbl: {"action": "ev", "event_id": event_id},
+            cancel_lbl: {"action": "ev", "event_id": event_id},
+        },
+        lang=lang,
+        state_json={"event_id": event_id, "calc_expires_at": calc_expires},
+    )
+
+
+async def handle_alpha_volume_input(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    session: dict[str, Any],
+    *,
+    now_utc: datetime | None = None,
+) -> None:
+    """Step 2 of Alpha Trading Effective Volume Calculator: validate volume & pick trading day."""
+    lang = await _get_user_lang_or_prompt(update, context)
+    if not lang:
+        return
+    state = session.get("state_json") or {}
+    event_id = str(state.get("event_id") or "").strip()
+    if not event_id:
+        await show_main_menu(update, context, lang=lang)
+        return
+
+    now_dt = now_utc or datetime.now(timezone.utc)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=timezone.utc)
+    exp_raw = state.get("calc_expires_at")
+    if isinstance(exp_raw, str) and exp_raw.strip():
+        try:
+            exp_dt = datetime.fromisoformat(exp_raw.strip().replace("Z", "+00:00"))
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+            if now_dt >= exp_dt:
+                await show_event_detail(
+                    update,
+                    context,
+                    event_id,
+                    prefix_note=t(lang, "calc_session_timeout"),
+                )
+                return
+        except ValueError:
+            pass
+
+    db = context.bot_data["db"]
+    pair = await db.get_event_with_detail(event_id, lang)
+    if not pair:
+        await show_main_menu(
+            update, context, lang=lang, prefix_note=t(lang, "event_not_found")
+        )
+        return
+    ev, det = pair
+    if not ev.get("category_is_visible", True):
+        await show_main_menu(
+            update, context, lang=lang, prefix_note=t(lang, "cat_hidden_notice")
+        )
+        return
+    if (
+        ev.get("is_hidden")
+        or ev.get("needs_review")
+        or ev.get("status") in ("hidden", "deleted")
+        or ev.get("event_type") != "alpha_trading"
+    ):
+        await show_main_menu(
+            update, context, lang=lang, prefix_note=t(lang, "event_not_found")
+        )
+        return
+
+    raw_text = (update.effective_message.text or "").strip() if update.effective_message else ""
+    vol_dec, err_code = parse_calculator_volume_usd(raw_text)
+    if vol_dec is None:
+        err_key = "calc_too_large" if err_code == "too_large" else "calc_invalid_input"
+        await start_alpha_volume_calculator(
+            update, context, event_id, prefix_note=t(lang, err_key)
+        )
+        return
+
+    calc_ctx = extract_alpha_calculator_context(ev, det)
+    if calc_ctx is None:
+        await show_event_detail(update, context, event_id)
+        return
+
+    rows: list[list[str]] = []
+    bmap: dict[str, dict[str, Any]] = {}
+    if calc_ctx.day_spans:
+        for span in calc_ctx.day_spans:
+            lbl = _format_alpha_day_button_label(
+                span.start_day, span.end_day, span.multiplier_label, lang
+            )
+            rows.append([lbl])
+            bmap[lbl] = {
+                "action": "alpha_calc_day",
+                "day_number": span.start_day,
+                "day_label": lbl.lstrip("📅 ").strip(),
+            }
+    else:
+        for d in range(1, 8):
+            lbl = _format_alpha_day_button_label(d, d, "1x", lang)
+            rows.append([lbl])
+            bmap[lbl] = {
+                "action": "alpha_calc_day",
+                "day_number": d,
+                "day_label": lbl.lstrip("📅 ").strip(),
+            }
+
+    back_ev_lbl = t(lang, "btn_back_to_event")
+    cancel_lbl = t(lang, "btn_cancel")
+    rows.append([back_ev_lbl, cancel_lbl])
+    bmap[back_ev_lbl] = {"action": "ev", "event_id": event_id}
+    bmap[cancel_lbl] = {"action": "ev", "event_id": event_id}
+
+    await show_screen(
+        update,
+        context,
+        screen="alpha_calc_day",
+        text=t(
+            lang,
+            "alpha_calc_day_prompt",
+            event_label=escape(calc_ctx.token),
+            vol=escape(format_usd_amount(vol_dec)),
+        ),
+        rows=rows,
+        button_map=bmap,
+        lang=lang,
+        state_json={"event_id": event_id, "actual_volume": str(vol_dec)},
+    )
+
+
+async def handle_alpha_volume_day_pick(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    session: dict[str, Any],
+    day_number: int,
+    day_label: str,
+) -> None:
+    """Step 3: ask Rising Trader yes/no if boost exists, else compute directly."""
+    lang = await _get_user_lang_or_prompt(update, context)
+    if not lang:
+        return
+    state = session.get("state_json") or {}
+    event_id = str(state.get("event_id") or "").strip()
+    vol_raw = str(state.get("actual_volume") or "").strip()
+    if not event_id or not vol_raw:
+        await show_main_menu(update, context, lang=lang)
+        return
+
+    db = context.bot_data["db"]
+    pair = await db.get_event_with_detail(event_id, lang)
+    if not pair:
+        await show_main_menu(
+            update, context, lang=lang, prefix_note=t(lang, "event_not_found")
+        )
+        return
+    ev, det = pair
+    if not ev.get("category_is_visible", True):
+        await show_main_menu(
+            update, context, lang=lang, prefix_note=t(lang, "cat_hidden_notice")
+        )
+        return
+    if (
+        ev.get("is_hidden")
+        or ev.get("needs_review")
+        or ev.get("status") in ("hidden", "deleted")
+        or ev.get("event_type") != "alpha_trading"
+    ):
+        await show_main_menu(
+            update, context, lang=lang, prefix_note=t(lang, "event_not_found")
+        )
+        return
+    calc_ctx = extract_alpha_calculator_context(ev, det)
+    if calc_ctx is None:
+        await show_event_detail(update, context, event_id)
+        return
+
+    if calc_ctx.rising_boost_rate is None:
+        await _render_and_show_alpha_calc_result(
+            update,
+            context,
+            event_id,
+            calc_ctx,
+            vol_raw,
+            day_number,
+            day_label,
+            is_rising=False,
+            lang=lang,
+        )
+        return
+
+    yes_lbl = t(lang, "btn_alpha_rising_yes")
+    no_lbl = t(lang, "btn_alpha_rising_no")
+    back_ev_lbl = t(lang, "btn_back_to_event")
+    cancel_lbl = t(lang, "btn_cancel")
+    rows = [[yes_lbl], [no_lbl], [back_ev_lbl, cancel_lbl]]
+    bmap = {
+        yes_lbl: {"action": "alpha_calc_rising", "is_rising": True},
+        no_lbl: {"action": "alpha_calc_rising", "is_rising": False},
+        back_ev_lbl: {"action": "ev", "event_id": event_id},
+        cancel_lbl: {"action": "ev", "event_id": event_id},
+    }
+    vol_dec, _ = parse_calculator_volume_usd(vol_raw)
+    await show_screen(
+        update,
+        context,
+        screen="alpha_calc_rising",
+        text=t(
+            lang,
+            "alpha_calc_rising_prompt",
+            event_label=escape(calc_ctx.token),
+            vol=escape(format_usd_amount(vol_dec or vol_raw)),
+            day_label=escape(day_label),
+        ),
+        rows=rows,
+        button_map=bmap,
+        lang=lang,
+        state_json={
+            "event_id": event_id,
+            "actual_volume": vol_raw,
+            "day_number": int(day_number),
+            "day_label": day_label,
+        },
+    )
+
+
+async def handle_alpha_volume_rising_pick(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    session: dict[str, Any],
+    is_rising: bool,
+) -> None:
+    lang = await _get_user_lang_or_prompt(update, context)
+    if not lang:
+        return
+    state = session.get("state_json") or {}
+    event_id = str(state.get("event_id") or "").strip()
+    vol_raw = str(state.get("actual_volume") or "").strip()
+    day_number = int(state.get("day_number") or 1)
+    day_label = str(state.get("day_label") or f"Day {day_number}")
+    if not event_id or not vol_raw:
+        await show_main_menu(update, context, lang=lang)
+        return
+
+    db = context.bot_data["db"]
+    pair = await db.get_event_with_detail(event_id, lang)
+    if not pair:
+        await show_main_menu(
+            update, context, lang=lang, prefix_note=t(lang, "event_not_found")
+        )
+        return
+    ev, det = pair
+    if not ev.get("category_is_visible", True):
+        await show_main_menu(
+            update, context, lang=lang, prefix_note=t(lang, "cat_hidden_notice")
+        )
+        return
+    if (
+        ev.get("is_hidden")
+        or ev.get("needs_review")
+        or ev.get("status") in ("hidden", "deleted")
+        or ev.get("event_type") != "alpha_trading"
+    ):
+        await show_main_menu(
+            update, context, lang=lang, prefix_note=t(lang, "event_not_found")
+        )
+        return
+    calc_ctx = extract_alpha_calculator_context(ev, det)
+    if calc_ctx is None:
+        await show_event_detail(update, context, event_id)
+        return
+
+    await _render_and_show_alpha_calc_result(
+        update,
+        context,
+        event_id,
+        calc_ctx,
+        vol_raw,
+        day_number,
+        day_label,
+        is_rising=is_rising,
+        lang=lang,
+    )
+
+
+async def _render_and_show_alpha_calc_result(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    event_id: str,
+    calc_ctx: Any,
+    vol_raw: str,
+    day_number: int,
+    day_label: str,
+    *,
+    is_rising: bool,
+    lang: str,
+) -> None:
+    vol_dec, _ = parse_calculator_volume_usd(vol_raw)
+    if vol_dec is None:
+        await start_alpha_volume_calculator(update, context, event_id)
+        return
+    res = calculate_alpha_effective_volume_single(
+        calc_ctx, vol_dec, day_number, is_rising
+    )
+    text = render_alpha_volume_result(calc_ctx, res, lang, day_label=day_label)
+    again_lbl = t(lang, "btn_calc_again")
+    back_ev_lbl = t(lang, "btn_back_to_event")
+    main_lbl = t(lang, "btn_main_menu")
+    await show_screen(
+        update,
+        context,
+        screen="alpha_calc_result",
+        text=text,
+        rows=[[again_lbl], [back_ev_lbl, main_lbl]],
+        button_map={
+            again_lbl: {"action": "alpha_calc", "event_id": event_id},
+            back_ev_lbl: {"action": "ev", "event_id": event_id},
+            main_lbl: {"action": "main_menu"},
+        },
+        lang=lang,
+        state_json={"event_id": event_id},
     )
 
 

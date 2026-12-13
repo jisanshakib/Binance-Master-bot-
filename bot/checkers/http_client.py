@@ -7,6 +7,7 @@ import json as _json
 import logging
 import random
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -28,8 +29,10 @@ MAX_BACKOFF_SECONDS = 900
 MAX_TRANSIENT_RETRIES = 1
 MAX_INLINE_RETRY_AFTER = 5.0
 
-# Hard response size cap (5 MB) to protect single-worker memory
+# Hard response size cap (5 MB) and total in-memory HTTP cache cap (24 MB)
 MAX_RESPONSE_BYTES = 5 * 1024 * 1024
+MAX_HTTP_CACHE_ENTRIES = 256
+MAX_HTTP_CACHE_BYTES = 24 * 1024 * 1024
 MAX_REDIRECTS = 3
 
 # HTTP response cache defaults (seconds)
@@ -117,7 +120,8 @@ class OfficialBinanceClient:
         self._jitter = jitter_fn
         self._backoff_until: dict[str, float] = {}
         self._failure_count: dict[str, int] = {}
-        self._http_cache: dict[str, _HttpCacheEntry] = {}
+        self._http_cache: OrderedDict[str, _HttpCacheEntry] = OrderedDict()
+        self._http_cache_bytes: int = 0
         self._neg_cache_until: dict[str, float] = {}
         # Disable automatic redirects so EVERY redirect target is host-allowlisted (SSRF guard)
         self._client = httpx.AsyncClient(
@@ -135,7 +139,35 @@ class OfficialBinanceClient:
 
     def clear_cache(self) -> None:
         self._http_cache.clear()
+        self._http_cache_bytes = 0
         self._neg_cache_until.clear()
+
+    def _put_http_cache(self, cache_key: str, entry: _HttpCacheEntry, now: float) -> None:
+        """Insert entry into LRU cache with O(1) eviction and strict byte budget."""
+        entry_size = len(entry.body)
+        if entry_size > MAX_HTTP_CACHE_BYTES // 2:
+            return
+        prev = self._http_cache.pop(cache_key, None)
+        if prev is not None:
+            self._http_cache_bytes = max(0, self._http_cache_bytes - len(prev.body))
+        # Opportunistically drop expired entries at LRU head first
+        checked = 0
+        while self._http_cache and checked < 8:
+            first_k = next(iter(self._http_cache))
+            if now >= self._http_cache[first_k].stale_until:
+                _, evicted = self._http_cache.popitem(last=False)
+                self._http_cache_bytes = max(0, self._http_cache_bytes - len(evicted.body))
+            else:
+                break
+            checked += 1
+        while self._http_cache and (
+            len(self._http_cache) >= MAX_HTTP_CACHE_ENTRIES
+            or (self._http_cache_bytes + entry_size) > MAX_HTTP_CACHE_BYTES
+        ):
+            _, evicted = self._http_cache.popitem(last=False)
+            self._http_cache_bytes = max(0, self._http_cache_bytes - len(evicted.body))
+        self._http_cache[cache_key] = entry
+        self._http_cache_bytes += entry_size
 
     def _validate_url(self, url: str) -> str:
         parsed = urlparse(url)
@@ -299,6 +331,7 @@ class OfficialBinanceClient:
             current_params = params
             current_method = method
             current_json = json_body
+            retry_sleep: float | None = None
             try:
                 for _hop in range(MAX_REDIRECTS + 1):
                     self._validate_url(current_url)
@@ -329,6 +362,8 @@ class OfficialBinanceClient:
                             now_ok = time.monotonic()
                             cached.expires_at = now_ok + self._cache_ttl
                             cached.stale_until = now_ok + self._stale_ttl
+                            if cache_key in self._http_cache:
+                                self._http_cache.move_to_end(cache_key)
                             logger.info(
                                 "http_fetch source=%s method=%s status=304 duration_ms=%d bytes=%d outcome=not_modified",
                                 backoff_key,
@@ -366,7 +401,7 @@ class OfficialBinanceClient:
                                 )
                             return None
 
-                        # HTTP 429 or 5xx: respect Retry-After; at most 1 short polite retry if appropriate, then back off
+                        # HTTP 429 or 5xx: respect Retry-After; at most 1 short polite retry OUTSIDE open stream
                         if resp.status_code == 429 or 500 <= resp.status_code <= 599:
                             retry_after = parse_retry_after(resp.headers.get("Retry-After"))
                             can_inline_retry = (
@@ -375,13 +410,12 @@ class OfficialBinanceClient:
                             )
                             if can_inline_retry:
                                 attempt += 1
-                                wait_s = (
+                                retry_sleep = (
                                     retry_after
                                     if retry_after is not None
                                     else self._jitter(0.5, 1.2) * attempt
                                 )
-                                await self._sleep(wait_s)
-                                break  # retry outer loop
+                                break  # close stream first, then sleep outside `async with`
 
                             self._record_backoff(
                                 backoff_key, resp.status_code, retry_after=retry_after
@@ -420,19 +454,19 @@ class OfficialBinanceClient:
                             now_ok = time.monotonic()
                             self._record_success(backoff_key)
                             self._neg_cache_until.pop(cache_key, None)
-                            self._http_cache[cache_key] = _HttpCacheEntry(
-                                body=body,
-                                etag=resp.headers.get("ETag"),
-                                last_modified=resp.headers.get("Last-Modified"),
-                                fetched_at=now_ok,
-                                expires_at=now_ok + self._cache_ttl,
-                                stale_until=now_ok + self._stale_ttl,
-                            )
-                            if len(self._http_cache) > 256:
-                                oldest = min(
-                                    self._http_cache.items(), key=lambda kv: kv[1].fetched_at
-                                )[0]
-                                del self._http_cache[oldest]
+                            if not bypass_cache:
+                                self._put_http_cache(
+                                    cache_key,
+                                    _HttpCacheEntry(
+                                        body=body,
+                                        etag=resp.headers.get("ETag"),
+                                        last_modified=resp.headers.get("Last-Modified"),
+                                        fetched_at=now_ok,
+                                        expires_at=now_ok + self._cache_ttl,
+                                        stale_until=now_ok + self._stale_ttl,
+                                    ),
+                                    now_ok,
+                                )
                             logger.debug(
                                 "http_fetch source=%s method=%s status=200 duration_ms=%d bytes=%d outcome=ok",
                                 backoff_key,
@@ -443,11 +477,15 @@ class OfficialBinanceClient:
                         return (resp.status_code, body) if return_status else body
                 else:
                     raise FetchError(f"Too many redirects from {backoff_key}")
+                if retry_sleep is not None:
+                    await self._sleep(retry_sleep)
+                    continue
             except ValueError:
                 raise
-            except FetchError:
+            except FetchError as exc:
                 if raise_on_error:
                     raise
+                logger.warning("Fetch error on %s: %s", backoff_key, exc)
                 return None
             except httpx.TimeoutException as exc:
                 if attempt < self._max_retries:
@@ -455,8 +493,10 @@ class OfficialBinanceClient:
                     await self._sleep(self._jitter(0.5, 1.2) * attempt)
                     continue
                 logger.warning("Timeout fetching %s after %d retry(s): %s", backoff_key, attempt, exc)
-                self._neg_cache_until[cache_key] = time.monotonic() + self._negative_ttl
-                if not bypass_cache and cached and time.monotonic() < cached.stale_until:
+                now_err = time.monotonic()
+                self._neg_cache_until[cache_key] = now_err + self._negative_ttl
+                self._prune_tracking_dicts(now_err)
+                if not bypass_cache and cached and now_err < cached.stale_until:
                     return (200, cached.body) if return_status else cached.body
                 if raise_on_error:
                     raise FetchError(f"Timeout fetching {backoff_key}: {exc}") from exc
@@ -464,8 +504,10 @@ class OfficialBinanceClient:
             except httpx.HTTPError as exc:
                 status_code = getattr(getattr(exc, "response", None), "status_code", None)
                 logger.warning("HTTP error fetching %s (status=%s): %s", backoff_key, status_code, exc)
-                self._neg_cache_until[cache_key] = time.monotonic() + self._negative_ttl
-                if not bypass_cache and cached and time.monotonic() < cached.stale_until:
+                now_err = time.monotonic()
+                self._neg_cache_until[cache_key] = now_err + self._negative_ttl
+                self._prune_tracking_dicts(now_err)
+                if not bypass_cache and cached and now_err < cached.stale_until:
                     return (200, cached.body) if return_status else cached.body
                 if raise_on_error:
                     raise FetchError(
@@ -494,13 +536,21 @@ class OfficialBinanceClient:
         if raw is None or not isinstance(raw, bytes):
             return None
         try:
-            return _json.loads(raw.decode("utf-8"))
+            parsed = _json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, ValueError) as exc:
-            self._http_cache.pop(self._cache_key(url, params), None)
+            evicted = self._http_cache.pop(self._cache_key(url, params), None)
+            if evicted is not None:
+                self._http_cache_bytes = max(0, self._http_cache_bytes - len(evicted.body))
             logger.warning("Invalid JSON from %s: %s", urlparse(url).path, exc)
             if raise_on_error:
                 raise FetchError(f"Invalid JSON from {urlparse(url).path}") from exc
             return None
+        if not isinstance(parsed, (dict, list)):
+            logger.warning("Unexpected non-container JSON payload from %s", urlparse(url).path)
+            if raise_on_error:
+                raise FetchError(f"Non-object JSON from {urlparse(url).path}")
+            return None
+        return parsed
 
     async def post_json(
         self,
@@ -532,15 +582,23 @@ class OfficialBinanceClient:
                 )
             return None
         try:
-            return _json.loads(raw.decode("utf-8"))
+            parsed = _json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, ValueError) as exc:
-            self._http_cache.pop(
+            evicted = self._http_cache.pop(
                 self._cache_key(url, None, method="POST", json_body=json_body), None
             )
+            if evicted is not None:
+                self._http_cache_bytes = max(0, self._http_cache_bytes - len(evicted.body))
             logger.warning("Invalid JSON from POST %s: %s", urlparse(url).path, exc)
             if raise_on_error:
                 raise FetchError(f"Invalid JSON from POST {urlparse(url).path}") from exc
             return None
+        if not isinstance(parsed, dict):
+            logger.warning("Unexpected non-object JSON payload from POST %s", urlparse(url).path)
+            if raise_on_error:
+                raise FetchError(f"Non-object JSON from POST {urlparse(url).path}")
+            return None
+        return parsed
 
     async def get_text_with_status(
         self,

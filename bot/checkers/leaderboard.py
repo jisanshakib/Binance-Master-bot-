@@ -15,11 +15,13 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Awaitable, Callable
 from urllib.parse import parse_qs, urlparse
+from zoneinfo import ZoneInfo
 
 from bot.checkers.http_client import FetchError, OfficialBinanceClient
 from bot.services.events import parse_money_amount_and_token
 
 logger = logging.getLogger(__name__)
+DHAKA_TZ = ZoneInfo("Asia/Dhaka")
 
 # Official Binance Spot Trading Tournament leaderboard endpoints (live-verified via network capture + plain HTTP)
 GROWTH_PAAS_SUMMARY_URL = (
@@ -82,7 +84,7 @@ class LeaderboardFetchResult:
 
 @dataclass
 class LightProbeSignal:
-    """Tiny 1-request signal returned by growth-paas pageSize=10 probe (rows ignored)."""
+    """Tiny 1-request signal returned by growth-paas pageSize=10 probe (stamp, count, total volume)."""
 
     resource_id: int
     updated_at: datetime | None
@@ -90,14 +92,20 @@ class LightProbeSignal:
     list_total: int | None
     page_size_used: int = LIGHT_PROBE_PAGE_SIZE
     duration_seconds: float = 0.0
+    total_volume: Decimal | None = None
 
-    def canonical_tuple(self) -> tuple[str | None, int | None, int | None]:
+    def canonical_tuple(self) -> tuple[str | None, int | None, int | None, str | None]:
         upd_iso = (
             self.updated_at.astimezone(timezone.utc).isoformat()
             if isinstance(self.updated_at, datetime)
             else None
         )
-        return (upd_iso, self.eligible_user_count, self.list_total)
+        vol_str = (
+            _fmt_plain_decimal(self.total_volume)
+            if isinstance(self.total_volume, Decimal)
+            else None
+        )
+        return (upd_iso, self.eligible_user_count, self.list_total, vol_str)
 
 
 def compute_event_probe_offset_seconds(
@@ -230,6 +238,40 @@ async def fetch_light_probe_signal(
             eligible_count = None
 
     updated_at = _parse_iso_dt(data_obj.get("updatedTime"))
+
+    # Extract total volume signal (explicit eligibleTradingVolume / totalVolume OR sum of page-1 sample rows)
+    total_vol: Decimal | None = None
+    for vkey in (
+        "eligibleTradingVolume",
+        "totalVolume",
+        "totalTradingVolume",
+        "totalAmount",
+        "tradingVolume",
+    ):
+        cand_v = _parse_volume_decimal(data_obj.get(vkey))
+        if cand_v is not None and cand_v >= 0:
+            total_vol = cand_v
+            break
+    if total_vol is None and isinstance(rsl, dict):
+        sample_rows = rsl.get("data") or rsl.get("list")
+        if isinstance(sample_rows, list) and sample_rows:
+            row_sum = Decimal("0")
+            any_row_vol = False
+            for r_item in sample_rows:
+                if not isinstance(r_item, dict):
+                    continue
+                rv: Decimal | None = None
+                for rk in ("amount", "volume", "tradingVolume", "totalVolume", "score"):
+                    parsed_rv = _parse_volume_decimal(r_item.get(rk))
+                    if parsed_rv is not None:
+                        rv = parsed_rv
+                        break
+                if rv is not None:
+                    row_sum += rv
+                    any_row_vol = True
+            if any_row_vol:
+                total_vol = row_sum
+
     dur = max(0.0, time.monotonic() - started)
     return LightProbeSignal(
         resource_id=rid,
@@ -238,6 +280,7 @@ async def fetch_light_probe_signal(
         list_total=list_total,
         page_size_used=used_size,
         duration_seconds=dur,
+        total_volume=total_vol,
     )
 
 
@@ -485,9 +528,10 @@ def deduplicate_ranked_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def extract_proportional_tier(
-    detail: dict[str, Any], event: dict[str, Any]
+    detail: dict[str, Any] | None, event: dict[str, Any]
 ) -> tuple[Decimal | None, str | None, Decimal | None]:
     """Extract (proportional_pool_amount, token, cap_per_user) from stored Spot event data."""
+    detail = detail or {}
     extra = detail.get("extra_json") or {}
     default_tok = (event.get("prize_token") or "").strip().upper() or None
 
@@ -539,9 +583,11 @@ def compute_leaderboard_aggregates(
     proportional_pool: Decimal | str | None = None,
     token: str | None = None,
     cap_per_user: Decimal | str | None = None,
+    *,
+    already_deduped: bool = False,
 ) -> dict[str, Any]:
     """Compute exact Decimal ranked_total, After-Top-1,000 sum, per-1,000 reward, and tier cutoffs."""
-    deduped = deduplicate_ranked_rows(ranked_entries)
+    deduped = ranked_entries if already_deduped else deduplicate_ranked_rows(ranked_entries)
     ranked_total = len(deduped)
 
     after_rows = [r for r in deduped if r["rank"] > 1000]
@@ -643,6 +689,7 @@ def _store_after_1000_raw(snapshot_hash: str, raw_agg: dict[str, Any]) -> None:
 
 def clear_after_1000_cache() -> None:
     _AFTER_1000_COMPUTE_CACHE.clear()
+    _AFTER_1000_RAW_BY_HASH.clear()
 
 
 def get_cached_after_1000_stats(
@@ -1074,13 +1121,12 @@ async def fetch_growth_paas_leaderboard(
             f"got {len(deduped)} unique rows out of reported total={api_total}"
         )
 
-    agg = compute_leaderboard_aggregates(deduped)
+    agg = compute_leaderboard_aggregates(deduped, already_deduped=True)
     ranked_total = int(agg["ranked_total"])
     after_1000_count = int(agg["after_1000_count"])
     after_1000_vol = agg["after_1000_total_volume"]
-    # Accuracy gate: counts & volumes must stay mathematically consistent
-    max_possible_after = max(ranked_total - 1000, 0)
-    if after_1000_count < 0 or after_1000_count > max_possible_after or after_1000_vol < 0:
+    # Accuracy gate: counts & volumes must stay mathematically consistent (allows sparse rank gaps)
+    if after_1000_count < 0 or after_1000_count > ranked_total or after_1000_vol < 0:
         raise FetchError(
             f"Inconsistent leaderboard aggregate for resourceId={rid}: "
             f"ranked={ranked_total}, after_1000={after_1000_count}, vol={after_1000_vol}"
@@ -1552,8 +1598,22 @@ async def probe_leaderboard_resource_id(
     )
 
 
+POST_END_PROBE_WINDOW_HOURS = 6
+POST_END_SETTLE_UNCHANGED_PROBES = 2
+
+
 class LeaderboardChecker:
-    """Polite Spot Tournament leaderboard checker with global + per-event locks & cooldowns (§6)."""
+    """Polite Spot Tournament leaderboard checker with global + per-event locks & cooldowns (§6).
+
+    Post-end final-settlement rule (bounded):
+      After a Spot Tournament reaches `status='ended'`, the 5-minute light probe continues
+      until EITHER:
+        1. `POST_END_SETTLE_UNCHANGED_PROBES` (2) consecutive unchanged probes occur AFTER
+           at least one post-end snapshot change, OR
+        2. `POST_END_PROBE_WINDOW_HOURS` (6h) have elapsed since `end_at`,
+      whichever comes first. Any post-end snapshot change fires a Final Leaderboard Update
+      notification (once per snapshot hash).
+    """
 
     def __init__(
         self,
@@ -1570,6 +1630,8 @@ class LeaderboardChecker:
         probe_interval_seconds: int = 300,
         probe_block_pause_seconds: float = PROBE_BLOCK_PAUSE_SECONDS,
         stagger_max_seconds: int = PROBE_STAGGER_MAX_SECONDS,
+        post_end_window_hours: int = POST_END_PROBE_WINDOW_HOURS,
+        post_end_settle_unchanged_probes: int = POST_END_SETTLE_UNCHANGED_PROBES,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         jitter_fn: Callable[[float, float], float] = random.uniform,
     ) -> None:
@@ -1585,6 +1647,8 @@ class LeaderboardChecker:
         self.probe_interval_seconds = max(120, int(probe_interval_seconds))
         self.probe_block_pause_seconds = max(60.0, float(probe_block_pause_seconds))
         self.stagger_max_seconds = max(0, int(stagger_max_seconds))
+        self.post_end_window_hours = max(1, int(post_end_window_hours))
+        self.post_end_settle_unchanged_probes = max(1, int(post_end_settle_unchanged_probes))
         self._sleep = sleep_fn
         self._jitter = jitter_fn
         # Global lock ensures multiple tournaments (e.g. Season 15 + 16) NEVER burst together
@@ -1594,14 +1658,20 @@ class LeaderboardChecker:
         self._last_landing_attempt_mono: dict[str, float] = {}
         self._fetch_meta: dict[str, dict[str, Any]] = {}
         self._last_fetch_result: dict[str, LeaderboardFetchResult] = {}
+        # Post-end settlement tracker per event_id
+        self._post_end_state: dict[str, dict[str, Any]] = {}
         # Light 5-minute probe tracking (completely independent of token price source backoff)
         self._probe_meta: dict[str, dict[str, Any]] = {}
-        self._last_probe_signal: dict[str, tuple[str | None, int | None, int | None]] = {}
+        self._last_probe_signal: dict[str, tuple[str | None, int | None, int | None, str | None]] = {}
         self._probe_paused_until_mono: dict[str, float] = {}
         self._probe_paused_until_utc: dict[str, datetime] = {}
         self._probe_pause_reason: dict[str, str] = {}
         self._probe_incident_logged: dict[str, bool] = {}
         self._last_probe_offsets: dict[str, int] = {}
+        self._timing_metrics: dict[str, dict[str, Any]] = {}
+        self._last_delay_metrics: dict[str, Any] = {}
+        self._last_notify_at: dict[str, datetime] = {}
+        self._bg_price_tasks: set[asyncio.Task[Any]] = set()
         self._next_cycle_provider: Callable[[], datetime | None] | None = None
         self._last_cycle_started_mono: float = 0.0
         self._last_cycle_started_utc: datetime | None = None
@@ -1617,11 +1687,16 @@ class LeaderboardChecker:
 
     MAX_TRACKED_EVENTS = 256
 
-    def _prune_event_state(self, max_entries: int | None = None) -> None:
+    def _prune_event_state(
+        self, max_entries: int | None = None, *, active_ids: set[str] | None = None
+    ) -> None:
         """Keep all per-event in-memory tracking dicts bounded on long-running workers."""
         cap = self.MAX_TRACKED_EVENTS if max_entries is None else max(16, int(max_entries))
+        protected = active_ids or set()
         if len(self._event_locks) >= cap:
-            unlocked = [k for k, lk in self._event_locks.items() if not lk.locked()]
+            unlocked = [
+                k for k, lk in self._event_locks.items() if not lk.locked() and k not in protected
+            ]
             drop_n = max(1, len(self._event_locks) - cap + (cap // 4))
             for k in unlocked[:drop_n]:
                 self._event_locks.pop(k, None)
@@ -1631,6 +1706,7 @@ class LeaderboardChecker:
             self._last_landing_attempt_mono,
             self._fetch_meta,
             self._last_fetch_result,
+            self._post_end_state,
             self._probe_meta,
             self._last_probe_signal,
             self._probe_paused_until_mono,
@@ -1638,10 +1714,13 @@ class LeaderboardChecker:
             self._probe_pause_reason,
             self._probe_incident_logged,
             self._last_probe_offsets,
+            self._timing_metrics,
+            self._last_notify_at,
         ):
             if len(store) >= cap:
+                evictable = [k for k in store.keys() if k not in protected]
                 drop_n = max(1, len(store) - cap + (cap // 4))
-                for k in list(store.keys())[:drop_n]:
+                for k in evictable[:drop_n]:
                     store.pop(k, None)
 
     def _get_event_lock(self, event_id: str) -> asyncio.Lock:
@@ -1663,6 +1742,23 @@ class LeaderboardChecker:
 
     def get_last_cycle_summary(self) -> dict[str, Any]:
         return dict(self._last_cycle_summary)
+
+    def get_last_delay_metrics(self, event_id: str | None = None) -> dict[str, Any]:
+        """Return recorded probe_time, binance_stamp, detected_time, notify_time & delay_seconds."""
+        if event_id is not None:
+            return dict(self._timing_metrics.get(str(event_id)) or {})
+        return dict(self._last_delay_metrics)
+
+    @staticmethod
+    def _format_stamp_utc_dhaka(dt: datetime | None) -> tuple[str, str]:
+        if not isinstance(dt, datetime):
+            return "none", "none"
+        utc_dt = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+        dhaka_dt = utc_dt.astimezone(DHAKA_TZ)
+        return (
+            utc_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            dhaka_dt.strftime("%Y-%m-%d %H:%M:%S+06"),
+        )
 
     def set_next_cycle_provider(
         self, provider: Callable[[], datetime | None] | None
@@ -1839,6 +1935,7 @@ class LeaderboardChecker:
             "next_probe_at": next_probe_at,
             "stagger_offset_seconds": stagger_s,
             "probe_interval_seconds": self.probe_interval_seconds,
+            "delay_metrics": dict(self._timing_metrics.get(ev_id) or {}),
             "now_utc": now_dt.isoformat(),
         }
 
@@ -1950,6 +2047,7 @@ class LeaderboardChecker:
         if latest and latest.get("snapshot_hash") == snap_hash:
             return False  # Unchanged -> NO DB write, NO notification (§6.3)
 
+        is_final_update = str(event.get("status") or "").lower() == "ended"
         if after_1000_count is not None and after_1000_total_volume is not None:
             raw_agg = {
                 "snapshot_hash": snap_hash,
@@ -1967,6 +2065,8 @@ class LeaderboardChecker:
                 "source": source,
                 "resource_id": resource_id,
             }
+            if is_final_update:
+                raw_agg["is_final"] = True
             _store_after_1000_raw(
                 snap_hash,
                 {
@@ -1989,25 +2089,45 @@ class LeaderboardChecker:
         if self.cache is not None:
             self.cache.invalidate_event(str(event["id"]), event.get("subcategory_id"))
         logger.info(
-            "Leaderboard changed for event_id=%s (hash=%s ranked=%s after_1000=%s); sending alert",
+            "Leaderboard changed for event_id=%s (hash=%s ranked=%s after_1000=%s final=%s); sending alert",
             event["id"],
             snap_hash[:12],
             ranked_total,
             after_1000_count,
+            is_final_update,
         )
         if self.notifier is not None:
             try:
-                await self.notifier.notify_leaderboard_update(
-                    event,
-                    snap_hash,
-                    top_10[:10],
-                    binance_updated_at=binance_updated_at,
-                    after_1000_count=after_1000_count,
-                    after_1000_total_volume=after_1000_total_volume,
-                    ranked_total=ranked_total,
+                try:
+                    await self.notifier.notify_leaderboard_update(
+                        event,
+                        snap_hash,
+                        top_10[:10],
+                        binance_updated_at=binance_updated_at,
+                        after_1000_count=after_1000_count,
+                        after_1000_total_volume=after_1000_total_volume,
+                        ranked_total=ranked_total,
+                        is_final=is_final_update,
+                    )
+                except TypeError:
+                    await self.notifier.notify_leaderboard_update(event, snap_hash, top_10[:10])
+                self._last_notify_at[str(event["id"])] = datetime.now(timezone.utc)
+            except Exception as notify_exc:  # noqa: BLE001
+                logger.exception(
+                    "Leaderboard notification failed for event_id=%s (snapshot saved, probe NOT paused): %s",
+                    event["id"],
+                    notify_exc,
                 )
-            except TypeError:
-                await self.notifier.notify_leaderboard_update(event, snap_hash, top_10[:10])
+                if self.error_log is not None:
+                    await self.error_log.log(
+                        severity="ERROR",
+                        component="notify",
+                        error_type=type(notify_exc).__name__,
+                        message=f"Leaderboard notification failed for event_id={event['id']}: {notify_exc}",
+                        exc=notify_exc,
+                        event_id=str(event["id"]),
+                        bot_action="kept snapshot saved and continued probing without 30m pause",
+                    )
         return True
 
     async def fetch_official_leaderboard(
@@ -2135,52 +2255,65 @@ class LeaderboardChecker:
     async def check_event(self, event: dict[str, Any], *, raise_on_error: bool = False) -> bool:
         if event.get("event_type") != "spot_tournament":
             return False
-        if event.get("status") != "running" or event.get("is_hidden") or event.get("needs_review"):
+        if (
+            event.get("status") not in ("running", "ended")
+            or event.get("is_hidden")
+            or event.get("needs_review")
+        ):
             return False
         ev_id = str(event.get("id") or "")
         ev_lock = self._get_event_lock(ev_id)
         async with ev_lock:
-            async with self._global_fetch_lock:
-                try:
+            try:
+                # Hold _global_fetch_lock ONLY around Binance HTTP I/O — release before DB writes & Telegram broadcast!
+                async with self._global_fetch_lock:
                     fetched = await self.fetch_official_leaderboard(event)
-                    if not fetched:
-                        self._record_fetch_meta(ev_id, "not_available", "No leaderboard rows published yet")
-                        return False
-                    self._last_fetch_result[ev_id] = fetched
-                    changed = await self.process_snapshot(
-                        event,
-                        fetched.top_10,
-                        fetched.total_participants,
-                        fetched.total_volume,
-                        ranked_total=fetched.ranked_total,
-                        after_1000_count=fetched.after_1000_count,
-                        after_1000_total_volume=fetched.after_1000_total_volume,
-                        tier_cutoffs=fetched.tier_cutoffs,
-                        binance_updated_at=fetched.binance_updated_at,
-                        resource_id=fetched.resource_id,
-                        source=fetched.source,
-                        eligible_user_count=fetched.eligible_user_count,
-                        list_total=fetched.list_total,
+                if not fetched:
+                    self._record_fetch_meta(ev_id, "not_available", "No leaderboard rows published yet")
+                    return False
+                self._last_fetch_result[ev_id] = fetched
+                changed = await self.process_snapshot(
+                    event,
+                    fetched.top_10,
+                    fetched.total_participants,
+                    fetched.total_volume,
+                    ranked_total=fetched.ranked_total,
+                    after_1000_count=fetched.after_1000_count,
+                    after_1000_total_volume=fetched.after_1000_total_volume,
+                    tier_cutoffs=fetched.tier_cutoffs,
+                    binance_updated_at=fetched.binance_updated_at,
+                    resource_id=fetched.resource_id,
+                    source=fetched.source,
+                    eligible_user_count=fetched.eligible_user_count,
+                    list_total=fetched.list_total,
+                )
+                if fetched.resource_id is not None:
+                    upd_iso = (
+                        fetched.binance_updated_at.astimezone(timezone.utc).isoformat()
+                        if isinstance(fetched.binance_updated_at, datetime)
+                        else None
                     )
-                    if fetched.resource_id is not None:
-                        upd_iso = (
-                            fetched.binance_updated_at.astimezone(timezone.utc).isoformat()
-                            if isinstance(fetched.binance_updated_at, datetime)
-                            else None
-                        )
-                        self._last_probe_signal[ev_id] = (
-                            upd_iso,
-                            fetched.eligible_user_count if fetched.eligible_user_count is not None else fetched.ranked_total,
-                            fetched.list_total if fetched.list_total is not None else fetched.ranked_total,
-                        )
-                    self._record_fetch_meta(
-                        ev_id,
-                        "updated" if changed else "unchanged",
-                        f"ranked={fetched.ranked_total}, after_1000={fetched.after_1000_count}, "
-                        f"pages={fetched.pages_fetched}, {fetched.duration_seconds:.2f}s",
+                    prev_sig = self._last_probe_signal.get(ev_id)
+                    prev_vol = prev_sig[3] if (prev_sig and len(prev_sig) >= 4) else None
+                    new_vol = (
+                        _fmt_plain_decimal(fetched.total_volume)
+                        if isinstance(fetched.total_volume, Decimal)
+                        else prev_vol
                     )
-                    return changed
-                except Exception as exc:  # noqa: BLE001
+                    self._last_probe_signal[ev_id] = (
+                        upd_iso,
+                        fetched.eligible_user_count if fetched.eligible_user_count is not None else fetched.ranked_total,
+                        fetched.list_total if fetched.list_total is not None else fetched.ranked_total,
+                        new_vol,
+                    )
+                self._record_fetch_meta(
+                    ev_id,
+                    "updated" if changed else "unchanged",
+                    f"ranked={fetched.ranked_total}, after_1000={fetched.after_1000_count}, "
+                    f"pages={fetched.pages_fetched}, {fetched.duration_seconds:.2f}s",
+                )
+                return changed
+            except Exception as exc:  # noqa: BLE001
                     status_code = getattr(exc, "status_code", None)
                     meta_status = (
                         "blocked_202"
@@ -2286,10 +2419,12 @@ class LeaderboardChecker:
 
     async def _get_stored_probe_signal(
         self, event_id: str, detail: dict[str, Any] | None
-    ) -> tuple[str | None, int | None, int | None] | None:
-        """Read last known (updated_at_iso, eligible_user_count, list_total) from memory or DB."""
+    ) -> tuple[str | None, int | None, int | None, str | None] | None:
+        """Read last known (updated_at_iso, eligible_user_count, list_total, total_vol) from memory or DB."""
         cached = self._last_probe_signal.get(event_id)
         if cached is not None:
+            if len(cached) == 3:
+                return (cached[0], cached[1], cached[2], None)
             return cached
         extra = (detail.get("extra_json") or {}) if detail else {}
         persisted = extra.get("leaderboard_after_1000")
@@ -2299,21 +2434,32 @@ class LeaderboardChecker:
             elig = persisted.get("eligible_user_count")
             ltotal = persisted.get("list_total")
             ranked = persisted.get("ranked_total")
-            if upd_iso is not None or elig is not None or ltotal is not None or ranked is not None:
+            p_vol = persisted.get("probe_total_volume")
+            p_vol_str = str(p_vol) if p_vol is not None else None
+            if (
+                upd_iso is not None
+                or elig is not None
+                or ltotal is not None
+                or ranked is not None
+                or p_vol_str is not None
+            ):
                 e_val = int(elig) if elig is not None else (int(ranked) if ranked is not None else None)
                 l_val = int(ltotal) if ltotal is not None else (int(ranked) if ranked is not None else None)
-                sig = (upd_iso, e_val, l_val)
+                sig = (upd_iso, e_val, l_val, p_vol_str)
                 self._last_probe_signal[event_id] = sig
                 return sig
         return None
 
     @staticmethod
     def _signals_equal(
-        stored: tuple[str | None, int | None, int | None],
+        stored: tuple[str | None, int | None, int | None] | tuple[str | None, int | None, int | None, str | None],
         incoming: LightProbeSignal,
     ) -> bool:
-        s_upd, s_elig, s_tot = stored
-        i_upd, i_elig, i_tot = incoming.canonical_tuple()
+        s_upd = stored[0]
+        s_elig = stored[1]
+        s_tot = stored[2]
+        s_vol = stored[3] if len(stored) >= 4 else None
+        i_upd, i_elig, i_tot, i_vol = incoming.canonical_tuple()
         if s_upd != i_upd:
             return False
         s_count = s_elig if s_elig is not None else s_tot
@@ -2322,7 +2468,82 @@ class LeaderboardChecker:
             return False
         if s_tot is not None and i_tot is not None and s_tot != i_tot:
             return False
+        if s_vol is not None and i_vol is not None and s_vol != i_vol:
+            return False
         return True
+
+    def is_post_end_settled(
+        self,
+        event_id: str,
+        event: dict[str, Any],
+        detail: dict[str, Any] | None = None,
+        *,
+        now_utc: datetime | None = None,
+    ) -> bool:
+        """Return True if an ended Spot event has finished post-end settlement probing."""
+        if str(event.get("status") or "").lower() != "ended":
+            return False
+        now_dt = now_utc or datetime.now(timezone.utc)
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=timezone.utc)
+        end_at = event.get("end_at")
+        if isinstance(end_at, datetime):
+            end_utc = (
+                end_at.astimezone(timezone.utc)
+                if end_at.tzinfo
+                else end_at.replace(tzinfo=timezone.utc)
+            )
+            if now_dt > end_utc + timedelta(hours=self.post_end_window_hours):
+                return True
+        st = self._post_end_state.get(str(event_id))
+        if st and st.get("settled"):
+            return True
+        if detail:
+            after_meta = (detail.get("extra_json") or {}).get("leaderboard_after_1000")
+            if isinstance(after_meta, dict) and after_meta.get("final_settled"):
+                return True
+        return False
+
+    async def _persist_post_end_settled(self, event_id: str) -> None:
+        """Persist final_settled=True in event_details so restarts do not re-probe settled ended events."""
+        if not hasattr(self.db, "get_event_detail") or not hasattr(self.db, "upsert_event_detail"):
+            return
+        for lang in ("en", "bn"):
+            det = await self.db.get_event_detail(event_id, lang)
+            if not det:
+                continue
+            extra = dict(det.get("extra_json") or {})
+            after_meta = dict(extra.get("leaderboard_after_1000") or {})
+            after_meta["final_settled"] = True
+            extra["leaderboard_after_1000"] = after_meta
+            await self.db.upsert_event_detail(event_id, lang, {**det, "extra_json": extra})
+
+    async def _record_post_end_probe_outcome(
+        self, event_id: str, event: dict[str, Any], outcome: str
+    ) -> None:
+        """Update bounded post-end settlement counter after each probe of an ended Spot event."""
+        if str(event.get("status") or "").lower() != "ended":
+            return
+        ev_id = str(event_id)
+        st = self._post_end_state.setdefault(
+            ev_id,
+            {"post_end_changed": False, "unchanged_after_change": 0, "settled": False},
+        )
+        if outcome == "updated":
+            st["post_end_changed"] = True
+            st["unchanged_after_change"] = 0
+            st["settled"] = False
+        elif outcome in ("unchanged", "signal_unchanged_hash"):
+            if st["post_end_changed"]:
+                st["unchanged_after_change"] += 1
+                if st["unchanged_after_change"] >= self.post_end_settle_unchanged_probes:
+                    st["settled"] = True
+                    await self._persist_post_end_settled(ev_id)
+                    logger.info(
+                        "Post-end Spot leaderboard settled for event_id=%s after %d unchanged probes",
+                        ev_id,
+                        st["unchanged_after_change"],
+                    )
 
     async def probe_event(
         self,
@@ -2331,21 +2552,21 @@ class LeaderboardChecker:
         detail: dict[str, Any] | None = None,
         now_mono: float | None = None,
         now_utc: datetime | None = None,
+        is_startup_catchup: bool = False,
     ) -> str:
-        """Execute ONE light probe (pageSize=10) for a running Spot event with a verified Event ID.
+        """Execute ONE light probe (pageSize=10) for a running/settling Spot event with a verified Event ID.
 
-        Returns one of:
-          - 'skipped_ineligible'
-          - 'skipped_missing_id'
-          - 'skipped_paused'
-          - 'unchanged'           (exact 1 small request, zero DB write, zero notify)
-          - 'updated'             (signal changed -> full fetch succeeded & notified)
-          - 'signal_unchanged_hash' (signal changed -> full fetch ran, snapshot hash matched)
-          - 'blocked_paused'      (probe/full fetch errored -> paused for 30 min, logged once)
+        Detects changes on ANY of: updatedTime OR count OR total volume.
+        On signal change, performs full fetch + snapshot + notification in the SAME cycle.
+        Logs a structured INFO line on every probe (no secrets).
         """
         if event.get("event_type") != "spot_tournament":
             return "skipped_ineligible"
-        if event.get("status") != "running" or event.get("is_hidden") or event.get("needs_review"):
+        if (
+            event.get("status") not in ("running", "ended")
+            or event.get("is_hidden")
+            or event.get("needs_review")
+        ):
             return "skipped_ineligible"
 
         ev_id = str(event.get("id") or "")
@@ -2361,8 +2582,13 @@ class LeaderboardChecker:
 
         now_m = time.monotonic() if now_mono is None else now_mono
         now_dt = now_utc or datetime.now(timezone.utc)
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=timezone.utc)
+        if self.is_post_end_settled(ev_id, event, detail, now_utc=now_dt):
+            return "skipped_post_end_settled"
         paused_until = self._probe_paused_until_mono.get(ev_id, 0.0)
-        if paused_until > now_m:
+        paused_until_utc = self._probe_paused_until_utc.get(ev_id)
+        if paused_until > now_m and (paused_until_utc is None or now_dt < paused_until_utc):
             logger.debug(
                 "Skipping light probe for event_id=%s (paused for %.0fs after earlier error)",
                 ev_id,
@@ -2370,7 +2596,11 @@ class LeaderboardChecker:
             )
             return "skipped_paused"
 
+        ev_label = (
+            str((detail or {}).get("short_title") or ev_id).replace(" ", "_")[:32]
+        )
         prev_meta = dict(self._probe_meta.get(ev_id) or {})
+        probe_time = now_dt
         try:
             signal = await fetch_light_probe_signal(self.http, rid)
         except Exception as exc:  # noqa: BLE001
@@ -2391,6 +2621,12 @@ class LeaderboardChecker:
                 "pause_reason": reason,
                 "last_error": str(exc)[:200],
             }
+            logger.info(
+                "leaderboard_probe event=%s rid=%d stamp_utc=none stamp_dhaka=none count=none changed=n action=paused_%dm",
+                ev_label,
+                rid,
+                int(math.ceil(pause_s / 60.0)),
+            )
             if not self._probe_incident_logged.get(ev_id):
                 self._probe_incident_logged[ev_id] = True
                 logger.warning(
@@ -2418,15 +2654,23 @@ class LeaderboardChecker:
         self._probe_paused_until_utc.pop(ev_id, None)
         self._probe_pause_reason.pop(ev_id, None)
 
+        stamp_utc_s, stamp_dhaka_s = self._format_stamp_utc_dhaka(signal.updated_at)
+        sig_count = (
+            signal.eligible_user_count
+            if signal.eligible_user_count is not None
+            else signal.list_total
+        )
+        sig_vol_s = (
+            _fmt_plain_decimal(signal.total_volume)
+            if isinstance(signal.total_volume, Decimal)
+            else "none"
+        )
+
         stored = await self._get_stored_probe_signal(ev_id, detail)
         if stored is not None and self._signals_equal(stored, signal):
-            # Hydrate stored snapshot timestamps in memory after restart so Admin never sees "none"
             stored_snap = (
                 await self.db.get_latest_leaderboard(ev_id)
-                if (
-                    ev_id not in self._fetch_meta
-                    and hasattr(self.db, "get_latest_leaderboard")
-                )
+                if hasattr(self.db, "get_latest_leaderboard")
                 else None
             )
             s_fetch_dt, s_sig_dt = self._extract_stored_snapshot_times(detail, stored_snap)
@@ -2436,49 +2680,152 @@ class LeaderboardChecker:
                     "status": "stored_snapshot",
                     "message": "Restored from stored DB snapshot",
                 }
+
+            # Startup catch-up guard: if the latest stored snapshot was NEVER notified
+            # (e.g. previous run saved snapshot before crash/deploy), notify immediately (deduped by hash)!
+            catchup_notified = False
+            if (
+                is_startup_catchup
+                and stored_snap is not None
+                and stored_snap.get("snapshot_hash")
+                and self.notifier is not None
+                and hasattr(self.db, "has_notification_been_sent")
+            ):
+                snap_hash = str(stored_snap["snapshot_hash"])
+                is_final_u = str(event.get("status") or "").lower() == "ended"
+                notif_kind = "final_leaderboard" if is_final_u else "leaderboard"
+                already_sent = await self.db.has_notification_been_sent(
+                    ev_id, notif_kind, snap_hash
+                )
+                if not already_sent:
+                    detected_time = datetime.now(timezone.utc) if now_utc is None else now_dt
+                    after_meta = (
+                        ((detail or {}).get("extra_json") or {}).get("leaderboard_after_1000")
+                        or {}
+                    )
+                    a_cnt = after_meta.get("after_1000_count")
+                    a_vol = _parse_volume_decimal(after_meta.get("after_1000_total_volume"))
+                    r_tot = after_meta.get("ranked_total") or stored_snap.get("total_participants")
+                    b_upd = _parse_iso_dt(after_meta.get("binance_updated_at")) or signal.updated_at
+                    try:
+                        await self.notifier.notify_leaderboard_update(
+                            event,
+                            snap_hash,
+                            stored_snap.get("top_10_json") or [],
+                            binance_updated_at=b_upd,
+                            after_1000_count=int(a_cnt) if a_cnt is not None else None,
+                            after_1000_total_volume=a_vol,
+                            ranked_total=int(r_tot) if r_tot is not None else None,
+                            is_final=is_final_u,
+                        )
+                        notify_time = datetime.now(timezone.utc) if now_utc is None else now_dt
+                        catchup_notified = True
+                        self._record_timing_metrics(
+                            ev_id,
+                            ev_label,
+                            probe_time=probe_time,
+                            binance_stamp=b_upd,
+                            detected_time=detected_time,
+                            notify_time=notify_time,
+                        )
+                    except Exception as cu_exc:  # noqa: BLE001
+                        logger.warning(
+                            "Startup catch-up notify failed for event_id=%s: %s",
+                            ev_id,
+                            cu_exc,
+                        )
+
             meta_update: dict[str, Any] = {
                 **prev_meta,
                 "last_probe_at": now_dt.isoformat(),
                 "last_probe_mono": now_m,
-                "status": "unchanged",
+                "status": "catchup_notified" if catchup_notified else "unchanged",
             }
             if not meta_update.get("last_signal_at") and s_sig_dt is not None:
                 meta_update["last_signal_at"] = s_sig_dt.astimezone(timezone.utc).isoformat()
                 meta_update["last_signal_restored"] = True
             self._probe_meta[ev_id] = meta_update
-            logger.debug(
-                "leaderboard_probe event_id=%s rid=%d page_size=%d status=unchanged updated=%s count=%s duration_ms=%d",
-                ev_id,
+            logger.info(
+                "leaderboard_probe event=%s rid=%d stamp_utc=%s stamp_dhaka=%s count=%s total_vol=%s changed=%s action=%s",
+                ev_label,
                 rid,
-                signal.page_size_used,
-                signal.updated_at.isoformat() if signal.updated_at else None,
-                signal.eligible_user_count if signal.eligible_user_count is not None else signal.list_total,
-                int(signal.duration_seconds * 1000),
+                stamp_utc_s,
+                stamp_dhaka_s,
+                sig_count,
+                sig_vol_s,
+                "y" if catchup_notified else "n",
+                "startup_catchup_notified" if catchup_notified else "noop",
             )
-            return "unchanged"
+            outcome = "updated" if catchup_notified else "unchanged"
+            await self._record_post_end_probe_outcome(ev_id, event, outcome)
+            return outcome
 
-        # Signal changed (or initial fetch) -> trigger full paginated leaderboard update
+        # Signal changed (updatedTime OR count OR total volume, or initial fetch) ->
+        # full fetch + snapshot + notification in the SAME cycle!
+        detected_time = datetime.now(timezone.utc) if now_utc is None else now_dt
         self._probe_meta[ev_id] = {
             **prev_meta,
             "last_probe_at": now_dt.isoformat(),
             "last_probe_mono": now_m,
-            "last_signal_at": now_dt.isoformat(),
+            "last_signal_at": detected_time.isoformat(),
             "last_signal_restored": False,
             "status": "signal_triggered",
         }
-        logger.info(
-            "leaderboard_probe event_id=%s rid=%d status=signal_changed updated=%s elig=%s total=%s; running full fetch",
-            ev_id,
-            rid,
-            signal.updated_at.isoformat() if signal.updated_at else None,
-            signal.eligible_user_count,
-            signal.list_total,
-        )
         try:
+            self._last_notify_at.pop(ev_id, None)
             changed = await self.check_event(event, raise_on_error=True)
             self._last_probe_signal[ev_id] = signal.canonical_tuple()
+            # Persist probe total_volume alongside leaderboard_after_1000 so restarts remember it
+            if signal.total_volume is not None and hasattr(self.db, "get_event_detail") and hasattr(self.db, "upsert_event_detail"):
+                try:
+                    det_en_latest = await self.db.get_event_detail(ev_id, "en")
+                    if det_en_latest:
+                        ex_latest = dict(det_en_latest.get("extra_json") or {})
+                        a_meta = dict(ex_latest.get("leaderboard_after_1000") or {})
+                        if a_meta:
+                            a_meta["probe_total_volume"] = _fmt_plain_decimal(signal.total_volume)
+                            ex_latest["leaderboard_after_1000"] = a_meta
+                            await self.db.upsert_event_detail(ev_id, "en", {**det_en_latest, "extra_json": ex_latest})
+                except Exception as vol_exc:  # noqa: BLE001
+                    logger.debug("Failed persisting probe_total_volume for %s: %s", ev_id, type(vol_exc).__name__)
+
             self._probe_meta[ev_id]["status"] = "signal_updated" if changed else "signal_same_hash"
-            return "updated" if changed else "signal_unchanged_hash"
+            outcome = "updated" if changed else "signal_unchanged_hash"
+            notify_time = (
+                (self._last_notify_at.get(ev_id) if now_utc is None else now_dt)
+                if changed
+                else None
+            )
+            metrics = self._record_timing_metrics(
+                ev_id,
+                ev_label,
+                probe_time=probe_time,
+                binance_stamp=signal.updated_at,
+                detected_time=detected_time,
+                notify_time=notify_time,
+            )
+            delay_log = (
+                f"{metrics['stamp_to_notify_seconds']:.1f}s"
+                if metrics.get("stamp_to_notify_seconds") is not None
+                else (
+                    f"{metrics['detect_to_notify_seconds']:.1f}s"
+                    if metrics.get("detect_to_notify_seconds") is not None
+                    else "-"
+                )
+            )
+            logger.info(
+                "leaderboard_probe event=%s rid=%d stamp_utc=%s stamp_dhaka=%s count=%s total_vol=%s changed=y action=%s delay=%s",
+                ev_label,
+                rid,
+                stamp_utc_s,
+                stamp_dhaka_s,
+                sig_count,
+                sig_vol_s,
+                "full_fetch_and_notified" if changed else "full_fetch_same_hash",
+                delay_log,
+            )
+            await self._record_post_end_probe_outcome(ev_id, event, outcome)
+            return outcome
         except Exception as exc:  # noqa: BLE001
             retry_after = getattr(exc, "retry_after", None)
             pause_s = max(
@@ -2492,12 +2839,167 @@ class LeaderboardChecker:
             self._probe_meta[ev_id]["status"] = "paused_blocked"
             self._probe_meta[ev_id]["pause_reason"] = reason
             self._probe_incident_logged[ev_id] = True
+            logger.info(
+                "leaderboard_probe event=%s rid=%d stamp_utc=%s stamp_dhaka=%s count=%s total_vol=%s changed=y action=fetch_failed_paused_%dm",
+                ev_label,
+                rid,
+                stamp_utc_s,
+                stamp_dhaka_s,
+                sig_count,
+                sig_vol_s,
+                int(math.ceil(pause_s / 60.0)),
+            )
             return "blocked_paused"
 
-    async def run_probe_cycle(
-        self, *, stagger: bool = True, now_utc: datetime | None = None
+    def _record_timing_metrics(
+        self,
+        event_id: str,
+        event_label: str,
+        *,
+        probe_time: datetime,
+        binance_stamp: datetime | None,
+        detected_time: datetime,
+        notify_time: datetime | None,
     ) -> dict[str, Any]:
-        """Run one 5-minute light-probe cycle across running Spot events with staggered offsets."""
+        """Record probe_time, binance_stamp, detected_time, notify_time & cycle delay seconds."""
+        detect_to_notify_s: float | None = None
+        stamp_to_notify_s: float | None = None
+        if notify_time is not None:
+            detect_to_notify_s = round(
+                max(0.0, (notify_time - detected_time).total_seconds()), 2
+            )
+            if isinstance(binance_stamp, datetime):
+                b_utc = (
+                    binance_stamp.replace(tzinfo=timezone.utc)
+                    if binance_stamp.tzinfo is None
+                    else binance_stamp.astimezone(timezone.utc)
+                )
+                stamp_to_notify_s = round(
+                    max(0.0, (notify_time - b_utc).total_seconds()), 2
+                )
+        entry = {
+            "event_id": str(event_id),
+            "event_label": event_label,
+            "probe_time": probe_time.astimezone(timezone.utc).isoformat(),
+            "binance_stamp": (
+                binance_stamp.astimezone(timezone.utc).isoformat()
+                if isinstance(binance_stamp, datetime)
+                else None
+            ),
+            "detected_time": detected_time.astimezone(timezone.utc).isoformat(),
+            "notify_time": (
+                notify_time.astimezone(timezone.utc).isoformat()
+                if isinstance(notify_time, datetime)
+                else None
+            ),
+            "detect_to_notify_seconds": detect_to_notify_s,
+            "stamp_to_notify_seconds": stamp_to_notify_s,
+        }
+        self._timing_metrics[str(event_id)] = entry
+        if notify_time is not None:
+            self._last_delay_metrics = dict(entry)
+        return entry
+
+    async def refresh_active_token_prices(
+        self,
+        *,
+        now_utc: datetime | None = None,
+        timeout_seconds: float = 10.0,
+        prefetched_active_rows: list[tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]] | None = None,
+    ) -> None:
+        """Refresh USDT prices for active Spot / Alpha Trading / Alpha Points tokens independently."""
+        if self.price_service is None:
+            return
+        cycle_now = now_utc or datetime.now(timezone.utc)
+        reward_tokens: list[str] = []
+        alpha_points_unlisted: list[str] = []
+
+        rows_source = prefetched_active_rows
+        if rows_source is None and hasattr(self.db, "list_published_non_ended_events_with_both_details"):
+            try:
+                rows_source = await self.db.list_published_non_ended_events_with_both_details()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Price refresh batch active-event load failed: %s", type(exc).__name__)
+                rows_source = None
+
+        if rows_source is not None:
+            for ev, det_en, _ in rows_source:
+                etype = str(ev.get("event_type") or "")
+                if etype == "spot_tournament":
+                    _, prop_tok, _ = extract_proportional_tier(det_en, ev)
+                    tok = prop_tok or ev.get("prize_token")
+                    if tok and str(tok) not in reward_tokens:
+                        reward_tokens.append(str(tok))
+                elif etype == "alpha_trading":
+                    a_tok = ev.get("prize_token")
+                    if a_tok and str(a_tok) not in reward_tokens:
+                        reward_tokens.append(str(a_tok))
+                elif etype == "alpha_points":
+                    ap_tok = ev.get("prize_token")
+                    if ap_tok:
+                        tok_s = str(ap_tok)
+                        if tok_s not in reward_tokens:
+                            reward_tokens.append(tok_s)
+                        if self.price_service.get_cached_quote(tok_s, now_utc=cycle_now) is None:
+                            alpha_points_unlisted.append(tok_s)
+        elif hasattr(self.db, "list_active_events_by_type"):
+            try:
+                for ev in await self.db.list_active_events_by_type("spot_tournament"):
+                    det = (
+                        await self.db.get_event_detail(str(ev["id"]), "en")
+                        if hasattr(self.db, "get_event_detail")
+                        else None
+                    )
+                    _, prop_tok, _ = extract_proportional_tier(det, ev)
+                    tok = prop_tok or ev.get("prize_token")
+                    if tok and str(tok) not in reward_tokens:
+                        reward_tokens.append(str(tok))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Price refresh spot lookup failed: %s", type(exc).__name__)
+            try:
+                for a_ev in await self.db.list_active_events_by_type("alpha_trading"):
+                    a_tok = a_ev.get("prize_token")
+                    if a_tok and str(a_tok) not in reward_tokens:
+                        reward_tokens.append(str(a_tok))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Price refresh alpha_trading lookup failed: %s", type(exc).__name__)
+            try:
+                for ap_ev in await self.db.list_active_events_by_type("alpha_points"):
+                    ap_tok = ap_ev.get("prize_token")
+                    if ap_tok:
+                        tok_s = str(ap_tok)
+                        if tok_s not in reward_tokens:
+                            reward_tokens.append(tok_s)
+                        if self.price_service.get_cached_quote(tok_s, now_utc=cycle_now) is None:
+                            alpha_points_unlisted.append(tok_s)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Price refresh alpha_points lookup failed: %s", type(exc).__name__)
+
+        if not reward_tokens:
+            return
+        try:
+            await asyncio.wait_for(
+                self.price_service.refresh_tokens(
+                    reward_tokens,
+                    recheck_unlisted=alpha_points_unlisted or False,
+                    now_utc=now_utc,
+                ),
+                timeout=timeout_seconds,
+            )
+        except (asyncio.TimeoutError, Exception) as exc:  # noqa: BLE001
+            logger.debug("Token price refresh skipped/timed out: %s", exc)
+
+    async def run_probe_cycle(
+        self,
+        *,
+        stagger: bool = True,
+        now_utc: datetime | None = None,
+        is_startup_catchup: bool = False,
+    ) -> dict[str, Any]:
+        """Run one independent 5-minute light-probe cycle across running/settling Spot events.
+
+        Price refresh runs concurrently with a tiny cap and NEVER delays or blocks probing.
+        """
         cycle_now = now_utc or datetime.now(timezone.utc)
         self._last_cycle_started_mono = time.monotonic()
         self._last_cycle_started_utc = cycle_now
@@ -2511,38 +3013,81 @@ class LeaderboardChecker:
             "errors": 0,
             "offsets": {},
         }
+        seen_ids: set[str] = set()
         try:
-            events = await self.db.list_active_events_by_type("spot_tournament")
-            running = [ev for ev in events if ev.get("status") == "running"]
+            # Batch-load ALL active events + EN details in 1 query (shared with price refresh!)
+            prefetched_active_rows: list[tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]] | None = None
+            detail_by_id: dict[str, dict[str, Any] | None] = {}
+            if hasattr(self.db, "list_published_non_ended_events_with_both_details"):
+                try:
+                    prefetched_active_rows = await self.db.list_published_non_ended_events_with_both_details()
+                except Exception as batch_exc:  # noqa: BLE001
+                    logger.warning("Probe cycle batch load failed, falling back: %s", type(batch_exc).__name__)
+                    prefetched_active_rows = None
+
+            if prefetched_active_rows is not None:
+                running: list[dict[str, Any]] = []
+                for ev, det_en, _ in prefetched_active_rows:
+                    ev_id = str(ev["id"])
+                    detail_by_id[ev_id] = det_en
+                    if ev.get("event_type") == "spot_tournament" and ev.get("status") == "running":
+                        running.append(ev)
+            else:
+                events = await self.db.list_active_events_by_type("spot_tournament")
+                running = [ev for ev in events if ev.get("status") == "running"]
+
+            # Bounded post-end probing: also include recently-ended Spot events still settling
+            recently_ended: list[dict[str, Any]] = []
+            if hasattr(self.db, "list_recently_ended_spot_events"):
+                try:
+                    recently_ended = await self.db.list_recently_ended_spot_events(
+                        within_hours=self.post_end_window_hours, now_utc=cycle_now
+                    )
+                except Exception as ended_exc:  # noqa: BLE001
+                    logger.warning("Failed listing recently ended Spot events: %s", type(ended_exc).__name__)
+                    recently_ended = []
 
             probeable: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
-            reward_tokens: list[str] = []
-            for ev in running:
+            for ev in running + recently_ended:
                 ev_id = str(ev["id"])
-                det = (
-                    await self.db.get_event_detail(ev_id, "en")
-                    if hasattr(self.db, "get_event_detail")
-                    else None
-                )
-                _, prop_tok, _ = extract_proportional_tier(det, ev)
-                tok = prop_tok or ev.get("prize_token")
-                if tok:
-                    reward_tokens.append(str(tok))
+                if ev_id in seen_ids:
+                    continue
+                seen_ids.add(ev_id)
+                if ev_id in detail_by_id:
+                    det = detail_by_id[ev_id]
+                else:
+                    det = (
+                        await self.db.get_event_detail(ev_id, "en")
+                        if hasattr(self.db, "get_event_detail")
+                        else None
+                    )
+                if self.is_post_end_settled(ev_id, ev, det, now_utc=cycle_now):
+                    continue
                 if not is_verified_event_id(ev, det):
-                    summary["missing_id_count"] += 1
+                    if ev.get("status") == "running":
+                        summary["missing_id_count"] += 1
                     continue
                 probeable.append((ev, det))
 
-            # Refresh cached USDT prices independently & bounded (12s max); price-source
-            # 418/403/429 backoffs NEVER pause, block, or delay leaderboard probe scheduling.
-            if self.price_service is not None and reward_tokens:
-                try:
-                    await asyncio.wait_for(
-                        self.price_service.refresh_tokens(reward_tokens, now_utc=now_utc),
-                        timeout=12.0,
+            # Fire price refresh concurrently so price-source 418/403/429 backoff or
+            # slow external APIs NEVER delay probe start or reschedule.
+            price_task: asyncio.Task[None] | None = None
+            if self.price_service is not None:
+                price_task = asyncio.create_task(
+                    self.refresh_active_token_prices(
+                        now_utc=now_utc,
+                        timeout_seconds=2.0,
+                        prefetched_active_rows=prefetched_active_rows,
                     )
-                except (asyncio.TimeoutError, Exception) as exc:  # noqa: BLE001
-                    logger.debug("Cycle token price refresh skipped/timed out: %s", exc)
+                )
+                self._bg_price_tasks.add(price_task)
+
+                def _cleanup_price_task(t_done: asyncio.Task[Any]) -> None:
+                    self._bg_price_tasks.discard(t_done)
+                    if not t_done.cancelled() and t_done.exception() is not None:
+                        logger.debug("Background price task ended with %s", type(t_done.exception()).__name__)
+
+                price_task.add_done_callback(_cleanup_price_task)
 
             offsets = (
                 assign_staggered_probe_offsets(
@@ -2559,11 +3104,28 @@ class LeaderboardChecker:
                 delay = offsets.get(str(ev["id"]), 0)
                 if delay > 0:
                     await self._sleep(float(delay))
-                return await self.probe_event(ev, detail=det, now_utc=now_utc)
+                return await self.probe_event(
+                    ev,
+                    detail=det,
+                    now_utc=now_utc,
+                    is_startup_catchup=is_startup_catchup,
+                )
 
-            results = await asyncio.gather(*(_run_one(ev, det) for ev, det in probeable))
+            results = await asyncio.gather(
+                *(_run_one(ev, det) for ev, det in probeable),
+                return_exceptions=True,
+            )
+            if price_task is not None and not price_task.done():
+                try:
+                    await asyncio.wait_for(asyncio.shield(price_task), timeout=0.5)
+                except (asyncio.TimeoutError, Exception):
+                    pass
+
             for res in results:
-                if res == "unchanged":
+                if isinstance(res, Exception):
+                    summary["errors"] += 1
+                    logger.warning("Isolated probe task raised: %s: %s", type(res).__name__, res)
+                elif res == "unchanged":
                     summary["probed"] += 1
                 elif res == "updated":
                     summary["probed"] += 1
@@ -2584,6 +3146,7 @@ class LeaderboardChecker:
                 )
             else:
                 await self.db.record_checker_run("leaderboard", True)
+            self._prune_event_state(active_ids=seen_ids)
         except Exception as exc:  # noqa: BLE001
             summary["errors"] += 1
             logger.exception("Leaderboard light probe cycle failed: %s", exc)
@@ -2597,13 +3160,15 @@ class LeaderboardChecker:
                     exc=exc,
                     bot_action="kept last good snapshots",
                 )
+        if self._last_delay_metrics:
+            summary["last_delay"] = dict(self._last_delay_metrics)
         self._last_cycle_summary = dict(summary)
         return summary
 
     async def run_startup_catchup_probe(self) -> dict[str, Any]:
-        """Immediate catch-up probe on worker startup (staggered safely across events)."""
+        """Immediate catch-up probe on worker startup: compares stored signal and notifies changed/un-notified snapshots."""
         logger.info("Running immediate startup catch-up leaderboard light probe")
-        return await self.run_probe_cycle(stagger=True)
+        return await self.run_probe_cycle(stagger=False, is_startup_catchup=True)
 
     async def run_once(self) -> int:
         updated = 0

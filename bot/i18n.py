@@ -27,6 +27,25 @@ STRINGS: dict[str, dict[str, str]] = {
         "btn_official_link": "📢 Official Page",
         "btn_how_to_join_guide": "📘 How to Join & Earn",
         "btn_reward_calculator": "🧮 Reward Calculator",
+        "btn_alpha_volume_calc": "⚖️ Effective Volume Calculator",
+        "alpha_calc_vol_prompt": (
+            "⚖️ <b>Effective Volume Calculator</b> — {event_label}\n\n"
+            "Enter your <b>actual purchase volume</b> in USD:\n"
+            "<i>Example: 1000 or 5,000 (purchases only, numbers only)</i>"
+        ),
+        "alpha_calc_day_prompt": (
+            "⚖️ <b>Effective Volume Calculator</b> — {event_label}\n"
+            "Actual purchase volume: <b>{vol}</b>\n\n"
+            "Select which <b>trading day</b> of the round you are trading on:"
+        ),
+        "alpha_calc_rising_prompt": (
+            "⚖️ <b>Effective Volume Calculator</b> — {event_label}\n"
+            "Actual purchase volume: <b>{vol}</b> · {day_label}\n\n"
+            "Are you an eligible <b>Rising Trader</b>?"
+        ),
+        "btn_alpha_rising_yes": "✅ Yes — Rising Trader",
+        "btn_alpha_rising_no": "❌ No — Regular Trader",
+        "alpha_rank_app_only_note": "ℹ️ Binance does not publish Alpha Trading Top-2,000 cutoff volumes publicly. Your rank is visible only in the Binance App.",
         "btn_calc_again": "🔄 Calculate again",
         "btn_calc_other_events": "📋 Event list",
         "btn_back_to_event": "⬅️ Back to event",
@@ -54,6 +73,17 @@ STRINGS: dict[str, dict[str, str]] = {
         "btn_open_event": "🔎 View Full Details",
         "official_link_reply": "📢 <b>Official Binance Page:</b>\n{url}",
         "text_fallback_note": "Use the menu buttons below to browse Binance events:",
+        "rate_limit_paused_notice": (
+            "⏳ Please slow down! You sent too many actions in a minute. "
+            "Please wait <b>{duration}</b> and try again."
+        ),
+        "rate_limit_owner_alert": (
+            "🛡️ <b>Rate Limit 24h Penalty Triggered</b>\n\n"
+            "• User ID: <code>{user_id}</code>\n"
+            "• Username: {username}\n"
+            "• Violation count: <b>{violations}</b>\n"
+            "• Action: paused for 24 hours (notifications unaffected)."
+        ),
         # Categories & Subcategories
         "cat_binance_internal": "🏦 Binance Internal",
         "cat_binance_web3": "🌐 Binance Web3",
@@ -154,6 +184,16 @@ STRINGS: dict[str, dict[str, str]] = {
             "$2 = 1 pt, doubling adds +1 pt ($1,024 = 10 pts). Points are spent only when "
             "you confirm a claim (typically 15 pts)."
         ),
+        "alpha_points_join_guide_rules": (
+            "📌 <b>How Binance Alpha Points Work (Verified Rules):</b>\n"
+            "• <b>Balance points (1–4/day):</b> $100–$999 = 1/day · $1k–$9,999 = 2/day · $10k–$99,999 = 3/day · $100k+ = 4/day.\n"
+            "• <b>Volume points (doubling):</b> Alpha token buys only — $2 = 1 pt, $4 = 2 pts, $8 = 3 pts… each doubling adds +1 pt ($1,024 = 10 pts).\n"
+            "• <b>$100 minimum balance:</b> You must hold at least $100 eligible balance to earn volume points.\n"
+            "• <b>15-day rolling expiry:</b> Points count over the last 15 days and expire on a rolling basis.\n"
+            "• <b>Daily snapshot:</b> Taken at 23:59:59 UTC (05:59:59 Dhaka).\n"
+            "• <b>Claim cost spent on confirm:</b> Points are deducted only when you confirm your claim.\n"
+            "• <b>Two-phase claim:</b> Phase 1 requires a higher threshold; Phase 2 lowers the threshold while slots last."
+        ),
         # DeFi Event labels (§4D)
         "label_vault_name": "Vault",
         "label_protocol": "Protocol",
@@ -205,6 +245,31 @@ STRINGS: dict[str, dict[str, str]] = {
         "notif_off": "OFF 🔕",
         "btn_change_lang": "🌐 Language: বাংলা / English",
         "btn_toggle_notif": "🔔 Notifications: {notif_state}",
+        "btn_notif_subscription": "🔔 Notification Subscription",
+        "notif_subs_title": (
+            "🔔 <b>Notification Subscription</b>\n\n"
+            "Choose which categories send you notifications (tap to toggle 🟢 ON / 🔴 OFF).\n"
+            "<i>Turning a category OFF stops all notifications for it; browsing events in the bot is unaffected.</i>"
+        ),
+        "notif_sub_on_confirm": (
+            "🟢 <b>{category}</b> notifications are now <b>ON</b>.\n"
+            "• You will receive future alerts for this category (no backlog for past events)."
+        ),
+        "notif_sub_off_confirm": (
+            "🔴 <b>{category}</b> notifications are now <b>OFF</b>.\n"
+            "• Zero notifications will be sent for this category.\n"
+            "• Browsing events in the bot remains unaffected."
+        ),
+        "alpha_claim_sub_label": "Alpha Claim Alert",
+        "alpha_claim_sub_on_confirm": (
+            "🟢 <b>Alpha Claim Alert</b> is now <b>ON</b>.\n"
+            "• You will receive Alpha Points claim alerts (details found, live, phase drop, ending) independently from Binance Alpha Trading alerts."
+        ),
+        "alpha_claim_sub_off_confirm": (
+            "🔴 <b>Alpha Claim Alert</b> is now <b>OFF</b>.\n"
+            "• Zero Alpha Points claim alerts will be sent to you.\n"
+            "• Alpha Trading alerts still follow your Binance Alpha category toggle."
+        ),
         "btn_about": "ℹ️ About / Disclaimer",
         "about_text": (
             "ℹ️ <b>About / Disclaimer</b>\n\n"
@@ -702,6 +767,25 @@ STRINGS: dict[str, dict[str, str]] = {
         "btn_official_link": "📢 অফিসিয়াল পেজ",
         "btn_how_to_join_guide": "📘 কীভাবে অংশ নেবেন ও আয় করবেন",
         "btn_reward_calculator": "🧮 রিওয়ার্ড ক্যালকুলেটর",
+        "btn_alpha_volume_calc": "⚖️ ইফেক্টিভ ভলিউম ক্যালকুলেটর",
+        "alpha_calc_vol_prompt": (
+            "⚖️ <b>ইফেক্টিভ ভলিউম ক্যালকুলেটর</b> — {event_label}\n\n"
+            "তোমার <b>আসল কেনার (purchase) volume</b> কত USD লিখো:\n"
+            "<i>উদাহরণ: 1000 বা ৫,০০০ (শুধু কেনার পরিমাণ, শুধু সংখ্যা লিখো)</i>"
+        ),
+        "alpha_calc_day_prompt": (
+            "⚖️ <b>ইফেক্টিভ ভলিউম ক্যালকুলেটর</b> — {event_label}\n"
+            "আসল কেনার volume: <b>{vol}</b>\n\n"
+            "রাউন্ডের কোন <b>ট্রেডিং দিনে</b> ট্রেড করছো তা বেছে নাও:"
+        ),
+        "alpha_calc_rising_prompt": (
+            "⚖️ <b>ইফেক্টিভ ভলিউম ক্যালকুলেটর</b> — {event_label}\n"
+            "আসল কেনার volume: <b>{vol}</b> · {day_label}\n\n"
+            "তুমি কি যোগ্য <b>Rising Trader</b>?"
+        ),
+        "btn_alpha_rising_yes": "✅ হ্যাঁ — Rising Trader",
+        "btn_alpha_rising_no": "❌ না — সাধারণ ট্রেডার",
+        "alpha_rank_app_only_note": "ℹ️ বাইন্যান্স আলফা ট্রেডিং-এর Top 2,000 কাটঅফ পাবলিকলি প্রকাশ করে না। তোমার র‍্যাংক শুধুমাত্র Binance App-এ দেখা যায়।",
         "btn_calc_again": "🔄 আবার হিসাব",
         "btn_calc_other_events": "📋 ইভেন্ট তালিকা",
         "btn_back_to_event": "⬅️ ইভেন্টে ফিরুন",
@@ -729,6 +813,17 @@ STRINGS: dict[str, dict[str, str]] = {
         "btn_open_event": "🔎 বিস্তারিত দেখুন",
         "official_link_reply": "📢 <b>অফিসিয়াল বাইন্যান্স পেজ:</b>\n{url}",
         "text_fallback_note": "ইভেন্ট দেখতে নিচের মেনু বাটনগুলো ব্যবহার করুন:",
+        "rate_limit_paused_notice": (
+            "⏳ একটু ধীরে চেষ্টা করো! তুমি এক মিনিটে অতিরিক্ত বাটন/মেসেজ পাঠিয়েছ। "
+            "অনুগ্রহ করে <b>{duration}</b> অপেক্ষা করে আবার চেষ্টা করো।"
+        ),
+        "rate_limit_owner_alert": (
+            "🛡️ <b>রেট লিমিট ২৪ ঘণ্টার পেনাল্টি চালু হয়েছে</b>\n\n"
+            "• User ID: <code>{user_id}</code>\n"
+            "• Username: {username}\n"
+            "• ভায়োলেশন সংখ্যা: <b>{violations}</b>\n"
+            "• পদক্ষেপ: ২৪ ঘণ্টার জন্য পজ করা হয়েছে (নোটিফিকেশন চালু আছে)।"
+        ),
         # Categories & Subcategories
         "cat_binance_internal": "🏦 বাইন্যান্স ইন্টারনাল",
         "cat_binance_web3": "🌐 বাইন্যান্স ওয়েব৩",
@@ -828,6 +923,16 @@ STRINGS: dict[str, dict[str, str]] = {
             "$2 = ১ পয়েন্ট, দ্বিগুণ হলে +১ পয়েন্ট ($1,024 = ১০ পয়েন্ট)। ক্লেইম কনফার্ম করলেই "
             "পয়েন্ট কাটা হয় (সাধারণত ১৫ পয়েন্ট)।"
         ),
+        "alpha_points_join_guide_rules": (
+            "📌 <b>Binance Alpha Points কীভাবে আয় ও ব্যবহার করবে (যাচাইকৃত নিয়ম):</b>\n"
+            "• <b>ব্যালেন্স পয়েন্ট (১–৪/দিন):</b> $100–$999 = 1/দিন · $1k–$9,999 = 2/দিন · $10k–$99,999 = 3/দিন · $100k+ = 4/দিন।\n"
+            "• <b>ভলিউম পয়েন্ট (দ্বিগুণ নিয়ম):</b> শুধু Alpha টোকেন কেনায় — $2 = 1 pt, $4 = 2 pts, $8 = 3 pts… প্রতি দ্বিগুণে +1 pt ($1,024 = 10 pts)।\n"
+            "• <b>ন্যূনতম $100 ব্যালেন্স:</b> ভলিউম পয়েন্ট পেতে অ্যাকাউন্টে কমপক্ষে $100 ব্যালেন্স থাকতে হবে।\n"
+            "• <b>১৫ দিনের রোলিং মেয়াদ:</b> শেষ ১৫ দিনের পয়েন্ট গণনা হয়, পুরনো দিনের পয়েন্ট স্বয়ংক্রিয়ভাবে বাদ যায়।\n"
+            "• <b>দৈনিক স্ন্যাপশট:</b> প্রতিদিন 23:59:59 UTC (ভোর ৫:৫৯:৫৯ Dhaka)-এ হিসাব হয়।\n"
+            "• <b>কনফার্ম করলে পয়েন্ট কাটে:</b> শুধুমাত্র claim কনফার্ম করলেই খরচ পয়েন্ট কাটা হয়।\n"
+            "• <b>টু-ফেজ (Two-phase) ক্লেইম:</b> Phase 1-এ threshold বেশি থাকে; Phase 2-এ threshold কমে (slot থাকা সাপেক্ষে)।"
+        ),
         # DeFi Event labels
         "label_vault_name": "ভল্ট",
         "label_protocol": "প্রোটোকল",
@@ -879,6 +984,31 @@ STRINGS: dict[str, dict[str, str]] = {
         "notif_off": "বন্ধ 🔕",
         "btn_change_lang": "🌐 ভাষা: বাংলা / English",
         "btn_toggle_notif": "🔔 নোটিফিকেশন: {notif_state}",
+        "btn_notif_subscription": "🔔 নোটিফিকেশন সাবস্ক্রিপশন",
+        "notif_subs_title": (
+            "🔔 <b>নোটিফিকেশন সাবস্ক্রিপশন</b>\n\n"
+            "কোন ক্যাটাগরির নোটিফিকেশন চাও তা বেছে নাও (ট্যাপ করে 🟢 ON / 🔴 OFF করো)।\n"
+            "<i>কোনো ক্যাটাগরি OFF করলে সেটার কোনো নোটিফিকেশন যাবে না; বটে ইভেন্ট ব্রাউজ করা স্বাভাবিকভাবে চলবে।</i>"
+        ),
+        "notif_sub_on_confirm": (
+            "🟢 <b>{category}</b> নোটিফিকেশন এখন <b>ON</b> আছে।\n"
+            "• এখন থেকে এই ক্যাটাগরির ভবিষ্যৎ নোটিফিকেশন পাবে (পুরনো কোনো ব্যাকলগ যাবে না)।"
+        ),
+        "notif_sub_off_confirm": (
+            "🔴 <b>{category}</b> নোটিফিকেশন এখন <b>OFF</b> করা হয়েছে।\n"
+            "• এই ক্যাটাগরির কোনো নোটিফিকেশন পাঠানো হবে না।\n"
+            "• বটে ইভেন্ট ব্রাউজ করা স্বাভাবিকভাবে চলবে।"
+        ),
+        "alpha_claim_sub_label": "আলফা ক্লেইম অ্যালার্ট",
+        "alpha_claim_sub_on_confirm": (
+            "🟢 <b>আলফা ক্লেইম অ্যালার্ট</b> এখন <b>ON</b> আছে।\n"
+            "• Alpha Points claim অ্যালার্ট (নতুন তথ্য, live, phase পরিবর্তন, শেষ) আলাদাভাবে পাবে — Binance Alpha ট্রেডিং টগল থেকে স্বাধীন।"
+        ),
+        "alpha_claim_sub_off_confirm": (
+            "🔴 <b>আলফা ক্লেইম অ্যালার্ট</b> এখন <b>OFF</b> করা হয়েছে।\n"
+            "• Alpha Points claim-এর কোনো অ্যালার্ট পাঠানো হবে না।\n"
+            "• Alpha Trading নোটিফিকেশন এখনো Binance Alpha ক্যাটাগরি টগল অনুযায়ী চলবে।"
+        ),
         "btn_about": "ℹ️ আমাদের সম্পর্কে / ডিসক্লেইমার",
         "about_text": (
             "ℹ️ <b>আমাদের সম্পর্কে / ডিসক্লেইমার</b>\n\n"

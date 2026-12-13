@@ -6,8 +6,9 @@ import html
 import json
 import logging
 import re
-from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
+from collections import OrderedDict
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation, ROUND_FLOOR
 from typing import Any
 
 from bot.checkers.http_client import OfficialBinanceClient
@@ -15,6 +16,7 @@ from bot.services.events import (
     EventCandidate,
     EventService,
     is_official_binance_url,
+    is_past_retention_window,
     parse_money_amount_and_token,
 )
 
@@ -265,12 +267,19 @@ def classify_announcement(title: str, body: str) -> str | None:
     ):
         return "booster"
 
-    # 4. Alpha Points Events (Alpha)
+    # 4. Alpha Points Events (Alpha): Airdrop / TGE / Pre-TGE / Alpha Box / Claim
     if (
         "alpha points" in t_low
         or "alpha box" in t_low
-        or ("binance alpha" in t_low and any(k in t_low for k in ("airdrop", "tge", "claim")))
-        or ("binance alpha" in b_low and "alpha points" in b_low and "trading competition" not in t_low)
+        or (
+            "binance alpha" in t_low
+            and any(k in t_low for k in ("airdrop", "tge", "pre-tge", "claim"))
+        )
+        or (
+            "binance alpha" in combined
+            and "alpha points" in b_low
+            and "trading competition" not in t_low
+        )
     ):
         return "alpha_points"
 
@@ -377,7 +386,21 @@ def _parse_spot_rank_table(body: str, prize_token: str) -> tuple[list[dict[str, 
             continue
         if re.match(r"^(?:promotion\s+rules|terms\s*&?\s*conditions|reward\s+distribution)\s*:?", line, re.IGNORECASE):
             break
-        if re.search(r"sprint\s+reward\s+structure|sprint\s+rewards?\s*:|sprint\s+round", line, re.IGNORECASE):
+        if re.match(
+            r"^(?:[\d.]+\s*)?(?:main\s+reward|general\s+leaderboard|overall\s+reward|leaderboard\s+reward\s+structure|main\s+competition\s+reward)",
+            line,
+            re.IGNORECASE,
+        ):
+            in_sprint_section = False
+            continue
+        if re.match(
+            r"^(?:[\d.]+\s*)?(?:sprint\s+reward\s+structure|sprint\s+rewards?\s*:|sprint\s+round\s+rewards?)",
+            line,
+            re.IGNORECASE,
+        ) or (
+            in_sprint_section is False
+            and re.search(r"\bsprint\s+reward\s+structure\b|\bsprint\s+rewards?\s*:", line, re.IGNORECASE)
+        ):
             in_sprint_section = True
 
         if in_sprint_section:
@@ -476,7 +499,7 @@ def _parse_spot_rank_table(body: str, prize_token: str) -> tuple[list[dict[str, 
 def _parse_early_bird_table(body: str) -> list[dict[str, str]]:
     """Parse Early Bird Boost multipliers directly from THIS announcement (§4B).
 
-    Supports both inline ('Day 1-2: 2.0x') and 3-column live CMS tables
+    Supports both inline ('Day 1-2: 2.0x', 'Days 1-2: 2x') and 3-column live CMS tables
     ('Day 1 | 1st STRN ... | 2.0x |').
     """
     rows: list[dict[str, str]] = []
@@ -489,7 +512,11 @@ def _parse_early_bird_table(body: str) -> list[dict[str, str]]:
         if "|" in line:
             cells = [c.strip() for c in line.split("|") if c.strip()]
             if len(cells) >= 2:
-                dm = re.match(r"^(Day\s+\d+(?:\s*[-–—]\s*(?:Day\s+)?\d+)?)$", cells[0], re.IGNORECASE)
+                dm = re.match(
+                    r"^(Days?\s+\d+(?:\s*[-–—]\s*(?:Days?\s+)?\d+)?)$",
+                    cells[0],
+                    re.IGNORECASE,
+                )
                 if dm:
                     mult_m = re.search(r"([0-9]+(?:\.[0-9]+)?x)\b", cells[-1], re.IGNORECASE)
                     if mult_m:
@@ -501,9 +528,9 @@ def _parse_early_bird_table(body: str) -> list[dict[str, str]]:
                         continue
     if rows:
         return rows
-    # 2. Inline pattern: "Day 1: 2.0x", "Day 1-2: 2.0x", "Day 3–4 | 1.8x"
+    # 2. Inline pattern: "Day 1: 2.0x", "Day 1-2: 2.0x", "Days 1–2: 2x", "Day 3–4 | 1.8x"
     for m in re.finditer(
-        r"(Day\s+\d+(?:\s*[-–—]\s*(?:Day\s+)?\d+)?)\s*[:|\-–—]\s*([0-9]+(?:\.[0-9]+)?x)",
+        r"(Days?\s+\d+(?:\s*[-–—]\s*(?:Days?\s+)?\d+)?)\s*[:|\-–—]\s*([0-9]+(?:\.[0-9]+)?x)",
         body,
         re.IGNORECASE,
     ):
@@ -513,6 +540,146 @@ def _parse_early_bird_table(body: str) -> list[dict[str, str]]:
             seen_days.add(day_label.lower())
             rows.append({"day": day_label, "multiplier": mult})
     return rows
+
+
+_MONTH_DATE_RE = re.compile(
+    r"\b(\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*(?:\s+\d{4})?"
+    r"|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2}(?:,?\s+\d{4})?)\b",
+    re.IGNORECASE,
+)
+
+
+def _normalize_multiplier_str(raw: str) -> str:
+    """Normalize '2.0x' -> '2x', '1.20x' -> '1.2x', '1.0x' -> '1x'."""
+    s = raw.strip().lower()
+    if s.endswith("x"):
+        num_part = s[:-1]
+        try:
+            dec = Decimal(num_part)
+            if dec == dec.to_integral_value():
+                return f"{int(dec)}x"
+            cleaned = format(dec.normalize(), "f").rstrip("0").rstrip(".")
+            return f"{cleaned}x"
+        except InvalidOperation:
+            pass
+    return s
+
+
+def _extract_alpha_claim_deadline(
+    body: str, claim_text: str | None
+) -> tuple[str | None, int | None, str | None]:
+    """Extract structured claim deadline from Alpha announcement text (never invent).
+
+    Returns (claim_deadline_at_iso, claim_window_days, claim_deadline_short_text).
+    """
+    search_pool = claim_text or ""
+    if not search_pool:
+        # Look for lines mentioning claim/reward availability/deadline
+        claim_lines = [
+            ln.strip()
+            for ln in body.splitlines()
+            if re.search(r"claim|available|distribut", ln, re.IGNORECASE)
+        ]
+        search_pool = "\n".join(claim_lines)
+    if not search_pool:
+        return None, None, None
+
+    # 1. Explicit claim-by ISO datetime: "claim ... by/before 2027-01-05 13:00 (UTC)"
+    #    Prefer explicit "claim ... before/by <date>" over "available before <date>"
+    m_claim_iso = re.search(
+        r"claim(?:able|ed)?[^\n.]{0,80}?(?:by|before|until)\s+(\d{4}-\d{2}-\d{2})(?:\s+(\d{2}:\d{2})(?::\d{2})?)?",
+        search_pool,
+        re.IGNORECASE,
+    )
+    if m_claim_iso:
+        d_str = m_claim_iso.group(1)
+        t_str = m_claim_iso.group(2) or "23:59"
+        dt = parse_utc_datetime(f"{d_str} {t_str}")
+        if dt is not None:
+            return dt.strftime("%Y-%m-%dT%H:%M:%SZ"), None, None
+
+    # 2. Explicit claim-by date like "claim by 5 Jan 2027" / "claim before Jan 5, 2027"
+    m_claim_md = re.search(
+        r"claim(?:able|ed)?[^\n.]{0,80}?(?:by|before|until)\s+([^\n.;]{3,32})",
+        search_pool,
+        re.IGNORECASE,
+    )
+    if m_claim_md:
+        dm = _MONTH_DATE_RE.search(m_claim_md.group(1))
+        if dm:
+            raw_d = dm.group(1).strip()
+            for fmt in ("%d %b %Y", "%d %B %Y", "%b %d %Y", "%B %d %Y", "%b %d, %Y", "%B %d, %Y"):
+                try:
+                    dt = datetime.strptime(raw_d, fmt).replace(hour=12, tzinfo=timezone.utc)
+                    return dt.strftime("%Y-%m-%dT%H:%M:%SZ"), None, None
+                except ValueError:
+                    continue
+            return None, None, raw_d
+
+    # 3. Relative claim window: "within 14 days"
+    m_days = re.search(r"within\s+(\d{1,3})\s+days?", search_pool, re.IGNORECASE)
+    if m_days:
+        return None, int(m_days.group(1)), None
+
+    # 4. General ISO date in claim sentence (e.g. "before 2027-01-05 13:00 UTC")
+    m_any_iso = re.search(
+        r"(?:before|by|until)\s+(\d{4}-\d{2}-\d{2})(?:\s+(\d{2}:\d{2})(?::\d{2})?)?",
+        search_pool,
+        re.IGNORECASE,
+    )
+    if m_any_iso:
+        d_str = m_any_iso.group(1)
+        t_str = m_any_iso.group(2) or "23:59"
+        dt = parse_utc_datetime(f"{d_str} {t_str}")
+        if dt is not None:
+            return dt.strftime("%Y-%m-%dT%H:%M:%SZ"), None, None
+
+    return None, None, None
+
+
+def _parse_alpha_standard_rules(title: str, body: str) -> dict[str, Any]:
+    """Verify standard Alpha Trading rules directly from announcement text (never assume silently)."""
+    combined = f"{title}\n{body}"
+    rule_join_first = bool(
+        re.search(
+            r"(?:\[?\s*join(?:\s+now)?\s*\]?|click\s+(?:the\s+)?[\"'\[]?(?:join|participate|register)"
+            r"|tap\s+[\"'\[]?join|register\s+(?:first|before|on\s+the\s+(?:event|activity|campaign)\s+page)"
+            r"|confirm\s+(?:your\s+)?participation)",
+            body,
+            re.IGNORECASE,
+        )
+    )
+    rule_purchases_only = bool(
+        re.search(
+            r"(?:purchases?\s+only|only\s+(?:cumulative\s+)?(?:purchases?|buy(?:ing)?)\s+(?:volume\s+)?(?:will\s+)?(?:be\s+)?count"
+            r"|cumulative\s+purchase\s+volume|by\s+purchase\s+volume"
+            r"|selling\s+(?:is\s+|volume\s+is\s+)?(?:excluded|not\s+counted)"
+            r"|sells?\s+(?:are\s+)?(?:not\s+counted|excluded))",
+            body,
+            re.IGNORECASE,
+        )
+    )
+    rule_alpha_wallet_only = bool(
+        re.search(
+            r"(?:binance\s+wallet(?:\s*\(keyless\))?|binance\s+alpha)",
+            body,
+            re.IGNORECASE,
+        )
+    )
+    unparsed: list[str] = []
+    if not rule_join_first:
+        unparsed.append("join_first")
+    if not rule_alpha_wallet_only:
+        unparsed.append("alpha_wallet_only")
+    if not rule_purchases_only:
+        unparsed.append("purchases_only")
+    _ = combined
+    return {
+        "rule_join_first": rule_join_first,
+        "rule_alpha_wallet_only": rule_alpha_wallet_only,
+        "rule_purchases_only": rule_purchases_only,
+        "unparsed_rules": unparsed,
+    }
 
 
 def _extract_alpha_round_ranges(body: str) -> list[tuple[datetime, datetime]]:
@@ -605,6 +772,348 @@ def _extract_landing_url(detail_payload: dict[str, Any], body_text: str = "") ->
     return None
 
 
+_ALPHA_POINTS_EXCLUDED_TOKENS = _INVALID_POOL_TOKENS | frozenset(
+    {
+        "UTC",
+        "TGE",
+        "PRE",
+        "APP",
+        "FAQ",
+        "KYC",
+        "DEX",
+        "CEX",
+        "ALPHA",
+        "POINTS",
+        "PHASE",
+        "CLAIM",
+        "AIRDROP",
+        "BINANCE",
+        "HOURS",
+        "HOUR",
+        "MINUTES",
+        "MINUTE",
+        "USERS",
+        "USER",
+        "FIRST",
+        "SECOND",
+        "LAST",
+        "SLOTS",
+        "SLOT",
+        "USD",
+    }
+)
+
+
+def compute_alpha_estimated_slots(
+    total_pool_amount: Decimal | str | None,
+    per_user_amount: Decimal | str | None,
+) -> int | None:
+    """Pure Decimal floor(total_pool / per_user) estimate. Returns None if either is missing/invalid."""
+    if total_pool_amount is None or per_user_amount is None:
+        return None
+    try:
+        pool_d = (
+            total_pool_amount
+            if isinstance(total_pool_amount, Decimal)
+            else Decimal(str(total_pool_amount).replace(",", "").strip())
+        )
+        per_d = (
+            per_user_amount
+            if isinstance(per_user_amount, Decimal)
+            else Decimal(str(per_user_amount).replace(",", "").strip())
+        )
+    except (InvalidOperation, ValueError):
+        return None
+    if pool_d <= 0 or per_d <= 0 or pool_d < per_d:
+        return None
+    slots = int((pool_d / per_d).to_integral_value(rounding=ROUND_FLOOR))
+    return slots if slots > 0 else None
+
+
+def _extract_alpha_points_token(
+    title: str, body: str, fallback_token: str | None = None
+) -> str | None:
+    """Extract Alpha Points airdrop/TGE token symbol deterministically without guessing."""
+    if fallback_token and fallback_token.upper() not in _ALPHA_POINTS_EXCLUDED_TOKENS:
+        return fallback_token.upper()
+    # 1. Parenthetical ticker in title e.g. "ProjectX (XYZ)"
+    for m in re.finditer(r"\(([A-Z0-9]{2,12})\)", title):
+        cand = m.group(1).upper()
+        if cand not in _ALPHA_POINTS_EXCLUDED_TOKENS:
+            return cand
+    # 2. Explicit "XYZ Alpha Points" / "Alpha Points Airdrop — XYZ" / "List XYZ" / "Claim 500 XYZ"
+    for pat in (
+        r"\b([A-Z0-9]{2,12})\s+(?:Alpha\s+Points|Airdrop|TGE|Token\s+Generation)\b",
+        r"(?:Airdrop|TGE|Alpha\s+Box)\s*[—–\-:]\s*([A-Z0-9]{2,12})\b",
+        r"(?:claim|receive|airdrop\s+of)\s+(?:an?\s+(?:airdrop\s+of\s+)?)?[0-9][0-9,]*(?:\.[0-9]+)?\s+([A-Z0-9]{2,12})\b",
+    ):
+        for src in (title, body):
+            mm = re.search(pat, src)
+            if mm:
+                cand = mm.group(1).upper()
+                if cand not in _ALPHA_POINTS_EXCLUDED_TOKENS and any(c.isalpha() for c in cand):
+                    return cand
+    return None
+
+
+def _parse_alpha_points_details(
+    title: str,
+    body: str,
+    parsed_ranges: list[tuple[datetime, datetime]],
+    prize_pool_text: str,
+    prize_amount: Decimal | None,
+    prize_token: str | None,
+) -> tuple[datetime | None, datetime | None, str, Decimal | None, str | None, dict[str, Any]]:
+    """Deterministic parser for Binance Alpha Points Airdrop / TGE / Alpha Box announcements.
+
+    Never invents threshold, cost_points, slots, per-user amount, or price.
+    """
+    # 1. Determine token symbol
+    tok = _extract_alpha_points_token(title, body, fallback_token=prize_token)
+
+    # 2. Extract explicit Total Pool vs Per-User Allocation separately (never conflate!)
+    total_pool_dec: Decimal | None = None
+    total_pool_text: str | None = None
+    total_pool_patterns = (
+        r"(?:total(?:\s+(?:airdrop|reward|prize|token))?\s+(?:pool|allocation|supply|rewards?)"
+        r"|(?:airdrop|prize|reward)\s+pool)\s*(?:of\s*|is\s*|:\s*)?"
+        r"([0-9][0-9,]*(?:\.[0-9]+)?)\s+([A-Za-z][A-Za-z0-9]{1,12})\b",
+        r"total\s+of\s+([0-9][0-9,]*(?:\.[0-9]+)?)\s+([A-Za-z][A-Za-z0-9]{1,12})\s+(?:tokens?\s+)?(?:in\s+the\s+pool|will\s+be\s+distributed|for\s+(?:this|the)\s+(?:airdrop|tge|event))",
+    )
+    for src in (title, body):
+        for pat in total_pool_patterns:
+            m = re.search(pat, src, re.IGNORECASE)
+            if m:
+                cand_tok = m.group(2).upper()
+                if cand_tok not in _ALPHA_POINTS_EXCLUDED_TOKENS:
+                    try:
+                        d_val = Decimal(m.group(1).replace(",", ""))
+                        if d_val > 0:
+                            total_pool_dec = d_val
+                            tok = tok or cand_tok
+                            total_pool_text = f"{_fmt_plain_decimal(d_val)} {cand_tok}"
+                            break
+                    except InvalidOperation:
+                        pass
+        if total_pool_dec is not None:
+            break
+
+    per_user_dec: Decimal | None = None
+    per_user_text: str | None = None
+    tok_pat = re.escape(tok) if tok else r"[A-Za-z][A-Za-z0-9]{1,12}"
+    per_user_patterns = (
+        rf"(?:claim|receive|get|entitled\s+to|eligible\s+(?:users?\s+)?(?:can\s+)?claim)\s+"
+        rf"(?:an?\s+(?:airdrop\s+of\s+)?)?([0-9][0-9,]*(?:\.[0-9]+)?)\s+({tok_pat})\b",
+        rf"([0-9][0-9,]*(?:\.[0-9]+)?)\s+({tok_pat})\s*(?:tokens?\s*)?(?:each|per\s+(?:eligible\s+)?(?:user|participant|claim|winner))",
+        rf"(?:per[- ]?(?:user|claim)\s+(?:allocation|amount|reward)|allocation\s+per\s+(?:user|claim))\s*[:\-]?\s*([0-9][0-9,]*(?:\.[0-9]+)?)\s+({tok_pat})\b",
+    )
+    for pat in per_user_patterns:
+        for m in re.finditer(pat, body, re.IGNORECASE):
+            cand_tok = m.group(2).upper()
+            if cand_tok in _ALPHA_POINTS_EXCLUDED_TOKENS:
+                continue
+            try:
+                d_val = Decimal(m.group(1).replace(",", ""))
+            except InvalidOperation:
+                continue
+            if d_val <= 0:
+                continue
+            # Do not accidentally grab total pool as per-user amount
+            if total_pool_dec is not None and d_val == total_pool_dec:
+                continue
+            per_user_dec = d_val
+            tok = tok or cand_tok
+            per_user_text = f"{_fmt_plain_decimal(d_val)} {cand_tok}"
+            break
+        if per_user_dec is not None:
+            break
+
+    # Fall back to generic prize_pool_text ONLY if explicit total pool wasn't matched
+    if total_pool_dec is None and prize_amount is not None and prize_token:
+        if per_user_dec is None or prize_amount > per_user_dec:
+            # Verify it actually came from a pool/share context (already guaranteed by POOL_RE)
+            total_pool_dec = prize_amount
+            total_pool_text = prize_pool_text
+            tok = tok or prize_token
+
+    estimated_slots = compute_alpha_estimated_slots(total_pool_dec, per_user_dec)
+
+    # 3. Extract overall start_at / end_at and Phase 1 / Phase 2 schedule
+    start_at: datetime | None = min(r[0] for r in parsed_ranges) if parsed_ranges else None
+    end_at: datetime | None = max(r[1] for r in parsed_ranges) if parsed_ranges else None
+
+    if start_at is None:
+        m_open = re.search(
+            r"(?:claim|airdrop|tge|trading|event)\s+(?:will\s+)?(?:opens?|starts?|begins?|launches?)"
+            r"[^\n]{0,40}?(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?)",
+            body,
+            re.IGNORECASE,
+        ) or ISO_UTC_RE.search(body)
+        if m_open:
+            raw_ts = m_open.group(1) if len(m_open.groups()) == 1 else f"{m_open.group(1)} {m_open.group(2)}"
+            start_at = parse_utc_datetime(raw_ts)
+
+    confirm_m = re.search(
+        r"(?:confirm|claim)[^\n.]{0,60}?within\s+(\d{1,3})\s*(hours?|days?)",
+        body,
+        re.IGNORECASE,
+    )
+    confirm_window: str | None = None
+    confirm_hours: int | None = None
+    if confirm_m:
+        c_num = int(confirm_m.group(1))
+        c_unit = confirm_m.group(2).lower()
+        confirm_window = f"{c_num} {'hours' if c_unit.startswith('hour') else 'days'}"
+        confirm_hours = c_num if c_unit.startswith("hour") else c_num * 24
+
+    if start_at is not None and end_at is None:
+        win_m = re.search(
+            r"(?:claim\s+window|available\s+for|lasts?\s+for)\s*[:\-]?\s*(\d{1,3})\s*(hours?|days?)",
+            body,
+            re.IGNORECASE,
+        )
+        if win_m:
+            w_num = int(win_m.group(1))
+            w_hrs = w_num if win_m.group(2).lower().startswith("hour") else w_num * 24
+            end_at = start_at + timedelta(hours=w_hrs)
+        elif confirm_hours is not None:
+            end_at = start_at + timedelta(hours=confirm_hours)
+
+    # Parse Phase 1 & Phase 2 lines/clauses
+    phase1_start_at: datetime | None = None
+    phase1_end_at: datetime | None = None
+    phase1_threshold: int | None = None
+    phase2_start_at: datetime | None = None
+    phase2_end_at: datetime | None = None
+    phase2_threshold: int | None = None
+
+    p1_clause_m = re.search(
+        r"(?:Phase\s*1|First\s+Phase)[^\n]*(?:\n(?!(?:Phase\s*2|Second\s+Phase|\n))[^\n]*)?",
+        body,
+        re.IGNORECASE,
+    )
+    p2_clause_m = re.search(
+        r"(?:Phase\s*2|Second\s+Phase)[^\n]*(?:\n(?!\n)[^\n]*)?",
+        body,
+        re.IGNORECASE,
+    )
+
+    thresh_re = re.compile(
+        r"(?:(?:at\s+least|minimum(?:\s+of)?|threshold(?:\s+of|\s+drops?\s+to|\s+lowers?\s+to)?|≥|>=)\s*(\d{2,4})\+?"
+        r"|(\d{2,4})\+)\s*(?:Binance\s+)?Alpha\s+Points",
+        re.IGNORECASE,
+    )
+
+    if p1_clause_m:
+        p1_txt = p1_clause_m.group(0)
+        p1_rng = PERIOD_RANGE_RE.search(p1_txt)
+        if p1_rng:
+            phase1_start_at = parse_utc_datetime(p1_rng.group(1))
+            phase1_end_at = parse_utc_datetime(p1_rng.group(2))
+        else:
+            p1_hrs = re.search(r"(?:first|for)\s+(\d{1,2})\s*hours?", p1_txt, re.IGNORECASE)
+            if p1_hrs and start_at is not None:
+                phase1_start_at = start_at
+                phase1_end_at = start_at + timedelta(hours=int(p1_hrs.group(1)))
+        p1_th = thresh_re.search(p1_txt)
+        if p1_th:
+            phase1_threshold = int(p1_th.group(1) or p1_th.group(2))
+
+    if p2_clause_m:
+        p2_txt = p2_clause_m.group(0)
+        p2_rng = PERIOD_RANGE_RE.search(p2_txt)
+        if p2_rng:
+            phase2_start_at = parse_utc_datetime(p2_rng.group(1))
+            phase2_end_at = parse_utc_datetime(p2_rng.group(2))
+        else:
+            p2_hrs = re.search(r"(?:last|remaining|for|next)\s+(\d{1,2})\s*hours?", p2_txt, re.IGNORECASE)
+            if phase1_end_at is not None:
+                phase2_start_at = phase1_end_at
+                if p2_hrs:
+                    phase2_end_at = phase1_end_at + timedelta(hours=int(p2_hrs.group(1)))
+                elif end_at is not None and end_at > phase1_end_at:
+                    phase2_end_at = end_at
+        p2_th = thresh_re.search(p2_txt)
+        if p2_th:
+            phase2_threshold = int(p2_th.group(1) or p2_th.group(2))
+
+    # Reconcile overall start_at / end_at with parsed phase boundaries
+    if phase1_start_at is not None and (start_at is None or phase1_start_at < start_at):
+        start_at = phase1_start_at
+    if phase2_end_at is not None and (end_at is None or phase2_end_at > end_at):
+        end_at = phase2_end_at
+    elif phase1_end_at is not None and end_at is None:
+        end_at = phase1_end_at
+
+    # 4. Overall threshold, cost points (NEVER invent 15!), and drop rule
+    thresh_m = thresh_re.search(body)
+    threshold: int | None = (
+        phase1_threshold
+        if phase1_threshold is not None
+        else (int(thresh_m.group(1) or thresh_m.group(2)) if thresh_m else None)
+    )
+    cost_m = re.search(
+        r"(?:consume|consumes|consuming|cost|costs|spend|spends|spending|deduct|deducts|deducted)\s+"
+        r"(\d{1,3})\s*(?:Binance\s+)?Alpha\s+Points",
+        body,
+        re.IGNORECASE,
+    )
+    cost_points: int | None = int(cost_m.group(1)) if cost_m else None
+
+    drop_m = re.search(
+        r"(?:threshold[^\n.]{0,100}?(?:drop|decrease|lower|reduce)[^\n.]{0,120}"
+        r"|(?:drop|decrease)[^\n.]{0,120}(?:minute|hour)[^\n.]{0,80})",
+        body,
+        re.IGNORECASE,
+    )
+    drop_rule = drop_m.group(0).strip() if drop_m else None
+
+    t_low = title.lower()
+    kind = "Alpha Box" if "alpha box" in t_low else ("TGE" if "tge" in t_low else "Airdrop")
+
+    claim_window_hours: int | None = None
+    if start_at is not None and end_at is not None and end_at > start_at:
+        claim_window_hours = int(round((end_at - start_at).total_seconds() / 3600))
+
+    # Output prize_pool_text / amount / token for EventCandidate (never conflates per-user into total_pool_amount)
+    out_pool_text = total_pool_text or per_user_text or prize_pool_text or ""
+    out_pool_amount = total_pool_dec if total_pool_dec is not None else (per_user_dec if per_user_dec is not None else prize_amount)
+    out_token = tok
+
+    def _iso(dt: datetime | None) -> str | None:
+        return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if dt else None
+
+    def _dec_str(d: Decimal | None) -> str | None:
+        if d is None:
+            return None
+        s = format(d.normalize(), "f")
+        return s.rstrip("0").rstrip(".") if "." in s else s
+
+    extra_en: dict[str, Any] = {
+        "token": out_token,
+        "event_kind": kind,
+        "threshold": threshold,
+        "cost_points": cost_points,
+        "total_pool_amount": _dec_str(total_pool_dec),
+        "total_pool_text": total_pool_text,
+        "per_user_amount": _dec_str(per_user_dec),
+        "per_user_text": per_user_text,
+        "allocation": per_user_text or total_pool_text or None,
+        "estimated_slots": estimated_slots,
+        "phase1_start_at": _iso(phase1_start_at),
+        "phase1_end_at": _iso(phase1_end_at),
+        "phase1_threshold": phase1_threshold,
+        "phase2_start_at": _iso(phase2_start_at),
+        "phase2_end_at": _iso(phase2_end_at),
+        "phase2_threshold": phase2_threshold,
+        "has_two_phases": bool(phase2_start_at is not None or p2_clause_m is not None),
+        "confirm_window": confirm_window,
+        "claim_window_hours": claim_window_hours,
+        "threshold_drop_rule": drop_rule,
+    }
+    return start_at, end_at, out_pool_text, out_pool_amount, out_token, extra_en
+
+
 def parse_announcement_to_candidate(
     article_code: str,
     title: str,
@@ -640,14 +1149,14 @@ def parse_announcement_to_candidate(
     start_at: datetime | None = None
     end_at: datetime | None = None
     if parsed_ranges:
-        start_at = parsed_ranges[0][0]
-        # For multi-round Alpha Trading, overall end is the last round's end
+        start_at = min(r[0] for r in parsed_ranges) if event_type == "alpha_points" else parsed_ranges[0][0]
+        # For multi-round Alpha Trading and multi-phase Alpha Points, overall end is the last end
         end_at = (
             max(r[1] for r in parsed_ranges)
-            if event_type == "alpha_trading"
+            if event_type in ("alpha_trading", "alpha_points")
             else parsed_ranges[0][1]
         )
-    elif event_type != "defi":
+    elif event_type not in ("defi", "alpha_points"):
         return None
 
     # Extract prize pool (never parses '$200K Worth' as '200 K')
@@ -733,29 +1242,65 @@ def parse_announcement_to_candidate(
     elif event_type == "alpha_trading":
         tok = prize_token
         if not tok:
-            tok_m = re.search(r"\b([A-Z0-9]{2,10})\s+Trading\s+Competition", title)
+            tok_m = (
+                re.search(r"\b([A-Z0-9]{2,10})\s+Trading\s+Competition", title)
+                or re.search(r"\(([A-Z0-9]{2,10})\)", title)
+            )
             tok = tok_m.group(1) if tok_m else None
         if tok:
             short_title = f"Alpha Comp: {tok}"
 
-        winners_m = re.search(r"top\s+([0-9,]+)\s+(?:users|buyers|traders|winners)", body, re.IGNORECASE)
-        winners_count = winners_m.group(1) if winners_m else None
-
-        per_winner_m = re.search(
-            rf"([0-9][0-9,]*(?:\.[0-9]+)?)\s*{re.escape(tok or '[A-Z]+')}\s*(?:each|per\s+(?:winner|user))",
+        winners_m = re.search(
+            r"top\s+([0-9,]+)\s+(?:users|buyers|traders|winners|participants)",
             body,
             re.IGNORECASE,
         )
-        per_winner = (
-            f"{per_winner_m.group(1)} {tok}"
-            if per_winner_m and tok
-            else None
+        winners_count = winners_m.group(1) if winners_m else None
+        top_n: int | None = None
+        if winners_count:
+            try:
+                parsed_wc = int(winners_count.replace(",", ""))
+                if parsed_wc > 0:
+                    top_n = parsed_wc
+            except ValueError:
+                top_n = None
+
+        tok_pat = re.escape(tok) if tok else r"[A-Z0-9]{2,12}"
+        per_winner_m = re.search(
+            rf"([0-9][0-9,]*(?:\.[0-9]+)?)\s*{tok_pat}\s*(?:each|per\s+(?:winner|user))",
+            body,
+            re.IGNORECASE,
         )
-        if not per_winner and prize_amount and winners_count and tok:
-            wc = int(winners_count.replace(",", ""))
-            if wc > 0:
-                each = prize_amount / Decimal(wc)
-                per_winner = f"{_fmt_plain_decimal(each)} {tok}"
+        stated_per_winner_dec: Decimal | None = None
+        if per_winner_m:
+            try:
+                stated_per_winner_dec = Decimal(per_winner_m.group(1).replace(",", ""))
+            except InvalidOperation:
+                stated_per_winner_dec = None
+
+        per_winner: str | None = None
+        per_winner_amount_str: str | None = None
+        per_winner_mismatch = False
+        if prize_amount and top_n and tok:
+            computed_each = prize_amount / Decimal(top_n)
+            if stated_per_winner_dec is not None:
+                if abs(stated_per_winner_dec - computed_each) <= Decimal("0.01"):
+                    per_winner_amount_str = format(computed_each.normalize(), "f")
+                    if "." in per_winner_amount_str:
+                        per_winner_amount_str = per_winner_amount_str.rstrip("0").rstrip(".")
+                    per_winner = f"{_fmt_plain_decimal(computed_each)} {tok}"
+                else:
+                    per_winner_mismatch = True
+            else:
+                per_winner_amount_str = format(computed_each.normalize(), "f")
+                if "." in per_winner_amount_str:
+                    per_winner_amount_str = per_winner_amount_str.rstrip("0").rstrip(".")
+                per_winner = f"{_fmt_plain_decimal(computed_each)} {tok}"
+        elif stated_per_winner_dec is not None and tok:
+            per_winner_amount_str = format(stated_per_winner_dec.normalize(), "f")
+            if "." in per_winner_amount_str:
+                per_winner_amount_str = per_winner_amount_str.rstrip("0").rstrip(".")
+            per_winner = f"{_fmt_plain_decimal(stated_per_winner_dec)} {tok}"
 
         early_bird = _parse_early_bird_table(body)
         rising_m = (
@@ -763,37 +1308,82 @@ def parse_announcement_to_candidate(
             or re.search(r"rising\s+trader[^\n]{0,220}(?:\d+(?:\.\d+)?x|cap)[^\n]{0,120}", body, re.IGNORECASE)
             or re.search(r"rising\s+trader[^\n]{0,220}", body, re.IGNORECASE)
         )
+        rising_text = rising_m.group(0).strip() if rising_m else None
+        rising_mult: str | None = None
+        rising_cap: str | None = None
+        if rising_text:
+            rm_mult = re.search(r"([0-9]+(?:\.[0-9]+)?x)\b", rising_text, re.IGNORECASE)
+            if rm_mult:
+                rising_mult = _normalize_multiplier_str(rm_mult.group(1))
+            rm_cap = re.search(
+                r"(?:up\s+to|cap(?:ped)?(?:\s+(?:of|at))?)\s+(\$?[0-9][0-9,]*(?:\.[0-9]+)?(?:\s*(?:USDT|USDC|USD|BUSD|[A-Z]{2,10}))?)",
+                rising_text,
+                re.IGNORECASE,
+            )
+            if rm_cap:
+                cap_cand = rm_cap.group(1).strip()
+                if any(ch.isdigit() for ch in cap_cand):
+                    rising_cap = cap_cand
+
         claim_m = (
             re.search(r"Token\s+rewards\s+will\s+be\s+made\s+available[^\n]{0,260}", body, re.IGNORECASE)
-            or re.search(r"claim[^\n]{0,180}(?:days|deadline)[^\n]{0,100}", body, re.IGNORECASE)
+            or re.search(r"claim[^\n]{0,180}(?:by|before|until|days|deadline)[^\n]{0,100}", body, re.IGNORECASE)
         )
+        claim_info = claim_m.group(0).strip() if claim_m else None
+        claim_deadline_at, claim_window_days, claim_deadline_text = _extract_alpha_claim_deadline(
+            body, claim_info
+        )
+
+        rules_info = _parse_alpha_standard_rules(title, body)
         limit_4x = bool(re.search(r"limit\s+orders?[^\n]{0,80}4x", body, re.IGNORECASE))
 
         rounds_schedule = [
             {
+                "round_number": i,
                 "name": f"Round {i}",
+                "start_at": s.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "end_at": e.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "period": f"{s.strftime('%Y-%m-%d %H:%M UTC')} to {e.strftime('%Y-%m-%d %H:%M UTC')}",
             }
             for i, (s, e) in enumerate(parsed_ranges, start=1)
         ]
-        what_counts = (
-            "PURCHASES ONLY after clicking [Join] on the event page. Selling, Alpha-to-Alpha pairs, "
-            "and bridging do NOT count."
-            + (" Limit orders receive 4x weighting per this announcement." if limit_4x else "")
-        )
+        what_counts_parts: list[str] = []
+        if rules_info["rule_purchases_only"]:
+            what_counts_parts.append("PURCHASES ONLY (selling excluded).")
+        if rules_info["rule_join_first"]:
+            what_counts_parts.append("Tap [Join] first on the event page.")
+        if limit_4x:
+            what_counts_parts.append("Limit orders receive 4x weighting per this announcement.")
+
         extra_en = {
             "token": tok,
             "rounds": f"{len(rounds_schedule)} round(s)",
             "round_info": f"{len(rounds_schedule)} round(s)",
             "rounds_schedule": rounds_schedule,
-            "where_to_trade": "Binance Wallet (Keyless) or Binance Alpha ONLY (third-party dApps excluded)",
-            "what_counts": what_counts,
+            "where_to_trade": (
+                "Binance Wallet (Keyless) or Binance Alpha ONLY"
+                if rules_info["rule_alpha_wallet_only"]
+                else None
+            ),
+            "what_counts": " ".join(what_counts_parts) if what_counts_parts else None,
             "early_bird_multipliers": early_bird,
-            "rising_trader_boost": rising_m.group(0).strip() if rising_m else None,
+            "rising_trader_boost": rising_text,
+            "rising_trader_multiplier": rising_mult,
+            "rising_trader_cap": rising_cap,
             "pool_per_round": prize_pool_text or None,
             "per_winner": per_winner,
-            "winners_count": f"Top {winners_count}" if winners_count else None,
-            "claim_info": claim_m.group(0).strip() if claim_m else None,
+            "per_winner_amount": per_winner_amount_str,
+            "per_winner_mismatch": per_winner_mismatch,
+            "top_n": top_n,
+            "winners_count": f"Top {top_n:,}" if top_n else None,
+            "claim_info": claim_info,
+            "claim_deadline_at": claim_deadline_at,
+            "claim_window_days": claim_window_days,
+            "claim_deadline_text": claim_deadline_text,
+            "rule_join_first": rules_info["rule_join_first"],
+            "rule_alpha_wallet_only": rules_info["rule_alpha_wallet_only"],
+            "rule_purchases_only": rules_info["rule_purchases_only"],
+            "unparsed_rules": rules_info["unparsed_rules"],
         }
         detail_en = {
             "title": title,
@@ -809,28 +1399,32 @@ def parse_announcement_to_candidate(
         }
 
     elif event_type == "alpha_points":
-        thresh_m = re.search(r"(?:at\s+least|threshold(?:\s+of)?)\s+(\d{2,4})\s*(?:Binance\s+)?Alpha\s+Points", body, re.IGNORECASE)
-        cost_m = re.search(r"(?:consume|cost|spend|deduct)\s+(\d{1,3})\s*(?:Binance\s+)?Alpha\s+Points", body, re.IGNORECASE)
-        drop_m = re.search(r"(?:drop|decrease)[^\n]{0,140}(?:minute|hour)[^\n]{0,80}", body, re.IGNORECASE)
-        kind = "Alpha Box" if "alpha box" in title.lower() else ("TGE" if "tge" in title.lower() else "Airdrop")
-        extra_en = {
-            "token": prize_token,
-            "event_kind": kind,
-            "threshold": int(thresh_m.group(1)) if thresh_m else None,
-            "cost_points": int(cost_m.group(1)) if cost_m else 15,
-            "allocation": prize_pool_text or None,
-            "confirm_window": "24 hours",
-            "threshold_drop_rule": drop_m.group(0).strip() if drop_m else None,
-        }
+        (
+            start_at,
+            end_at,
+            prize_pool_text,
+            prize_amount,
+            prize_token,
+            extra_en,
+        ) = _parse_alpha_points_details(
+            title,
+            body,
+            parsed_ranges,
+            prize_pool_text,
+            prize_amount,
+            prize_token,
+        )
+        if prize_token:
+            short_title = f"Alpha {extra_en.get('event_kind') or 'Claim'}: {prize_token}"
         detail_en = {
             "title": title,
             "short_title": short_title,
             "how_to_join": (
-                "1. Open Binance Alpha Events page.\n"
-                "2. Check if your Alpha Points meet the active threshold.\n"
-                "3. Confirm your claim within 24 hours (points are deducted only on confirmation)."
+                "1. Open Binance Alpha Events page in the Binance App.\n"
+                "2. Check if your Alpha Points meet the active phase threshold.\n"
+                "3. Confirm your claim while slots remain (cost points are spent only on confirmation)."
             ),
-            "reward_text": prize_pool_text,
+            "reward_text": extra_en.get("per_user_text") or prize_pool_text,
             "rank_table_json": [],
             "extra_json": extra_en,
         }
@@ -858,18 +1452,21 @@ def parse_announcement_to_candidate(
         ]
         protocol_name = ", ".join(proto_matches) if proto_matches else "Binance Wallet DeFi"
 
-        # If body states "$1,000,000 worth of rewards" or "$50,000 in BNB", capture accurately without inventing
+        # If body states "$1,000,000 worth of rewards" or "pool of $50,000 in BNB", capture accurately without inventing
         if not prize_pool_text:
             usd_rew_m = re.search(
-                r"(?:total\s+of\s+|pool\s+of\s+|share\s+(?:up\s+to\s+)?)?\$([0-9][0-9,]*(?:\.[0-9]+)?)\s*(?:in\s+([A-Z]{2,10})\b|worth\s+of\s+rewards)",
+                r"(?:total\s+of\s+|pool\s+of\s+|share\s+(?:up\s+to\s+)?|rewards?\s+(?:pool\s+)?of\s+)\$"
+                r"([0-9][0-9,]*(?:\.[0-9]+)?)\s*(?:in\s+([A-Z0-9]{2,10})\b|worth\s+of\s+rewards)",
                 body,
                 re.IGNORECASE,
             )
             if usd_rew_m:
                 raw_n = usd_rew_m.group(1)
-                tok_n = (usd_rew_m.group(2) or "USD").upper()
-                prize_pool_text = f"{raw_n} {tok_n}"
-                prize_amount, prize_token = parse_money_amount_and_token(prize_pool_text)
+                raw_tok = usd_rew_m.group(2)
+                tok_n = raw_tok.upper() if raw_tok else "USD"
+                if tok_n not in _INVALID_POOL_TOKENS or tok_n == "USD":
+                    prize_pool_text = f"{raw_n} {tok_n}"
+                    prize_amount, prize_token = parse_money_amount_and_token(prize_pool_text)
 
         min_dep_text = dep_m.group(1).strip() if dep_m else None
         _, dep_tok = parse_money_amount_and_token(min_dep_text) if min_dep_text else (None, None)
@@ -962,6 +1559,50 @@ class AnnouncementChecker:
         self.db = db
         self.error_log = error_log
         self.gemini = gemini
+        # Bounded LRU seen caches prevent re-fetching & re-calling Gemini on unchanged unrelated articles every 60s
+        self._seen_non_event_codes: OrderedDict[str, None] = OrderedDict()
+        self._gemini_seen_codes: OrderedDict[str, None] = OrderedDict()
+        self._max_seen_codes = 2000
+
+    def _mark_seen(self, store: OrderedDict[str, None], code: str) -> None:
+        store[code] = None
+        store.move_to_end(code)
+        while len(store) > self._max_seen_codes:
+            store.popitem(last=False)
+
+    @staticmethod
+    def _title_needs_body_inspection(title: str) -> bool:
+        """True if title has body-disambiguated campaign keywords (Alpha listing/airdrop, Team Spot, Booster, DeFi)."""
+        t_low = title.lower()
+        if any(excl in t_low for excl in _NON_DEFI_TITLE_EXCLUSIONS):
+            return False
+        return any(
+            kw in t_low
+            for kw in (
+                "binance alpha",
+                "trading tournament",
+                "booster",
+                "binance wallet",
+                "web3",
+                "defi",
+                "rwa",
+                "vault",
+                "pre-tge",
+            )
+        )
+
+    async def _is_tombstoned(self, code: str) -> bool:
+        if self.db is None or not hasattr(self.db, "is_event_tombstoned"):
+            return False
+        try:
+            url = f"{ANNOUNCEMENT_BASE_URL}{code}"
+            return bool(
+                await self.db.is_event_tombstoned(
+                    "binance_announcement", str(code), official_url=url
+                )
+            )
+        except Exception:  # noqa: BLE001
+            return False
 
     async def try_gemini_ambiguous_draft(
         self,
@@ -970,6 +1611,7 @@ class AnnouncementChecker:
         body: str,
         *,
         landing_url: str | None = None,
+        now_utc: datetime | None = None,
     ) -> tuple[dict[str, Any] | None, str]:
         """When deterministic rules return None & Gemini is enabled, save a needs_review draft ONLY.
 
@@ -980,6 +1622,11 @@ class AnnouncementChecker:
         if any(excl in title.lower() for excl in _NON_DEFI_TITLE_EXCLUSIONS):
             return None, "excluded"
         try:
+            if await self._is_tombstoned(str(article_code)):
+                return None, "tombstoned"
+            existing = await self.db.get_event_by_source("binance_announcement", str(article_code))
+            if existing is not None:
+                return existing, "exists"
             cls_draft = await self.gemini.classify_ambiguous_announcement(title, body)
             if cls_draft is None:
                 return None, "none"
@@ -997,6 +1644,8 @@ class AnnouncementChecker:
                 if field_draft and field_draft.period_end_utc
                 else None
             )
+            if is_past_retention_window(end_at, now_utc=now_utc):
+                return None, "expired_retention"
             prize_text = (field_draft.prize_pool_text if field_draft else None) or ""
             prize_amt, prize_tok = parse_money_amount_and_token(prize_text)
 
@@ -1045,9 +1694,6 @@ class AnnouncementChecker:
                 detail_bn=None,
                 leaderboard_url=landing_url if cls_draft.event_type == "spot_tournament" else None,
             )
-            existing = await self.db.get_event_by_source(cand.source, cand.source_event_id)
-            if existing is not None:
-                return existing, "exists"
             # Force needs_review=True regardless of validation so admin MUST approve
             ev_row = await self.events.ingest_ai_review_draft(
                 cand,
@@ -1085,6 +1731,12 @@ class AnnouncementChecker:
                     )
                 except Exception as exc:  # noqa: BLE001
                     last_err = exc
+                    logger.warning(
+                        "CMS catalog fetch failed (catalogId=%s pageNo=%s): %s",
+                        catalog_id,
+                        page_no,
+                        exc,
+                    )
                     break
                 if not payload or not isinstance(payload.get("data"), dict):
                     break
@@ -1121,7 +1773,7 @@ class AnnouncementChecker:
         return None
 
     async def discover_candidates(
-        self, *, bypass_cache: bool = False
+        self, *, bypass_cache: bool = False, now_utc: datetime | None = None
     ) -> list[EventCandidate]:
         """Fetch & parse official announcement candidates; raises on source failure."""
         articles = await self.fetch_recent_articles(
@@ -1133,7 +1785,14 @@ class AnnouncementChecker:
             title = str(art.get("title") or "").strip()
             if not code or not title:
                 continue
-            if classify_announcement(title, "") is None:
+            if await self._is_tombstoned(code):
+                self._mark_seen(self._seen_non_event_codes, code)
+                self._mark_seen(self._gemini_seen_codes, code)
+                continue
+            pre_cls = classify_announcement(title, "")
+            if pre_cls is None and not self._title_needs_body_inspection(title):
+                continue
+            if pre_cls is None and not bypass_cache and code in self._seen_non_event_codes:
                 continue
             detail = await self.fetch_article_detail(
                 code, bypass_cache=bypass_cache, raise_on_error=False
@@ -1141,13 +1800,19 @@ class AnnouncementChecker:
             if not detail:
                 continue
             body = _extract_body_text(detail)
+            if pre_cls is None and classify_announcement(title, body) is None:
+                self._mark_seen(self._seen_non_event_codes, code)
+                continue
             landing_url = _extract_landing_url(detail, body)
             cand = parse_announcement_to_candidate(code, title, body, landing_url=landing_url)
             if cand is not None:
+                if is_past_retention_window(cand.end_at, now_utc=now_utc):
+                    self._mark_seen(self._seen_non_event_codes, code)
+                    continue
                 candidates.append(cand)
         return candidates
 
-    async def run_once(self) -> int:
+    async def run_once(self, *, now_utc: datetime | None = None) -> int:
         processed = 0
         try:
             articles = await self.fetch_recent_articles(raise_on_error=True)
@@ -1156,29 +1821,80 @@ class AnnouncementChecker:
                 title = str(art.get("title") or "").strip()
                 if not code or not title:
                     continue
-                # Quick pre-filter on title before fetching full body
+                if await self._is_tombstoned(code):
+                    self._mark_seen(self._seen_non_event_codes, code)
+                    self._mark_seen(self._gemini_seen_codes, code)
+                    continue
+                # Quick pre-filter on title (also inspect body for body-disambiguated campaign titles)
                 pre_cls = classify_announcement(title, "")
-                if pre_cls is None:
-                    # Optional guarded Gemini fallback ONLY for ambiguous announcements when enabled
-                    if self.gemini is not None and getattr(self.gemini, "enabled", False):
+                needs_body = pre_cls is None and self._title_needs_body_inspection(title)
+                if pre_cls is None and not needs_body:
+                    # Optional guarded Gemini fallback ONLY for unseen, non-excluded ambiguous articles
+                    if (
+                        self.gemini is not None
+                        and getattr(self.gemini, "enabled", False)
+                        and code not in self._gemini_seen_codes
+                        and not any(excl in title.lower() for excl in _NON_DEFI_TITLE_EXCLUSIONS)
+                    ):
                         try:
+                            existing = await self.db.get_event_by_source("binance_announcement", code)
+                            if existing is not None:
+                                self._mark_seen(self._gemini_seen_codes, code)
+                                continue
                             detail = await self.fetch_article_detail(code)
                             if detail:
                                 body = _extract_body_text(detail)
                                 landing_url = _extract_landing_url(detail, body)
-                                await self.try_gemini_ambiguous_draft(
-                                    code, title, body, landing_url=landing_url
+                                _, g_status = await self.try_gemini_ambiguous_draft(
+                                    code, title, body, landing_url=landing_url, now_utc=now_utc
                                 )
+                                if g_status in (
+                                    "none",
+                                    "excluded",
+                                    "exists",
+                                    "needs_review",
+                                    "tombstoned",
+                                    "expired_retention",
+                                ):
+                                    self._mark_seen(self._gemini_seen_codes, code)
                         except Exception as g_exc:  # noqa: BLE001
                             logger.warning(
                                 "Non-blocking Gemini check failed for code=%s: %s", code, g_exc
                             )
+                    continue
+                if pre_cls is None and code in self._seen_non_event_codes:
                     continue
                 try:
                     detail = await self.fetch_article_detail(code)
                     if not detail:
                         continue
                     body = _extract_body_text(detail)
+                    if pre_cls is None and classify_announcement(title, body) is None:
+                        self._mark_seen(self._seen_non_event_codes, code)
+                        if (
+                            self.gemini is not None
+                            and getattr(self.gemini, "enabled", False)
+                            and code not in self._gemini_seen_codes
+                        ):
+                            try:
+                                landing_url = _extract_landing_url(detail, body)
+                                _, g_status = await self.try_gemini_ambiguous_draft(
+                                    code, title, body, landing_url=landing_url, now_utc=now_utc
+                                )
+                                if g_status in (
+                                    "none",
+                                    "excluded",
+                                    "exists",
+                                    "needs_review",
+                                    "tombstoned",
+                                    "expired_retention",
+                                ):
+                                    self._mark_seen(self._gemini_seen_codes, code)
+                            except Exception as g_exc:  # noqa: BLE001
+                                logger.warning(
+                                    "Non-blocking Gemini check failed for code=%s: %s", code, g_exc
+                                )
+                        continue
                     landing_url = _extract_landing_url(detail, body)
                     candidate = parse_announcement_to_candidate(
                         code, title, body, landing_url=landing_url
@@ -1199,7 +1915,10 @@ class AnnouncementChecker:
                                 bot_action="skipped incomplete announcement (never published half-parsed)",
                             )
                         continue
-                    await self.events.ingest_candidate(candidate)
+                    if is_past_retention_window(candidate.end_at, now_utc=now_utc):
+                        self._mark_seen(self._seen_non_event_codes, code)
+                        continue
+                    await self.events.ingest_candidate(candidate, now_utc=now_utc)
                     processed += 1
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(

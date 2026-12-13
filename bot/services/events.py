@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
+from bot.config import EVENT_RETENTION_DAYS
 from bot.security import is_safe_official_binance_url
 
 logger = logging.getLogger(__name__)
@@ -56,17 +57,61 @@ def parse_money_amount_and_token(text: str | None) -> tuple[Decimal | None, str 
     return amount, token
 
 
+import weakref
+
+_SHARED_EVENT_DETAIL_LOCKS: "weakref.WeakValueDictionary[str, asyncio.Lock]" = weakref.WeakValueDictionary()
+
+
+def get_shared_event_detail_lock(event_id: str) -> asyncio.Lock:
+    """Shared per-event asyncio.Lock used by EventService, EventTranslationService, and EventExplanationService.
+
+    Prevents concurrent lost-update races when updating `event_details(en/bn)` rows,
+    and automatically reclaims unused locks via WeakValueDictionary.
+    """
+    key = str(event_id)
+    lock = _SHARED_EVENT_DETAIL_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _SHARED_EVENT_DETAIL_LOCKS[key] = lock
+    return lock
+
+
+def _ensure_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def is_past_retention_window(
+    end_at: datetime | None,
+    *,
+    now_utc: datetime | None = None,
+    retention_days: int = EVENT_RETENTION_DAYS,
+) -> bool:
+    """Return True iff end_at is at least retention_days (default 20) in the past.
+
+    Running/upcoming events (end_at > now_utc) and events without end_at ALWAYS return False.
+    """
+    e_utc = _ensure_utc(end_at)
+    if e_utc is None:
+        return False
+    now_dt = _ensure_utc(now_utc) or datetime.now(timezone.utc)
+    cutoff = now_dt - timedelta(days=max(1, int(retention_days)))
+    return e_utc <= cutoff
+
+
 def compute_status_from_dates(
     start_at: datetime, end_at: datetime, now_utc: datetime | None = None
 ) -> str:
-    now_dt = now_utc or datetime.now(timezone.utc)
-    if start_at.tzinfo is None:
-        start_at = start_at.replace(tzinfo=timezone.utc)
-    if end_at.tzinfo is None:
-        end_at = end_at.replace(tzinfo=timezone.utc)
-    if now_dt < start_at:
+    now_dt = _ensure_utc(now_utc) or datetime.now(timezone.utc)
+    s_dt = _ensure_utc(start_at)
+    e_dt = _ensure_utc(end_at)
+    assert s_dt is not None and e_dt is not None
+    if now_dt < s_dt:
         return "upcoming"
-    if now_dt < end_at:
+    if now_dt < e_dt:
         return "running"
     return "ended"
 
@@ -129,8 +174,8 @@ def sum_rank_table_rewards(
             row_token = (row.get("token") or exp_tok or "").upper() or None
         else:
             row_amount, row_token = parse_money_amount_and_token(str(row.get("reward", "")))
-        if row_amount is None:
-            errors.append(f"Rank row {idx} ('{row.get('rank_range', '')}') is missing a numeric reward")
+        if row_amount is None or not row_amount.is_finite() or row_amount < 0:
+            errors.append(f"Rank row {idx} ('{row.get('rank_range', '')}') is missing a valid non-negative numeric reward")
             continue
         if exp_tok and row_token and row_token != exp_tok:
             errors.append(
@@ -152,6 +197,9 @@ def sum_rank_table_rewards(
         else:
             sr_amount, sr_token = parse_money_amount_and_token(str(sr.get("reward", "")))
         if sr_amount is not None:
+            if not sr_amount.is_finite() or sr_amount < 0:
+                errors.append(f"Sprint round {idx} has negative/invalid amount")
+                continue
             if exp_tok and sr_token and sr_token != exp_tok:
                 errors.append(
                     f"Sprint round {idx} uses token '{sr_token}' instead of '{exp_tok}'"
@@ -196,6 +244,8 @@ def calculate_proportional_payout(
     share = (u_vol / t_vol) * pool
     if cap_per_user is not None:
         cap = cap_per_user if isinstance(cap_per_user, Decimal) else Decimal(str(cap_per_user))
+        if cap < 0:
+            return Decimal("0")
         if share > cap:
             return cap
     return share
@@ -359,8 +409,20 @@ def validate_event_candidate(
             errors.append("Alpha Trading requires rounds information")
         if not extra_en.get("pool_per_round"):
             errors.append("Alpha Trading requires pool_per_round")
-        if not extra_en.get("per_winner"):
+        if extra_en.get("per_winner_mismatch"):
+            errors.append("Alpha Trading stated per_winner does not match pool / top_n arithmetic")
+        elif not extra_en.get("per_winner"):
             errors.append("Alpha Trading requires per_winner reward")
+        unparsed_rules = extra_en.get("unparsed_rules")
+        if (
+            not candidate.is_manual
+            and isinstance(unparsed_rules, list)
+            and set(unparsed_rules) >= {"join_first", "alpha_wallet_only", "purchases_only"}
+        ):
+            errors.append(
+                "Alpha Trading announcement did not confirm standard participation rules "
+                "(join-first, Alpha/Wallet, purchases-only)"
+            )
     elif etype == "alpha_points":
         if extra_en.get("threshold") is None or str(extra_en.get("threshold")).strip() == "":
             errors.append("Alpha Points event requires threshold")
@@ -420,21 +482,28 @@ class EventService:
         if self.cache is not None:
             self.cache.invalidate_event(str(event_id), subcategory_id)
 
-    def _prepare_bn_detail(self, candidate: EventCandidate) -> dict[str, Any]:
-        """Never machine-translate facts (§12): if BN missing, copy EN & mark translation_pending."""
+    def _prepare_bn_detail(self, candidate: EventCandidate) -> tuple[dict[str, Any], bool]:
+        """Never machine-translate facts (§12): if BN missing, copy EN & mark translation_pending.
+
+        Returns (detail_bn, is_fallback).
+        """
         if candidate.detail_bn and (candidate.detail_bn.get("title") or "").strip():
-            return candidate.detail_bn
-        en = candidate.detail_en
+            return candidate.detail_bn, False
+        en = candidate.detail_en or {}
+        en_title = str(en.get("title") or "").strip()
         extra = dict(en.get("extra_json") or {})
         extra["bn_translation_pending"] = True
-        return {
-            "title": en["title"],
-            "short_title": en.get("short_title") or en["title"][:28],
-            "how_to_join": en.get("how_to_join") or "",
-            "reward_text": en.get("reward_text") or "",
-            "rank_table_json": list(en.get("rank_table_json") or []),
-            "extra_json": extra,
-        }
+        return (
+            {
+                "title": en_title,
+                "short_title": str(en.get("short_title") or en_title[:28]).strip(),
+                "how_to_join": en.get("how_to_join") or "",
+                "reward_text": en.get("reward_text") or "",
+                "rank_table_json": list(en.get("rank_table_json") or []),
+                "extra_json": extra,
+            },
+            True,
+        )
 
     def _is_locked(self, locked_fields: list[str], key: str, lang: str | None = None) -> bool:
         if key in locked_fields:
@@ -455,11 +524,21 @@ class EventService:
         Returns (event_row, action) where action is one of:
         'created', 'updated', 'unchanged', 'needs_review', 'rejected_keep_old'.
         """
-        lock_key = f"{candidate.source}:{candidate.source_event_id}"
-        async with self._get_ingest_lock(lock_key):
-            return await self._ingest_candidate_locked(
-                candidate, now_utc=now_utc, allow_ended=allow_ended, notify=notify
-            )
+        src_key = f"src:{candidate.source}:{candidate.source_event_id}"
+        norm_url = (candidate.official_url or "").strip().rstrip("/").lower()
+        url_key = f"url:{norm_url}" if norm_url else None
+        # Acquire canonical lock(s) in sorted order to prevent cross-source duplicate inserts without deadlocks
+        keys = sorted({k for k in (src_key, url_key) if k})
+        if len(keys) == 1:
+            async with self._get_ingest_lock(keys[0]):
+                return await self._ingest_candidate_locked(
+                    candidate, now_utc=now_utc, allow_ended=allow_ended, notify=notify
+                )
+        async with self._get_ingest_lock(keys[0]):
+            async with self._get_ingest_lock(keys[1]):
+                return await self._ingest_candidate_locked(
+                    candidate, now_utc=now_utc, allow_ended=allow_ended, notify=notify
+                )
 
     async def _ingest_candidate_locked(
         self,
@@ -468,7 +547,7 @@ class EventService:
         allow_ended: bool = False,
         notify: bool = True,
     ) -> tuple[dict[str, Any] | None, str]:
-        detail_bn = self._prepare_bn_detail(candidate)
+        detail_bn, bn_is_fallback = self._prepare_bn_detail(candidate)
         candidate_with_bn = EventCandidate(
             source=candidate.source,
             source_event_id=candidate.source_event_id,
@@ -518,6 +597,31 @@ class EventService:
             candidate_with_bn.prize_pool_text,
             pairs_or_token,
         )
+
+        # Anti-resurrection & 20-day retention gate for auto-checkers (never re-add deleted/expired events)
+        if not candidate_with_bn.is_manual:
+            if hasattr(self.db, "is_event_tombstoned") and await self.db.is_event_tombstoned(
+                candidate_with_bn.source,
+                candidate_with_bn.source_event_id,
+                official_url=candidate_with_bn.official_url,
+            ):
+                logger.info(
+                    "Skipping tombstoned retention-deleted event source=%s id=%s",
+                    candidate_with_bn.source,
+                    candidate_with_bn.source_event_id,
+                )
+                return None, "skipped_tombstoned"
+            if not allow_ended and is_past_retention_window(
+                candidate_with_bn.end_at, now_utc=now_utc
+            ):
+                logger.info(
+                    "Skipping event ended >=%dd ago (source=%s id=%s end_at=%s)",
+                    EVENT_RETENTION_DAYS,
+                    candidate_with_bn.source,
+                    candidate_with_bn.source_event_id,
+                    candidate_with_bn.end_at,
+                )
+                return None, "skipped_expired_retention"
 
         existing = await self.db.get_event_by_source(
             candidate_with_bn.source, candidate_with_bn.source_event_id
@@ -581,20 +685,16 @@ class EventService:
                 return existing, "rejected_keep_old"
 
             # New broken/incomplete event: save as needs_review (NEVER published, NEVER notified)
-            now_dt = now_utc or datetime.now(timezone.utc)
-            db_start = candidate_with_bn.start_at or now_dt
-            db_end = candidate_with_bn.end_at or (db_start + timedelta(days=1))
+            now_dt = _ensure_utc(now_utc) or datetime.now(timezone.utc)
+            c_start = _ensure_utc(candidate_with_bn.start_at)
+            c_end = _ensure_utc(candidate_with_bn.end_at)
+            db_start = c_start or now_dt
+            db_end = c_end or (db_start + timedelta(days=1))
             if db_end <= db_start:
                 db_end = db_start + timedelta(days=1)
             status = (
-                compute_status_from_dates(
-                    candidate_with_bn.start_at, candidate_with_bn.end_at, now_utc
-                )
-                if (
-                    candidate_with_bn.start_at is not None
-                    and candidate_with_bn.end_at is not None
-                    and candidate_with_bn.start_at < candidate_with_bn.end_at
-                )
+                compute_status_from_dates(c_start, c_end, now_dt)
+                if (c_start is not None and c_end is not None and c_start < c_end)
                 else "upcoming"
             )
             event_row = await self.db.insert_event_with_details(
@@ -626,9 +726,18 @@ class EventService:
 
         # Dedup check (§0.5)
         if existing is not None:
-            if existing.get("source_hash") == core_hash and not existing.get("needs_review"):
-                # Still refresh dynamic non-core extra fields (e.g. current_threshold, apy) if unlocked
-                await self._merge_unlocked_details(existing, candidate_with_bn.detail_en, detail_bn)
+            if existing.get("source_hash") == core_hash:
+                # Still refresh dynamic non-core extra fields (e.g. current_threshold, apy) if unlocked,
+                # WITHOUT clobbering auto-translated BN text or re-enqueueing Gemini on needs_review drafts!
+                if not existing.get("needs_review"):
+                    changed_det = await self._merge_unlocked_details(
+                        existing,
+                        candidate_with_bn.detail_en,
+                        detail_bn,
+                        bn_is_fallback=bn_is_fallback,
+                    )
+                    if changed_det:
+                        self._invalidate_event_cache(existing["id"], existing.get("subcategory_id"))
                 return existing, "unchanged"
 
             # Merge only UNLOCKED fields (§0.3)
@@ -653,7 +762,12 @@ class EventService:
                 event_updates["status"] = compute_status_from_dates(eff_start, eff_end, now_utc)
 
             updated = await self.db.update_event_fields(existing["id"], event_updates)
-            await self._merge_unlocked_details(updated, candidate_with_bn.detail_en, detail_bn)
+            await self._merge_unlocked_details(
+                updated,
+                candidate_with_bn.detail_en,
+                detail_bn,
+                bn_is_fallback=bn_is_fallback,
+            )
             self._invalidate_event_cache(updated["id"], updated.get("subcategory_id"))
 
             if candidate_with_bn.defi_vault:
@@ -663,7 +777,13 @@ class EventService:
 
             # Silent detail update unless admin marked notify_on_change (§5.3)
             if notify and self.notifier and updated.get("notify_on_change"):
-                await self.notifier.notify_new_event(updated)
+                change_dedupe = f"change:{core_hash[:16]}"
+                try:
+                    await self.notifier.notify_new_event(
+                        updated, now_utc=now_utc, dedupe_key=change_dedupe
+                    )
+                except TypeError:
+                    await self.notifier.notify_new_event(updated)
             if self.explanation_service is not None and updated.get("status") in ("running", "upcoming"):
                 await self.explanation_service.mark_pending(str(updated["id"]), reason="en_updated")
                 self.explanation_service.enqueue_event(str(updated["id"]))
@@ -726,7 +846,10 @@ class EventService:
         self._invalidate_event_cache(created["id"], created.get("subcategory_id"))
 
         if notify and self.notifier and status in ("running", "upcoming"):
-            await self.notifier.notify_new_event(created)
+            try:
+                await self.notifier.notify_new_event(created, now_utc=now_utc)
+            except TypeError:
+                await self.notifier.notify_new_event(created)
             if (
                 created.get("event_type") == "spot_tournament"
                 and hasattr(self.notifier, "notify_owner_missing_event_id")
@@ -751,96 +874,190 @@ class EventService:
         now_utc: datetime | None = None,
     ) -> dict[str, Any] | None:
         """Persist a Gemini-suggested event strictly as needs_review (NEVER auto-published, NEVER notified)."""
-        existing = await self.db.get_event_by_source(
-            candidate.source, candidate.source_event_id
-        )
-        if existing is not None:
-            return existing
-        subcat_key = EVENT_TYPE_TO_SUBCATEGORY_KEY.get(candidate.event_type)
-        subcat = await self.db.get_subcategory_by_key(subcat_key) if subcat_key else None
-        if not subcat:
+        if not is_official_binance_url(candidate.official_url):
+            logger.warning("Rejected AI review draft with non-official URL: %s", candidate.source_event_id)
             return None
-
-        detail_bn = self._prepare_bn_detail(candidate)
-        now_dt = now_utc or datetime.now(timezone.utc)
-        db_start = candidate.start_at or now_dt
-        db_end = candidate.end_at or (db_start + timedelta(days=1))
-        if db_end <= db_start:
-            db_end = db_start + timedelta(days=1)
-        status = (
-            compute_status_from_dates(candidate.start_at, candidate.end_at, now_utc)
-            if (
-                candidate.start_at is not None
-                and candidate.end_at is not None
-                and candidate.start_at < candidate.end_at
+        src_key = f"src:{candidate.source}:{candidate.source_event_id}"
+        async with self._get_ingest_lock(src_key):
+            if hasattr(self.db, "is_event_tombstoned") and await self.db.is_event_tombstoned(
+                candidate.source,
+                candidate.source_event_id,
+                official_url=candidate.official_url,
+            ):
+                logger.info(
+                    "Skipping tombstoned AI draft source=%s id=%s",
+                    candidate.source,
+                    candidate.source_event_id,
+                )
+                return None
+            if is_past_retention_window(candidate.end_at, now_utc=now_utc):
+                logger.info(
+                    "Skipping expired (>%dd) AI draft source=%s id=%s",
+                    EVENT_RETENTION_DAYS,
+                    candidate.source,
+                    candidate.source_event_id,
+                )
+                return None
+            existing = await self.db.get_event_by_source(
+                candidate.source, candidate.source_event_id
             )
-            else "upcoming"
-        )
-        core_hash = compute_core_hash(
-            candidate.detail_en.get("title") or "",
-            candidate.start_at,
-            candidate.end_at,
-            candidate.prize_pool_text or "",
-            candidate.prize_token or "",
-        )
-        return await self.db.insert_event_with_details(
-            {
-                "source": candidate.source,
-                "source_event_id": candidate.source_event_id,
-                "subcategory_id": subcat["id"],
-                "event_type": candidate.event_type,
-                "status": status,
-                "is_hidden": False,
-                "is_manual": False,
-                "start_at": db_start,
-                "end_at": db_end,
-                "prize_pool_text": candidate.prize_pool_text or "Not published",
-                "prize_pool_amount": candidate.prize_pool_amount,
-                "prize_token": candidate.prize_token,
-                "official_url": candidate.official_url,
-                "source_hash": core_hash,
-                "locked_fields": [],
-                "needs_review": True,
-                "review_reason": review_reason[:400],
-                "notify_on_change": False,
-                "leaderboard_url": candidate.leaderboard_url,
-            },
-            candidate.detail_en,
-            detail_bn,
-        )
+            if existing is None and hasattr(self.db, "get_event_by_official_url"):
+                existing = await self.db.get_event_by_official_url(candidate.official_url)
+            if existing is not None:
+                return existing
+            subcat_key = EVENT_TYPE_TO_SUBCATEGORY_KEY.get(candidate.event_type)
+            subcat = await self.db.get_subcategory_by_key(subcat_key) if subcat_key else None
+            if not subcat:
+                return None
+
+            detail_bn, _ = self._prepare_bn_detail(candidate)
+            now_dt = _ensure_utc(now_utc) or datetime.now(timezone.utc)
+            c_start = _ensure_utc(candidate.start_at)
+            c_end = _ensure_utc(candidate.end_at)
+            db_start = c_start or now_dt
+            db_end = c_end or (db_start + timedelta(days=1))
+            if db_end <= db_start:
+                db_end = db_start + timedelta(days=1)
+            status = (
+                compute_status_from_dates(c_start, c_end, now_dt)
+                if (c_start is not None and c_end is not None and c_start < c_end)
+                else "upcoming"
+            )
+            core_hash = compute_core_hash(
+                candidate.detail_en.get("title") or "",
+                c_start,
+                c_end,
+                candidate.prize_pool_text or "",
+                candidate.prize_token or "",
+            )
+            return await self.db.insert_event_with_details(
+                {
+                    "source": candidate.source,
+                    "source_event_id": candidate.source_event_id,
+                    "subcategory_id": subcat["id"],
+                    "event_type": candidate.event_type,
+                    "status": status,
+                    "is_hidden": False,
+                    "is_manual": False,
+                    "start_at": db_start,
+                    "end_at": db_end,
+                    "prize_pool_text": candidate.prize_pool_text or "Not published",
+                    "prize_pool_amount": candidate.prize_pool_amount,
+                    "prize_token": candidate.prize_token,
+                    "official_url": candidate.official_url,
+                    "source_hash": core_hash,
+                    "locked_fields": [],
+                    "needs_review": True,
+                    "review_reason": review_reason[:400],
+                    "notify_on_change": False,
+                    "leaderboard_url": candidate.leaderboard_url,
+                },
+                candidate.detail_en,
+                detail_bn,
+            )
+
+    _NON_TRANSLATABLE_EXTRA_KEYS = frozenset(
+        {
+            "pairs",
+            "token",
+            "deposit_token",
+            "apy",
+            "threshold",
+            "current_threshold",
+            "cost_points",
+            "remaining_pool",
+            "total_slots",
+            "phase2_threshold",
+            "phase2_start_at",
+            "claim_start_at",
+            "claim_end_at",
+            "claim_deadline_at",
+            "claim_window_days",
+            "top_n",
+            "per_winner_amount",
+            "per_winner_mismatch",
+            "rounds_schedule",
+            "early_bird_multipliers",
+            "rising_trader_multiplier",
+            "rising_trader_cap",
+            "proportional_pool_amount",
+            "proportional_pool_token",
+            "proportional_cap_per_user",
+            "leaderboard_resource_id",
+            "leaderboard_resource_id_verified",
+            "leaderboard_after_1000",
+            "landing_url",
+            "rule_join_first",
+            "rule_alpha_wallet_only",
+            "rule_purchases_only",
+        }
+    )
 
     async def _merge_unlocked_details(
         self,
         event: dict[str, Any],
         incoming_en: dict[str, Any],
         incoming_bn: dict[str, Any],
-    ) -> None:
+        *,
+        bn_is_fallback: bool = False,
+    ) -> bool:
+        """Merge unlocked detail fields safely without clobbering auto-translated BN text or AI guides."""
         locked = list(event.get("locked_fields") or [])
-        for lang, inc in (("en", incoming_en), ("bn", incoming_bn)):
-            cur = await self.db.get_event_detail(event["id"], lang)
-            if cur is None:
-                await self.db.upsert_event_detail(event["id"], lang, inc)
-                continue
+        any_changed = False
+        async with get_shared_event_detail_lock(str(event["id"])):
+            for lang, inc in (("en", incoming_en), ("bn", incoming_bn)):
+                cur = await self.db.get_event_detail(event["id"], lang)
+                if cur is None:
+                    await self.db.upsert_event_detail(event["id"], lang, inc)
+                    any_changed = True
+                    continue
 
-            merged = dict(cur)
-            for field_name in ("title", "short_title", "how_to_join", "reward_text"):
-                if not self._is_locked(locked, field_name, lang):
-                    merged[field_name] = inc.get(field_name, cur.get(field_name, ""))
+                cur_extra = dict(cur.get("extra_json") or {})
+                inc_extra = dict(inc.get("extra_json") or {})
 
-            if not self._is_locked(locked, "rank_table", lang):
-                merged["rank_table_json"] = inc.get("rank_table_json") or cur.get(
-                    "rank_table_json", []
-                )
+                # CRITICAL FIX: Auto-checkers emit fallback English `detail_bn` on every poll.
+                # When a BN row already exists and `bn_is_fallback=True`, NEVER overwrite translated
+                # Bengali text fields or reset `bn_translation_pending=True`!
+                preserve_existing_bn_text = lang == "bn" and bn_is_fallback
 
-            cur_extra = dict(cur.get("extra_json") or {})
-            inc_extra = dict(inc.get("extra_json") or {})
-            for k, v in inc_extra.items():
-                if not self._is_locked(locked, f"extra.{k}", lang) and not self._is_locked(
-                    locked, k, lang
+                merged = dict(cur)
+                if not preserve_existing_bn_text:
+                    for field_name in ("title", "short_title", "how_to_join", "reward_text"):
+                        if not self._is_locked(locked, field_name, lang):
+                            merged[field_name] = inc.get(field_name, cur.get(field_name, ""))
+
+                if not self._is_locked(locked, "rank_table", lang):
+                    merged["rank_table_json"] = inc.get("rank_table_json") or cur.get(
+                        "rank_table_json", []
+                    )
+
+                new_extra = dict(cur_extra)
+                for k, v in inc_extra.items():
+                    if k in ("bn_translation_pending", "bn_translation_meta", "join_guide_text", "join_guide_meta"):
+                        if preserve_existing_bn_text:
+                            continue
+                        if lang == "en" and k in ("join_guide_text", "join_guide_meta") and k in cur_extra:
+                            continue
+                    if preserve_existing_bn_text and k not in self._NON_TRANSLATABLE_EXTRA_KEYS:
+                        continue
+                    if not self._is_locked(locked, f"extra.{k}", lang) and not self._is_locked(
+                        locked, k, lang
+                    ):
+                        new_extra[k] = v
+                merged["extra_json"] = new_extra
+
+                if (
+                    merged.get("title") == cur.get("title")
+                    and merged.get("short_title") == cur.get("short_title")
+                    and merged.get("how_to_join") == cur.get("how_to_join")
+                    and merged.get("reward_text") == cur.get("reward_text")
+                    and merged.get("rank_table_json") == cur.get("rank_table_json")
+                    and merged.get("extra_json") == cur.get("extra_json")
                 ):
-                    cur_extra[k] = v
-            merged["extra_json"] = cur_extra
-            await self.db.upsert_event_detail(event["id"], lang, merged)
+                    continue
+                await self.db.upsert_event_detail(event["id"], lang, merged)
+                any_changed = True
+        return any_changed
 
     async def admin_edit_field(
         self,
@@ -885,8 +1102,8 @@ class EventService:
                     locked.append("leaderboard_url")
             elif field_name == "prize_pool":
                 amt, tok = parse_money_amount_and_token(str(new_value))
-                if amt is None or not tok:
-                    return False, "Prize pool must include amount and token symbol (e.g. '400 BNB')."
+                if amt is None or not tok or amt <= 0:
+                    return False, "Prize pool must include a positive amount and token symbol (e.g. '400 BNB')."
                 updates["prize_pool_text"] = str(new_value).strip()
                 updates["prize_pool_amount"] = amt
                 updates["prize_token"] = tok
@@ -900,15 +1117,17 @@ class EventService:
             elif field_name in ("start_at", "end_at"):
                 if not isinstance(new_value, datetime):
                     return False, "Invalid datetime."
-                other = event["end_at"] if field_name == "start_at" else event["start_at"]
-                if field_name == "start_at" and new_value >= other:
+                nv_utc = _ensure_utc(new_value)
+                other_utc = _ensure_utc(event["end_at"] if field_name == "start_at" else event["start_at"])
+                assert nv_utc is not None and other_utc is not None
+                if field_name == "start_at" and nv_utc >= other_utc:
                     return False, "Start date must be before end date."
-                if field_name == "end_at" and new_value <= other:
+                if field_name == "end_at" and nv_utc <= other_utc:
                     return False, "End date must be after start date."
-                updates[field_name] = new_value
+                updates[field_name] = nv_utc
                 if event.get("status") not in ("hidden", "deleted"):
-                    eff_start = new_value if field_name == "start_at" else event["start_at"]
-                    eff_end = new_value if field_name == "end_at" else event["end_at"]
+                    eff_start = nv_utc if field_name == "start_at" else other_utc
+                    eff_end = nv_utc if field_name == "end_at" else other_utc
                     updates["status"] = compute_status_from_dates(eff_start, eff_end)
 
             if field_name not in locked:
@@ -1178,3 +1397,69 @@ class EventService:
                 "source": "admin_manual",
             },
         )
+
+    async def run_retention_cleanup(
+        self,
+        *,
+        retention_days: int = EVENT_RETENTION_DAYS,
+        now_utc: datetime | None = None,
+        lb_checker: Any | None = None,
+    ) -> dict[str, Any]:
+        """Daily 20-day event retention cleanup: prune expired events, cascade safely, invalidate caches, audit count."""
+        now_dt = _ensure_utc(now_utc) or datetime.now(timezone.utc)
+        summary = await self.db.prune_expired_events(
+            retention_days=retention_days, now_utc=now_dt
+        )
+        deleted_ids: list[str] = list(summary.get("deleted_event_ids") or [])
+        deleted_count = int(summary.get("deleted_events") or 0)
+
+        if deleted_count > 0:
+            if self.cache is not None:
+                for eid in deleted_ids:
+                    try:
+                        self.cache.invalidate_event(eid)
+                    except Exception:  # noqa: BLE001
+                        pass
+                if hasattr(self.cache, "invalidate_all_events"):
+                    try:
+                        self.cache.invalidate_all_events()
+                    except Exception:  # noqa: BLE001
+                        pass
+            if lb_checker is not None:
+                for eid in deleted_ids:
+                    for attr in (
+                        "_last_probe_signal",
+                        "_post_end_state",
+                        "_timing_metrics",
+                        "_last_notify_at",
+                        "_manual_cooldown_until",
+                    ):
+                        store = getattr(lb_checker, attr, None)
+                        if isinstance(store, dict):
+                            store.pop(str(eid), None)
+
+        try:
+            await self.db.log_audit(
+                0,
+                "event_retention_prune",
+                None,
+                {
+                    "deleted_count": deleted_count,
+                    "deleted_notifications": int(summary.get("deleted_notifications") or 0),
+                    "tombstones_recorded": int(summary.get("tombstones_recorded") or 0),
+                    "retention_days": int(summary.get("retention_days") or retention_days),
+                    "cutoff_utc": summary.get("cutoff_utc"),
+                },
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed writing event_retention_prune audit log: %s", type(exc).__name__)
+
+        if deleted_count > 0:
+            logger.info(
+                "Event retention cleanup deleted=%d notifications=%d tombstones=%d (cutoff=%s)",
+                deleted_count,
+                int(summary.get("deleted_notifications") or 0),
+                int(summary.get("tombstones_recorded") or 0),
+                summary.get("cutoff_utc"),
+            )
+        return summary

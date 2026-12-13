@@ -152,12 +152,26 @@ def extract_spot_calculator_context(
     ):
         return None, ("ended_no_data" if is_ended else "not_ready")
 
-    after_vol_dec = after_vol if isinstance(after_vol, Decimal) else Decimal(str(after_vol))
-    rate_dec = rate if isinstance(rate, Decimal) else Decimal(str(rate))
-    pool_dec = pool if isinstance(pool, Decimal) else Decimal(str(pool))
-    cap_dec = cap if isinstance(cap, Decimal) else Decimal(str(cap))
+    try:
+        after_vol_dec = after_vol if isinstance(after_vol, Decimal) else Decimal(str(after_vol))
+        rate_dec = rate if isinstance(rate, Decimal) else Decimal(str(rate))
+        pool_dec = pool if isinstance(pool, Decimal) else Decimal(str(pool))
+        cap_dec = cap if isinstance(cap, Decimal) else Decimal(str(cap))
+    except (InvalidOperation, ValueError, TypeError):
+        return None, ("ended_no_data" if is_ended else "not_ready")
 
-    if after_vol_dec <= 0 or rate_dec <= 0 or pool_dec <= 0 or cap_dec <= 0 or min_vol <= 0:
+    if (
+        not after_vol_dec.is_finite()
+        or not rate_dec.is_finite()
+        or not pool_dec.is_finite()
+        or not cap_dec.is_finite()
+        or not min_vol.is_finite()
+        or after_vol_dec <= 0
+        or rate_dec <= 0
+        or pool_dec <= 0
+        or cap_dec <= 0
+        or min_vol <= 0
+    ):
         return None, ("ended_no_data" if is_ended else "not_ready")
 
     lb_ts = after_stats.get("leaderboard_updated_at") or (
@@ -183,6 +197,10 @@ def calculate_spot_reward(
     ctx: SpotCalculatorContext, user_volume_usd: Decimal
 ) -> SpotCalculationResult:
     """Execute the locked owner-specified Decimal calculation using ONLY after-Top-1,000 rate."""
+    if ctx.rate_per_1000 <= 0 or not ctx.rate_per_1000.is_finite():
+        raise ValueError("SpotCalculatorContext.rate_per_1000 must be positive")
+    if user_volume_usd < 0 or not user_volume_usd.is_finite():
+        raise ValueError("user_volume_usd must be non-negative")
     uncapped = (user_volume_usd / Decimal("1000")) * ctx.rate_per_1000
     capped = min(uncapped, ctx.cap_per_user)
     cap_vol = (ctx.cap_per_user / ctx.rate_per_1000) * Decimal("1000")
@@ -322,4 +340,330 @@ def render_spot_calculator_result(
 
     # Sanity check: ensure fresh price helper imported & respected
     _ = _is_fresh_non_stable_price_quote
+    return "\n\n".join("\n".join(g) for g in (group1, group2, group3))
+
+
+# ------------------------------------------------------------------
+# Alpha Trading Competition Effective Volume Calculator (pure Decimal)
+# ------------------------------------------------------------------
+_ALPHA_CALC_DAY_RE = re.compile(
+    r"^(?:days?\s+)?(\d+)(?:\s*[-–—]\s*(?:days?\s+)?(\d+))?$",
+    re.IGNORECASE,
+)
+_ALPHA_CALC_CAP_RE = re.compile(
+    r"\$?\s*([0-9][0-9,]*(?:\.[0-9]+)?)\s*(?:USDT?|USDC|USD|BUSD)?\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class AlphaDaySpan:
+    """Single Early Bird day span parsed from announcement schedule."""
+
+    start_day: int
+    end_day: int
+    multiplier: Decimal
+    multiplier_label: str
+
+
+@dataclass(frozen=True)
+class AlphaCalculatorContext:
+    """Verified Alpha Trading parameters for Effective Volume calculation."""
+
+    token: str
+    day_spans: tuple[AlphaDaySpan, ...]
+    rising_boost_rate: Decimal | None  # e.g. Decimal("0.2") for 1.2x boost
+    rising_boost_label: str | None     # e.g. "1.2x"
+    rising_cap_usd: Decimal | None     # None if announcement did not publish numeric cap
+
+
+@dataclass(frozen=True)
+class AlphaVolumeResult:
+    """Pure Decimal output for Alpha Trading Effective Volume estimate."""
+
+    actual_volume_usd: Decimal
+    day_number: int
+    early_bird_multiplier: Decimal
+    early_bird_label: str
+    is_rising_trader: bool
+    base_effective_usd: Decimal
+    boost_component_usd: Decimal
+    total_effective_usd: Decimal
+    cap_unknown: bool
+    min_effective_usd: Decimal
+    max_effective_usd: Decimal
+    rising_cap_usd: Decimal | None
+
+
+def _fmt_mult_clean(dec: Decimal) -> str:
+    if dec == dec.to_integral_value():
+        return f"{int(dec)}x"
+    s = format(dec.normalize(), "f").rstrip("0").rstrip(".")
+    return f"{s}x"
+
+
+def parse_alpha_early_bird_spans(
+    rows: list[Any] | None,
+) -> list[AlphaDaySpan]:
+    """Parse & merge contiguous Early Bird multiplier rows into ordered AlphaDaySpan list."""
+    if not rows:
+        return []
+    raw_spans: list[tuple[int, int, Decimal, str]] = []
+    for item in rows:
+        if isinstance(item, dict):
+            day_raw = str(item.get("day") or "").strip()
+            mult_raw = str(item.get("multiplier") or "").strip()
+        else:
+            m = re.match(
+                r"^(.*?)\s*[:|\-–—]\s*([0-9]+(?:\.[0-9]+)?x)$",
+                str(item or "").strip(),
+                re.IGNORECASE,
+            )
+            if not m:
+                continue
+            day_raw, mult_raw = m.group(1).strip(), m.group(2).strip()
+        dm = _ALPHA_CALC_DAY_RE.match(day_raw)
+        mm = re.search(r"([0-9]+(?:\.[0-9]+)?)x", mult_raw, re.IGNORECASE)
+        if not dm or not mm:
+            continue
+        try:
+            d1 = int(dm.group(1))
+            d2 = int(dm.group(2)) if dm.group(2) else d1
+            m_dec = Decimal(mm.group(1))
+        except (ValueError, InvalidOperation):
+            continue
+        if d1 >= 1 and d1 <= d2 and m_dec.is_finite() and m_dec > 0:
+            raw_spans.append((d1, d2, m_dec, _fmt_mult_clean(m_dec)))
+
+    raw_spans.sort(key=lambda x: (x[0], x[1]))
+    merged: list[AlphaDaySpan] = []
+    for d1, d2, m_dec, m_lbl in raw_spans:
+        if merged and merged[-1].multiplier == m_dec and d1 == merged[-1].end_day + 1:
+            prev = merged[-1]
+            merged[-1] = AlphaDaySpan(
+                start_day=prev.start_day,
+                end_day=d2,
+                multiplier=m_dec,
+                multiplier_label=prev.multiplier_label,
+            )
+        else:
+            merged.append(
+                AlphaDaySpan(
+                    start_day=d1,
+                    end_day=d2,
+                    multiplier=m_dec,
+                    multiplier_label=m_lbl,
+                )
+            )
+    return merged
+
+
+def extract_alpha_calculator_context(
+    event: dict[str, Any],
+    detail: dict[str, Any] | None,
+) -> AlphaCalculatorContext | None:
+    """Build Alpha Effective Volume Calculator inputs strictly from parsed event data."""
+    if not event or event.get("event_type") != "alpha_trading":
+        return None
+    det = detail or {}
+    extra = det.get("extra_json") or {}
+    tok = str(extra.get("token") or event.get("prize_token") or "Alpha").strip().upper()
+    spans = tuple(parse_alpha_early_bird_spans(extra.get("early_bird_multipliers")))
+
+    # Resolve Rising Trader boost rate (e.g. '1.2x' -> +0.2 extra boost component)
+    boost_rate: Decimal | None = None
+    boost_lbl: str | None = None
+    raw_mult = extra.get("rising_trader_multiplier") or ""
+    if not raw_mult and extra.get("rising_trader_boost"):
+        mm = re.search(
+            r"([0-9]+(?:\.[0-9]+)?)x", str(extra["rising_trader_boost"]), re.IGNORECASE
+        )
+        if mm:
+            raw_mult = f"{mm.group(1)}x"
+    if raw_mult:
+        mm = re.search(r"([0-9]+(?:\.[0-9]+)?)x", str(raw_mult), re.IGNORECASE)
+        if mm:
+            try:
+                m_dec = Decimal(mm.group(1))
+                if m_dec > Decimal("1"):
+                    boost_rate = m_dec - Decimal("1")
+                    boost_lbl = _fmt_mult_clean(m_dec)
+                elif m_dec > Decimal("0"):
+                    boost_rate = m_dec
+                    boost_lbl = _fmt_mult_clean(Decimal("1") + m_dec)
+            except InvalidOperation:
+                pass
+
+    # Resolve numeric Rising Trader USD cap ONLY if published in announcement
+    cap_usd: Decimal | None = None
+    raw_cap = extra.get("rising_trader_cap")
+    if raw_cap:
+        cm = _ALPHA_CALC_CAP_RE.search(str(raw_cap).strip())
+        if cm:
+            try:
+                c_dec = Decimal(cm.group(1).replace(",", ""))
+                if c_dec > 0:
+                    cap_usd = c_dec
+            except InvalidOperation:
+                pass
+
+    return AlphaCalculatorContext(
+        token=tok,
+        day_spans=spans,
+        rising_boost_rate=boost_rate,
+        rising_boost_label=boost_lbl,
+        rising_cap_usd=cap_usd,
+    )
+
+
+def calculate_alpha_effective_volume_single(
+    ctx: AlphaCalculatorContext,
+    actual_volume_usd: Decimal,
+    day_number: int,
+    is_rising_trader: bool,
+) -> AlphaVolumeResult:
+    """Compute Effective Trading Volume per official Binance Alpha formula (pure Decimal).
+
+    Formula:
+      Effective Volume = actual * early_bird(day) + min(actual, rising_cap) * boost_rate
+    If Rising Trader cap is unknown, returns honest [without_boost, with_full_boost] range.
+    """
+    if actual_volume_usd < 0 or not actual_volume_usd.is_finite():
+        raise ValueError("actual_volume_usd must be non-negative")
+    eb_mult = Decimal("1")
+    for span in ctx.day_spans:
+        if span.start_day <= int(day_number) <= span.end_day:
+            eb_mult = span.multiplier
+            break
+
+    base_eff = actual_volume_usd * eb_mult
+    if not is_rising_trader or ctx.rising_boost_rate is None:
+        return AlphaVolumeResult(
+            actual_volume_usd=actual_volume_usd,
+            day_number=int(day_number),
+            early_bird_multiplier=eb_mult,
+            early_bird_label=_fmt_mult_clean(eb_mult),
+            is_rising_trader=False,
+            base_effective_usd=base_eff,
+            boost_component_usd=Decimal("0"),
+            total_effective_usd=base_eff,
+            cap_unknown=False,
+            min_effective_usd=base_eff,
+            max_effective_usd=base_eff,
+            rising_cap_usd=ctx.rising_cap_usd,
+        )
+
+    if ctx.rising_cap_usd is not None:
+        boosted_base = min(actual_volume_usd, ctx.rising_cap_usd)
+        boost_comp = boosted_base * ctx.rising_boost_rate
+        total_eff = base_eff + boost_comp
+        return AlphaVolumeResult(
+            actual_volume_usd=actual_volume_usd,
+            day_number=int(day_number),
+            early_bird_multiplier=eb_mult,
+            early_bird_label=_fmt_mult_clean(eb_mult),
+            is_rising_trader=True,
+            base_effective_usd=base_eff,
+            boost_component_usd=boost_comp,
+            total_effective_usd=total_eff,
+            cap_unknown=False,
+            min_effective_usd=total_eff,
+            max_effective_usd=total_eff,
+            rising_cap_usd=ctx.rising_cap_usd,
+        )
+
+    # Cap unknown -> honest range [base_eff (no boost), base_eff + actual * boost_rate]
+    max_boost = actual_volume_usd * ctx.rising_boost_rate
+    max_eff = base_eff + max_boost
+    return AlphaVolumeResult(
+        actual_volume_usd=actual_volume_usd,
+        day_number=int(day_number),
+        early_bird_multiplier=eb_mult,
+        early_bird_label=_fmt_mult_clean(eb_mult),
+        is_rising_trader=True,
+        base_effective_usd=base_eff,
+        boost_component_usd=max_boost,
+        total_effective_usd=max_eff,
+        cap_unknown=True,
+        min_effective_usd=base_eff,
+        max_effective_usd=max_eff,
+        rising_cap_usd=None,
+    )
+
+
+def render_alpha_volume_result(
+    ctx: AlphaCalculatorContext,
+    res: AlphaVolumeResult,
+    lang: str,
+    *,
+    day_label: str | None = None,
+) -> str:
+    """Render Alpha Trading Effective Volume estimate card (BN + EN, zero rank/cutoff promises)."""
+    norm = normalize_lang(lang)
+    act_str = escape(format_usd_amount(res.actual_volume_usd))
+    base_str = escape(format_usd_amount(res.base_effective_usd))
+    day_disp = escape(day_label or (f"দিন {res.day_number}" if norm == "bn" else f"Day {res.day_number}"))
+
+    if norm == "bn":
+        group1 = [
+            f"⚖️ <b>আনুমানিক ইফেক্টিভ ভলিউম — {escape(ctx.token)}</b>",
+            f"💵 আসল কেনার volume: <b>{act_str}</b> · {day_disp} (<b>{escape(res.early_bird_label)}</b>)",
+        ]
+    else:
+        group1 = [
+            f"⚖️ <b>Estimated Effective Volume — {escape(ctx.token)}</b>",
+            f"💵 Actual purchase volume: <b>{act_str}</b> · {day_disp} (<b>{escape(res.early_bird_label)}</b>)",
+        ]
+
+    group2: list[str] = []
+    if res.is_rising_trader and res.cap_unknown:
+        min_s = escape(format_usd_amount(res.min_effective_usd))
+        max_s = escape(format_usd_amount(res.max_effective_usd))
+        boost_s = escape(format_usd_amount(res.boost_component_usd))
+        if norm == "bn":
+            group2.append(f"📊 Early Bird হিসাব: <b>{base_str}</b>")
+            group2.append(
+                f"🌟 Rising Trader boost ({escape(ctx.rising_boost_label or '1.2x')}): সর্বোচ্চ +<b>{boost_s}</b> (cap ঘোষিত নয়)"
+            )
+            group2.append(f"✅ আনুমানিক রেঞ্জ: <b>{min_s} – {max_s}</b>")
+        else:
+            group2.append(f"📊 Early Bird base: <b>{base_str}</b>")
+            group2.append(
+                f"🌟 Rising Trader boost ({escape(ctx.rising_boost_label or '1.2x')}): up to +<b>{boost_s}</b> (cap not published)"
+            )
+            group2.append(f"✅ Estimated range: <b>{min_s} – {max_s}</b>")
+    elif res.is_rising_trader:
+        boost_s = escape(format_usd_amount(res.boost_component_usd))
+        tot_s = escape(format_usd_amount(res.total_effective_usd))
+        cap_s = escape(format_usd_amount(res.rising_cap_usd)) if res.rising_cap_usd else ""
+        if norm == "bn":
+            group2.append(f"📊 Early Bird হিসাব: <b>{base_str}</b>")
+            group2.append(
+                f"🌟 Rising Trader boost ({escape(ctx.rising_boost_label or '1.2x')}, cap {cap_s}): +<b>{boost_s}</b>"
+            )
+            group2.append(f"✅ মোট আনুমানিক ইফেক্টিভ ভলিউম: <b>{tot_s}</b>")
+        else:
+            group2.append(f"📊 Early Bird base: <b>{base_str}</b>")
+            group2.append(
+                f"🌟 Rising Trader boost ({escape(ctx.rising_boost_label or '1.2x')}, cap {cap_s}): +<b>{boost_s}</b>"
+            )
+            group2.append(f"✅ Total estimated effective volume: <b>{tot_s}</b>")
+    else:
+        tot_s = escape(format_usd_amount(res.total_effective_usd))
+        if norm == "bn":
+            group2.append(f"✅ মোট আনুমানিক ইফেক্টিভ ভলিউম: <b>{tot_s}</b>")
+        else:
+            group2.append(f"✅ Total estimated effective volume: <b>{tot_s}</b>")
+
+    if norm == "bn":
+        group3 = [
+            "⚠️ এটি শুধুমাত্র অফিসিয়াল ফর্মুলা অনুযায়ী আনুমানিক হিসাব — কোনো র‍্যাংক বা Top 2,000 কাটঅফ গ্যারান্টি নয়।",
+            "ℹ️ বাইন্যান্স আলফা কাটঅফ প্রকাশ করে না; তোমার র‍্যাংক শুধুমাত্র Binance App-এ দেখা যায়।",
+        ]
+    else:
+        group3 = [
+            "⚠️ Estimate only per official formula — no rank or Top 2,000 cutoff promise.",
+            "ℹ️ Binance does not publish Alpha cutoffs; your rank is visible only in the Binance App.",
+        ]
+
     return "\n\n".join("\n".join(g) for g in (group1, group2, group3))

@@ -13,10 +13,24 @@ from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 
 from bot.checkers.leaderboard import extract_proportional_tier
 from bot.formatting import (
+    _parse_alpha_rounds,
+    _parse_iso_or_utc_dt,
     escape,
     format_official_hyperlink,
     format_utc_dhaka,
+    get_alpha_early_bird_segments,
+    render_alpha_claim_deadline_alert,
+    render_alpha_multiplier_drop_alert,
+    render_alpha_points_details_alert,
+    render_alpha_points_ending_alert,
+    render_alpha_points_live_alert,
+    render_alpha_points_phase_alert,
+    render_alpha_round_end_alert,
+    render_alpha_round_start_alert,
+    render_alpha_trading_notification_short,
+    render_event_ended_notification,
     render_leaderboard_notification_short,
+    render_spot_countdown_alert,
     strip_html_to_plain_text,
 )
 from bot.handlers.start import build_main_menu_layout
@@ -49,6 +63,16 @@ class NotificationService:
         self.owner_telegram_id = int(owner_telegram_id) if owner_telegram_id else None
         self.price_service = price_service
         self._broadcast_lock = asyncio.Lock()
+        self._in_flight_dedupes: set[tuple[str, str, str]] = set()
+        self._send_sem = asyncio.Semaphore(15)
+
+    _EVENT_TYPE_TO_CATEGORY_KEY = {
+        "spot_tournament": "binance_internal",
+        "defi": "binance_web3",
+        "booster": "binance_web3",
+        "alpha_trading": "binance_alpha",
+        "alpha_points": "binance_alpha",
+    }
 
     def _is_notifiable_event(self, event: dict[str, Any]) -> bool:
         if not event:
@@ -65,15 +89,38 @@ class NotificationService:
         self,
         event: dict[str, Any],
         subcat: dict[str, Any] | None = None,
-    ) -> tuple[bool, str]:
-        """Check live DB category visibility for public broadcasts (never blocks admin alerts)."""
+    ) -> tuple[bool | None, str]:
+        """Check live DB category visibility for public broadcasts (never blocks admin alerts).
+
+        Fails closed (returns None, 'error') on DB lookup failure so hidden categories
+        are NEVER leaked and user category opt-outs are NEVER bypassed during DB glitches.
+        """
+        fallback_cat = self._EVENT_TYPE_TO_CATEGORY_KEY.get(
+            str(event.get("event_type") or ""), "unknown"
+        )
         sub = subcat
         if sub is None and event.get("subcategory_id") is not None:
-            sub = await self.db.get_subcategory(int(event["subcategory_id"]))
+            try:
+                sub = await self.db.get_subcategory(int(event["subcategory_id"]))
+            except Exception as exc:  # noqa: BLE001
+                err_low = str(exc).lower()
+                if "does not exist" in err_low and "is_visible" in err_low:
+                    logger.warning(
+                        "Category visibility column missing for event_id=%s (%s); using graceful visible=True fallback",
+                        event.get("id"),
+                        exc,
+                    )
+                    return True, fallback_cat
+                logger.warning(
+                    "Category visibility lookup failed for event_id=%s (%s); aborting broadcast (fail-closed)",
+                    event.get("id"),
+                    exc,
+                )
+                return None, "error"
         if not sub:
-            return True, "unknown"
+            return True, fallback_cat
         return bool(sub.get("category_is_visible", True)), str(
-            sub.get("category_key") or "unknown"
+            sub.get("category_key") or fallback_cat
         )
 
     @staticmethod
@@ -209,20 +256,25 @@ class NotificationService:
                 k in err_low for k in ("parse entities", "can't parse", "entity", "html")
             )
             if is_entity_err:
-                logger.warning(
-                    "Telegram HTML entity error for user_id=%s (%s); falling back to plain text without raw URL",
-                    user_id,
-                    exc,
-                )
-                if self.error_log is not None:
-                    await self.error_log.log(
-                        severity="WARNING",
-                        component="notify",
-                        error_type="TelegramHtmlEntityError",
-                        message=f"Telegram HTML entity error; sent plain-text fallback without raw URL: {exc}",
-                        exc=exc,
-                        bot_action="stripped HTML tags and retried plain text (no raw URL)",
+                log_this_html_err = True
+                if counters is not None:
+                    counters["html_fallback"] = counters.get("html_fallback", 0) + 1
+                    log_this_html_err = counters["html_fallback"] == 1
+                if log_this_html_err:
+                    logger.warning(
+                        "Telegram HTML entity error for user_id=%s (%s); falling back to plain text without raw URL",
+                        user_id,
+                        exc,
                     )
+                    if self.error_log is not None:
+                        await self.error_log.log(
+                            severity="WARNING",
+                            component="notify",
+                            error_type="TelegramHtmlEntityError",
+                            message=f"Telegram HTML entity error; sent plain-text fallback without raw URL: {exc}",
+                            exc=exc,
+                            bot_action="stripped HTML tags and retried plain text (no raw URL)",
+                        )
                 plain_text = strip_html_to_plain_text(text)
                 try:
                     await self.bot.send_message(
@@ -233,6 +285,23 @@ class NotificationService:
                         disable_web_page_preview=True,
                     )
                     return True
+                except RetryAfter as ra_fb:
+                    if counters is not None:
+                        counters["retried_429"] += 1
+                    await asyncio.sleep(float(ra_fb.retry_after) + 0.5)
+                    try:
+                        await self.bot.send_message(
+                            chat_id=user_id,
+                            text=plain_text,
+                            parse_mode=None,
+                            reply_markup=reply_markup,
+                            disable_web_page_preview=True,
+                        )
+                        return True
+                    except TelegramError:
+                        if counters is not None:
+                            counters["other_err"] += 1
+                        return False
                 except Forbidden:
                     if counters is not None:
                         counters["blocked_403"] += 1
@@ -279,7 +348,18 @@ class NotificationService:
             )
             return 0, 0
 
+        dedupe_tuple = (event_id, kind, dedupe_key)
+        # Hold _broadcast_lock ONLY for atomic dedupe check & in-flight claim —
+        # NEVER across slow Telegram sends or inter-batch sleeps (so urgent alerts never stall!).
         async with self._broadcast_lock:
+            if dedupe_tuple in self._in_flight_dedupes:
+                logger.debug(
+                    "In-flight duplicate notification skipped: event_id=%s kind=%s dedupe=%s",
+                    event_id,
+                    kind,
+                    dedupe_key,
+                )
+                return 0, 0
             if await self.db.has_notification_been_sent(event_id, kind, dedupe_key):
                 logger.debug(
                     "Duplicate notification skipped: event_id=%s kind=%s dedupe=%s",
@@ -288,10 +368,15 @@ class NotificationService:
                     dedupe_key,
                 )
                 return 0, 0
+            self._in_flight_dedupes.add(dedupe_tuple)
 
+        try:
             cat_visible, cat_key = await self._check_event_category_visibility(
                 event, subcat=subcat
             )
+            if cat_visible is None:
+                # Fail closed on DB error — do NOT log to notifications_log so next tick can retry safely
+                return 0, 0
             if not cat_visible:
                 logger.info(
                     "Suppressed %s notification for event_id=%s (category '%s' hidden for public)",
@@ -310,33 +395,55 @@ class NotificationService:
                 )
                 return 0, 0
 
-            users = await self.db.get_notifiable_users()
+            is_alpha_claim = event.get("event_type") == "alpha_points"
+            try:
+                users = await self.db.get_notifiable_users(
+                    category_key=cat_key, is_alpha_claim=is_alpha_claim
+                )
+            except TypeError:
+                try:
+                    users = await self.db.get_notifiable_users(category_key=cat_key)
+                except TypeError:
+                    users = await self.db.get_notifiable_users()
+
             sent = 0
             failed = 0
+            if not users:
+                try:
+                    await self.db.log_notification(event_id, kind, dedupe_key, 0, 0)
+                except Exception as log_exc:  # noqa: BLE001
+                    logger.warning("notifications_log insert failed for 0-user broadcast: %s", log_exc)
+                return 0, 0
 
-            # Pre-render both languages and default Main Menu reply keyboards once
+            # Pre-render ONLY the languages actually present among recipients
+            present_langs = sorted({normalize_lang(u.get("language")) for u in users})
             rendered_texts: dict[str, str] = {}
             default_kbs: dict[str, ReplyKeyboardMarkup] = {}
-            for lang in ("en", "bn"):
+            for lang in present_langs:
                 rendered_texts[lang] = await message_builder(lang)
                 mm_rows, _ = await build_main_menu_layout(self.db, lang, cache=self.cache)
                 default_kbs[lang] = build_reply_keyboard(mm_rows)
 
-            batch_size = self.rate_per_second
-            counters = {"blocked_403": 0, "retried_429": 0, "other_err": 0}
+            batch_size = max(1, int(self.rate_per_second))
+            counters = {"blocked_403": 0, "retried_429": 0, "other_err": 0, "html_fallback": 0}
             for start in range(0, len(users), batch_size):
                 batch = users[start : start + batch_size]
                 loop_start = asyncio.get_running_loop().time()
                 prefetched = await self._prefetch_batch_sessions([int(u["id"]) for u in batch])
-                for user in batch:
-                    uid = int(user["id"])
-                    lang = normalize_lang(user.get("language"))
+
+                async def _deliver_one(u_row: dict[str, Any]) -> bool:
+                    uid = int(u_row["id"])
+                    u_lang = normalize_lang(u_row.get("language"))
                     kb = await self._keyboard_for_user(
-                        uid, lang, default_kbs, prefetched_sessions=prefetched
+                        uid, u_lang, default_kbs, prefetched_sessions=prefetched
                     )
-                    ok = await self._send_one(
-                        uid, rendered_texts[lang], kb, counters=counters
-                    )
+                    async with self._send_sem:
+                        return await self._send_one(
+                            uid, rendered_texts[u_lang], kb, counters=counters
+                        )
+
+                batch_results = await asyncio.gather(*(_deliver_one(u) for u in batch))
+                for ok in batch_results:
                     if ok:
                         sent += 1
                     else:
@@ -346,7 +453,19 @@ class NotificationService:
                     if elapsed < 1.0:
                         await asyncio.sleep(1.0 - elapsed)
 
-            await self.db.log_notification(event_id, kind, dedupe_key, sent, failed)
+            # Only record in notifications_log if at least one user received it OR no transport failure occurred
+            if sent > 0 or failed == 0:
+                try:
+                    await self.db.log_notification(event_id, kind, dedupe_key, sent, failed)
+                except Exception as log_exc:  # noqa: BLE001
+                    logger.warning(
+                        "notifications_log insert failed after sending %d messages for event_id=%s kind=%s (%s); "
+                        "re-run db/schema.sql in Supabase SQL Editor",
+                        sent,
+                        event_id,
+                        kind,
+                        log_exc,
+                    )
             if self.error_log is not None and (
                 counters["blocked_403"] > 0
                 or counters["retried_429"] > 0
@@ -374,8 +493,16 @@ class NotificationService:
                 failed,
             )
             return sent, failed
+        finally:
+            self._in_flight_dedupes.discard(dedupe_tuple)
 
-    async def notify_new_event(self, event: dict[str, Any]) -> tuple[int, int]:
+    async def notify_new_event(
+        self,
+        event: dict[str, Any],
+        *,
+        now_utc: datetime | None = None,
+        dedupe_key: str = "new_event",
+    ) -> tuple[int, int]:
         event_id = str(event["id"])
         subcat = await self.db.get_subcategory(event["subcategory_id"])
         raw_official_url = event.get("official_url") or ""
@@ -384,6 +511,24 @@ class NotificationService:
             detail = await self.db.get_event_detail(event_id, lang) or await self.db.get_event_detail(
                 event_id, "en"
             )
+            if event.get("event_type") == "alpha_trading":
+                price_quote = None
+                if self.price_service is not None:
+                    tok = ((detail or {}).get("extra_json") or {}).get("token") or event.get("prize_token")
+                    if tok:
+                        price_quote = self.price_service.get_cached_quote(str(tok))
+                return render_alpha_trading_notification_short(
+                    event, detail, lang, kind="new_event", price_quote=price_quote
+                )
+            if event.get("event_type") == "alpha_points":
+                price_quote = None
+                if self.price_service is not None:
+                    tok = ((detail or {}).get("extra_json") or {}).get("token") or event.get("prize_token")
+                    if tok:
+                        price_quote = self.price_service.get_cached_quote(str(tok))
+                return render_alpha_points_details_alert(
+                    event, detail, lang, price_quote=price_quote, now_utc=now_utc
+                )
             title = (detail or {}).get("title") or "Binance Event"
             cat_label = (
                 f"{subcat['category_name_bn']} / {subcat['name_bn']}"
@@ -403,7 +548,7 @@ class NotificationService:
             )
 
         return await self.broadcast(
-            event, "new_event", "new_event", _build, subcat=subcat
+            event, "new_event", dedupe_key, _build, subcat=subcat
         )
 
     async def notify_owner_missing_event_id(self, event: dict[str, Any]) -> bool:
@@ -447,6 +592,7 @@ class NotificationService:
         busy_prefixes = ("wiz_", "adm_edit_", "adm_evid_", "adm_del_", "adm_add_admin", "adm_after1000")
         is_busy = any(active_screen.startswith(p) for p in busy_prefixes)
 
+        pending_session_save: tuple[str, dict[str, Any], list[list[str]]] | None = None
         if is_busy and session and session.get("keyboard_rows"):
             kb = build_reply_keyboard(session["keyboard_rows"])
         else:
@@ -459,20 +605,23 @@ class NotificationService:
                 existing_map[panel_lbl] = {"action": "adm_menu"}
             new_rows = [[setup_btn]] + [r for r in existing_rows if setup_btn not in r]
             existing_map[setup_btn] = {"action": "adm_evid_open", "event_id": event_id, "return_to": "list"}
-            saved = await self.db.save_user_session(
-                self.owner_telegram_id,
-                screen=active_screen or "owner_menu",
-                language=lang,
-                button_map=existing_map,
-                keyboard_rows=new_rows,
-                state_json=dict((session or {}).get("state_json") or {}),
-            )
-            if self.cache is not None:
-                self.cache.set_session(self.owner_telegram_id, saved)
+            pending_session_save = (active_screen or "owner_menu", existing_map, new_rows)
             kb = build_reply_keyboard(new_rows)
 
         ok = await self._send_one(self.owner_telegram_id, text, kb)
         if ok:
+            if pending_session_save is not None:
+                scr, emap, nrows = pending_session_save
+                saved = await self.db.save_user_session(
+                    self.owner_telegram_id,
+                    screen=scr,
+                    language=lang,
+                    button_map=emap,
+                    keyboard_rows=nrows,
+                    state_json=dict((session or {}).get("state_json") or {}),
+                )
+                if self.cache is not None:
+                    self.cache.set_session(self.owner_telegram_id, saved)
             await self.db.log_notification(event_id, "new_event", dedupe_key, 1, 0)
         return ok
 
@@ -486,20 +635,27 @@ class NotificationService:
         after_1000_count: int | None = None,
         after_1000_total_volume: Any | None = None,
         ranked_total: int | None = None,
+        is_final: bool = False,
     ) -> tuple[int, int]:
-        """Broadcast locked Style A leaderboard update card (same for auto + manual updates)."""
+        """Broadcast locked Style A leaderboard update card (regular or Final post-end update)."""
         event_id = str(event["id"])
         snap = await self.db.get_latest_leaderboard(event_id)
+        detail_en = await self.db.get_event_detail(event_id, "en")
 
         async def _build(lang: str) -> str:
-            detail = await self.db.get_event_detail(event_id, lang) or await self.db.get_event_detail(
-                event_id, "en"
+            detail = (
+                detail_en
+                if lang == "en"
+                else (await self.db.get_event_detail(event_id, lang) or detail_en)
             )
             price_quote = None
             if self.price_service is not None:
-                _, prop_tok, _ = extract_proportional_tier(detail, event)
+                _, prop_tok, _ = extract_proportional_tier(detail or {}, event)
+                if not prop_tok and detail_en is not None:
+                    _, prop_tok, _ = extract_proportional_tier(detail_en, event)
                 tok = prop_tok or event.get("prize_token")
                 if tok:
+                    # Pure in-memory read: NEVER wait for price fetch during notification
                     price_quote = self.price_service.get_cached_quote(tok)
             return render_leaderboard_notification_short(
                 event,
@@ -511,9 +667,241 @@ class NotificationService:
                 after_1000_total_volume=after_1000_total_volume,
                 ranked_total=ranked_total,
                 price_quote=price_quote,
+                is_final=is_final,
+                detail_en=detail_en,
             )
 
-        return await self.broadcast(event, "leaderboard", snapshot_hash, _build)
+        kind = "final_leaderboard" if is_final else "leaderboard"
+        return await self.broadcast(event, kind, snapshot_hash, _build)
+
+    async def notify_spot_countdown(
+        self,
+        event: dict[str, Any],
+        remaining_minutes: int,
+        *,
+        now_utc: datetime | None = None,
+    ) -> tuple[int, int]:
+        """Broadcast Internal (Spot) ending countdown alert (2:00, 1:30, 1:00, 0:30 remaining)."""
+        event_id = str(event["id"])
+        snap = await self.db.get_latest_leaderboard(event_id)
+        detail_en = await self.db.get_event_detail(event_id, "en")
+
+        async def _build(lang: str) -> str:
+            detail = (
+                detail_en
+                if lang == "en"
+                else (await self.db.get_event_detail(event_id, lang) or detail_en)
+            )
+            price_quote = None
+            if self.price_service is not None:
+                _, prop_tok, _ = extract_proportional_tier(detail or {}, event)
+                if not prop_tok and detail_en is not None:
+                    _, prop_tok, _ = extract_proportional_tier(detail_en, event)
+                tok = prop_tok or event.get("prize_token")
+                if tok:
+                    price_quote = self.price_service.get_cached_quote(tok)
+            return render_spot_countdown_alert(
+                event,
+                detail,
+                lang,
+                remaining_minutes,
+                snapshot=snap,
+                price_quote=price_quote,
+                now_utc=now_utc,
+                detail_en=detail_en,
+            )
+
+        dedupe_key = f"countdown_{int(remaining_minutes)}m"
+        return await self.broadcast(event, "countdown", dedupe_key, _build)
+
+    async def notify_alpha_round_start(
+        self,
+        event: dict[str, Any],
+        round_info: dict[str, Any],
+    ) -> tuple[int, int]:
+        event_id = str(event["id"])
+        r_num = int(round_info.get("round_number") or 1)
+
+        async def _build(lang: str) -> str:
+            detail = await self.db.get_event_detail(event_id, lang) or await self.db.get_event_detail(
+                event_id, "en"
+            )
+            price_quote = None
+            if self.price_service is not None:
+                tok = ((detail or {}).get("extra_json") or {}).get("token") or event.get("prize_token")
+                if tok:
+                    price_quote = self.price_service.get_cached_quote(str(tok))
+            return render_alpha_round_start_alert(
+                event, detail, lang, round_info, price_quote=price_quote
+            )
+
+        return await self.broadcast(event, "alpha_round_start", f"round_{r_num}_start", _build)
+
+    async def notify_alpha_multiplier_drop(
+        self,
+        event: dict[str, Any],
+        round_num: int,
+        end_day: int,
+        current_mult: str,
+        next_mult: str,
+        drop_at: datetime,
+    ) -> tuple[int, int]:
+        event_id = str(event["id"])
+
+        async def _build(lang: str) -> str:
+            detail = await self.db.get_event_detail(event_id, lang) or await self.db.get_event_detail(
+                event_id, "en"
+            )
+            return render_alpha_multiplier_drop_alert(
+                event, detail, lang, round_num, current_mult, next_mult, drop_at
+            )
+
+        return await self.broadcast(
+            event, "alpha_mult_drop", f"round_{round_num}_day_{end_day}_drop", _build
+        )
+
+    async def notify_alpha_round_end(
+        self,
+        event: dict[str, Any],
+        round_info: dict[str, Any],
+        hours_left: int,
+    ) -> tuple[int, int]:
+        event_id = str(event["id"])
+        r_num = int(round_info.get("round_number") or 1)
+
+        async def _build(lang: str) -> str:
+            detail = await self.db.get_event_detail(event_id, lang) or await self.db.get_event_detail(
+                event_id, "en"
+            )
+            price_quote = None
+            if self.price_service is not None:
+                tok = ((detail or {}).get("extra_json") or {}).get("token") or event.get("prize_token")
+                if tok:
+                    price_quote = self.price_service.get_cached_quote(str(tok))
+            return render_alpha_round_end_alert(
+                event, detail, lang, round_info, hours_left, price_quote=price_quote
+            )
+
+        return await self.broadcast(
+            event, "alpha_round_end", f"round_{r_num}_end_{int(hours_left)}h", _build
+        )
+
+    async def notify_alpha_claim_deadline(
+        self,
+        event: dict[str, Any],
+        claim_dt: datetime,
+        hours_left: int,
+    ) -> tuple[int, int]:
+        event_id = str(event["id"])
+
+        async def _build(lang: str) -> str:
+            detail = await self.db.get_event_detail(event_id, lang) or await self.db.get_event_detail(
+                event_id, "en"
+            )
+            price_quote = None
+            if self.price_service is not None:
+                tok = ((detail or {}).get("extra_json") or {}).get("token") or event.get("prize_token")
+                if tok:
+                    price_quote = self.price_service.get_cached_quote(str(tok))
+            return render_alpha_claim_deadline_alert(
+                event, detail, lang, claim_dt, hours_left, price_quote=price_quote
+            )
+
+        return await self.broadcast(
+            event, "alpha_claim_deadline", f"claim_{int(hours_left)}h", _build
+        )
+
+    async def notify_alpha_points_live(
+        self,
+        event: dict[str, Any],
+        *,
+        now_utc: datetime | None = None,
+        is_catchup: bool = False,
+    ) -> tuple[int, int]:
+        """Stage 2 Alpha Points notification when claim window opens live (deduped across restarts)."""
+        event_id = str(event["id"])
+
+        async def _build(lang: str) -> str:
+            detail = await self.db.get_event_detail(event_id, lang) or await self.db.get_event_detail(
+                event_id, "en"
+            )
+            price_quote = None
+            if self.price_service is not None:
+                tok = ((detail or {}).get("extra_json") or {}).get("token") or event.get("prize_token")
+                if tok:
+                    price_quote = self.price_service.get_cached_quote(str(tok))
+            return render_alpha_points_live_alert(
+                event,
+                detail,
+                lang,
+                price_quote=price_quote,
+                now_utc=now_utc,
+                is_catchup=is_catchup,
+            )
+
+        return await self.broadcast(event, "alpha_claim_live", "alpha_claim_live", _build)
+
+    async def notify_alpha_points_phase_change(
+        self,
+        event: dict[str, Any],
+        *,
+        now_utc: datetime | None = None,
+        is_catchup: bool = False,
+    ) -> tuple[int, int]:
+        """Phase 1 -> Phase 2 threshold drop notification for Alpha Points claims."""
+        event_id = str(event["id"])
+
+        async def _build(lang: str) -> str:
+            detail = await self.db.get_event_detail(event_id, lang) or await self.db.get_event_detail(
+                event_id, "en"
+            )
+            price_quote = None
+            if self.price_service is not None:
+                tok = ((detail or {}).get("extra_json") or {}).get("token") or event.get("prize_token")
+                if tok:
+                    price_quote = self.price_service.get_cached_quote(str(tok))
+            return render_alpha_points_phase_alert(
+                event,
+                detail,
+                lang,
+                price_quote=price_quote,
+                now_utc=now_utc,
+                is_catchup=is_catchup,
+            )
+
+        return await self.broadcast(event, "alpha_claim_phase", "alpha_claim_phase_2", _build)
+
+    async def notify_alpha_points_ending(
+        self,
+        event: dict[str, Any],
+        hours_left: int = 1,
+        *,
+        now_utc: datetime | None = None,
+    ) -> tuple[int, int]:
+        """Claim-end warning (e.g. 1h before claim window closes) for Alpha Points claims."""
+        event_id = str(event["id"])
+
+        async def _build(lang: str) -> str:
+            detail = await self.db.get_event_detail(event_id, lang) or await self.db.get_event_detail(
+                event_id, "en"
+            )
+            price_quote = None
+            if self.price_service is not None:
+                tok = ((detail or {}).get("extra_json") or {}).get("token") or event.get("prize_token")
+                if tok:
+                    price_quote = self.price_service.get_cached_quote(str(tok))
+            return render_alpha_points_ending_alert(
+                event,
+                detail,
+                lang,
+                hours_left=hours_left,
+                price_quote=price_quote,
+                now_utc=now_utc,
+            )
+
+        return await self.broadcast(
+            event, "alpha_claim_ending", f"alpha_claim_end_{int(hours_left)}h", _build
+        )
 
     async def notify_ending_soon(self, event: dict[str, Any]) -> tuple[int, int]:
         event_id = str(event["id"])
@@ -523,6 +911,15 @@ class NotificationService:
             detail = await self.db.get_event_detail(event_id, lang) or await self.db.get_event_detail(
                 event_id, "en"
             )
+            if event.get("event_type") == "alpha_trading":
+                price_quote = None
+                if self.price_service is not None:
+                    tok = ((detail or {}).get("extra_json") or {}).get("token") or event.get("prize_token")
+                    if tok:
+                        price_quote = self.price_service.get_cached_quote(str(tok))
+                return render_alpha_trading_notification_short(
+                    event, detail, lang, kind="ending_soon", price_quote=price_quote
+                )
             title = (detail or {}).get("title") or "Binance Event"
             return t(
                 lang,
@@ -535,44 +932,161 @@ class NotificationService:
 
         return await self.broadcast(event, "ending_soon", "ending_soon_24h", _build)
 
-    async def notify_event_ended(self, event: dict[str, Any]) -> tuple[int, int]:
+    async def notify_event_ended(
+        self, event: dict[str, Any], *, now_utc: datetime | None = None
+    ) -> tuple[int, int]:
         event_id = str(event["id"])
         snap = await self.db.get_latest_leaderboard(event_id)
-        raw_official_url = event.get("official_url") or ""
+        detail_en = await self.db.get_event_detail(event_id, "en")
 
         async def _build(lang: str) -> str:
-            detail = await self.db.get_event_detail(event_id, lang) or await self.db.get_event_detail(
-                event_id, "en"
+            detail = (
+                detail_en
+                if lang == "en"
+                else (await self.db.get_event_detail(event_id, lang) or detail_en)
             )
-            title = (detail or {}).get("title") or "Binance Event"
-            final_summary = ""
-            if snap and snap.get("top_10_json"):
-                top1 = snap["top_10_json"][0]
-                if lang == "bn":
-                    final_summary = (
-                        f"চূড়ান্ত শীর্ষ ১: <code>{escape(str(top1.get('user_masked', '***')))}</code> "
-                        f"({escape(str(top1.get('volume', '')))})"
+            price_quote = None
+            if self.price_service is not None:
+                if event.get("event_type") in ("alpha_trading", "alpha_points"):
+                    tok = (
+                        ((detail or {}).get("extra_json") or {}).get("token")
+                        or ((detail_en or {}).get("extra_json") or {}).get("token")
+                        or event.get("prize_token")
                     )
                 else:
-                    final_summary = (
-                        f"Final Top 1: <code>{escape(str(top1.get('user_masked', '***')))}</code> "
-                        f"({escape(str(top1.get('volume', '')))})"
-                    )
-            return t(
+                    _, prop_tok, _ = extract_proportional_tier(detail or {}, event)
+                    if not prop_tok and detail_en is not None:
+                        _, prop_tok, _ = extract_proportional_tier(detail_en, event)
+                    tok = prop_tok or event.get("prize_token")
+                if tok:
+                    price_quote = self.price_service.get_cached_quote(str(tok))
+            return render_event_ended_notification(
+                event,
+                detail,
                 lang,
-                "notif_ended",
-                title=escape(title),
-                final_summary=final_summary,
-                official_url=format_official_hyperlink(raw_official_url, lang, with_icon=False),
+                snapshot=snap,
+                price_quote=price_quote,
+                now_utc=now_utc,
+                detail_en=detail_en,
             )
 
         return await self.broadcast(event, "ended", "ended", _build)
 
+    async def _process_alpha_claim_deadline(
+        self, event: dict[str, Any], extra: dict[str, Any], now_dt: datetime
+    ) -> None:
+        claim_dt = _parse_iso_or_utc_dt(extra.get("claim_deadline_at"))
+        if claim_dt is None:
+            return
+        rem = claim_dt - now_dt
+        if timedelta(hours=24) < rem <= timedelta(hours=48):
+            await self.notify_alpha_claim_deadline(event, claim_dt, 48)
+        elif timedelta(0) < rem <= timedelta(hours=24):
+            await self.notify_alpha_claim_deadline(event, claim_dt, 24)
+
+    async def _process_alpha_schedule_alerts(
+        self, event: dict[str, Any], now_dt: datetime
+    ) -> bool:
+        """Process Alpha round start, multiplier drop, round end (24h/1h), and claim deadline alerts.
+
+        Returns True if structured rounds were present and handled.
+        """
+        det_en = await self.db.get_event_detail(str(event["id"]), "en")
+        extra = (det_en or {}).get("extra_json") or {}
+        await self._process_alpha_claim_deadline(event, extra, now_dt)
+
+        rounds = _parse_alpha_rounds(extra)
+        if not rounds:
+            return False
+
+        segs = get_alpha_early_bird_segments(extra.get("early_bird_multipliers"))
+        for r in rounds:
+            r_start = r["start_at"]
+            r_end = r["end_at"]
+            r_num = int(r["round_number"])
+            if r_start <= now_dt < r_end:
+                # 1. Round start notification (within first 12h of round start, deduped once per round)
+                if (now_dt - r_start) <= timedelta(hours=12):
+                    await self.notify_alpha_round_start(event, r)
+
+                # 2. Multiplier step-down warning (within 6h before step-down, deduped per drop)
+                for idx in range(len(segs) - 1):
+                    cur_seg = segs[idx]
+                    nxt_seg = segs[idx + 1]
+                    if nxt_seg[2] < cur_seg[2]:
+                        drop_at = r_start + timedelta(days=cur_seg[1])
+                        until_drop = drop_at - now_dt
+                        if timedelta(0) < until_drop <= timedelta(hours=6):
+                            await self.notify_alpha_multiplier_drop(
+                                event,
+                                r_num,
+                                cur_seg[1],
+                                cur_seg[3],
+                                nxt_seg[3],
+                                drop_at,
+                            )
+
+                # 3. Round end warnings at 24h and 1h before round end
+                until_end = r_end - now_dt
+                if timedelta(hours=1) < until_end <= timedelta(hours=24):
+                    await self.notify_alpha_round_end(event, r, 24)
+                elif timedelta(0) < until_end <= timedelta(hours=1):
+                    await self.notify_alpha_round_end(event, r, 1)
+        return True
+
+    async def _process_alpha_points_claim_alerts(
+        self,
+        event: dict[str, Any],
+        start_at: datetime,
+        end_at: datetime,
+        now_dt: datetime,
+    ) -> None:
+        """Fire Stage 2 Live (with catch-up), Phase 2 threshold-drop, and 1h claim-end alerts."""
+        # 1. Stage 2: Claim Live (minute-precise + catch-up if bot was asleep while claim is open)
+        if start_at <= now_dt < end_at:
+            is_live_catchup = (now_dt - start_at) >= timedelta(minutes=2)
+            await self.notify_alpha_points_live(
+                event, now_utc=now_dt, is_catchup=is_live_catchup
+            )
+
+            det_en = await self.db.get_event_detail(str(event["id"]), "en")
+            extra = (det_en or {}).get("extra_json") or {}
+
+            # 2. Phase 1 -> Phase 2 threshold drop alert (only when phase2_start_at is parsed)
+            p2_start = _parse_iso_or_utc_dt(extra.get("phase2_start_at"))
+            if p2_start is not None and p2_start <= now_dt < end_at:
+                is_p2_catchup = (now_dt - p2_start) >= timedelta(minutes=2)
+                await self.notify_alpha_points_phase_change(
+                    event, now_utc=now_dt, is_catchup=is_p2_catchup
+                )
+
+            # 3. Claim-end warning (1h before end)
+            rem = end_at - now_dt
+            if timedelta(0) < rem <= timedelta(hours=1):
+                await self.notify_alpha_points_ending(event, hours_left=1, now_utc=now_dt)
+            elif (end_at - start_at) > timedelta(hours=25) and rem <= timedelta(hours=24):
+                # Multi-day Alpha Points events still get a 24h warning; 24h claims skip duplicate 24h spam on launch
+                await self.notify_ending_soon(event)
+
     async def process_lifecycle_notifications(self, now_utc: datetime | None = None) -> None:
         now_dt = now_utc or datetime.now(timezone.utc)
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=timezone.utc)
         events = await self.db.list_published_non_ended_events()
+        # Batch-prefetch already-sent notification keys in 1 query to avoid N*60s DB chatter!
+        sent_keys: set[tuple[str, str, str]] = set()
+        if events and hasattr(self.db, "list_sent_notification_keys_for_events"):
+            try:
+                sent_keys = await self.db.list_sent_notification_keys_for_events(
+                    [str(ev["id"]) for ev in events]
+                )
+            except Exception as pref_exc:  # noqa: BLE001
+                logger.debug("Batch sent-key prefetch skipped: %s", type(pref_exc).__name__)
+                sent_keys = set()
+
         for event in events:
             try:
+                ev_id = str(event["id"])
                 start_at = event["start_at"]
                 end_at = event["end_at"]
                 if start_at.tzinfo is None:
@@ -581,19 +1095,64 @@ class NotificationService:
                     end_at = end_at.replace(tzinfo=timezone.utc)
 
                 if now_dt >= end_at:
+                    # Send ended notification BEFORE flipping status='ended' so a transient failure retries safely
+                    if (ev_id, "ended", "ended") not in sent_keys:
+                        await self.notify_event_ended({**event, "status": "ended"}, now_utc=now_dt)
                     updated = await self.db.update_event_fields(event["id"], {"status": "ended"})
                     if self.cache is not None:
-                        self.cache.invalidate_event(str(event["id"]), event.get("subcategory_id"))
-                    await self.notify_event_ended(updated)
+                        self.cache.invalidate_event(ev_id, event.get("subcategory_id"))
+                    if updated.get("event_type") == "alpha_trading":
+                        det_en = await self.db.get_event_detail(ev_id, "en")
+                        await self._process_alpha_claim_deadline(
+                            updated, (det_en or {}).get("extra_json") or {}, now_dt
+                        )
                     continue
 
                 if event["status"] == "upcoming" and now_dt >= start_at:
                     event = await self.db.update_event_fields(event["id"], {"status": "running"})
                     if self.cache is not None:
-                        self.cache.invalidate_event(str(event["id"]), event.get("subcategory_id"))
+                        self.cache.invalidate_event(ev_id, event.get("subcategory_id"))
 
-                if event["status"] == "running" and (end_at - now_dt) <= timedelta(hours=24):
-                    await self.notify_ending_soon(event)
+                if event["status"] == "running":
+                    rem = end_at - now_dt
+                    etype = event.get("event_type")
+                    if etype == "alpha_trading":
+                        handled_rounds = await self._process_alpha_schedule_alerts(event, now_dt)
+                        if (
+                            not handled_rounds
+                            and rem <= timedelta(hours=24)
+                            and (ev_id, "ending_soon", "ending_soon_24h") not in sent_keys
+                        ):
+                            await self.notify_ending_soon(event)
+                    elif etype == "alpha_points":
+                        await self._process_alpha_points_claim_alerts(
+                            event, start_at, end_at, now_dt
+                        )
+                    elif etype == "spot_tournament":
+                        if (
+                            rem <= timedelta(hours=24)
+                            and (ev_id, "ending_soon", "ending_soon_24h") not in sent_keys
+                        ):
+                            await self.notify_ending_soon(event)
+                        # Internal Ending Countdown alerts at 2:00, 1:30, 1:00, 0:30 remaining
+                        if timedelta(minutes=90) < rem <= timedelta(minutes=120):
+                            if (ev_id, "countdown", "spot_countdown_120m") not in sent_keys:
+                                await self.notify_spot_countdown(event, 120, now_utc=now_dt)
+                        elif timedelta(minutes=60) < rem <= timedelta(minutes=90):
+                            if (ev_id, "countdown", "spot_countdown_90m") not in sent_keys:
+                                await self.notify_spot_countdown(event, 90, now_utc=now_dt)
+                        elif timedelta(minutes=30) < rem <= timedelta(minutes=60):
+                            if (ev_id, "countdown", "spot_countdown_60m") not in sent_keys:
+                                await self.notify_spot_countdown(event, 60, now_utc=now_dt)
+                        elif timedelta(0) < rem <= timedelta(minutes=30):
+                            if (ev_id, "countdown", "spot_countdown_30m") not in sent_keys:
+                                await self.notify_spot_countdown(event, 30, now_utc=now_dt)
+                    else:
+                        if (
+                            rem <= timedelta(hours=24)
+                            and (ev_id, "ending_soon", "ending_soon_24h") not in sent_keys
+                        ):
+                            await self.notify_ending_soon(event)
             except Exception as exc:  # noqa: BLE001
                 logger.exception(
                     "Lifecycle check failed for event_id=%s: %s", event.get("id"), exc
@@ -608,3 +1167,24 @@ class NotificationService:
                         event_id=str(event.get("id")) if event.get("id") else None,
                         bot_action="skipped event in lifecycle tick, continued remaining events",
                     )
+
+        # Also check recently-ended Alpha Trading events for parsed claim deadline warnings (48h/24h)
+        if hasattr(self.db, "list_ended_alpha_events_for_claim_alerts"):
+            try:
+                ended_alphas = await self.db.list_ended_alpha_events_for_claim_alerts(
+                    now_utc=now_dt
+                )
+                for a_ev in ended_alphas:
+                    try:
+                        det_en = await self.db.get_event_detail(str(a_ev["id"]), "en")
+                        await self._process_alpha_claim_deadline(
+                            a_ev, (det_en or {}).get("extra_json") or {}, now_dt
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "Claim deadline alert check failed for event_id=%s: %s",
+                            a_ev.get("id"),
+                            exc,
+                        )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Ended Alpha claim alert query failed: %s", exc)

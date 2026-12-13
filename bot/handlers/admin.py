@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import logging
 import re
@@ -33,7 +34,7 @@ from bot.formatting import (
     format_utc_dhaka,
     render_event_detail,
 )
-from bot.handlers.start import show_main_menu
+from bot.handlers.start import enforce_rate_limit, get_cached_user, show_main_menu
 from bot.i18n import normalize_lang, t, to_bn_digits
 from bot.security import invalidate_role_session, resolve_user_role, sanitize_text
 from bot.services.error_log import (
@@ -45,6 +46,7 @@ from bot.services.error_log import (
 )
 from bot.services.events import (
     EventCandidate,
+    compute_status_from_dates,
     is_official_binance_url,
     parse_money_amount_and_token,
     sum_rank_table_rewards,
@@ -56,6 +58,7 @@ from bot.services.prices import format_price_source_label
 from bot.ui import (
     load_user_session,
     make_unique_button_labels,
+    send_transient_screen,
     show_screen,
 )
 
@@ -225,19 +228,31 @@ def _parse_kv_lines(text: str) -> dict[str, str]:
     return result
 
 
-async def _get_admin_lang(db: Any, user_id: int) -> str:
+async def _get_admin_lang(
+    db: Any, user_id: int, cache: Any | None = None
+) -> str:
+    if cache is not None:
+        hit, cached_u = cache.get_user(user_id)
+        if hit and cached_u is not None:
+            return normalize_lang(cached_u.get("language") or "en")
     user = await db.get_user(user_id)
+    if cache is not None and user is not None:
+        cache.set_user(user_id, user)
     return normalize_lang(user.get("language") if user else "en")
 
 
-async def _is_live_owner(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> bool:
+async def _is_live_owner(
+    context: ContextTypes.DEFAULT_TYPE, user_id: int, *, update: Update | None = None
+) -> bool:
     """Server-side owner check: env OWNER_TELEGRAM_ID is authoritative, checked first as int."""
-    return (await resolve_user_role(context, user_id)) == "owner"
+    return (await resolve_user_role(context, user_id, update=update)) == "owner"
 
 
-async def _is_live_admin(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> bool:
-    """Server-side admin/owner check: NEVER cached; owner env ID checked before DB admins."""
-    return (await resolve_user_role(context, user_id)) in ("owner", "admin")
+async def _is_live_admin(
+    context: ContextTypes.DEFAULT_TYPE, user_id: int, *, update: Update | None = None
+) -> bool:
+    """Server-side admin/owner check: NEVER cached cross-request; owner env ID checked before DB admins."""
+    return (await resolve_user_role(context, user_id, update=update)) in ("owner", "admin")
 
 
 def _invalidate_event_cache(
@@ -292,10 +307,13 @@ async def show_admin_menu(
     context: ContextTypes.DEFAULT_TYPE,
     prefix_note: str | None = None,
 ) -> None:
+    if not update.effective_user or not update.effective_message:
+        return
     db = context.bot_data["db"]
+    cache = context.bot_data.get("cache")
     error_log = context.bot_data.get("error_log")
     user_id = update.effective_user.id
-    role = await resolve_user_role(context, user_id)
+    role = await resolve_user_role(context, user_id, update=update)
     if role not in ("owner", "admin"):
         # Never reveal that an admin panel exists to public users
         await show_main_menu(update, context)
@@ -304,8 +322,12 @@ async def show_admin_menu(
     try:
         is_owner = role == "owner"
         lang = await _get_admin_lang(db, user_id)
-        counts = await db.count_events_by_state()
-        missing_evid, _ = await _split_spot_events_by_event_id(db, lang)
+        if cache is not None:
+            cache.invalidate_user(user_id)
+        counts, (missing_evid, _) = await asyncio.gather(
+            db.count_events_by_state(),
+            _split_spot_events_by_event_id(db, lang),
+        )
         evid_lbl = _event_id_home_button_label(lang, len(missing_evid))
 
         all_ev_lbl = t(lang, "btn_admin_all_events")
@@ -378,22 +400,34 @@ async def show_admin_menu(
 
 
 async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.effective_user or not update.effective_message:
+        return
+    if not await enforce_rate_limit(update, context):
+        return
     await show_admin_menu(update, context)
 
 
 async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.effective_user or not update.effective_message:
+        return
+    if not await enforce_rate_limit(update, context):
+        return
     user_id = update.effective_user.id
-    if await _is_live_admin(context, user_id):
+    if await _is_live_admin(context, user_id, update=update):
         db = context.bot_data["db"]
-        lang = await _get_admin_lang(db, user_id)
+        lang = await _get_admin_lang(db, user_id, cache=context.bot_data.get("cache"))
         await show_admin_menu(update, context, prefix_note=t(lang, "wiz_cancelled"))
     else:
         await show_main_menu(update, context)
 
 
 async def done_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.effective_user or not update.effective_message:
+        return
+    if not await enforce_rate_limit(update, context):
+        return
     user_id = update.effective_user.id
-    if not await _is_live_admin(context, user_id):
+    if not await _is_live_admin(context, user_id, update=update):
         await show_main_menu(update, context)
         return
     db = context.bot_data["db"]
@@ -415,7 +449,7 @@ async def handle_admin_action(
     action_obj: dict[str, Any],
 ) -> None:
     user_id = update.effective_user.id
-    if not await _is_live_admin(context, user_id):
+    if not await _is_live_admin(context, user_id, update=update):
         await show_main_menu(update, context)
         return
 
@@ -626,41 +660,59 @@ async def handle_admin_text_input(
 ) -> None:
     """Handle free-text input ONLY on explicit admin input screens (always re-checks DB auth)."""
     user_id = update.effective_user.id
-    if not await _is_live_admin(context, user_id):
+    if not await _is_live_admin(context, user_id, update=update):
         await show_main_menu(update, context)
         return
 
     screen = session.get("screen")
-    if screen == "adm_add_admin_target":
-        await _add_admin_receive_target(update, context)
-    elif screen == "adm_edit_value":
-        await _edit_receive_value(update, context, session)
-    elif screen == "adm_after1000_input":
-        await _admin_after_1000_receive(update, context, session)
-    elif screen == "adm_evid_input":
-        await _event_id_receive_input(update, context, session)
-    elif screen == "wiz_title_bn":
-        await _wiz_receive_title_bn(update, context, session)
-    elif screen == "wiz_title_en":
-        await _wiz_receive_title_en(update, context, session)
-    elif screen == "wiz_start_at":
-        await _wiz_receive_start_at(update, context, session)
-    elif screen == "wiz_end_at":
-        await _wiz_receive_end_at(update, context, session)
-    elif screen == "wiz_prize_pool":
-        await _wiz_receive_prize_pool(update, context, session)
-    elif screen == "wiz_type_fields":
-        await _wiz_receive_type_fields(update, context, session)
-    elif screen == "wiz_booster_quests":
-        await _wiz_receive_booster_quest(update, context, session)
-    elif screen == "wiz_how_bn":
-        await _wiz_receive_how_bn(update, context, session)
-    elif screen == "wiz_how_en":
-        await _wiz_receive_how_en(update, context, session)
-    elif screen == "wiz_official_url":
-        await _wiz_receive_official_url(update, context, session)
-    else:
-        await show_admin_menu(update, context)
+    try:
+        if screen == "adm_add_admin_target":
+            await _add_admin_receive_target(update, context)
+        elif screen == "adm_edit_value":
+            await _edit_receive_value(update, context, session)
+        elif screen == "adm_after1000_input":
+            await _admin_after_1000_receive(update, context, session)
+        elif screen == "adm_evid_input":
+            await _event_id_receive_input(update, context, session)
+        elif screen == "wiz_title_bn":
+            await _wiz_receive_title_bn(update, context, session)
+        elif screen == "wiz_title_en":
+            await _wiz_receive_title_en(update, context, session)
+        elif screen == "wiz_start_at":
+            await _wiz_receive_start_at(update, context, session)
+        elif screen == "wiz_end_at":
+            await _wiz_receive_end_at(update, context, session)
+        elif screen == "wiz_prize_pool":
+            await _wiz_receive_prize_pool(update, context, session)
+        elif screen == "wiz_type_fields":
+            await _wiz_receive_type_fields(update, context, session)
+        elif screen == "wiz_booster_quests":
+            await _wiz_receive_booster_quest(update, context, session)
+        elif screen == "wiz_how_bn":
+            await _wiz_receive_how_bn(update, context, session)
+        elif screen == "wiz_how_en":
+            await _wiz_receive_how_en(update, context, session)
+        elif screen == "wiz_official_url":
+            await _wiz_receive_official_url(update, context, session)
+        else:
+            await show_admin_menu(update, context)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Admin text input on screen=%s failed: %s", screen, type(exc).__name__)
+        error_log = context.bot_data.get("error_log")
+        if error_log is not None:
+            await error_log.log(
+                severity="ERROR",
+                component="admin",
+                error_type=type(exc).__name__,
+                message=f"Admin text input on screen '{screen}' failed: {exc}",
+                exc=exc,
+                bot_action="returned admin to panel with error notice",
+            )
+        await show_admin_menu(
+            update,
+            context,
+            prefix_note="⚠️ Input failed (logged in Error Logs). Please try again.",
+        )
 
 
 # ------------------------------------------------------------------
@@ -800,11 +852,40 @@ async def _show_admin_stats(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
     db = context.bot_data["db"]
-    lang = await _get_admin_lang(db, update.effective_user.id)
-    ustats = await db.get_user_stats()
-    estats = await db.count_events_by_state()
-    last_check = await db.get_last_check_time()
-    missing_evid, configured_evid = await _split_spot_events_by_event_id(db, lang)
+    cache = context.bot_data.get("cache")
+    lang = await _get_admin_lang(db, update.effective_user.id, cache=cache)
+
+    exp_svc = context.bot_data.get("explanation_service")
+    trans_svc = context.bot_data.get("translation_service")
+    need_active_rows = (
+        (exp_svc is not None and hasattr(exp_svc, "count_pending_explanations"))
+        or (trans_svc is not None and hasattr(trans_svc, "count_missing_bn"))
+    )
+
+    async def _load_active_rows() -> list[tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]] | None:
+        if not need_active_rows:
+            return None
+        if hasattr(db, "list_published_non_ended_events_with_both_details"):
+            return await db.list_published_non_ended_events_with_both_details()
+        return None
+
+    async def _load_rl_stats() -> dict[str, int]:
+        if not hasattr(db, "get_rate_penalty_stats"):
+            return {}
+        try:
+            return await db.get_rate_penalty_stats()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Admin Stats rate-penalty DB query failed: %s", type(exc).__name__)
+            return {}
+
+    ustats, estats, last_check, (missing_evid, configured_evid), shared_active_rows, rl_db = await asyncio.gather(
+        db.get_user_stats(),
+        db.count_events_by_state(),
+        db.get_last_check_time(),
+        _split_spot_events_by_event_id(db, lang),
+        _load_active_rows(),
+        _load_rl_stats(),
+    )
     text = t(
         lang,
         "admin_stats_text",
@@ -825,9 +906,65 @@ async def _show_admin_stats(
             f"\n🆔 Spot Event IDs: <b>{len(configured_evid)}</b> set | "
             f"<b>{len(missing_evid)}</b> missing (not probed)"
         )
-    exp_svc = context.bot_data.get("explanation_service")
+    checkers_map = context.bot_data.get("checkers") or {}
+    lb_chk = checkers_map.get("leaderboard")
+    settings_obj = context.bot_data.get("settings")
+    eff_probe_s = (
+        int(getattr(lb_chk, "probe_interval_seconds", 0) or 0)
+        or int(getattr(settings_obj, "leaderboard_probe_seconds", 300) or 300)
+    )
+    if lang == "bn":
+        text += f"\n⏱️ লিডারবোর্ড প্রোব ইন্টারভাল: <b>{eff_probe_s}s</b> ({eff_probe_s // 60} মি.)"
+    else:
+        text += f"\n⏱️ Leaderboard probe interval: <b>{eff_probe_s}s</b> ({eff_probe_s // 60}m)"
+    if lb_chk is not None and hasattr(lb_chk, "get_last_delay_metrics"):
+        dm = lb_chk.get_last_delay_metrics()
+        if dm:
+            s2n = dm.get("stamp_to_notify_seconds")
+            d2n = dm.get("detect_to_notify_seconds")
+            s2n_str = f"{float(s2n):.1f}s" if s2n is not None else "n/a"
+            d2n_str = f"{float(d2n):.1f}s" if d2n is not None else "n/a"
+            if lang == "bn":
+                text += (
+                    f"\n⚡ শেষ নোটিফাই দেরি: stamp→notify <b>{s2n_str}</b> · "
+                    f"detect→notify <b>{d2n_str}</b>"
+                )
+            else:
+                text += (
+                    f"\n⚡ Last notify delay: stamp→notify <b>{s2n_str}</b> · "
+                    f"detect→notify <b>{d2n_str}</b>"
+                )
+    if settings_obj is not None and getattr(settings_obj, "legacy_leaderboard_poll_env_value", None):
+        leg_v = escape(str(settings_obj.legacy_leaderboard_poll_env_value))
+        if lang == "bn":
+            text += (
+                f"\n⚠️ <b>সতর্কতা:</b> পুরনো <code>LEADERBOARD_POLL_SECONDS={leg_v}</code> "
+                "env-এ সেট আছে (উপেক্ষা করা হয়েছে) — এটি মুছে ফেলুন।"
+            )
+        else:
+            text += (
+                f"\n⚠️ <b>Warning:</b> legacy <code>LEADERBOARD_POLL_SECONDS={leg_v}</code> "
+                "is set (ignored) — please remove it from env."
+            )
+    missing_cols = list(getattr(db, "missing_columns", None) or [])
+    if missing_cols:
+        cols_preview = escape(", ".join(missing_cols[:4]))
+        extra_cnt = f" (+{len(missing_cols) - 4})" if len(missing_cols) > 4 else ""
+        if lang == "bn":
+            text += (
+                f"\n⚠️ <b>স্কিমা কলাম অনুপস্থিত:</b> <code>{cols_preview}{extra_cnt}</code> — "
+                "Supabase SQL Editor-এ <code>db/schema.sql</code> পুনরায় রান করুন (নোটিফিকেশন fallback-এ চালু আছে)।"
+            )
+        else:
+            text += (
+                f"\n⚠️ <b>Missing schema columns:</b> <code>{cols_preview}{extra_cnt}</code> — "
+                "re-run <code>db/schema.sql</code> in Supabase SQL Editor (notifications running on fallback)."
+            )
     if exp_svc is not None and hasattr(exp_svc, "count_pending_explanations"):
-        p_counts = await exp_svc.count_pending_explanations()
+        try:
+            p_counts = await exp_svc.count_pending_explanations(rows=shared_active_rows)
+        except TypeError:
+            p_counts = await exp_svc.count_pending_explanations()
         if lang == "bn":
             text += (
                 f"\n📘 জয়েন গাইড পেন্ডিং: BN=<b>{p_counts['pending_bn']}</b> | "
@@ -838,9 +975,11 @@ async def _show_admin_stats(
                 f"\n📘 Join guides pending: BN=<b>{p_counts['pending_bn']}</b> | "
                 f"EN=<b>{p_counts['pending_en']}</b>"
             )
-    trans_svc = context.bot_data.get("translation_service")
     if trans_svc is not None and hasattr(trans_svc, "count_missing_bn"):
-        bn_counts = await trans_svc.count_missing_bn()
+        try:
+            bn_counts = await trans_svc.count_missing_bn(rows=shared_active_rows)
+        except TypeError:
+            bn_counts = await trans_svc.count_missing_bn()
         miss_n = bn_counts["missing_bn"]
         fail_n = bn_counts["failed_bn"]
         if lang == "bn":
@@ -877,6 +1016,20 @@ async def _show_admin_stats(
             else:
                 st_txt = "resting after block" if any_resting else "none yet"
                 text += f"\n💱 Price source: <i>{st_txt}</i>"
+    rl_paused = 0
+    rl_today = 0
+    rate_limiter = context.bot_data.get("rate_limiter")
+    if rate_limiter is not None and hasattr(rate_limiter, "stats"):
+        rl_mem = rate_limiter.stats()
+        rl_paused = max(rl_paused, int(rl_mem.get("currently_paused") or 0))
+        rl_today = max(rl_today, int(rl_mem.get("penalties_today") or 0))
+    if rl_db:
+        rl_paused = max(rl_paused, int(rl_db.get("currently_paused") or 0))
+        rl_today = max(rl_today, int(rl_db.get("penalties_today") or 0))
+    if lang == "bn":
+        text += f"\n🛡️ রেট লিমিট: বর্তমানে পজ <b>{rl_paused}</b> জন | আজকের পেনাল্টি <b>{rl_today}</b>টি"
+    else:
+        text += f"\n🛡️ Rate limit: currently paused <b>{rl_paused}</b> | penalties today <b>{rl_today}</b>"
     back_lbl = t(lang, "btn_back")
     panel_lbl = t(lang, "btn_admin_panel")
     await show_screen(
@@ -1016,6 +1169,18 @@ async def _show_admin_event_actions(
         if ev.get("review_reason")
         else ""
     )
+    if ev.get("event_type") == "alpha_trading":
+        unparsed_rules = (det.get("extra_json") or {}).get("unparsed_rules") or []
+        if isinstance(unparsed_rules, list) and unparsed_rules:
+            rules_csv = escape(", ".join(str(r) for r in unparsed_rules))
+            if lang == "bn":
+                reason_line += (
+                    f"\n⚠️ আনপার্সড রুলস (কার্ডে বাদ দেওয়া হয়েছে, রিভিউ প্রয়োজন): <code>{rules_csv}</code>"
+                )
+            else:
+                reason_line += (
+                    f"\n⚠️ Unparsed rules (omitted from card, needs review): <code>{rules_csv}</code>"
+                )
     fetch_line = ""
     if ev.get("event_type") == "spot_tournament":
         checkers = context.bot_data.get("checkers") or {}
@@ -1344,6 +1509,10 @@ async def _show_admin_preview_card(
         tok = prop_tok or ev.get("prize_token")
         if tok:
             price_quote = price_service.get_cached_quote(tok)
+    elif price_service is not None and ev.get("event_type") in ("alpha_trading", "alpha_points"):
+        tok = (det.get("extra_json") or {}).get("token") or ev.get("prize_token")
+        if tok:
+            price_quote = price_service.get_cached_quote(str(tok))
 
     card_text = render_event_detail(
         event=ev,
@@ -1461,13 +1630,8 @@ async def _admin_restore_event(
     user_id = update.effective_user.id
     lang = await _get_admin_lang(db, user_id)
     ev = await db.get_event(event_id)
-    if ev:
-        now = datetime.now(timezone.utc)
-        new_status = (
-            "running"
-            if ev["start_at"] <= now < ev["end_at"]
-            else ("upcoming" if now < ev["start_at"] else "ended")
-        )
+    if ev and ev.get("start_at") is not None and ev.get("end_at") is not None:
+        new_status = compute_status_from_dates(ev["start_at"], ev["end_at"])
         await db.update_event_fields(event_id, {"status": new_status})
         _invalidate_event_cache(context, event_id, ev.get("subcategory_id"))
         await db.log_audit(user_id, "restore_event", event_id, {"status": new_status})
@@ -1560,10 +1724,11 @@ async def _admin_update_leaderboard(
 
     if update.effective_message is not None:
         try:
-            await update.effective_message.reply_text(
-                text=t(lang, "lb_update_progress"),
+            await send_transient_screen(
+                update,
+                context,
+                t(lang, "lb_update_progress"),
                 parse_mode=ParseMode.HTML,
-                disable_web_page_preview=True,
             )
         except Exception:  # noqa: BLE001
             pass
@@ -1970,16 +2135,28 @@ def _format_probe_warnings(probe: EventIdProbeResult, lang: str) -> str:
 async def _collect_known_main_ids(
     db: Any, exclude_event_id: str
 ) -> dict[int, str]:
-    """Collect Main resourceIds already configured on other Spot Tournament events."""
+    """Collect Main resourceIds already configured on active AND recently ended Spot Tournament events."""
     known: dict[int, str] = {}
-    if not hasattr(db, "list_spot_events_for_event_id_setup"):
-        return known
-    for ev, det in await db.list_spot_events_for_event_id_setup("en"):
-        if str(ev.get("id")) == str(exclude_event_id):
-            continue
-        rid = extract_resource_id_from_event(ev, det)
-        if rid is not None:
-            known[rid] = (det.get("short_title") or det.get("title") or "Other Spot Event")[:40]
+    if hasattr(db, "list_spot_events_for_event_id_setup"):
+        for ev, det in await db.list_spot_events_for_event_id_setup("en"):
+            if str(ev.get("id")) == str(exclude_event_id):
+                continue
+            rid = extract_resource_id_from_event(ev, det)
+            if rid is not None:
+                known[rid] = (det.get("short_title") or det.get("title") or "Other Spot Event")[:40]
+    if hasattr(db, "list_recently_ended_spot_events"):
+        try:
+            ended_rows = await db.list_recently_ended_spot_events(within_hours=24 * 60)
+            for ev in ended_rows:
+                ev_id = str(ev.get("id") or "")
+                if not ev_id or ev_id == str(exclude_event_id):
+                    continue
+                det = await db.get_event_detail(ev_id, "en") if hasattr(db, "get_event_detail") else {}
+                rid = extract_resource_id_from_event(ev, det)
+                if rid is not None and rid not in known:
+                    known[rid] = ((det or {}).get("short_title") or (det or {}).get("title") or "Ended Spot Event")[:40]
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Ended Spot Event ID check skipped: %s", type(exc).__name__)
     return known
 
 
@@ -2099,11 +2276,16 @@ async def _show_event_id_setup_list(
             if nav:
                 rows.append(nav)
 
+        page_summary_lines = summary_lines[
+            page * EVENT_ID_EVENTS_PER_PAGE : (page + 1) * EVENT_ID_EVENTS_PER_PAGE
+        ]
         text = t(
             lang,
             "evid_list_all_set_header",
-            events_summary="\n".join(summary_lines),
+            events_summary="\n".join(page_summary_lines),
         )
+        if total_pages > 1:
+            text += f"\n(Page {page + 1}/{total_pages})"
     else:
         text = t(lang, "evid_list_no_spot_events")
 
@@ -2342,10 +2524,11 @@ async def _run_event_id_probe_and_render(
 
     if update.effective_message is not None:
         try:
-            await update.effective_message.reply_text(
-                text=t(lang, "evid_probing", rid=rid),
+            await send_transient_screen(
+                update,
+                context,
+                t(lang, "evid_probing", rid=rid),
                 parse_mode=ParseMode.HTML,
-                disable_web_page_preview=True,
             )
         except Exception:  # noqa: BLE001
             pass
@@ -2772,10 +2955,11 @@ async def _owner_scan_all(
         )
         return
 
-    progress_msg = await update.effective_message.reply_text(
-        text=t(lang, "scan_progress_start"),
+    progress_msg = await send_transient_screen(
+        update,
+        context,
+        t(lang, "scan_progress_start"),
         parse_mode=ParseMode.HTML,
-        disable_web_page_preview=True,
     )
 
     async def _progress(stage: str) -> None:
@@ -2928,6 +3112,17 @@ async def _add_admin_receive_target(
 
     if raw.startswith("@"):
         uname = raw.lstrip("@").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_]{5,32}", uname):
+            await show_screen(
+                update,
+                context,
+                screen="adm_add_admin_target",
+                text=t(lang, "admin_invalid_target"),
+                rows=[[cancel_lbl]],
+                button_map={cancel_lbl: {"action": "adm_admins"}},
+                lang=lang,
+            )
+            return
         user_row = await db.get_user_by_username(uname)
         if user_row:
             target_id = int(user_row["id"])
@@ -2935,9 +3130,13 @@ async def _add_admin_receive_target(
         else:
             try:
                 chat = await context.bot.get_chat(f"@{uname}")
+                chat_type = str(getattr(chat, "type", "") or "").lower()
+                if chat_type != "private" or int(chat.id) <= 0:
+                    raise ValueError(f"Non-private chat resolved for @{uname}: type={chat_type}")
                 target_id = int(chat.id)
                 target_username = chat.username or uname
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                logger.info("Admin target lookup failed for @%s: %s", uname, type(exc).__name__)
                 await show_screen(
                     update,
                     context,
@@ -3026,6 +3225,9 @@ async def _add_admin_confirm(
 
     await db.add_admin(user_id, target_uid, target_uname)
     await invalidate_role_session(db, cache, target_uid)
+    rate_limiter = context.bot_data.get("rate_limiter")
+    if rate_limiter is not None and hasattr(rate_limiter, "clear_user"):
+        rate_limiter.clear_user(target_uid)
     await db.log_audit(
         user_id,
         "appoint_admin",
@@ -3214,19 +3416,30 @@ async def _edit_receive_value(
         ),
     )
 
+    if not raw:
+        await send_transient_screen(
+            update,
+            context,
+            "❌ Value cannot be empty. Please send a valid value or tap Cancel.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
     parsed_val: Any = raw
     if fkey in ("start_at", "end_at"):
         dt = parse_admin_utc_datetime(raw)
         if not dt:
-            await update.effective_message.reply_text(
-                t(lang, "wiz_bad_date"), parse_mode=ParseMode.HTML
+            await send_transient_screen(
+                update, context, t(lang, "wiz_bad_date"), parse_mode=ParseMode.HTML
             )
             return
         parsed_val = dt
     elif fkey == "rank_table":
         rows = parse_rank_table_lines(raw)
         if not rows:
-            await update.effective_message.reply_text(
+            await send_transient_screen(
+                update,
+                context,
                 "No valid rows found. Use format: <code>1st | 4 BNB</code>",
                 parse_mode=ParseMode.HTML,
             )
@@ -3234,12 +3447,28 @@ async def _edit_receive_value(
         parsed_val = rows
     elif fkey == "pairs":
         parsed_val = [p.strip().upper() for p in raw.split(",") if p.strip()]
+        if not parsed_val:
+            await send_transient_screen(
+                update,
+                context,
+                "❌ Please enter at least one trading pair (e.g. <code>ETH/USDC, BNB/USDT</code>).",
+                parse_mode=ParseMode.HTML,
+            )
+            return
     elif fkey == "quests":
         parsed_val = [
             {"action": ln.strip(), "verification": "Verified in Binance Wallet"}
             for ln in raw.splitlines()
             if ln.strip()
         ]
+        if not parsed_val:
+            await send_transient_screen(
+                update,
+                context,
+                "❌ Please enter at least one quest line.",
+                parse_mode=ParseMode.HTML,
+            )
+            return
 
     ok, msg = await event_service.admin_edit_field(
         admin_id=user_id,
@@ -3249,8 +3478,8 @@ async def _edit_receive_value(
         new_value=parsed_val,
     )
     if not ok:
-        await update.effective_message.reply_text(
-            f"❌ {escape(msg)}", parse_mode=ParseMode.HTML
+        await send_transient_screen(
+            update, context, f"❌ {escape(msg)}", parse_mode=ParseMode.HTML
         )
         return
 
@@ -3299,8 +3528,8 @@ async def _admin_after_1000_receive(
     raw = sanitize_text(update.effective_message.text, max_length=120, allow_newlines=False)
     parts = [p.strip() for p in raw.split("|")]
     if len(parts) not in (2, 3):
-        await update.effective_message.reply_text(
-            t(lang, "admin_after_1000_bad_input"), parse_mode=ParseMode.HTML
+        await send_transient_screen(
+            update, context, t(lang, "admin_after_1000_bad_input"), parse_mode=ParseMode.HTML
         )
         return
 
@@ -3310,8 +3539,8 @@ async def _admin_after_1000_receive(
         vol_dec = Decimal(vol_str)
         ranked_total = int(parts[2].replace(",", "").strip()) if len(parts) == 3 else None
     except Exception:  # noqa: BLE001
-        await update.effective_message.reply_text(
-            t(lang, "admin_after_1000_bad_input"), parse_mode=ParseMode.HTML
+        await send_transient_screen(
+            update, context, t(lang, "admin_after_1000_bad_input"), parse_mode=ParseMode.HTML
         )
         return
 
@@ -3323,8 +3552,8 @@ async def _admin_after_1000_receive(
         ranked_total=ranked_total,
     )
     if not ok or summary is None:
-        await update.effective_message.reply_text(
-            f"❌ {escape(msg)}", parse_mode=ParseMode.HTML
+        await send_transient_screen(
+            update, context, f"❌ {escape(msg)}", parse_mode=ParseMode.HTML
         )
         return
 
@@ -4078,7 +4307,8 @@ async def _wiz_receive_type_fields(
     if etype == "spot_tournament":
         pairs = [p.strip().upper() for p in kv.get("pairs", "").split(",") if p.strip()]
         min_vol = kv.get("min_volume", "")
-        rank_section = raw.split("ranks:", 1)[1] if "ranks:" in raw.lower() else ""
+        rank_parts = re.split(r"ranks\s*:", raw, maxsplit=1, flags=re.IGNORECASE)
+        rank_section = rank_parts[1] if len(rank_parts) == 2 else ""
         if not rank_section and "|" in raw:
             rank_section = raw
         rank_table = parse_rank_table_lines(rank_section)
@@ -4105,8 +4335,8 @@ async def _wiz_receive_type_fields(
                 text=t(
                     lang,
                     "admin_rank_sum_error",
-                    actual=f"{total_sum} {wiz['prize_token']}",
-                    expected=wiz["prize_pool_text"],
+                    actual=escape(f"{total_sum} {wiz['prize_token']}"),
+                    expected=escape(str(wiz["prize_pool_text"])),
                 ),
                 rows=nav_back8,
                 button_map=map_back8,
@@ -4382,6 +4612,10 @@ async def _wiz_step_13_preview(
         tok = prop_tok or fake_ev.get("prize_token")
         if tok:
             price_quote = price_service.get_cached_quote(tok)
+    elif price_service is not None and fake_ev.get("event_type") in ("alpha_trading", "alpha_points"):
+        tok = (det.get("extra_json") or {}).get("token") or fake_ev.get("prize_token")
+        if tok:
+            price_quote = price_service.get_cached_quote(str(tok))
     preview_text = render_event_detail(fake_ev, det, preview_lang, price_quote=price_quote)
 
     token = uuid.uuid4().hex[:12]

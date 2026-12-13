@@ -18,6 +18,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from bot.services.events import get_shared_event_detail_lock
 from bot.services.gemini import (
     GeminiAdvisor,
     compute_bn_translation_source_hash,
@@ -181,6 +182,7 @@ class EventTranslationService:
         self.error_log = error_log
         self._event_locks: dict[str, asyncio.Lock] = {}
         self._queued_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._needs_rerun: set[str] = set()
         self._field_cache: dict[str, str] = {}
 
     def _get_lock(self, event_id: str) -> asyncio.Lock:
@@ -294,37 +296,39 @@ class EventTranslationService:
         now_utc: datetime | None = None,
     ) -> None:
         """Mark unlocked BN translation metadata as pending without overwriting locked BN text."""
-        ev = await self.db.get_event(event_id)
-        if not ev:
-            return
-        det_en = await self.db.get_event_detail(event_id, "en")
-        det_bn = await self.db.get_event_detail(event_id, "bn")
-        if not det_en or not det_bn:
-            return
-        locked = list(ev.get("locked_fields") or [])
-        unlocked = self._unlocked_fields(det_en, locked)
-        if not unlocked:
-            return
+        ev_id = str(event_id)
+        async with get_shared_event_detail_lock(ev_id):
+            ev = await self.db.get_event(ev_id)
+            if not ev:
+                return
+            det_en = await self.db.get_event_detail(ev_id, "en")
+            det_bn = await self.db.get_event_detail(ev_id, "bn")
+            if not det_en or not det_bn:
+                return
+            locked = list(ev.get("locked_fields") or [])
+            unlocked = self._unlocked_fields(det_en, locked)
+            if not unlocked:
+                return
 
-        eff_hash = source_hash or compute_bn_translation_source_hash(ev, det_en)
-        if self._is_bn_ready(det_bn, eff_hash):
-            return
+            eff_hash = source_hash or compute_bn_translation_source_hash(ev, det_en)
+            if self._is_bn_ready(det_bn, eff_hash):
+                return
 
-        now_dt = now_utc or datetime.now(timezone.utc)
-        extra = dict(det_bn.get("extra_json") or {})
-        prev_meta = dict(extra.get("bn_translation_meta") or {})
-        extra["bn_translation_pending"] = True
-        extra["bn_translation_meta"] = {
-            **prev_meta,
-            "status": "pending",
-            "source_hash": eff_hash,
-            "queued_at": now_dt.astimezone(timezone.utc).isoformat(),
-            "reason": reason[:120],
-            "next_retry_at": None,
-        }
-        upd = dict(det_bn)
-        upd["extra_json"] = extra
-        await self.db.upsert_event_detail(event_id, "bn", upd)
+            now_dt = now_utc or datetime.now(timezone.utc)
+            extra = dict(det_bn.get("extra_json") or {})
+            prev_meta = dict(extra.get("bn_translation_meta") or {})
+            extra["bn_translation_pending"] = True
+            extra["bn_translation_meta"] = {
+                **prev_meta,
+                "status": "pending",
+                "source_hash": eff_hash,
+                "queued_at": now_dt.astimezone(timezone.utc).isoformat(),
+                "reason": reason[:120],
+                "next_retry_at": None,
+            }
+            upd = dict(det_bn)
+            upd["extra_json"] = extra
+            await self.db.upsert_event_detail(ev_id, "bn", upd)
 
     def enqueue_event(self, event_id: str) -> bool:
         """Schedule non-blocking background Bengali translation (deduplicated per event_id)."""
@@ -333,6 +337,7 @@ class EventTranslationService:
         ev_id = str(event_id)
         existing = self._queued_tasks.get(ev_id)
         if existing is not None and not existing.done():
+            self._needs_rerun.add(ev_id)
             return False
         try:
             loop = asyncio.get_running_loop()
@@ -341,7 +346,11 @@ class EventTranslationService:
 
         async def _runner() -> None:
             try:
-                await self.translate_for_event(ev_id)
+                for _ in range(2):
+                    self._needs_rerun.discard(ev_id)
+                    await self.translate_for_event(ev_id)
+                    if ev_id not in self._needs_rerun:
+                        break
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     "Background BN translation task failed for event_id=%s: %s",
@@ -349,6 +358,7 @@ class EventTranslationService:
                     exc,
                 )
             finally:
+                self._needs_rerun.discard(ev_id)
                 self._queued_tasks.pop(ev_id, None)
 
         self._queued_tasks[ev_id] = loop.create_task(_runner())
@@ -481,24 +491,29 @@ class EventTranslationService:
                     if k in uncached_fields:
                         self._put_field_cache(k, uncached_fields[k], bn_val)
 
-            upd_bn, updated_keys, skipped_locked = _apply_translated_fields_to_bn_detail(
-                det_en, det_bn, all_translated, locked
-            )
-            ex_bn = dict(upd_bn.get("extra_json") or {})
-            ex_bn["bn_translation_pending"] = False
-            ex_bn["bn_translation_meta"] = {
-                "status": "ready",
-                "source_hash": source_hash,
-                "model": model_used,
-                "translated_at": translated_at.astimezone(timezone.utc).isoformat(),
-                "retry_count": 0,
-                "last_error": None,
-                "next_retry_at": None,
-                "needs_review_bn": False,
-                "field_count": len(updated_keys),
-            }
-            upd_bn["extra_json"] = ex_bn
-            await self.db.upsert_event_detail(ev_id, "bn", upd_bn)
+            # Re-read fresh BN row inside shared detail lock so concurrent join-guide writes are NEVER clobbered!
+            async with get_shared_event_detail_lock(ev_id):
+                fresh_bn = await self.db.get_event_detail(ev_id, "bn") or det_bn
+                fresh_ev = await self.db.get_event(ev_id) or ev
+                fresh_locked = list(fresh_ev.get("locked_fields") or [])
+                upd_bn, updated_keys, skipped_locked = _apply_translated_fields_to_bn_detail(
+                    det_en, fresh_bn, all_translated, fresh_locked
+                )
+                ex_bn = dict(upd_bn.get("extra_json") or {})
+                ex_bn["bn_translation_pending"] = False
+                ex_bn["bn_translation_meta"] = {
+                    "status": "ready",
+                    "source_hash": source_hash,
+                    "model": model_used,
+                    "translated_at": translated_at.astimezone(timezone.utc).isoformat(),
+                    "retry_count": 0,
+                    "last_error": None,
+                    "next_retry_at": None,
+                    "needs_review_bn": False,
+                    "field_count": len(updated_keys),
+                }
+                upd_bn["extra_json"] = ex_bn
+                await self.db.upsert_event_detail(ev_id, "bn", upd_bn)
 
             if self.cache is not None:
                 self.cache.invalidate_event(ev_id, ev.get("subcategory_id"))
@@ -524,25 +539,31 @@ class EventTranslationService:
         min_delay_seconds: float = 0.0,
         needs_review_bn: bool = False,
     ) -> None:
-        extra = dict(det_bn.get("extra_json") or {})
-        prev_meta = dict(extra.get("bn_translation_meta") or {})
-        retries = int(prev_meta.get("retry_count") or 0) + 1
-        base_delay = float(RETRY_BACKOFF_SECONDS[min(retries - 1, len(RETRY_BACKOFF_SECONDS) - 1)])
-        delay_s = max(base_delay, float(min_delay_seconds))
-        next_retry = (now_dt + timedelta(seconds=delay_s)).astimezone(timezone.utc).isoformat()
-        extra["bn_translation_pending"] = True
-        extra["bn_translation_meta"] = {
-            **prev_meta,
-            "status": status,
-            "source_hash": source_hash,
-            "retry_count": retries,
-            "last_error": str(reason)[:240],
-            "next_retry_at": next_retry,
-            "needs_review_bn": needs_review_bn,
-        }
-        upd = dict(det_bn)
-        upd["extra_json"] = extra
-        await self.db.upsert_event_detail(event_id, "bn", upd)
+        async with get_shared_event_detail_lock(str(event_id)):
+            fresh_bn = await self.db.get_event_detail(str(event_id), "bn") or det_bn
+            extra = dict(fresh_bn.get("extra_json") or {})
+            prev_meta = dict(extra.get("bn_translation_meta") or {})
+            retries = (
+                int(prev_meta.get("retry_count") or 0) + 1
+                if prev_meta.get("source_hash") == source_hash
+                else 1
+            )
+            base_delay = float(RETRY_BACKOFF_SECONDS[min(retries - 1, len(RETRY_BACKOFF_SECONDS) - 1)])
+            delay_s = max(base_delay, float(min_delay_seconds))
+            next_retry = (now_dt + timedelta(seconds=delay_s)).astimezone(timezone.utc).isoformat()
+            extra["bn_translation_pending"] = True
+            extra["bn_translation_meta"] = {
+                **prev_meta,
+                "status": status,
+                "source_hash": source_hash,
+                "retry_count": retries,
+                "last_error": str(reason)[:240],
+                "next_retry_at": next_retry,
+                "needs_review_bn": needs_review_bn,
+            }
+            upd = dict(fresh_bn)
+            upd["extra_json"] = extra
+            await self.db.upsert_event_detail(event_id, "bn", upd)
 
     async def process_pending_and_backfill(
         self, *, limit: int = 5, now_utc: datetime | None = None
@@ -628,9 +649,13 @@ class EventTranslationService:
                     break
         return stats
 
-    async def count_missing_bn(self) -> dict[str, int]:
+    async def count_missing_bn(
+        self,
+        *,
+        rows: list[tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]] | None = None,
+    ) -> dict[str, int]:
         """Count active published events missing, pending, failed, ready, or admin-locked for BN."""
-        rows = await self._load_active_events_with_details()
+        eff_rows = rows if rows is not None else await self._load_active_events_with_details()
         counts = {
             "missing_bn": 0,
             "pending_bn": 0,
@@ -638,7 +663,7 @@ class EventTranslationService:
             "ready_bn": 0,
             "locked_bn": 0,
         }
-        for ev, det_en, det_bn in rows:
+        for ev, det_en, det_bn in eff_rows:
             info = self.get_event_bn_status(ev, det_en, det_bn)
             st = info["status"]
             if st == "ready":

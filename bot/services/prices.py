@@ -23,6 +23,7 @@ Behavior:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -342,8 +343,36 @@ class TokenPriceService:
         self._incident_logged: set[str] = set()
         self._source_blocked_until: dict[str, datetime] = {}
         self._source_last_status: dict[str, str] = {}
+        self._refresh_lock = asyncio.Lock()
         self.last_success_source: str | None = None
         self.last_success_at: datetime | None = None
+
+    def _prune_memory(self, now: datetime) -> None:
+        """Keep in-memory quotes, unknown negative cache, and incident sets strictly bounded."""
+        if len(self._quotes) > 512:
+            expired_q = [
+                tok
+                for tok, q in self._quotes.items()
+                if (now - self._ensure_utc(q.fetched_at)).total_seconds() >= self.max_stale_seconds
+            ]
+            for tok in expired_q:
+                self._quotes.pop(tok, None)
+            if len(self._quotes) > 512:
+                oldest = sorted(
+                    self._quotes.items(), key=lambda kv: self._ensure_utc(kv[1].fetched_at)
+                )
+                for tok, _ in oldest[: len(self._quotes) - 384]:
+                    self._quotes.pop(tok, None)
+        if len(self._unknown_until) > 2048:
+            expired_u = [k for k, until in self._unknown_until.items() if now >= until]
+            for k in expired_u:
+                self._unknown_until.pop(k, None)
+            if len(self._unknown_until) > 2048:
+                oldest_u = sorted(self._unknown_until.items(), key=lambda kv: kv[1])
+                for k, _ in oldest_u[: len(self._unknown_until) - 1536]:
+                    self._unknown_until.pop(k, None)
+        if len(self._incident_logged) > 512:
+            self._incident_logged.clear()
 
     async def close(self) -> None:
         if self._owns_ext_client and self._ext_client is not None:
@@ -500,6 +529,7 @@ class TokenPriceService:
         self._quotes[norm] = q
         self._unknown_until.pop((source, norm), None)
         self._incident_logged.discard(norm)
+        self._prune_memory(ts)
         if self.cache is not None and (prev is None or prev.price_usdt != q.price_usdt):
             self.cache.event_details.clear()
         return q
@@ -653,6 +683,15 @@ class TokenPriceService:
                 if exc.status_code == 400:
                     self._mark_unknown(SOURCE_BINANCE_GCP, tok, now)
                     return None
+                if exc.status_code == 429:
+                    self._record_source_block(
+                        SOURCE_BINANCE_GCP,
+                        429,
+                        now,
+                        duration_seconds=RATE_LIMIT_429_BACKOFF_SECONDS,
+                        retry_after=exc.retry_after,
+                    )
+                    return "gcp HTTP 429"
                 if exc.status_code in (418, 403):
                     self._record_source_block(
                         SOURCE_BINANCE_GCP, exc.status_code, now, retry_after=exc.retry_after
@@ -704,6 +743,15 @@ class TokenPriceService:
                     if err:
                         last_err = err
                 return fetched, last_err
+            if exc.status_code == 429:
+                self._record_source_block(
+                    SOURCE_BINANCE_GCP,
+                    429,
+                    now,
+                    duration_seconds=RATE_LIMIT_429_BACKOFF_SECONDS,
+                    retry_after=exc.retry_after,
+                )
+                return fetched, "gcp HTTP 429"
             if exc.status_code in (418, 403):
                 self._record_source_block(
                     SOURCE_BINANCE_GCP, exc.status_code, now, retry_after=exc.retry_after
@@ -889,6 +937,16 @@ class TokenPriceService:
                 if exc.status_code == 400:
                     self._mark_unknown(SOURCE_BINANCE_FUTURES, tok, now)
                     continue
+                if exc.status_code == 429:
+                    self._record_source_block(
+                        SOURCE_BINANCE_FUTURES,
+                        429,
+                        now,
+                        duration_seconds=RATE_LIMIT_429_BACKOFF_SECONDS,
+                        retry_after=exc.retry_after,
+                    )
+                    last_err = "futures HTTP 429"
+                    break
                 if exc.status_code in (418, 403):
                     self._record_source_block(
                         SOURCE_BINANCE_FUTURES, exc.status_code, now, retry_after=exc.retry_after
@@ -897,11 +955,11 @@ class TokenPriceService:
                     break
                 self._source_last_status[SOURCE_BINANCE_FUTURES] = f"error_{exc.status_code or 'net'}"
                 last_err = f"futures error: {exc}"
-                break
+                continue
             except Exception as exc:  # noqa: BLE001
                 self._source_last_status[SOURCE_BINANCE_FUTURES] = "error_net"
                 last_err = f"futures error: {type(exc).__name__}"
-                break
+                continue
 
             if isinstance(payload, dict):
                 q = self._parse_binance_item(payload, {sym: tok}, SOURCE_BINANCE_FUTURES, now)
@@ -966,69 +1024,81 @@ class TokenPriceService:
         tokens: Iterable[str | None],
         *,
         force: bool = False,
+        recheck_unlisted: bool | Iterable[str] = False,
         now_utc: datetime | None = None,
     ) -> dict[str, TokenPriceQuote]:
         """Refresh USDT prices in order: Binance GCP -> OKX -> Bybit -> Kraken -> Coinbase -> Binance Futures -> CoinGecko."""
-        now = self._ensure_utc(now_utc)
-        results: dict[str, TokenPriceQuote] = {}
-        remaining: dict[str, str] = {}  # sym -> norm_token
-
-        for raw in tokens:
-            norm = normalize_reward_token(raw)
-            if not norm:
-                continue
-            if norm in STABLECOIN_TOKENS:
-                q = self.get_cached_quote(norm, now_utc=now)
-                if q is not None:
-                    results[norm] = q
-                continue
-            sym = token_to_usdt_symbol(norm)
-            if sym is None:
-                continue
-            if not force and self._is_fresh(norm, now):
-                q = self.get_cached_quote(norm, now_utc=now)
-                if q is not None:
-                    results[norm] = q
-                continue
-            remaining[sym] = norm
-
-        if not remaining:
-            return results
-
-        errors: list[str] = []
-        source_chain = (
-            self._try_binance_gcp,
-            self._try_okx,
-            self._try_bybit,
-            self._try_kraken,
-            self._try_coinbase,
-            self._try_binance_futures,
-            self._try_coingecko,
-        )
-        for fetcher in source_chain:
-            if not remaining:
-                break
-            got, err = await fetcher(remaining, now)
-            if err:
-                errors.append(err)
-            for tok, q in got.items():
-                results[tok] = q
-            remaining = {s: t for s, t in remaining.items() if t not in results}
-
-        # Log 1 incident ONLY when transport/block errors prevented resolving remaining tokens
-        # (purely unlisted tokens fall through silently without error spam).
-        if remaining and errors:
-            await self._log_incident_once(
-                "all_failed",
-                f"All active price sources failed ({'; '.join(errors)}) for {sorted(remaining.values())}",
+        async with self._refresh_lock:
+            now = self._ensure_utc(now_utc)
+            self._prune_memory(now)
+            results: dict[str, TokenPriceQuote] = {}
+            remaining: dict[str, str] = {}  # sym -> norm_token
+            recheck_all = recheck_unlisted is True
+            recheck_set: set[str] = (
+                set()
+                if isinstance(recheck_unlisted, bool)
+                else {normalize_reward_token(x) for x in recheck_unlisted if normalize_reward_token(x)}
             )
 
-        # Serve <1h stale quotes for any unresolved tokens; >=1h returns None (hides $)
-        for tok in remaining.values():
-            stale_q = self.get_cached_quote(tok, now_utc=now)
-            if stale_q is not None:
-                results[tok] = stale_q
-        return results
+            for raw in tokens:
+                norm = normalize_reward_token(raw)
+                if not norm:
+                    continue
+                if norm in STABLECOIN_TOKENS:
+                    q = self.get_cached_quote(norm, now_utc=now)
+                    if q is not None:
+                        results[norm] = q
+                    continue
+                sym = token_to_usdt_symbol(norm)
+                if sym is None:
+                    continue
+                if not force and self._is_fresh(norm, now):
+                    q = self.get_cached_quote(norm, now_utc=now)
+                    if q is not None:
+                        results[norm] = q
+                    continue
+                if (recheck_all or norm in recheck_set) and not self._is_fresh(norm, now):
+                    for src in ALL_PUBLIC_SOURCES:
+                        self._unknown_until.pop((src, norm), None)
+                remaining[sym] = norm
+
+            if not remaining:
+                return results
+
+            errors: list[str] = []
+            source_chain = (
+                self._try_binance_gcp,
+                self._try_okx,
+                self._try_bybit,
+                self._try_kraken,
+                self._try_coinbase,
+                self._try_binance_futures,
+                self._try_coingecko,
+            )
+            for fetcher in source_chain:
+                if not remaining:
+                    break
+                got, err = await fetcher(remaining, now)
+                if err:
+                    errors.append(err)
+                for tok, q in got.items():
+                    results[tok] = q
+                remaining = {s: t for s, t in remaining.items() if t not in results}
+
+            # Log 1 incident ONLY when transport/block errors prevented resolving remaining tokens
+            # (purely unlisted tokens fall through silently without error spam).
+            if remaining and errors:
+                await self._log_incident_once(
+                    "all_failed",
+                    f"All active price sources failed ({'; '.join(errors)}) for {sorted(remaining.values())}",
+                )
+
+            # Serve <1h stale quotes for any unresolved tokens; >=1h returns None (hides $)
+            for tok in remaining.values():
+                stale_q = self.get_cached_quote(tok, now_utc=now)
+                if stale_q is not None:
+                    results[tok] = stale_q
+            return results
 
     def status_summary(self, now_utc: datetime | None = None) -> dict[str, Any]:
         """Secret-free status snapshot for Admin Stats & diagnostics."""

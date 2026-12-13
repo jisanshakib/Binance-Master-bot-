@@ -1,18 +1,300 @@
-"""Reply Keyboard UI helpers & durable per-user session state (ZERO inline buttons)."""
+"""Reply Keyboard UI helpers & durable per-user single-screen state (ZERO inline buttons)."""
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import re
+import weakref
 from datetime import datetime, timezone
 from typing import Any
 
 from telegram import ReplyKeyboardMarkup, Update
 from telegram.constants import ParseMode
-from telegram.error import BadRequest
+from telegram.error import BadRequest, Forbidden, TelegramError
 
 from bot.formatting import strip_html_to_plain_text
 
 logger = logging.getLogger(__name__)
+TELEGRAM_MAX_MESSAGE_LEN = 4096
+TELEGRAM_DELETE_MAX_AGE_SECONDS = 48 * 3600  # Telegram bots can only delete own messages <48h old
+_SIMPLE_TAG_RE = re.compile(r"<(/?)(b|i|u|s|code|pre|a)\b[^>]*>", re.IGNORECASE)
+
+# Per-user screen transition locks (reclaimed automatically when idle) so rapid taps
+# serialize cleanly and never leave orphan bot screen messages.
+_USER_SCREEN_LOCKS: "weakref.WeakValueDictionary[int, asyncio.Lock]" = weakref.WeakValueDictionary()
+
+
+def _get_user_screen_lock(user_id: int) -> asyncio.Lock:
+    uid = int(user_id)
+    lock = _USER_SCREEN_LOCKS.get(uid)
+    if lock is None:
+        lock = asyncio.Lock()
+        _USER_SCREEN_LOCKS[uid] = lock
+    return lock
+
+
+def _ensure_utc(dt: datetime | str | None) -> datetime | None:
+    if dt is None:
+        return None
+    if isinstance(dt, str):
+        try:
+            dt = datetime.fromisoformat(dt.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if not isinstance(dt, datetime):
+        return None
+    return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _is_within_delete_window(sent_at: datetime | None, now_utc: datetime) -> bool:
+    """Return True if a bot screen message is within Telegram's 48h deletion window."""
+    if sent_at is None:
+        return True
+    sent_utc = _ensure_utc(sent_at)
+    if sent_utc is None:
+        return True
+    age_seconds = (now_utc - sent_utc).total_seconds()
+    return age_seconds < TELEGRAM_DELETE_MAX_AGE_SECONDS
+
+
+def _extract_screen_tracking(
+    session: dict[str, Any] | None,
+) -> tuple[int | None, datetime | None, list[tuple[int, datetime | None]], str | None, list[list[str]] | None]:
+    """Extract persisted screen_message_id, sent_at, extra transient IDs, screen, and keyboard_rows."""
+    if not session:
+        return None, None, [], None, None
+    st = session.get("state_json") or {}
+    raw_mid = session.get("screen_message_id")
+    if raw_mid is None and isinstance(st, dict):
+        raw_mid = st.get("_screen_msg_id")
+    msg_id: int | None = None
+    if raw_mid is not None:
+        try:
+            msg_id = int(raw_mid)
+        except (TypeError, ValueError):
+            msg_id = None
+
+    raw_ts = session.get("screen_message_sent_at")
+    if raw_ts is None and isinstance(st, dict):
+        raw_ts = st.get("_screen_msg_sent_at")
+    sent_at = _ensure_utc(raw_ts)
+
+    extras: list[tuple[int, datetime | None]] = []
+    if isinstance(st, dict):
+        for item in st.get("_extra_screen_msgs") or []:
+            if isinstance(item, dict) and item.get("id") is not None:
+                try:
+                    extras.append((int(item["id"]), _ensure_utc(item.get("sent_at"))))
+                except (TypeError, ValueError):
+                    continue
+            elif isinstance(item, int):
+                extras.append((item, None))
+
+    prev_screen = session.get("screen")
+    prev_rows = session.get("keyboard_rows")
+    return msg_id, sent_at, extras, prev_screen, prev_rows
+
+
+async def _load_raw_user_session(
+    db: Any,
+    user_id: int,
+    cache: Any | None = None,
+) -> dict[str, Any] | None:
+    """Load persisted session without discarding expired-TTL rows (so <48h screen_message_id still deletes)."""
+    if cache is not None:
+        hit, cached = cache.get_session(user_id)
+        if hit and cached is not None:
+            return cached
+    if db is None or not hasattr(db, "get_user_session"):
+        return None
+    try:
+        return await db.get_user_session(user_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Could not load raw session for single-screen tracking (uid=%s): %s", user_id, type(exc).__name__)
+        return None
+
+
+async def _safe_delete_screen_message(bot: Any, chat_id: int, message_id: int) -> bool:
+    """Delete an older bot screen message silently; ignore already-deleted/48h/Telegram errors."""
+    if bot is None or not hasattr(bot, "delete_message"):
+        return False
+    try:
+        await bot.delete_message(chat_id=chat_id, message_id=int(message_id))
+        return True
+    except (BadRequest, Forbidden, TelegramError) as exc:
+        logger.debug(
+            "Ignored screen delete failure (chat_id=%s msg_id=%s): %s",
+            chat_id,
+            message_id,
+            exc,
+        )
+        return False
+    except Exception as exc:  # noqa: BLE001
+        logger.debug(
+            "Ignored unexpected screen delete error (chat_id=%s msg_id=%s): %s",
+            chat_id,
+            message_id,
+            type(exc).__name__,
+        )
+        return False
+
+
+def _resolve_chat_id(update: Any, user_id: int) -> int:
+    chat = getattr(update, "effective_chat", None)
+    if chat is not None and getattr(chat, "id", None) is not None:
+        return int(chat.id)
+    msg = getattr(update, "effective_message", None)
+    if msg is not None and getattr(msg, "chat_id", None) is not None:
+        return int(msg.chat_id)
+    return int(user_id)
+
+
+def _extract_sent_message_id(sent_msg: Any) -> int | None:
+    if sent_msg is None:
+        return None
+    mid = getattr(sent_msg, "message_id", None)
+    if mid is None and isinstance(sent_msg, dict):
+        mid = sent_msg.get("message_id")
+    if mid is None:
+        return None
+    try:
+        return int(mid)
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_not_modified_error(exc: Exception) -> bool:
+    return "message is not modified" in str(exc).lower()
+
+
+async def _try_edit_screen_in_place(
+    bot: Any,
+    chat_id: int,
+    message_id: int,
+    text: str,
+    *,
+    parse_mode: str | None = ParseMode.HTML,
+    error_log: Any | None = None,
+    component: str = "telegram",
+) -> tuple[bool, Any]:
+    """Attempt to edit an existing screen message in place (only valid when ReplyKeyboard is unchanged).
+
+    Returns (succeeded, edited_message_or_none). Falls back cleanly to False on any edit restriction.
+    """
+    if bot is None or not hasattr(bot, "edit_message_text"):
+        return False, None
+    safe_text = _cap_telegram_text(text, is_html=(parse_mode == ParseMode.HTML))
+    try:
+        res = await bot.edit_message_text(
+            chat_id=chat_id,
+            message_id=int(message_id),
+            text=safe_text,
+            parse_mode=parse_mode,
+            disable_web_page_preview=True,
+        )
+        return True, res
+    except BadRequest as exc:
+        if _is_not_modified_error(exc):
+            return True, None
+        if parse_mode == ParseMode.HTML and _is_html_entity_error(exc):
+            logger.warning(
+                "Telegram HTML entity error editing %s (%s); retrying plain text",
+                component,
+                exc,
+            )
+            if error_log is not None:
+                try:
+                    await error_log.log(
+                        severity="WARNING",
+                        component=component,
+                        error_type="TelegramHtmlEntityError",
+                        message=f"Telegram HTML entity error editing {component}: {exc}",
+                        exc=exc,
+                        bot_action="stripped HTML tags and retried in-place edit",
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            plain_text = _cap_telegram_text(strip_html_to_plain_text(safe_text), is_html=False)
+            try:
+                res = await bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=int(message_id),
+                    text=plain_text,
+                    parse_mode=None,
+                    disable_web_page_preview=True,
+                )
+                return True, res
+            except BadRequest as exc2:
+                if _is_not_modified_error(exc2):
+                    return True, None
+                return False, None
+            except Exception:  # noqa: BLE001
+                return False, None
+        return False, None
+    except Exception:  # noqa: BLE001
+        return False, None
+
+
+async def _delete_previous_screen_messages(
+    bot: Any,
+    chat_id: int,
+    *,
+    candidates: list[tuple[int, datetime | None]],
+    keep_message_id: int | None,
+    now_utc: datetime,
+) -> None:
+    seen: set[int] = set()
+    for mid, sent_at in candidates:
+        if mid is None or mid == keep_message_id or mid in seen:
+            continue
+        seen.add(mid)
+        if not _is_within_delete_window(sent_at, now_utc):
+            logger.debug(
+                "Skipping delete of screen msg_id=%s in chat_id=%s (>=48h Telegram limit)",
+                mid,
+                chat_id,
+            )
+            continue
+        await _safe_delete_screen_message(bot, chat_id, mid)
+
+
+def _close_open_html_tags(snippet: str) -> str:
+    """Close any unclosed Telegram HTML tags left after a hard length truncation."""
+    # Drop any incomplete trailing '<...' tag fragment
+    last_lt = snippet.rfind("<")
+    last_gt = snippet.rfind(">")
+    if last_lt > last_gt:
+        snippet = snippet[:last_lt]
+    # Drop any incomplete trailing HTML entity like '&am'
+    snippet = re.sub(r"&[A-Za-z0-9#]{0,10}$", "", snippet)
+    stack: list[str] = []
+    for m in _SIMPLE_TAG_RE.finditer(snippet):
+        is_close = m.group(1) == "/"
+        tag = m.group(2).lower()
+        if not is_close:
+            stack.append(tag)
+        elif stack and tag in stack:
+            while stack:
+                top = stack.pop()
+                if top == tag:
+                    break
+    if stack:
+        snippet += "".join(f"</{tag}>" for tag in reversed(stack))
+    return snippet
+
+
+def _cap_telegram_text(text: str, *, is_html: bool, max_len: int = TELEGRAM_MAX_MESSAGE_LEN) -> str:
+    if len(text) <= max_len:
+        return text
+    suffix = "\n..."
+    budget = max(64, max_len - len(suffix) - (32 if is_html else 0))
+    cut = text[:budget]
+    if "\n" in cut:
+        cut = cut.rsplit("\n", 1)[0]
+    if is_html:
+        cut = _close_open_html_tags(cut)
+    return (cut + suffix)[:max_len]
 
 
 def _is_html_entity_error(exc: Exception) -> bool:
@@ -29,10 +311,11 @@ async def send_html_reply_safe(
     error_log: Any | None = None,
     component: str = "telegram",
 ) -> Any:
-    """Send Telegram HTML reply with preview disabled; on entity error, fall back to plain text without raw URL."""
+    """Send Telegram HTML reply with preview disabled; cap <=4096 chars and fall back cleanly on entity error."""
+    safe_text = _cap_telegram_text(text, is_html=(parse_mode == ParseMode.HTML))
     try:
         return await message.reply_text(
-            text=text,
+            text=safe_text,
             parse_mode=parse_mode,
             reply_markup=reply_markup,
             disable_web_page_preview=True,
@@ -59,7 +342,7 @@ async def send_html_reply_safe(
                     )
                 except Exception:  # noqa: BLE001
                     logger.debug("Could not write TelegramHtmlEntityError to error_log")
-            plain_text = strip_html_to_plain_text(text)
+            plain_text = _cap_telegram_text(strip_html_to_plain_text(safe_text), is_html=False)
             return await message.reply_text(
                 text=plain_text,
                 parse_mode=None,
@@ -150,6 +433,67 @@ async def load_user_session(
     return session
 
 
+async def _save_session_with_screen_msg(
+    db: Any,
+    user_id: int,
+    *,
+    screen: str,
+    language: str | None,
+    button_map: dict[str, Any],
+    keyboard_rows: list[list[str]],
+    state_json: dict[str, Any],
+    ttl_seconds: int,
+    screen_message_id: int | None,
+    screen_message_sent_at: datetime | None,
+) -> dict[str, Any]:
+    clean_state = dict(state_json or {})
+    clean_state.pop("_extra_screen_msgs", None)
+    if screen_message_id is not None:
+        clean_state["_screen_msg_id"] = int(screen_message_id)
+    else:
+        clean_state.pop("_screen_msg_id", None)
+    if isinstance(screen_message_sent_at, datetime):
+        clean_state["_screen_msg_sent_at"] = screen_message_sent_at.astimezone(timezone.utc).isoformat()
+    else:
+        clean_state.pop("_screen_msg_sent_at", None)
+    try:
+        return await db.save_user_session(
+            user_id,
+            screen=screen,
+            language=language,
+            button_map=button_map,
+            keyboard_rows=keyboard_rows,
+            state_json=clean_state,
+            ttl_seconds=ttl_seconds,
+            screen_message_id=screen_message_id,
+            screen_message_sent_at=screen_message_sent_at,
+        )
+    except TypeError:
+        # Compatibility with minimal mock DBs in unit tests
+        return await db.save_user_session(
+            user_id,
+            screen=screen,
+            language=language,
+            button_map=button_map,
+            keyboard_rows=keyboard_rows,
+            state_json=clean_state,
+            ttl_seconds=ttl_seconds,
+        )
+
+
+def _parse_extra_screen_msgs(raw_extras: Any) -> list[tuple[int, datetime | None]]:
+    out: list[tuple[int, datetime | None]] = []
+    for item in raw_extras or []:
+        if isinstance(item, dict) and item.get("id") is not None:
+            try:
+                out.append((int(item["id"]), _ensure_utc(item.get("sent_at"))))
+            except (TypeError, ValueError):
+                continue
+        elif isinstance(item, int):
+            out.append((item, None))
+    return out
+
+
 async def show_screen(
     update: Update,
     context: Any,
@@ -163,31 +507,255 @@ async def show_screen(
     ttl_seconds: int = 86_400,
     one_time: bool = False,
     parse_mode: str | None = ParseMode.HTML,
+    prefer_edit: bool = False,
+    now_utc: datetime | None = None,
 ) -> Any:
-    """Persist per-user screen + exact label->action mapping in DB/cache and send ReplyKeyboard."""
+    """Single-screen navigation: prefer edit-in-place when enabled & ReplyKeyboard unchanged, else send new + delete old.
+
+    Persists current screen_message_id + sent_at per user across restarts (with zero extra DB reads),
+    never deletes notifications or user messages, and silently ignores >=48h or already-deleted messages.
+    """
     db = context.bot_data["db"]
     cache = context.bot_data.get("cache")
+    bot = getattr(context, "bot", None)
     user_id = update.effective_user.id
-
-    session = await db.save_user_session(
-        user_id,
-        screen=screen,
-        language=lang,
-        button_map=button_map,
-        keyboard_rows=rows,
-        state_json=state_json or {},
-        ttl_seconds=ttl_seconds,
-    )
-    if cache is not None:
-        cache.set_session(user_id, session)
-
-    kb = build_reply_keyboard(rows, one_time=one_time)
+    chat_id = _resolve_chat_id(update, user_id)
+    now_dt = _ensure_utc(now_utc) or datetime.now(timezone.utc)
     error_log = context.bot_data.get("error_log") if hasattr(context, "bot_data") else None
-    return await send_html_reply_safe(
-        update.effective_message,
-        text,
-        parse_mode=parse_mode,
-        reply_markup=kb,
-        error_log=error_log,
-        component="telegram",
-    )
+    incoming_txt = (getattr(update.effective_message, "text", None) or "").strip()
+    is_slash_cmd = incoming_txt.startswith("/")
+
+    async with _get_user_screen_lock(user_id):
+        # Optional edit-in-place path (only possible when ReplyKeyboard does not change;
+        # Telegram editMessageText cannot attach or modify ReplyKeyboardMarkup).
+        if prefer_edit and not is_slash_cmd and not one_time and bot is not None and hasattr(bot, "edit_message_text"):
+            prev_session = await _load_raw_user_session(db, user_id, cache)
+            prev_mid, prev_sent_at, extra_msgs, prev_screen, prev_rows = _extract_screen_tracking(
+                prev_session
+            )
+            if (
+                prev_mid is not None
+                and prev_screen == screen
+                and prev_rows == rows
+                and _is_within_delete_window(prev_sent_at, now_dt)
+            ):
+                edited_ok, edited_msg = await _try_edit_screen_in_place(
+                    bot,
+                    chat_id,
+                    prev_mid,
+                    text,
+                    parse_mode=parse_mode,
+                    error_log=error_log,
+                    component="telegram",
+                )
+                if edited_ok:
+                    if extra_msgs:
+                        await _delete_previous_screen_messages(
+                            bot,
+                            chat_id,
+                            candidates=extra_msgs,
+                            keep_message_id=prev_mid,
+                            now_utc=now_dt,
+                        )
+                    session = await _save_session_with_screen_msg(
+                        db,
+                        user_id,
+                        screen=screen,
+                        language=lang,
+                        button_map=button_map,
+                        keyboard_rows=rows,
+                        state_json=state_json or {},
+                        ttl_seconds=ttl_seconds,
+                        screen_message_id=prev_mid,
+                        screen_message_sent_at=prev_sent_at or now_dt,
+                    )
+                    session.pop("_prev_screen_message_id", None)
+                    session.pop("_prev_screen_message_sent_at", None)
+                    session.pop("_prev_extra_screen_msgs", None)
+                    if cache is not None:
+                        cache.set_session(user_id, session)
+                    return edited_msg
+
+        # Capture any cached previous screen ID as fallback for minimal mock DBs (0 DB reads)
+        cached_prev_session = None
+        if cache is not None:
+            hit, c_val = cache.get_session(user_id)
+            if hit:
+                cached_prev_session = c_val
+
+        # Standard single-screen transition: send new screen FIRST, persist & atomically fetch previous ID, then delete old
+        kb = build_reply_keyboard(rows, one_time=one_time)
+        sent_msg = await send_html_reply_safe(
+            update.effective_message,
+            text,
+            parse_mode=parse_mode,
+            reply_markup=kb,
+            error_log=error_log,
+            component="telegram",
+        )
+        new_mid = _extract_sent_message_id(sent_msg)
+        new_sent_at = now_dt if new_mid is not None else None
+
+        session = await _save_session_with_screen_msg(
+            db,
+            user_id,
+            screen=screen,
+            language=lang,
+            button_map=button_map,
+            keyboard_rows=rows,
+            state_json=state_json or {},
+            ttl_seconds=ttl_seconds,
+            screen_message_id=new_mid,
+            screen_message_sent_at=new_sent_at,
+        )
+
+        # Pop atomic previous-screen metadata returned by DB CTE (0 extra DB reads, restart-safe!)
+        has_db_prev = (
+            "_prev_screen_message_id" in session
+            or "_prev_screen_message_sent_at" in session
+            or "_prev_extra_screen_msgs" in session
+        )
+        raw_prev_mid = session.pop("_prev_screen_message_id", None)
+        raw_prev_ts = session.pop("_prev_screen_message_sent_at", None)
+        raw_prev_extras = session.pop("_prev_extra_screen_msgs", None)
+
+        prev_mid: int | None = None
+        prev_sent_at: datetime | None = None
+        extra_msgs: list[tuple[int, datetime | None]] = []
+        if has_db_prev:
+            if raw_prev_mid is not None:
+                try:
+                    prev_mid = int(raw_prev_mid)
+                except (TypeError, ValueError):
+                    prev_mid = None
+            prev_sent_at = _ensure_utc(raw_prev_ts)
+            extra_msgs = _parse_extra_screen_msgs(raw_prev_extras)
+        elif cached_prev_session is not None:
+            prev_mid, prev_sent_at, extra_msgs, _, _ = _extract_screen_tracking(cached_prev_session)
+
+        if cache is not None:
+            cache.set_session(user_id, session)
+
+        to_delete: list[tuple[int, datetime | None]] = []
+        if prev_mid is not None:
+            to_delete.append((prev_mid, prev_sent_at))
+        if extra_msgs:
+            to_delete.extend(extra_msgs)
+        if to_delete:
+            await _delete_previous_screen_messages(
+                bot,
+                chat_id,
+                candidates=to_delete,
+                keep_message_id=new_mid,
+                now_utc=now_dt,
+            )
+
+        return sent_msg
+
+
+async def send_transient_screen(
+    update: Update,
+    context: Any,
+    text: str,
+    *,
+    parse_mode: str | None = ParseMode.HTML,
+    now_utc: datetime | None = None,
+) -> Any:
+    """Replace current bot screen with a transient progress or validation prompt WITHOUT changing session screen/button_map."""
+    if update.effective_user is None or update.effective_message is None:
+        return None
+    bot_data = context.bot_data if hasattr(context, "bot_data") and isinstance(context.bot_data, dict) else {}
+    db = bot_data.get("db")
+    cache = bot_data.get("cache")
+    bot = getattr(context, "bot", None)
+    error_log = bot_data.get("error_log")
+    user_id = update.effective_user.id
+    chat_id = _resolve_chat_id(update, user_id)
+    now_dt = _ensure_utc(now_utc) or datetime.now(timezone.utc)
+
+    async with _get_user_screen_lock(user_id):
+        prev_session = await _load_raw_user_session(db, user_id, cache)
+        prev_mid, prev_sent_at, extra_msgs, _, _ = _extract_screen_tracking(prev_session)
+
+        sent_msg = await send_html_reply_safe(
+            update.effective_message,
+            text,
+            parse_mode=parse_mode,
+            reply_markup=None,
+            error_log=error_log,
+            component="telegram",
+        )
+        new_mid = _extract_sent_message_id(sent_msg)
+        new_sent_at = now_dt if new_mid is not None else None
+
+        to_delete: list[tuple[int, datetime | None]] = []
+        if prev_mid is not None:
+            to_delete.append((prev_mid, prev_sent_at))
+        if extra_msgs:
+            to_delete.extend(extra_msgs)
+        if to_delete:
+            await _delete_previous_screen_messages(
+                bot,
+                chat_id,
+                candidates=to_delete,
+                keep_message_id=new_mid,
+                now_utc=now_dt,
+            )
+
+        if db is not None and new_mid is not None and hasattr(db, "update_user_session_screen_message"):
+            try:
+                updated = await db.update_user_session_screen_message(
+                    user_id,
+                    screen_message_id=new_mid,
+                    screen_message_sent_at=new_sent_at,
+                    extra_delete_ids=[],
+                )
+                if cache is not None and updated is not None:
+                    cache.set_session(user_id, updated)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Could not persist transient screen msg id (uid=%s): %s", user_id, type(exc).__name__)
+
+        return sent_msg
+
+
+async def track_extra_screen_message(
+    context: Any,
+    user_id: int,
+    sent_msg: Any,
+    *,
+    now_utc: datetime | None = None,
+) -> None:
+    """Register an auxiliary notice (e.g. rate-limit pause notice) for cleanup on the user's next screen navigation.
+
+    Does NOT delete the user's current active screen and does NOT alter session screen/button_map.
+    """
+    mid = _extract_sent_message_id(sent_msg)
+    if mid is None:
+        return
+    bot_data = context.bot_data if hasattr(context, "bot_data") and isinstance(context.bot_data, dict) else {}
+    db = bot_data.get("db")
+    cache = bot_data.get("cache")
+    now_dt = _ensure_utc(now_utc) or datetime.now(timezone.utc)
+    if db is None or not hasattr(db, "update_user_session_screen_message"):
+        return
+    async with _get_user_screen_lock(user_id):
+        prev_session = await _load_raw_user_session(db, user_id, cache)
+        _, _, extra_msgs, _, _ = _extract_screen_tracking(prev_session)
+        new_extras: list[dict[str, Any]] = [
+            {
+                "id": int(em_id),
+                "sent_at": em_ts.astimezone(timezone.utc).isoformat() if isinstance(em_ts, datetime) else None,
+            }
+            for em_id, em_ts in extra_msgs
+            if em_id != mid
+        ]
+        new_extras.append({"id": int(mid), "sent_at": now_dt.isoformat()})
+        try:
+            updated = await db.update_user_session_screen_message(
+                user_id,
+                extra_delete_ids=new_extras[-10:],
+            )
+            if cache is not None and updated is not None:
+                cache.set_session(user_id, updated)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Could not persist extra screen msg id (uid=%s): %s", user_id, type(exc).__name__)

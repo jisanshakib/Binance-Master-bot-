@@ -48,7 +48,12 @@ REQUIRED_TABLES: tuple[str, ...] = (
 )
 
 REQUIRED_COLUMNS_BY_TABLE: dict[str, tuple[str, ...]] = {
-    "users": ("id", "username", "language", "notifications_on", "is_blocked", "created_at", "last_seen_at"),
+    "users": (
+        "id", "username", "language", "notifications_on",
+        "sub_binance_internal", "sub_binance_web3", "sub_binance_alpha",
+        "sub_alpha_claim",
+        "is_blocked", "created_at", "last_seen_at",
+    ),
     "admins": ("user_id", "username", "role", "appointed_by", "appointed_at"),
     "categories": ("id", "key", "name_bn", "name_en", "sort_order", "is_visible"),
     "subcategories": ("id", "category_id", "key", "name_bn", "name_en", "sort_order"),
@@ -91,9 +96,20 @@ REQUIRED_COLUMNS_BY_TABLE: dict[str, tuple[str, ...]] = {
     ),
     "user_sessions": (
         "user_id", "screen", "language", "button_map", "keyboard_rows",
-        "state_json", "updated_at", "expires_at",
+        "state_json", "screen_message_id", "screen_message_sent_at",
+        "updated_at", "expires_at",
+    ),
+    "user_rate_penalties": (
+        "user_id", "username", "violation_count", "paused_until",
+        "last_violation_at", "penalties_today", "penalties_today_date", "updated_at",
+    ),
+    "event_retention_tombstones": (
+        "source", "source_event_id", "official_url", "event_type",
+        "ended_at", "deleted_at",
     ),
 }
+
+_UNSET: Any = object()
 
 
 def find_missing_columns(
@@ -156,6 +172,29 @@ class Database:
         self.missing_columns: list[str] = []
         self.missing_error_log_components: list[str] = []
         self.schema_warnings: list[str] = []
+
+    def _has_column(self, table: str, column: str) -> bool:
+        return f"{table}.{column}" not in self.missing_columns
+
+    def _record_missing_column(self, table: str, column: str) -> None:
+        key = f"{table}.{column}"
+        if key not in self.missing_columns:
+            self.missing_columns.append(key)
+            warn = (
+                f"Database column {key} is missing; using graceful fallback. "
+                "Re-run db/schema.sql in Supabase SQL Editor (safe, no data loss)."
+            )
+            if warn not in self.schema_warnings:
+                self.schema_warnings.append(warn)
+            logger.warning(warn)
+
+    @staticmethod
+    def _is_undefined_column_error(exc: Exception) -> bool:
+        name = type(exc).__name__.lower()
+        msg = str(exc).lower()
+        return "undefinedcolumn" in name or (
+            "column" in msg and "does not exist" in msg
+        )
 
     def build_connection_kwargs(self) -> dict[str, Any]:
         """Return psycopg v3 connection kwargs safe behind a transaction pooler."""
@@ -390,14 +429,15 @@ class Database:
         async with self._tx() as conn:
             cur = await conn.execute(
                 """
-                UPDATE users
-                SET notifications_on = %s,
-                    is_blocked = CASE WHEN %s THEN false ELSE is_blocked END,
+                INSERT INTO users (id, notifications_on, is_blocked, created_at, last_seen_at)
+                VALUES (%s, %s, false, now(), now())
+                ON CONFLICT (id) DO UPDATE
+                SET notifications_on = EXCLUDED.notifications_on,
+                    is_blocked = CASE WHEN EXCLUDED.notifications_on THEN false ELSE users.is_blocked END,
                     last_seen_at = now()
-                WHERE id = %s
                 RETURNING *
                 """,
-                (enabled, enabled, user_id),
+                (user_id, enabled),
             )
             row = await cur.fetchone()
             return dict(row)
@@ -413,18 +453,96 @@ class Database:
                 (user_id,),
             )
 
-    async def get_notifiable_users(self) -> list[dict[str, Any]]:
-        """Users who started the bot, have notifications ON, and have not blocked it."""
+    CATEGORY_SUB_COLUMNS: dict[str, str] = {
+        "binance_internal": "sub_binance_internal",
+        "binance_web3": "sub_binance_web3",
+        "binance_alpha": "sub_binance_alpha",
+    }
+
+    async def set_user_category_subscription(
+        self, user_id: int, category_key: str, enabled: bool
+    ) -> dict[str, Any]:
+        col = self.CATEGORY_SUB_COLUMNS.get(str(category_key or "").strip().lower())
+        if not col:
+            raise ValueError(f"Unsupported category_key for subscription: {category_key}")
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                f"""
+                INSERT INTO users (id, {col}, last_seen_at)
+                VALUES (%s, %s, now())
+                ON CONFLICT (id) DO UPDATE
+                SET {col} = EXCLUDED.{col},
+                    last_seen_at = now()
+                RETURNING *
+                """,
+                (user_id, bool(enabled)),
+            )
+            row = await cur.fetchone()
+            return dict(row)
+
+    async def set_user_alpha_claim_subscription(
+        self, user_id: int, enabled: bool
+    ) -> dict[str, Any]:
         async with self._tx() as conn:
             cur = await conn.execute(
                 """
-                SELECT id, username, COALESCE(language, 'en') AS language
-                FROM users
-                WHERE notifications_on = true AND is_blocked = false
-                ORDER BY id
-                """
+                INSERT INTO users (id, sub_alpha_claim, last_seen_at)
+                VALUES (%s, %s, now())
+                ON CONFLICT (id) DO UPDATE
+                SET sub_alpha_claim = EXCLUDED.sub_alpha_claim,
+                    last_seen_at = now()
+                RETURNING *
+                """,
+                (user_id, bool(enabled)),
             )
-            return [dict(r) for r in await cur.fetchall()]
+            row = await cur.fetchone()
+            return dict(row)
+
+    async def get_notifiable_users(
+        self,
+        category_key: str | None = None,
+        *,
+        is_alpha_claim: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Users who started the bot, have notifications ON, are not blocked, and subscribed.
+
+        Falls back gracefully if newer users.sub_* columns have not yet been applied via schema.sql.
+        """
+        filter_col: str | None = None
+        if is_alpha_claim:
+            if self._has_column("users", "sub_alpha_claim"):
+                filter_col = "sub_alpha_claim"
+        elif category_key:
+            cand_col = self.CATEGORY_SUB_COLUMNS.get(str(category_key).strip().lower())
+            if cand_col and self._has_column("users", cand_col):
+                filter_col = cand_col
+
+        extra_filter = f" AND COALESCE({filter_col}, true) = true" if filter_col else ""
+        try:
+            async with self._tx() as conn:
+                cur = await conn.execute(
+                    f"""
+                    SELECT id, username, COALESCE(language, 'en') AS language
+                    FROM users
+                    WHERE notifications_on = true AND is_blocked = false{extra_filter}
+                    ORDER BY id
+                    """
+                )
+                return [dict(r) for r in await cur.fetchall()]
+        except Exception as exc:
+            if filter_col and self._is_undefined_column_error(exc):
+                self._record_missing_column("users", filter_col)
+                async with self._tx() as conn:
+                    cur = await conn.execute(
+                        """
+                        SELECT id, username, COALESCE(language, 'en') AS language
+                        FROM users
+                        WHERE notifications_on = true AND is_blocked = false
+                        ORDER BY id
+                        """
+                    )
+                    return [dict(r) for r in await cur.fetchall()]
+            raise
 
     async def get_user_stats(self) -> dict[str, int]:
         async with self._tx() as conn:
@@ -569,36 +687,78 @@ class Database:
             return [dict(r) for r in await cur.fetchall()]
 
     async def get_subcategory(self, subcategory_id: int) -> dict[str, Any] | None:
-        async with self._tx() as conn:
-            cur = await conn.execute(
-                """
-                SELECT s.*, c.key AS category_key, c.name_bn AS category_name_bn,
-                       c.name_en AS category_name_en,
-                       COALESCE(c.is_visible, true) AS category_is_visible
-                FROM subcategories s
-                JOIN categories c ON c.id = s.category_id
-                WHERE s.id = %s
-                """,
-                (subcategory_id,),
-            )
-            row = await cur.fetchone()
-            return dict(row) if row else None
+        use_vis = self._has_column("categories", "is_visible")
+        vis_expr = "COALESCE(c.is_visible, true)" if use_vis else "true"
+        try:
+            async with self._tx() as conn:
+                cur = await conn.execute(
+                    f"""
+                    SELECT s.*, c.key AS category_key, c.name_bn AS category_name_bn,
+                           c.name_en AS category_name_en,
+                           {vis_expr} AS category_is_visible
+                    FROM subcategories s
+                    JOIN categories c ON c.id = s.category_id
+                    WHERE s.id = %s
+                    """,
+                    (subcategory_id,),
+                )
+                row = await cur.fetchone()
+                return dict(row) if row else None
+        except Exception as exc:
+            if use_vis and self._is_undefined_column_error(exc):
+                self._record_missing_column("categories", "is_visible")
+                async with self._tx() as conn:
+                    cur = await conn.execute(
+                        """
+                        SELECT s.*, c.key AS category_key, c.name_bn AS category_name_bn,
+                               c.name_en AS category_name_en,
+                               true AS category_is_visible
+                        FROM subcategories s
+                        JOIN categories c ON c.id = s.category_id
+                        WHERE s.id = %s
+                        """,
+                        (subcategory_id,),
+                    )
+                    row = await cur.fetchone()
+                    return dict(row) if row else None
+            raise
 
     async def get_subcategory_by_key(self, key: str) -> dict[str, Any] | None:
-        async with self._tx() as conn:
-            cur = await conn.execute(
-                """
-                SELECT s.*, c.key AS category_key, c.name_bn AS category_name_bn,
-                       c.name_en AS category_name_en,
-                       COALESCE(c.is_visible, true) AS category_is_visible
-                FROM subcategories s
-                JOIN categories c ON c.id = s.category_id
-                WHERE s.key = %s
-                """,
-                (key,),
-            )
-            row = await cur.fetchone()
-            return dict(row) if row else None
+        use_vis = self._has_column("categories", "is_visible")
+        vis_expr = "COALESCE(c.is_visible, true)" if use_vis else "true"
+        try:
+            async with self._tx() as conn:
+                cur = await conn.execute(
+                    f"""
+                    SELECT s.*, c.key AS category_key, c.name_bn AS category_name_bn,
+                           c.name_en AS category_name_en,
+                           {vis_expr} AS category_is_visible
+                    FROM subcategories s
+                    JOIN categories c ON c.id = s.category_id
+                    WHERE s.key = %s
+                    """,
+                    (key,),
+                )
+                row = await cur.fetchone()
+                return dict(row) if row else None
+        except Exception as exc:
+            if use_vis and self._is_undefined_column_error(exc):
+                self._record_missing_column("categories", "is_visible")
+                async with self._tx() as conn:
+                    cur = await conn.execute(
+                        """
+                        SELECT s.*, c.key AS category_key, c.name_bn AS category_name_bn,
+                               c.name_en AS category_name_en,
+                               true AS category_is_visible
+                        FROM subcategories s
+                        JOIN categories c ON c.id = s.category_id
+                        WHERE s.key = %s
+                        """,
+                        (key,),
+                    )
+                    row = await cur.fetchone()
+                    return dict(row) if row else None
+            raise
 
     # ------------------------------------------------------------------
     # Events & Event Details
@@ -650,13 +810,13 @@ class Database:
     ) -> tuple[dict[str, Any], dict[str, Any]] | None:
         ev_str = _to_uuid_str(event_id)
         fallback = "en" if language == "bn" else "bn"
-        async with self._tx() as conn:
-            cur = await conn.execute(
-                """
+        use_vis = self._has_column("categories", "is_visible")
+        vis_expr = "COALESCE(c.is_visible, true)" if use_vis else "true"
+        sql_tpl = """
                 SELECT e.*,
                        c.id AS category_id,
                        c.key AS category_key,
-                       COALESCE(c.is_visible, true) AS category_is_visible,
+                       {vis_expr} AS category_is_visible,
                        COALESCE(d_req.language, d_fb.language) AS d_language,
                        COALESCE(d_req.title, d_fb.title) AS d_title,
                        COALESCE(d_req.short_title, d_fb.short_title) AS d_short_title,
@@ -673,25 +833,40 @@ class Database:
                     ON d_fb.event_id = e.id AND d_fb.language = %s
                 WHERE e.id = %s::uuid
                 LIMIT 1
-                """,
-                (language, fallback, ev_str),
-            )
-            row = await cur.fetchone()
-            if not row or row.get("d_language") is None:
-                return None
-            ev_dict = dict(row)
-            ev_dict["category_is_visible"] = bool(ev_dict.get("category_is_visible", True))
-            detail = {
-                "event_id": ev_dict["id"],
-                "language": ev_dict.pop("d_language"),
-                "title": ev_dict.pop("d_title") or "",
-                "short_title": ev_dict.pop("d_short_title") or "",
-                "how_to_join": ev_dict.pop("d_how_to_join") or "",
-                "reward_text": ev_dict.pop("d_reward_text") or "",
-                "rank_table_json": ev_dict.pop("d_rank_table_json") or [],
-                "extra_json": ev_dict.pop("d_extra_json") or {},
-            }
-            return ev_dict, detail
+                """
+        try:
+            async with self._tx() as conn:
+                cur = await conn.execute(
+                    sql_tpl.format(vis_expr=vis_expr),
+                    (language, fallback, ev_str),
+                )
+                row = await cur.fetchone()
+        except Exception as exc:
+            if use_vis and self._is_undefined_column_error(exc):
+                self._record_missing_column("categories", "is_visible")
+                async with self._tx() as conn:
+                    cur = await conn.execute(
+                        sql_tpl.format(vis_expr="true"),
+                        (language, fallback, ev_str),
+                    )
+                    row = await cur.fetchone()
+            else:
+                raise
+        if not row or row.get("d_language") is None:
+            return None
+        ev_dict = dict(row)
+        ev_dict["category_is_visible"] = bool(ev_dict.get("category_is_visible", True))
+        detail = {
+            "event_id": ev_dict["id"],
+            "language": ev_dict.pop("d_language"),
+            "title": ev_dict.pop("d_title") or "",
+            "short_title": ev_dict.pop("d_short_title") or "",
+            "how_to_join": ev_dict.pop("d_how_to_join") or "",
+            "reward_text": ev_dict.pop("d_reward_text") or "",
+            "rank_table_json": ev_dict.pop("d_rank_table_json") or [],
+            "extra_json": ev_dict.pop("d_extra_json") or {},
+        }
+        return ev_dict, detail
 
     async def list_visible_events_for_subcategory(
         self,
@@ -706,9 +881,9 @@ class Database:
         """
         now_dt = now_utc or datetime.now(timezone.utc)
         ended_cutoff = now_dt - timedelta(days=7)
-        async with self._tx() as conn:
-            cur = await conn.execute(
-                """
+        use_vis = self._has_column("categories", "is_visible")
+        vis_clause = "AND c.is_visible = true" if use_vis else ""
+        sql_tpl = """
                 SELECT e.*,
                        COALESCE(d_req.title, d_en.title) AS d_title,
                        COALESCE(d_req.short_title, d_en.short_title) AS d_short_title,
@@ -724,7 +899,7 @@ class Database:
                 LEFT JOIN event_details d_en
                     ON d_en.event_id = e.id AND d_en.language = 'en'
                 WHERE e.subcategory_id = %s
-                  AND c.is_visible = true
+                  {vis_clause}
                   AND e.is_hidden = false
                   AND e.needs_review = false
                   AND e.status IN ('running', 'upcoming', 'ended')
@@ -739,23 +914,40 @@ class Database:
                     CASE WHEN e.status = 'running' THEN e.end_at END ASC,
                     CASE WHEN e.status = 'upcoming' THEN e.start_at END ASC,
                     CASE WHEN e.status = 'ended' THEN e.end_at END DESC
-                """,
-                (language, subcategory_id, ended_cutoff),
-            )
-            results: list[tuple[dict[str, Any], dict[str, Any]]] = []
-            for row in await cur.fetchall():
-                detail = {
-                    "event_id": row["id"],
-                    "language": language,
-                    "title": row.pop("d_title") or "",
-                    "short_title": row.pop("d_short_title") or "",
-                    "how_to_join": row.pop("d_how_to_join") or "",
-                    "reward_text": row.pop("d_reward_text") or "",
-                    "rank_table_json": row.pop("d_rank_table_json") or [],
-                    "extra_json": row.pop("d_extra_json") or {},
-                }
-                results.append((dict(row), detail))
-            return results
+                """
+        try:
+            async with self._tx() as conn:
+                cur = await conn.execute(
+                    sql_tpl.format(vis_clause=vis_clause),
+                    (language, subcategory_id, ended_cutoff),
+                )
+                rows = await cur.fetchall()
+        except Exception as exc:
+            if use_vis and self._is_undefined_column_error(exc):
+                self._record_missing_column("categories", "is_visible")
+                async with self._tx() as conn:
+                    cur = await conn.execute(
+                        sql_tpl.format(vis_clause=""),
+                        (language, subcategory_id, ended_cutoff),
+                    )
+                    rows = await cur.fetchall()
+            else:
+                raise
+        results: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        for raw_row in rows:
+            row = dict(raw_row)
+            detail = {
+                "event_id": row["id"],
+                "language": language,
+                "title": row.pop("d_title") or "",
+                "short_title": row.pop("d_short_title") or "",
+                "how_to_join": row.pop("d_how_to_join") or "",
+                "reward_text": row.pop("d_reward_text") or "",
+                "rank_table_json": row.pop("d_rank_table_json") or [],
+                "extra_json": row.pop("d_extra_json") or {},
+            }
+            results.append((row, detail))
+        return results
 
     async def list_events_for_admin(
         self, status_filter: str = "running", language: str = "en"
@@ -881,9 +1073,9 @@ class Database:
         self, language: str
     ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
         """Single-JOIN fetch of running Spot Trading Tournament events with details (soonest ending first)."""
-        async with self._tx() as conn:
-            cur = await conn.execute(
-                """
+        use_vis = self._has_column("categories", "is_visible")
+        vis_clause = "AND c.is_visible = true" if use_vis else ""
+        sql_tpl = """
                 SELECT e.*,
                        COALESCE(d_req.title, d_en.title) AS d_title,
                        COALESCE(d_req.short_title, d_en.short_title) AS d_short_title,
@@ -900,27 +1092,38 @@ class Database:
                     ON d_en.event_id = e.id AND d_en.language = 'en'
                 WHERE e.event_type = 'spot_tournament'
                   AND e.status = 'running'
-                  AND c.is_visible = true
+                  {vis_clause}
                   AND e.is_hidden = false
                   AND e.needs_review = false
                 ORDER BY e.end_at ASC
-                """,
-                (language,),
-            )
-            results: list[tuple[dict[str, Any], dict[str, Any]]] = []
-            for row in await cur.fetchall():
-                detail = {
-                    "event_id": row["id"],
-                    "language": language,
-                    "title": row.pop("d_title") or "",
-                    "short_title": row.pop("d_short_title") or "",
-                    "how_to_join": row.pop("d_how_to_join") or "",
-                    "reward_text": row.pop("d_reward_text") or "",
-                    "rank_table_json": row.pop("d_rank_table_json") or [],
-                    "extra_json": row.pop("d_extra_json") or {},
-                }
-                results.append((dict(row), detail))
-            return results
+                """
+        try:
+            async with self._tx() as conn:
+                cur = await conn.execute(sql_tpl.format(vis_clause=vis_clause), (language,))
+                rows = await cur.fetchall()
+        except Exception as exc:
+            if use_vis and self._is_undefined_column_error(exc):
+                self._record_missing_column("categories", "is_visible")
+                async with self._tx() as conn:
+                    cur = await conn.execute(sql_tpl.format(vis_clause=""), (language,))
+                    rows = await cur.fetchall()
+            else:
+                raise
+        results: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        for raw_row in rows:
+            row = dict(raw_row)
+            detail = {
+                "event_id": row["id"],
+                "language": language,
+                "title": row.pop("d_title") or "",
+                "short_title": row.pop("d_short_title") or "",
+                "how_to_join": row.pop("d_how_to_join") or "",
+                "reward_text": row.pop("d_reward_text") or "",
+                "rank_table_json": row.pop("d_rank_table_json") or [],
+                "extra_json": row.pop("d_extra_json") or {},
+            }
+            results.append((row, detail))
+        return results
 
     async def list_published_non_ended_events(self) -> list[dict[str, Any]]:
         async with self._tx() as conn:
@@ -932,6 +1135,52 @@ class Database:
                   AND needs_review = false
                 ORDER BY end_at ASC
                 """
+            )
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def list_recently_ended_spot_events(
+        self,
+        within_hours: int = 6,
+        now_utc: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return recently ended Spot Tournament events still inside the post-end final-probe window."""
+        now_dt = now_utc or datetime.now(timezone.utc)
+        cutoff = now_dt - timedelta(hours=max(1, int(within_hours)))
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                """
+                SELECT * FROM events
+                WHERE event_type = 'spot_tournament'
+                  AND status = 'ended'
+                  AND is_hidden = false
+                  AND needs_review = false
+                  AND end_at >= %s
+                ORDER BY end_at DESC
+                """,
+                (cutoff,),
+            )
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def list_ended_alpha_events_for_claim_alerts(
+        self,
+        lookback_days: int = 45,
+        now_utc: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return recently ended Alpha Trading events so parsed claim deadline warnings still fire."""
+        now_dt = now_utc or datetime.now(timezone.utc)
+        cutoff = now_dt - timedelta(days=max(1, int(lookback_days)))
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                """
+                SELECT * FROM events
+                WHERE event_type = 'alpha_trading'
+                  AND status = 'ended'
+                  AND is_hidden = false
+                  AND needs_review = false
+                  AND end_at >= %s
+                ORDER BY end_at DESC
+                """,
+                (cutoff,),
             )
             return [dict(r) for r in await cur.fetchall()]
 
@@ -1124,6 +1373,8 @@ class Database:
                 values,
             )
             row = await cur.fetchone()
+            if not row:
+                raise KeyError(f"Event {event_id} not found")
             return dict(row)
 
     async def upsert_event_detail(
@@ -1268,7 +1519,7 @@ class Database:
                 JOIN events e ON e.id = v.event_id
                 WHERE e.status IN ('running', 'upcoming')
                   AND e.is_hidden = false
-                  AND e.status != 'deleted'
+                  AND e.needs_review = false
                 """
             )
             return [dict(r) for r in await cur.fetchall()]
@@ -1276,34 +1527,31 @@ class Database:
     async def insert_defi_mints_batch(
         self, event_id: str | UUID, mints: list[dict[str, Any]]
     ) -> int:
-        """Insert mint events deduplicated by (event_id, tx_hash, log_index)."""
+        """Insert mint events deduplicated by (event_id, tx_hash, log_index) in a single set-based query."""
         if not mints:
             return 0
         ev_str = _to_uuid_str(event_id)
-        inserted = 0
+        tx_hashes = [str(m["tx_hash"]).lower() for m in mints]
+        log_indices = [int(m["log_index"]) for m in mints]
+        block_numbers = [int(m["block_number"]) for m in mints]
+        recipients = [str(m["recipient"]).lower() for m in mints]
+        amounts = [Decimal(str(m["amount_raw"])) for m in mints]
         async with self._tx() as conn:
-            async with conn.cursor() as cur:
-                for m in mints:
-                    await cur.execute(
-                        """
-                        INSERT INTO defi_mints (
-                            event_id, tx_hash, log_index, block_number,
-                            recipient, amount_raw, first_seen_at
-                        )
-                        VALUES (%s::uuid, lower(%s), %s, %s, lower(%s), %s, now())
-                        ON CONFLICT (event_id, tx_hash, log_index) DO NOTHING
-                        """,
-                        (
-                            ev_str,
-                            m["tx_hash"],
-                            int(m["log_index"]),
-                            int(m["block_number"]),
-                            m["recipient"],
-                            Decimal(str(m["amount_raw"])),
-                        ),
-                    )
-                    inserted += cur.rowcount
-        return inserted
+            cur = await conn.execute(
+                """
+                INSERT INTO defi_mints (
+                    event_id, tx_hash, log_index, block_number,
+                    recipient, amount_raw, first_seen_at
+                )
+                SELECT %s::uuid, u.tx_hash, u.log_index, u.block_number, u.recipient, u.amount_raw, now()
+                FROM unnest(
+                    %s::text[], %s::int[], %s::bigint[], %s::text[], %s::numeric[]
+                ) AS u(tx_hash, log_index, block_number, recipient, amount_raw)
+                ON CONFLICT (event_id, tx_hash, log_index) DO NOTHING
+                """,
+                (ev_str, tx_hashes, log_indices, block_numbers, recipients, amounts),
+            )
+            return int(cur.rowcount or 0)
 
     async def update_vault_last_scanned_block(
         self, event_id: str | UUID, last_scanned_block: int
@@ -1389,6 +1637,28 @@ class Database:
             )
             return (await cur.fetchone()) is not None
 
+    async def list_sent_notification_keys_for_events(
+        self, event_ids: list[str | UUID]
+    ) -> set[tuple[str, str, str]]:
+        """Batch-fetch sent (event_id, kind, dedupe_key) tuples for active events in 1 query."""
+        ids = [_to_uuid_str(eid) for eid in event_ids if eid is not None]
+        if not ids:
+            return set()
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                """
+                SELECT event_id::text AS event_id, kind, dedupe_key
+                FROM notifications_log
+                WHERE event_id = ANY(%s::uuid[])
+                  AND dedupe_key IS NOT NULL
+                """,
+                (ids,),
+            )
+            return {
+                (str(r["event_id"]), str(r["kind"]), str(r["dedupe_key"]))
+                for r in await cur.fetchall()
+            }
+
     async def log_notification(
         self,
         event_id: str | UUID | None,
@@ -1400,14 +1670,46 @@ class Database:
         suppressed: bool = False,
         suppressed_reason: str | None = None,
     ) -> None:
+        use_suppressed = self._has_column("notifications_log", "suppressed") and self._has_column(
+            "notifications_log", "suppressed_reason"
+        )
+        if use_suppressed:
+            try:
+                async with self._tx() as conn:
+                    await conn.execute(
+                        """
+                        INSERT INTO notifications_log (
+                            event_id, kind, dedupe_key, sent_at, sent_count, failed_count,
+                            suppressed, suppressed_reason
+                        )
+                        VALUES (%s::uuid, %s, %s, now(), %s, %s, %s, %s)
+                        ON CONFLICT DO NOTHING
+                        """,
+                        (
+                            _to_uuid_str(event_id),
+                            kind,
+                            dedupe_key,
+                            sent_count,
+                            failed_count,
+                            bool(suppressed),
+                            suppressed_reason,
+                        ),
+                    )
+                return
+            except Exception as exc:
+                if self._is_undefined_column_error(exc):
+                    self._record_missing_column("notifications_log", "suppressed")
+                    self._record_missing_column("notifications_log", "suppressed_reason")
+                else:
+                    raise
+
         async with self._tx() as conn:
             await conn.execute(
                 """
                 INSERT INTO notifications_log (
-                    event_id, kind, dedupe_key, sent_at, sent_count, failed_count,
-                    suppressed, suppressed_reason
+                    event_id, kind, dedupe_key, sent_at, sent_count, failed_count
                 )
-                VALUES (%s::uuid, %s, %s, now(), %s, %s, %s, %s)
+                VALUES (%s::uuid, %s, %s, now(), %s, %s)
                 ON CONFLICT DO NOTHING
                 """,
                 (
@@ -1416,8 +1718,6 @@ class Database:
                     dedupe_key,
                     sent_count,
                     failed_count,
-                    bool(suppressed),
-                    suppressed_reason,
                 ),
             )
 
@@ -1533,9 +1833,9 @@ class Database:
                         bot_action = CASE WHEN %s != '' THEN %s ELSE bot_action END,
                         traceback_short = CASE WHEN %s != '' THEN %s ELSE traceback_short END,
                         severity = CASE
-                            WHEN %s = 'CRITICAL' THEN 'CRITICAL'
-                            WHEN severity = 'CRITICAL' THEN 'CRITICAL'
-                            WHEN %s = 'ERROR' THEN 'ERROR'
+                            WHEN %s = 'CRITICAL' OR severity = 'CRITICAL' THEN 'CRITICAL'
+                            WHEN %s = 'ERROR' OR severity = 'ERROR' THEN 'ERROR'
+                            WHEN %s = 'WARNING' OR severity = 'WARNING' THEN 'WARNING'
                             ELSE severity
                         END
                     WHERE id = %s
@@ -1550,11 +1850,13 @@ class Database:
                         traceback_short,
                         severity,
                         severity,
+                        severity,
                         existing["id"],
                     ),
                 )
-                updated = dict(await cur2.fetchone())
-                return updated, False
+                updated_row = await cur2.fetchone()
+                if updated_row is not None:
+                    return dict(updated_row), False
 
             cur3 = await conn.execute(
                 """
@@ -1717,40 +2019,282 @@ class Database:
         keyboard_rows: list[list[str]],
         state_json: dict[str, Any] | None = None,
         ttl_seconds: int = 86_400,
+        screen_message_id: Any = _UNSET,
+        screen_message_sent_at: Any = _UNSET,
     ) -> dict[str, Any]:
         now = datetime.now(timezone.utc)
         expires = now + timedelta(seconds=ttl_seconds)
+        state_payload = dict(state_json or {})
+        update_msg_cols = screen_message_id is not _UNSET or screen_message_sent_at is not _UNSET
+        msg_id_val = None if screen_message_id is _UNSET else screen_message_id
+        msg_ts_val = None if screen_message_sent_at is _UNSET else screen_message_sent_at
+        if update_msg_cols:
+            if msg_id_val is not None:
+                state_payload["_screen_msg_id"] = int(msg_id_val)
+            else:
+                state_payload.pop("_screen_msg_id", None)
+            if isinstance(msg_ts_val, datetime):
+                state_payload["_screen_msg_sent_at"] = msg_ts_val.astimezone(timezone.utc).isoformat()
+            elif msg_ts_val is None:
+                state_payload.pop("_screen_msg_sent_at", None)
+
+        use_msg_cols = (
+            self._has_column("user_sessions", "screen_message_id")
+            and self._has_column("user_sessions", "screen_message_sent_at")
+        )
+
+        if use_msg_cols:
+            try:
+                async with self._tx() as conn:
+                    if update_msg_cols:
+                        cur = await conn.execute(
+                            """
+                            WITH prev AS (
+                                SELECT screen_message_id AS _prev_screen_message_id,
+                                       screen_message_sent_at AS _prev_screen_message_sent_at,
+                                       state_json->>'_screen_msg_id' AS _prev_state_msg_id,
+                                       state_json->>'_screen_msg_sent_at' AS _prev_state_msg_sent_at,
+                                       state_json->'_extra_screen_msgs' AS _prev_extra_screen_msgs
+                                FROM user_sessions
+                                WHERE user_id = %s
+                            ),
+                            upserted AS (
+                                INSERT INTO user_sessions (
+                                    user_id, screen, language, button_map, keyboard_rows,
+                                    state_json, screen_message_id, screen_message_sent_at,
+                                    updated_at, expires_at
+                                )
+                                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                                ON CONFLICT (user_id) DO UPDATE
+                                SET screen = EXCLUDED.screen,
+                                    language = EXCLUDED.language,
+                                    button_map = EXCLUDED.button_map,
+                                    keyboard_rows = EXCLUDED.keyboard_rows,
+                                    state_json = EXCLUDED.state_json,
+                                    screen_message_id = EXCLUDED.screen_message_id,
+                                    screen_message_sent_at = EXCLUDED.screen_message_sent_at,
+                                    updated_at = EXCLUDED.updated_at,
+                                    expires_at = EXCLUDED.expires_at
+                                RETURNING *
+                            )
+                            SELECT u.*,
+                                   p._prev_screen_message_id,
+                                   p._prev_screen_message_sent_at,
+                                   p._prev_state_msg_id,
+                                   p._prev_state_msg_sent_at,
+                                   p._prev_extra_screen_msgs
+                            FROM upserted u
+                            LEFT JOIN prev p ON true
+                            """,
+                            (
+                                user_id,
+                                user_id,
+                                screen,
+                                language,
+                                Jsonb(button_map),
+                                Jsonb(keyboard_rows),
+                                Jsonb(state_payload),
+                                int(msg_id_val) if msg_id_val is not None else None,
+                                msg_ts_val,
+                                now,
+                                expires,
+                            ),
+                        )
+                    else:
+                        # Preserve existing screen_message_id / screen_message_sent_at (e.g. notifications)
+                        cur = await conn.execute(
+                            """
+                            INSERT INTO user_sessions (
+                                user_id, screen, language, button_map, keyboard_rows,
+                                state_json, updated_at, expires_at
+                            )
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                            ON CONFLICT (user_id) DO UPDATE
+                            SET screen = EXCLUDED.screen,
+                                language = EXCLUDED.language,
+                                button_map = EXCLUDED.button_map,
+                                keyboard_rows = EXCLUDED.keyboard_rows,
+                                state_json = EXCLUDED.state_json,
+                                updated_at = EXCLUDED.updated_at,
+                                expires_at = EXCLUDED.expires_at
+                            RETURNING *
+                            """,
+                            (
+                                user_id,
+                                screen,
+                                language,
+                                Jsonb(button_map),
+                                Jsonb(keyboard_rows),
+                                Jsonb(state_payload),
+                                now,
+                                expires,
+                            ),
+                        )
+                    row = await cur.fetchone()
+                    out = dict(row)
+                    if out.get("_prev_screen_message_id") is None and out.get("_prev_state_msg_id") is not None:
+                        try:
+                            out["_prev_screen_message_id"] = int(out["_prev_state_msg_id"])
+                        except (TypeError, ValueError):
+                            pass
+                    if out.get("_prev_screen_message_sent_at") is None and out.get("_prev_state_msg_sent_at"):
+                        out["_prev_screen_message_sent_at"] = out["_prev_state_msg_sent_at"]
+                    out.pop("_prev_state_msg_id", None)
+                    out.pop("_prev_state_msg_sent_at", None)
+                    return out
+            except Exception as exc:
+                if self._is_undefined_column_error(exc):
+                    self._record_missing_column("user_sessions", "screen_message_id")
+                    self._record_missing_column("user_sessions", "screen_message_sent_at")
+                else:
+                    raise
+
+        # Graceful fallback on unmigrated live DB (stores screen_message_id inside state_json)
         async with self._tx() as conn:
             cur = await conn.execute(
                 """
-                INSERT INTO user_sessions (
-                    user_id, screen, language, button_map, keyboard_rows,
-                    state_json, updated_at, expires_at
+                WITH prev AS (
+                    SELECT state_json->>'_screen_msg_id' AS _prev_state_msg_id,
+                           state_json->>'_screen_msg_sent_at' AS _prev_state_msg_sent_at,
+                           state_json->'_extra_screen_msgs' AS _prev_extra_screen_msgs
+                    FROM user_sessions
+                    WHERE user_id = %s
+                ),
+                upserted AS (
+                    INSERT INTO user_sessions (
+                        user_id, screen, language, button_map, keyboard_rows,
+                        state_json, updated_at, expires_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (user_id) DO UPDATE
+                    SET screen = EXCLUDED.screen,
+                        language = EXCLUDED.language,
+                        button_map = EXCLUDED.button_map,
+                        keyboard_rows = EXCLUDED.keyboard_rows,
+                        state_json = EXCLUDED.state_json,
+                        updated_at = EXCLUDED.updated_at,
+                        expires_at = EXCLUDED.expires_at
+                    RETURNING *
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT (user_id) DO UPDATE
-                SET screen = EXCLUDED.screen,
-                    language = EXCLUDED.language,
-                    button_map = EXCLUDED.button_map,
-                    keyboard_rows = EXCLUDED.keyboard_rows,
-                    state_json = EXCLUDED.state_json,
-                    updated_at = EXCLUDED.updated_at,
-                    expires_at = EXCLUDED.expires_at
-                RETURNING *
+                SELECT u.*,
+                       p._prev_state_msg_id,
+                       p._prev_state_msg_sent_at,
+                       p._prev_extra_screen_msgs
+                FROM upserted u
+                LEFT JOIN prev p ON true
                 """,
                 (
+                    user_id,
                     user_id,
                     screen,
                     language,
                     Jsonb(button_map),
                     Jsonb(keyboard_rows),
-                    Jsonb(state_json or {}),
+                    Jsonb(state_payload),
                     now,
                     expires,
                 ),
             )
             row = await cur.fetchone()
-            return dict(row)
+            out = dict(row)
+            if update_msg_cols:
+                out["screen_message_id"] = int(msg_id_val) if msg_id_val is not None else None
+                out["screen_message_sent_at"] = msg_ts_val
+            raw_prev_mid = out.pop("_prev_state_msg_id", None)
+            if raw_prev_mid is not None:
+                try:
+                    out["_prev_screen_message_id"] = int(raw_prev_mid)
+                except (TypeError, ValueError):
+                    pass
+            raw_prev_ts = out.pop("_prev_state_msg_sent_at", None)
+            if raw_prev_ts is not None:
+                out["_prev_screen_message_sent_at"] = raw_prev_ts
+            return out
+
+    async def update_user_session_screen_message(
+        self,
+        user_id: int,
+        *,
+        screen_message_id: Any = _UNSET,
+        screen_message_sent_at: Any = _UNSET,
+        extra_delete_ids: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any] | None:
+        """Update tracked screen message ID/timestamp (or pending transient IDs) without changing screen/button_map."""
+        now = datetime.now(timezone.utc)
+        use_msg_cols = (
+            self._has_column("user_sessions", "screen_message_id")
+            and self._has_column("user_sessions", "screen_message_sent_at")
+        )
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM user_sessions WHERE user_id = %s LIMIT 1",
+                (int(user_id),),
+            )
+            existing = await cur.fetchone()
+            if existing is None:
+                return None
+            row_d = dict(existing)
+            st = dict(row_d.get("state_json") or {})
+            if screen_message_id is not _UNSET:
+                if screen_message_id is not None:
+                    st["_screen_msg_id"] = int(screen_message_id)
+                else:
+                    st.pop("_screen_msg_id", None)
+            if screen_message_sent_at is not _UNSET:
+                if isinstance(screen_message_sent_at, datetime):
+                    st["_screen_msg_sent_at"] = screen_message_sent_at.astimezone(timezone.utc).isoformat()
+                elif screen_message_sent_at is None:
+                    st.pop("_screen_msg_sent_at", None)
+            if extra_delete_ids is not None:
+                if extra_delete_ids:
+                    st["_extra_screen_msgs"] = extra_delete_ids[-10:]
+                else:
+                    st.pop("_extra_screen_msgs", None)
+
+            new_mid = (
+                row_d.get("screen_message_id")
+                if screen_message_id is _UNSET
+                else (int(screen_message_id) if screen_message_id is not None else None)
+            )
+            new_ts = (
+                row_d.get("screen_message_sent_at")
+                if screen_message_sent_at is _UNSET
+                else screen_message_sent_at
+            )
+            if use_msg_cols:
+                try:
+                    u_cur = await conn.execute(
+                        """
+                        UPDATE user_sessions
+                        SET state_json = %s,
+                            screen_message_id = %s,
+                            screen_message_sent_at = %s,
+                            updated_at = %s
+                        WHERE user_id = %s
+                        RETURNING *
+                        """,
+                        (Jsonb(st), new_mid, new_ts, now, int(user_id)),
+                    )
+                    updated = await u_cur.fetchone()
+                    return dict(updated) if updated else None
+                except Exception as exc:
+                    if self._is_undefined_column_error(exc):
+                        self._record_missing_column("user_sessions", "screen_message_id")
+                        self._record_missing_column("user_sessions", "screen_message_sent_at")
+                    else:
+                        raise
+            u_cur = await conn.execute(
+                """
+                UPDATE user_sessions
+                SET state_json = %s,
+                    updated_at = %s
+                WHERE user_id = %s
+                RETURNING *
+                """,
+                (Jsonb(st), now, int(user_id)),
+            )
+            updated = await u_cur.fetchone()
+            return dict(updated) if updated else None
 
     async def get_user_session(self, user_id: int) -> dict[str, Any] | None:
         async with self._tx() as conn:
@@ -1780,3 +2324,368 @@ class Database:
             await conn.execute(
                 "DELETE FROM user_sessions WHERE user_id = %s", (user_id,)
             )
+
+    # ------------------------------------------------------------------
+    # Per-User Rate Limit Penalties (v1.10.0)
+    # ------------------------------------------------------------------
+    async def upsert_rate_penalty(
+        self,
+        user_id: int,
+        *,
+        username: str | None = None,
+        violation_count: int = 0,
+        paused_until: datetime | None = None,
+        last_violation_at: datetime | None = None,
+        penalties_today: int = 0,
+        penalties_today_date: Any | None = None,
+    ) -> dict[str, Any] | None:
+        """Persist a user's active rate-limit penalty/escalation state (graceful fallback if table absent)."""
+        clean_u = username.lstrip("@") if username else None
+        try:
+            async with self._tx() as conn:
+                cur = await conn.execute(
+                    """
+                    INSERT INTO user_rate_penalties (
+                        user_id, username, violation_count, paused_until,
+                        last_violation_at, penalties_today, penalties_today_date, updated_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, now())
+                    ON CONFLICT (user_id) DO UPDATE
+                    SET username = COALESCE(EXCLUDED.username, user_rate_penalties.username),
+                        violation_count = EXCLUDED.violation_count,
+                        paused_until = EXCLUDED.paused_until,
+                        last_violation_at = EXCLUDED.last_violation_at,
+                        penalties_today = EXCLUDED.penalties_today,
+                        penalties_today_date = EXCLUDED.penalties_today_date,
+                        updated_at = now()
+                    RETURNING *
+                    """,
+                    (
+                        int(user_id),
+                        clean_u,
+                        int(violation_count),
+                        paused_until,
+                        last_violation_at,
+                        int(penalties_today),
+                        penalties_today_date,
+                    ),
+                )
+                row = await cur.fetchone()
+                return dict(row) if row else None
+        except Exception as exc:
+            if "user_rate_penalties" in str(exc).lower() and "does not exist" in str(exc).lower():
+                self._record_missing_column("user_rate_penalties", "user_id")
+                return None
+            raise
+
+    async def list_active_rate_penalties(
+        self, now_utc: datetime | None = None
+    ) -> list[dict[str, Any]]:
+        """Load active pauses and recent (<24h) escalation states on startup."""
+        now_dt = now_utc or datetime.now(timezone.utc)
+        cutoff = now_dt - timedelta(hours=24)
+        try:
+            async with self._tx() as conn:
+                cur = await conn.execute(
+                    """
+                    SELECT * FROM user_rate_penalties
+                    WHERE (paused_until IS NOT NULL AND paused_until >= %s)
+                       OR (last_violation_at IS NOT NULL AND last_violation_at >= %s)
+                       OR penalties_today_date = %s::date
+                    """,
+                    (cutoff, cutoff, now_dt.date()),
+                )
+                return [dict(r) for r in await cur.fetchall()]
+        except Exception as exc:
+            if "user_rate_penalties" in str(exc).lower() and "does not exist" in str(exc).lower():
+                self._record_missing_column("user_rate_penalties", "user_id")
+                return []
+            raise
+
+    async def get_rate_penalty_stats(
+        self, now_utc: datetime | None = None
+    ) -> dict[str, int]:
+        """Return currently paused user count and total penalties issued today."""
+        now_dt = now_utc or datetime.now(timezone.utc)
+        today_d = now_dt.date()
+        try:
+            async with self._tx() as conn:
+                cur = await conn.execute(
+                    """
+                    SELECT
+                        COUNT(*) FILTER (WHERE paused_until IS NOT NULL AND paused_until > %s)::int AS currently_paused,
+                        COALESCE(SUM(penalties_today) FILTER (WHERE penalties_today_date = %s::date), 0)::int AS penalties_today
+                    FROM user_rate_penalties
+                    """,
+                    (now_dt, today_d),
+                )
+                row = await cur.fetchone()
+                return {
+                    "currently_paused": int((row or {}).get("currently_paused") or 0),
+                    "penalties_today": int((row or {}).get("penalties_today") or 0),
+                }
+        except Exception as exc:
+            if "user_rate_penalties" in str(exc).lower() and "does not exist" in str(exc).lower():
+                self._record_missing_column("user_rate_penalties", "user_id")
+                return {"currently_paused": 0, "penalties_today": 0}
+            raise
+
+    # ------------------------------------------------------------------
+    # Event Retention (20 days after end_at) & Anti-Resurrection Tombstones
+    # ------------------------------------------------------------------
+    async def record_event_tombstone(
+        self,
+        source: str,
+        source_event_id: str,
+        *,
+        official_url: str | None = None,
+        event_type: str | None = None,
+        ended_at: datetime | None = None,
+        deleted_at: datetime | None = None,
+    ) -> bool:
+        """Persist a tombstone so deleted >20d-old events never resurrect on future checker runs."""
+        ts = deleted_at or datetime.now(timezone.utc)
+        norm_url = (official_url or "").strip().rstrip("/") or None
+        try:
+            async with self._tx() as conn:
+                await conn.execute(
+                    """
+                    INSERT INTO event_retention_tombstones (
+                        source, source_event_id, official_url, event_type, ended_at, deleted_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (source, source_event_id) DO UPDATE
+                    SET official_url = COALESCE(EXCLUDED.official_url, event_retention_tombstones.official_url),
+                        event_type = COALESCE(EXCLUDED.event_type, event_retention_tombstones.event_type),
+                        ended_at = COALESCE(EXCLUDED.ended_at, event_retention_tombstones.ended_at),
+                        deleted_at = EXCLUDED.deleted_at
+                    """,
+                    (
+                        str(source),
+                        str(source_event_id),
+                        norm_url,
+                        event_type,
+                        ended_at,
+                        ts,
+                    ),
+                )
+            return True
+        except Exception as exc:
+            if "event_retention_tombstones" in str(exc).lower() and "does not exist" in str(exc).lower():
+                self._record_missing_column("event_retention_tombstones", "source")
+                return False
+            raise
+
+    async def is_event_tombstoned(
+        self,
+        source: str,
+        source_event_id: str,
+        *,
+        official_url: str | None = None,
+    ) -> bool:
+        """Return True if (source, source_event_id) or normalized official_url was deleted by retention."""
+        norm_url = (official_url or "").strip().rstrip("/").lower() or None
+        try:
+            async with self._tx() as conn:
+                if norm_url:
+                    cur = await conn.execute(
+                        """
+                        SELECT 1 FROM event_retention_tombstones
+                        WHERE (source = %s AND source_event_id = %s)
+                           OR (official_url IS NOT NULL AND lower(rtrim(official_url, '/')) = %s)
+                        LIMIT 1
+                        """,
+                        (str(source), str(source_event_id), norm_url),
+                    )
+                else:
+                    cur = await conn.execute(
+                        """
+                        SELECT 1 FROM event_retention_tombstones
+                        WHERE source = %s AND source_event_id = %s
+                        LIMIT 1
+                        """,
+                        (str(source), str(source_event_id)),
+                    )
+                return await cur.fetchone() is not None
+        except Exception as exc:
+            if "event_retention_tombstones" in str(exc).lower() and "does not exist" in str(exc).lower():
+                self._record_missing_column("event_retention_tombstones", "source")
+                return False
+            raise
+
+    async def prune_expired_events(
+        self,
+        *,
+        retention_days: int = 20,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Delete events ended >= retention_days ago (NEVER running events), record tombstones, cascade safely.
+
+        Admin-hidden, soft-deleted, needs_review, and manual events follow the exact same
+        retention rule UNLESS the owner explicitly added "retention_exempt" to locked_fields.
+        """
+        days = max(1, int(retention_days))
+        now_dt = now_utc or datetime.now(timezone.utc)
+        cutoff = now_dt - timedelta(days=days)
+        deleted_ids: list[str] = []
+        deleted_notifications = 0
+        tombstones_recorded = 0
+
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                """
+                SELECT id, source, source_event_id, official_url, event_type, end_at
+                FROM events
+                WHERE end_at IS NOT NULL
+                  AND end_at <= %s
+                  AND NOT (COALESCE(locked_fields, '[]'::jsonb) @> '["retention_exempt"]'::jsonb)
+                """,
+                (cutoff,),
+            )
+            expired_rows = [dict(r) for r in await cur.fetchall()]
+            if not expired_rows:
+                return {
+                    "deleted_events": 0,
+                    "deleted_event_ids": [],
+                    "deleted_notifications": 0,
+                    "tombstones_recorded": 0,
+                    "retention_days": days,
+                    "cutoff_utc": cutoff.isoformat(),
+                }
+
+            deleted_ids = [str(r["id"]) for r in expired_rows]
+
+            # 1. Record tombstones BEFORE deleting events (inside savepoint for unmigrated DB safety)
+            try:
+                await conn.execute("SAVEPOINT sp_tombstones")
+                for row in expired_rows:
+                    norm_url = (row.get("official_url") or "").strip().rstrip("/") or None
+                    await conn.execute(
+                        """
+                        INSERT INTO event_retention_tombstones (
+                            source, source_event_id, official_url, event_type, ended_at, deleted_at
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (source, source_event_id) DO UPDATE
+                        SET official_url = COALESCE(EXCLUDED.official_url, event_retention_tombstones.official_url),
+                            event_type = COALESCE(EXCLUDED.event_type, event_retention_tombstones.event_type),
+                            ended_at = COALESCE(EXCLUDED.ended_at, event_retention_tombstones.ended_at),
+                            deleted_at = EXCLUDED.deleted_at
+                        """,
+                        (
+                            str(row["source"]),
+                            str(row["source_event_id"]),
+                            norm_url,
+                            row.get("event_type"),
+                            row.get("end_at"),
+                            now_dt,
+                        ),
+                    )
+                    tombstones_recorded += 1
+                await conn.execute("RELEASE SAVEPOINT sp_tombstones")
+            except Exception as tb_exc:
+                await conn.execute("ROLLBACK TO SAVEPOINT sp_tombstones")
+                if "event_retention_tombstones" in str(tb_exc).lower() and "does not exist" in str(tb_exc).lower():
+                    self._record_missing_column("event_retention_tombstones", "source")
+                    tombstones_recorded = 0
+                else:
+                    raise
+
+            # 2. Explicitly cascade notifications_log (FK is ON DELETE SET NULL)
+            n_cur = await conn.execute(
+                "DELETE FROM notifications_log WHERE event_id = ANY(%s::uuid[])",
+                (deleted_ids,),
+            )
+            deleted_notifications = int(n_cur.rowcount or 0)
+
+            # 3. Delete expired events (FK ON DELETE CASCADE removes event_details,
+            #    leaderboard_snapshots, defi_vaults, defi_mints atomically)
+            e_cur = await conn.execute(
+                "DELETE FROM events WHERE id = ANY(%s::uuid[])",
+                (deleted_ids,),
+            )
+            deleted_count = int(e_cur.rowcount or 0)
+
+        return {
+            "deleted_events": deleted_count,
+            "deleted_event_ids": deleted_ids,
+            "deleted_notifications": deleted_notifications,
+            "tombstones_recorded": tombstones_recorded,
+            "retention_days": days,
+            "cutoff_utc": cutoff.isoformat(),
+        }
+
+    # ------------------------------------------------------------------
+    # Table retention cleanup (keeps Postgres storage bounded)
+    # ------------------------------------------------------------------
+    async def prune_expired_sessions(self, now_utc: datetime | None = None) -> int:
+        now_dt = now_utc or datetime.now(timezone.utc)
+        # Preserve sessions whose tracked screen message is still within Telegram's 48h delete window
+        delete_window_cutoff = now_dt - timedelta(hours=48)
+        use_msg_cols = self._has_column("user_sessions", "screen_message_sent_at")
+        if use_msg_cols:
+            try:
+                async with self._tx() as conn:
+                    cur = await conn.execute(
+                        """
+                        DELETE FROM user_sessions
+                        WHERE expires_at < %s
+                          AND (screen_message_sent_at IS NULL OR screen_message_sent_at < %s)
+                        """,
+                        (now_dt, delete_window_cutoff),
+                    )
+                    return int(cur.rowcount or 0)
+            except Exception as exc:
+                if self._is_undefined_column_error(exc):
+                    self._record_missing_column("user_sessions", "screen_message_sent_at")
+                else:
+                    raise
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                "DELETE FROM user_sessions WHERE expires_at < %s AND updated_at < %s",
+                (now_dt, delete_window_cutoff),
+            )
+            return int(cur.rowcount or 0)
+
+    async def prune_old_rate_penalties(
+        self, keep_days: int = 7, now_utc: datetime | None = None
+    ) -> int:
+        now_dt = now_utc or datetime.now(timezone.utc)
+        cutoff = now_dt - timedelta(days=max(2, int(keep_days)))
+        try:
+            async with self._tx() as conn:
+                cur = await conn.execute(
+                    """
+                    DELETE FROM user_rate_penalties
+                    WHERE (paused_until IS NULL OR paused_until < %s)
+                      AND (last_violation_at IS NULL OR last_violation_at < %s)
+                      AND (penalties_today_date IS NULL OR penalties_today_date < %s::date)
+                    """,
+                    (cutoff, cutoff, cutoff.date()),
+                )
+                return int(cur.rowcount or 0)
+        except Exception as exc:
+            if "user_rate_penalties" in str(exc).lower() and "does not exist" in str(exc).lower():
+                return 0
+            raise
+
+    async def prune_old_leaderboard_snapshots(self, keep_per_event: int = 5) -> int:
+        keep_n = max(1, int(keep_per_event))
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                """
+                DELETE FROM leaderboard_snapshots
+                WHERE id IN (
+                    SELECT id FROM (
+                        SELECT id,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY event_id ORDER BY fetched_at DESC, id DESC
+                               ) AS rn
+                        FROM leaderboard_snapshots
+                    ) ranked
+                    WHERE rn > %s
+                )
+                """,
+                (keep_n,),
+            )
+            return int(cur.rowcount or 0)

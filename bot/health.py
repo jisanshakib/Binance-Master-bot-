@@ -19,7 +19,9 @@ APP_VERSION = BOT_VERSION
 SERVICE_NAME = "binance-events-bot"
 HEALTH_PATHS = frozenset({"/healthz", "/health", "/"})
 DEFAULT_HEALTH_CACHE_TTL = 30.0
+DB_REFRESH_TIMEOUT_SECONDS = 3.0
 MAX_REQUEST_BYTES = 4096
+MAX_CONCURRENT_CONNECTIONS = 32
 READ_TIMEOUT_SECONDS = 5.0
 
 
@@ -49,12 +51,17 @@ class HealthState:
         db: Any | None = None,
         cache_ttl_seconds: float = DEFAULT_HEALTH_CACHE_TTL,
         version: str = APP_VERSION,
+        active_checkers: set[str] | frozenset[str] | None = None,
     ) -> None:
         self.db = db
         self.cache_ttl_seconds = cache_ttl_seconds
         self.version = version
+        self._active_checkers: frozenset[str] | None = (
+            frozenset(active_checkers) if active_checkers is not None else None
+        )
         self._started_monotonic = time.monotonic()
         self.bot_polling: bool = False
+        self._polling_probe: Any | None = None
         self._db_status: str = "unknown"  # "ok" | "error" | "unknown"
         self._checkers: dict[str, dict[str, str | None]] = {}
         self._gemini: Any | None = None
@@ -63,6 +70,13 @@ class HealthState:
 
     def set_bot_polling(self, running: bool) -> None:
         self.bot_polling = bool(running)
+
+    def set_polling_probe(self, probe: Any | None) -> None:
+        """Optional callable returning live polling liveness boolean (e.g. app.updater.running)."""
+        self._polling_probe = probe
+
+    def set_active_checkers(self, names: set[str] | frozenset[str] | None) -> None:
+        self._active_checkers = frozenset(names) if names is not None else None
 
     def set_db(self, db: Any | None) -> None:
         self.db = db
@@ -90,7 +104,10 @@ class HealthState:
                 if (now - self._last_refresh_monotonic) < self.cache_ttl_seconds:
                     return
             try:
-                rows = await self.db.list_checker_states()
+                rows = await asyncio.wait_for(
+                    self.db.list_checker_states(),
+                    timeout=DB_REFRESH_TIMEOUT_SECONDS,
+                )
                 self._db_status = "ok"
                 parsed: dict[str, dict[str, str | None]] = {}
                 for row in rows:
@@ -116,12 +133,20 @@ class HealthState:
         now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         uptime = int(max(0, time.monotonic() - self._started_monotonic))
 
+        live_polling = self.bot_polling
+        if self._polling_probe is not None:
+            try:
+                live_polling = bool(self._polling_probe())
+            except Exception:  # noqa: BLE001
+                live_polling = self.bot_polling
+
         any_checker_error = any(
             info.get("last_error_utc") is not None
-            for info in self._checkers.values()
+            for name, info in self._checkers.items()
+            if self._active_checkers is None or name in self._active_checkers
         )
         is_degraded = (
-            (not self.bot_polling)
+            (not live_polling)
             or (self._db_status == "error")
             or any_checker_error
         )
@@ -146,7 +171,7 @@ class HealthState:
             "service": SERVICE_NAME,
             "uptime_seconds": uptime,
             "time_utc": now_utc,
-            "bot_polling": self.bot_polling,
+            "bot_polling": live_polling,
             "database": self._db_status,
             "checkers": dict(self._checkers),
             "gemini": gemini_payload,
@@ -169,6 +194,7 @@ class HealthServer:
         self.port = get_health_port() if port is None else int(port)
         self._server: asyncio.AbstractServer | None = None
         self.bound_port: int | None = None
+        self._conn_sem = asyncio.Semaphore(MAX_CONCURRENT_CONNECTIONS)
 
     @property
     def is_running(self) -> bool:
@@ -180,6 +206,7 @@ class HealthServer:
             self._handle_connection,
             host=self.host,
             port=self.port,
+            limit=MAX_REQUEST_BYTES,
         )
         sockets = self._server.sockets or []
         self.bound_port = sockets[0].getsockname()[1] if sockets else self.port
@@ -206,68 +233,73 @@ class HealthServer:
         writer: asyncio.StreamWriter,
     ) -> None:
         try:
-            raw = await asyncio.wait_for(
-                reader.readuntil(b"\r\n\r\n"),
-                timeout=READ_TIMEOUT_SECONDS,
-            )
-            if len(raw) > MAX_REQUEST_BYTES:
+            async with self._conn_sem:
+                try:
+                    raw = await asyncio.wait_for(
+                        reader.readuntil(b"\r\n\r\n"),
+                        timeout=READ_TIMEOUT_SECONDS,
+                    )
+                    if len(raw) > MAX_REQUEST_BYTES:
+                        await self._write_response(
+                            writer, 413, "Payload Too Large", b'{"error":"payload_too_large"}', head=False
+                        )
+                        return
+                except asyncio.LimitOverrunError:
+                    await self._write_response(
+                        writer, 431, "Request Header Fields Too Large", b'{"error":"headers_too_large"}', head=False
+                    )
+                    return
+                except (asyncio.IncompleteReadError, asyncio.TimeoutError, ConnectionError):
+                    return
+
+                first_line = raw.split(b"\r\n", 1)[0].decode("ascii", errors="replace").strip()
+                parts = first_line.split(" ")
+                if len(parts) < 2:
+                    await self._write_response(
+                        writer, 400, "Bad Request", b'{"error":"bad_request"}', head=False
+                    )
+                    return
+
+                method = parts[0].upper()
+                target = parts[1]
+                path = target.split("?", 1)[0]
+
+                if path not in HEALTH_PATHS:
+                    await self._write_response(
+                        writer,
+                        404,
+                        "Not Found",
+                        b'{"error":"not_found"}',
+                        head=(method == "HEAD"),
+                    )
+                    return
+
+                if method not in ("GET", "HEAD"):
+                    await self._write_response(
+                        writer,
+                        405,
+                        "Method Not Allowed",
+                        b'{"error":"method_not_allowed"}',
+                        head=False,
+                        extra_headers={"Allow": "GET, HEAD"},
+                    )
+                    return
+
+                await self.state.refresh_if_stale()
+                body = json.dumps(self.state.build_payload(), separators=(",", ":")).encode("utf-8")
                 await self._write_response(
-                    writer, 413, "Payload Too Large", b'{"error":"payload_too_large"}', head=False
+                    writer, 200, "OK", body, head=(method == "HEAD")
                 )
-                return
-        except asyncio.LimitOverrunError:
-            await self._write_response(
-                writer, 431, "Request Header Fields Too Large", b'{"error":"headers_too_large"}', head=False
-            )
-            return
-        except (asyncio.IncompleteReadError, asyncio.TimeoutError, ConnectionError):
-            await self._close_writer(writer)
-            return
-
-        try:
-            first_line = raw.split(b"\r\n", 1)[0].decode("ascii", errors="replace").strip()
-            parts = first_line.split(" ")
-            if len(parts) < 2:
-                await self._write_response(
-                    writer, 400, "Bad Request", b'{"error":"bad_request"}', head=False
-                )
-                return
-
-            method = parts[0].upper()
-            target = parts[1]
-            path = target.split("?", 1)[0]
-
-            if path not in HEALTH_PATHS:
-                await self._write_response(
-                    writer,
-                    404,
-                    "Not Found",
-                    b'{"error":"not_found"}',
-                    head=(method == "HEAD"),
-                )
-                return
-
-            if method not in ("GET", "HEAD"):
-                await self._write_response(
-                    writer,
-                    405,
-                    "Method Not Allowed",
-                    b'{"error":"method_not_allowed"}',
-                    head=False,
-                    extra_headers={"Allow": "GET, HEAD"},
-                )
-                return
-
-            await self.state.refresh_if_stale()
-            body = json.dumps(self.state.build_payload(), separators=(",", ":")).encode("utf-8")
-            await self._write_response(
-                writer, 200, "OK", body, head=(method == "HEAD")
-            )
+        except ConnectionError:
+            pass
         except Exception as exc:  # noqa: BLE001
             logger.warning("Health request error: %s", type(exc).__name__)
-            await self._write_response(
-                writer, 500, "Internal Server Error", b'{"error":"internal_error"}', head=False
-            )
+            try:
+                await self._write_response(
+                    writer, 500, "Internal Server Error", b'{"error":"internal_error"}', head=False
+                )
+            except Exception:  # noqa: BLE001
+                pass
         finally:
             await self._close_writer(writer)
 

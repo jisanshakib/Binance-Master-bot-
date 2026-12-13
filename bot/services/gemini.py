@@ -983,6 +983,8 @@ class GeminiAdvisor:
         return out
 
     def _endpoint_url(self) -> str:
+        if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", self._model or ""):
+            raise ValueError(f"Invalid Gemini model identifier: {self._model!r}")
         url = f"{GEMINI_API_BASE}/{self._model}:generateContent"
         parsed = urlparse(url)
         if parsed.scheme != "https" or parsed.hostname != "generativelanguage.googleapis.com":
@@ -1098,6 +1100,7 @@ class GeminiAdvisor:
         event_id: str | None = None,
         max_output_tokens: int = 1500,
         bypass_cache: bool = False,
+        store_in_cache: bool = True,
     ) -> dict[str, Any] | None:
         self._last_failure_by_feature.pop(feature, None)
         if not self.enabled:
@@ -1111,14 +1114,14 @@ class GeminiAdvisor:
             return None
 
         safe_prompt = self.sanitize_for_gemini(user_prompt)[:6000]
+        sys_hash = hashlib.sha256(system_instruction.encode("utf-8")).hexdigest()[:16]
         cache_key = hashlib.sha256(
-            f"{feature}|{self._model}|{safe_prompt}".encode("utf-8")
+            f"{feature}|{self._model}|{sys_hash}|{safe_prompt}".encode("utf-8")
         ).hexdigest()
         now = time.monotonic()
         if not bypass_cache:
             cached = self._cache.get(cache_key)
             if cached and now < cached[0]:
-                self.last_success_at = datetime.now(timezone.utc)
                 return dict(cached[1])
 
         # Enforce model_not_found cooldown (1h): stop hammering Google in a loop, keep 1 error incident
@@ -1138,7 +1141,7 @@ class GeminiAdvisor:
             self._last_failure_by_feature[feature] = cooldown_failure
             return None
 
-        # Enforce 429 cooldown backoff and daily quota counter
+        # Enforce 429 cooldown backoff (deduped in error_logs via dedupe_hash)
         if now < self._rate_limit_backoff_until:
             g_stat_prev, g_msg_prev = self._last_rate_limit_info
             await self._record_failure(
@@ -1193,7 +1196,7 @@ class GeminiAdvisor:
             try:
                 self._calls_today += 1
                 resp = await self._client.post(url, json=payload, headers=headers)
-                if resp.status_code in (429, 503) and attempt < self._max_retries:
+                if resp.status_code == 503 and attempt < self._max_retries:
                     retries_used += 1
                     await asyncio.sleep(0.5)
                     continue
@@ -1201,14 +1204,15 @@ class GeminiAdvisor:
                 dur_ms = int((time.monotonic() - started) * 1000)
                 if resp.status_code != 200:
                     g_stat, g_msg = _extract_google_error_info(resp)
+                    safe_g_msg = self._redactor.redact(g_msg)[:300] if g_msg else None
                     category, err_type, sev = _classify_http_failure(
-                        resp.status_code, g_stat, g_msg
+                        resp.status_code, g_stat, safe_g_msg
                     )
                     if category == "model_not_found":
                         self._model_unavailable_until = (
                             time.monotonic() + self._model_unavailable_cooldown_seconds
                         )
-                        self._last_model_unavailable_info = (g_stat, g_msg)
+                        self._last_model_unavailable_info = (g_stat, safe_g_msg)
                     elif category == "quota_rate_limit":
                         step = GEMINI_429_BACKOFF_STEPS[
                             min(self._rate_limit_streak, len(GEMINI_429_BACKOFF_STEPS) - 1)
@@ -1223,7 +1227,7 @@ class GeminiAdvisor:
                                 retry_s = 0.0
                         wait_s = max(float(step), retry_s)
                         self._rate_limit_backoff_until = time.monotonic() + wait_s
-                        self._last_rate_limit_info = (g_stat, g_msg)
+                        self._last_rate_limit_info = (g_stat, safe_g_msg)
                     await self._record_failure(
                         feature=feature,
                         category=category,
@@ -1275,12 +1279,13 @@ class GeminiAdvisor:
                 cand0 = candidates[0]
                 finish_reason = cand0.get("finishReason")
                 parts = (cand0.get("content") or {}).get("parts") or []
-                # Prefer non-thought text part if reasoning parts are present
-                raw_text = ""
-                for p in parts:
-                    if isinstance(p, dict) and not p.get("thought") and p.get("text"):
-                        raw_text = str(p["text"]).strip()
-                        break
+                # Join all non-thought text parts so multi-part JSON responses are never truncated
+                text_parts = [
+                    str(p["text"])
+                    for p in parts
+                    if isinstance(p, dict) and not p.get("thought") and p.get("text")
+                ]
+                raw_text = "".join(text_parts).strip()
                 if not raw_text and parts and isinstance(parts[0], dict):
                     raw_text = str(parts[0].get("text") or "").strip()
 
@@ -1335,9 +1340,14 @@ class GeminiAdvisor:
                     )
                     return None
 
-                if len(self._cache) >= self._max_cache_entries:
-                    self._cache.clear()
-                self._cache[cache_key] = (now + self._cache_ttl, parsed)
+                if store_in_cache:
+                    if len(self._cache) >= self._max_cache_entries:
+                        expired_k = [k for k, (exp, _) in self._cache.items() if now >= exp]
+                        for k in expired_k:
+                            self._cache.pop(k, None)
+                        while len(self._cache) >= self._max_cache_entries:
+                            self._cache.pop(next(iter(self._cache)), None)
+                    self._cache[cache_key] = (now + self._cache_ttl, parsed)
                 self._rate_limit_streak = 0
                 self._rate_limit_backoff_until = 0.0
                 self.last_success_at = datetime.now(timezone.utc)
@@ -1636,6 +1646,7 @@ class GeminiAdvisor:
         source_hash: str | None = None,
         admin_id: int = 0,
         event_id: str | None = None,
+        bypass_cache: bool = False,
     ) -> GeminiJoinGuideBundle | None:
         """Generate batched BN + EN 'How to Join & Earn' explanations + BN title translation in ONE call.
 
@@ -1682,6 +1693,8 @@ class GeminiAdvisor:
             json.dumps(facts, ensure_ascii=False, default=str),
             event_id=eff_event_id,
             max_output_tokens=2200,
+            bypass_cache=bypass_cache,
+            store_in_cache=False,
         )
         if not raw:
             return None

@@ -3,12 +3,21 @@
 from __future__ import annotations
 
 import logging
+import re
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any
+from urllib.parse import urljoin
+
+_EVM_ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 
 from bot.checkers.http_client import OfficialBinanceClient
-from bot.services.events import EventCandidate, EventService, parse_money_amount_and_token
+from bot.services.events import (
+    EventCandidate,
+    EventService,
+    is_past_retention_window,
+    parse_money_amount_and_token,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -22,14 +31,16 @@ WEB3_DEFI_API = (
 
 
 def _ms_to_utc(ms: Any) -> datetime | None:
-    if ms is None:
+    if ms is None or isinstance(ms, bool):
         return None
     try:
         val = float(ms)
+        if val <= 0:
+            return None
         if val > 1e12:
             val /= 1000.0
         return datetime.fromtimestamp(val, tz=timezone.utc)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError, OSError):
         return None
 
 
@@ -49,7 +60,7 @@ class Web3Checker:
         self.error_log = error_log
 
     async def discover_defi_candidates(
-        self, *, bypass_cache: bool = False
+        self, *, bypass_cache: bool = False, now_utc: datetime | None = None
     ) -> list[EventCandidate]:
         payload = await self.http.get_json(
             WEB3_DEFI_API, bypass_cache=bypass_cache, raise_on_error=True
@@ -68,24 +79,52 @@ class Web3Checker:
                 title = str(item.get("title") or item.get("vaultName") or "").strip()
                 start_at = _ms_to_utc(item.get("startTime"))
                 end_at = _ms_to_utc(item.get("endTime"))
-                official_url = str(item.get("detailUrl") or item.get("url") or "").strip()
+                raw_url = str(item.get("detailUrl") or item.get("url") or "").strip()
+                official_url = urljoin("https://web3.binance.com/", raw_url) if raw_url.startswith("/") else raw_url
                 if not (ev_id and title and start_at and end_at and official_url):
+                    continue
+                if is_past_retention_window(end_at, now_utc=now_utc):
+                    continue
+                if (
+                    self.db is not None
+                    and hasattr(self.db, "is_event_tombstoned")
+                    and await self.db.is_event_tombstoned(
+                        "binance_web3_defi", ev_id, official_url=official_url
+                    )
+                ):
                     continue
                 prize_text = str(item.get("rewardPool") or "").strip()
                 amt, tok = parse_money_amount_and_token(prize_text)
                 vault_meta: dict[str, Any] | None = None
-                if item.get("receiptTokenAddress") and item.get("startBlock"):
+                raw_addr = str(item.get("receiptTokenAddress") or "").strip()
+                raw_chain = item.get("chainId")
+                if raw_addr and _EVM_ADDRESS_RE.match(raw_addr) and item.get("startBlock") and raw_chain is not None:
+                    raw_dec = item.get("receiptDecimals")
+                    raw_min_dep = item.get("minDeposit")
+                    raw_usd = item.get("prizePoolUsd")
+                    parsed_usd: Decimal | None = None
+                    if raw_usd is not None and str(raw_usd).strip() != "":
+                        try:
+                            d_usd = Decimal(str(raw_usd).replace("$", "").replace(",", "").strip())
+                            if d_usd.is_finite() and d_usd >= 0:
+                                parsed_usd = d_usd
+                        except (InvalidOperation, ValueError):
+                            parsed_usd = None
+                    min_dep_val = Decimal("0")
+                    if raw_min_dep is not None and str(raw_min_dep).strip() != "":
+                        try:
+                            min_dep_val = Decimal(str(raw_min_dep).replace(",", "").strip())
+                        except (InvalidOperation, ValueError):
+                            min_dep_val = Decimal("0")
                     vault_meta = {
-                        "chain_id": int(item.get("chainId") or 1),
-                        "receipt_token": str(item["receiptTokenAddress"]).lower(),
-                        "receipt_decimals": int(item.get("receiptDecimals") or 6),
+                        "chain_id": int(raw_chain),
+                        "receipt_token": raw_addr.lower(),
+                        "receipt_decimals": int(raw_dec) if raw_dec is not None else 6,
                         "deposit_token": str(item.get("depositToken") or "USDC"),
-                        "min_deposit": Decimal(str(item.get("minDeposit") or "100")),
+                        "min_deposit": min_dep_val,
                         "start_block": int(item["startBlock"]),
                         "last_scanned_block": 0,
-                        "prize_pool_usd": Decimal(str(item["prizePoolUsd"]))
-                        if item.get("prizePoolUsd") is not None
-                        else None,
+                        "prize_pool_usd": parsed_usd,
                         "share_rule": str(item.get("shareRule") or "equal"),
                     }
                 extra = {
@@ -132,7 +171,7 @@ class Web3Checker:
         return candidates
 
     async def discover_booster_candidates(
-        self, *, bypass_cache: bool = False
+        self, *, bypass_cache: bool = False, now_utc: datetime | None = None
     ) -> list[EventCandidate]:
         payload = await self.http.get_json(
             WEB3_BOOSTER_API, bypass_cache=bypass_cache, raise_on_error=True
@@ -151,8 +190,19 @@ class Web3Checker:
                 title = str(item.get("title") or item.get("projectName") or "").strip()
                 start_at = _ms_to_utc(item.get("startTime"))
                 end_at = _ms_to_utc(item.get("endTime"))
-                official_url = str(item.get("detailUrl") or item.get("url") or "").strip()
+                raw_url = str(item.get("detailUrl") or item.get("url") or "").strip()
+                official_url = urljoin("https://web3.binance.com/", raw_url) if raw_url.startswith("/") else raw_url
                 if not (ev_id and title and start_at and end_at and official_url):
+                    continue
+                if is_past_retention_window(end_at, now_utc=now_utc):
+                    continue
+                if (
+                    self.db is not None
+                    and hasattr(self.db, "is_event_tombstoned")
+                    and await self.db.is_event_tombstoned(
+                        "binance_web3_booster", ev_id, official_url=official_url
+                    )
+                ):
                     continue
                 prize_text = str(item.get("rewardPool") or "").strip()
                 amt, tok = parse_money_amount_and_token(prize_text)
@@ -164,7 +214,7 @@ class Web3Checker:
                         ),
                     }
                     for q in (item.get("quests") or [])
-                    if q.get("title") or q.get("description")
+                    if isinstance(q, dict) and (q.get("title") or q.get("description"))
                 ]
                 extra = {
                     "project": item.get("projectName") or title,
@@ -207,15 +257,25 @@ class Web3Checker:
 
     async def _poll_defi_campaigns(self) -> int:
         cands = await self.discover_defi_candidates(bypass_cache=False)
+        processed = 0
         for c in cands:
-            await self.events.ingest_candidate(c)
-        return len(cands)
+            try:
+                await self.events.ingest_candidate(c)
+                processed += 1
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed ingesting Web3 DeFi %s: %s", c.source_event_id, exc)
+        return processed
 
     async def _poll_booster_campaigns(self) -> int:
         cands = await self.discover_booster_candidates(bypass_cache=False)
+        processed = 0
         for c in cands:
-            await self.events.ingest_candidate(c)
-        return len(cands)
+            try:
+                await self.events.ingest_candidate(c)
+                processed += 1
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed ingesting Web3 Booster %s: %s", c.source_event_id, exc)
+        return processed
 
     async def run_once(self) -> int:
         processed = 0
