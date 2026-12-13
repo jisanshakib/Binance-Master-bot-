@@ -599,5 +599,5 @@ async def test_admin_preview_parity_and_alpha_short_notifications_preserve_spot_
     assert "👥 Top 1,000-এর পরে: <b>৫৯৮ জন</b>" in spot_style_a
 
     # 4. Version bump check
-    assert BOT_VERSION == "1.11.0"
-    assert HealthState().build_payload()["version"] == "1.11.0"
+    assert BOT_VERSION == "1.11.1"
+    assert HealthState().build_payload()["version"] == "1.11.1"

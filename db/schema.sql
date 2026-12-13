@@ -1,7 +1,7 @@
 -- ============================================================================
 -- Binance Events Telegram Bot — ONE Complete Database SQL File (db/schema.sql)
 -- ============================================================================
--- Schema Version : 1.11.0
+-- Schema Version : 1.11.1
 -- Last Updated   : 2026-12-14 (baseline 2026-12-13)
 --
 -- WHAT THIS FILE IS (Simple Guide):
