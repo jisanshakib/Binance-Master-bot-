@@ -16,7 +16,6 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from telegram import Update
 from telegram.error import InvalidToken, NetworkError, RetryAfter, TelegramError, TimedOut
 from telegram.ext import Application, ApplicationBuilder
-from telegram.request import HTTPXRequest
 
 from bot.cache import BotCache
 from bot.checkers.announcements import AnnouncementChecker
@@ -30,15 +29,6 @@ from bot.config import (
     TELEGRAM_BOOTSTRAP_BACKOFF_JITTER_RATIO,
     TELEGRAM_BOOTSTRAP_BACKOFF_STEPS,
     TELEGRAM_BOOTSTRAP_PROLONGED_FAILURE_SECONDS,
-    TELEGRAM_CONNECT_TIMEOUT_SECONDS,
-    TELEGRAM_GET_UPDATES_CONNECT_TIMEOUT_SECONDS,
-    TELEGRAM_GET_UPDATES_POOL_TIMEOUT_SECONDS,
-    TELEGRAM_GET_UPDATES_READ_TIMEOUT_SECONDS,
-    TELEGRAM_GET_UPDATES_WRITE_TIMEOUT_SECONDS,
-    TELEGRAM_MEDIA_WRITE_TIMEOUT_SECONDS,
-    TELEGRAM_POOL_TIMEOUT_SECONDS,
-    TELEGRAM_READ_TIMEOUT_SECONDS,
-    TELEGRAM_WRITE_TIMEOUT_SECONDS,
     configure_logging,
     load_settings,
 )
@@ -73,25 +63,41 @@ _TRANSIENT_TELEGRAM_ERRORS: tuple[type[BaseException], ...] = (
 )
 
 
-def build_telegram_request() -> HTTPXRequest:
-    """Build standard Telegram Bot API HTTPXRequest with Render-safe connect/read/pool timeouts."""
-    return HTTPXRequest(
-        connect_timeout=TELEGRAM_CONNECT_TIMEOUT_SECONDS,
-        read_timeout=TELEGRAM_READ_TIMEOUT_SECONDS,
-        write_timeout=TELEGRAM_WRITE_TIMEOUT_SECONDS,
-        pool_timeout=TELEGRAM_POOL_TIMEOUT_SECONDS,
-        media_write_timeout=TELEGRAM_MEDIA_WRITE_TIMEOUT_SECONDS,
-    )
+_HTTP_STATUS_CODE_RE = re.compile(r"\b([45]\d{2})\b")
+_HTTP_REASON_TO_STATUS: tuple[tuple[str, int], ...] = (
+    ("bad gateway", 502),
+    ("service unavailable", 503),
+    ("gateway timeout", 504),
+    ("internal server error", 500),
+    ("too many requests", 429),
+    ("bad request", 400),
+    ("unauthorized", 401),
+    ("forbidden", 403),
+    ("not found", 404),
+)
 
 
-def build_telegram_get_updates_request() -> HTTPXRequest:
-    """Build dedicated Telegram getUpdates long-polling HTTPXRequest with generous timeouts."""
-    return HTTPXRequest(
-        connect_timeout=TELEGRAM_GET_UPDATES_CONNECT_TIMEOUT_SECONDS,
-        read_timeout=TELEGRAM_GET_UPDATES_READ_TIMEOUT_SECONDS,
-        write_timeout=TELEGRAM_GET_UPDATES_WRITE_TIMEOUT_SECONDS,
-        pool_timeout=TELEGRAM_GET_UPDATES_POOL_TIMEOUT_SECONDS,
-    )
+def _extract_http_status(exc: BaseException) -> int | None:
+    """Best-effort extraction of HTTP status code from httpx/Telegram exceptions (no secrets)."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, httpx.HTTPStatusError) and cur.response is not None:
+            return int(cur.response.status_code)
+        sc = getattr(cur, "status_code", None)
+        if isinstance(sc, int) and 100 <= sc <= 599:
+            return sc
+        msg = str(cur) or ""
+        m = _HTTP_STATUS_CODE_RE.search(msg)
+        if m:
+            return int(m.group(1))
+        low = msg.lower()
+        for phrase, code in _HTTP_REASON_TO_STATUS:
+            if phrase in low:
+                return code
+        cur = cur.__cause__ or cur.__context__
+    return None
 
 
 def compute_bootstrap_backoff(
@@ -184,8 +190,13 @@ async def handle_global_error(update: object, context: Any) -> None:
             logger.debug("Global error handler failed sending friendly reply: %s", type(send_exc).__name__)
 
 
-def build_application(settings: Settings) -> Application:
-    """Wire Telegram Application, DB pool, TTL cache, rate limiter, error log, checkers, scanner, scheduler."""
+def build_application(
+    settings: Settings,
+    *,
+    health_state: HealthState | None = None,
+    health_server: HealthServer | None = None,
+) -> Application:
+    """Wire Telegram Application (pure PTB default HTTPXRequest), DB pool, cache, checkers, scheduler."""
     db = Database(
         database_url=settings.database_url,
         min_size=settings.db_pool_min,
@@ -201,8 +212,8 @@ def build_application(settings: Settings) -> Application:
         eth_rpc_url=settings.eth_rpc_url,
         bsc_rpc_url=settings.bsc_rpc_url,
     )
-    health_state = HealthState(active_checkers={"announcements", "leaderboard", "onchain"})
-    health_server = HealthServer(health_state, host="0.0.0.0", port=get_health_port())
+    health_state = health_state or HealthState(active_checkers={"announcements", "leaderboard", "onchain"})
+    health_server = health_server or HealthServer(health_state, host="0.0.0.0", port=get_health_port())
     scheduler = AsyncIOScheduler(
         timezone=timezone.utc,
         job_defaults={"coalesce": True, "max_instances": 1, "misfire_grace_time": 60},
@@ -702,11 +713,18 @@ def build_application(settings: Settings) -> Application:
                     logger.warning("Failed closing %s during shutdown: %s", res_name, type(close_exc).__name__)
         logger.info("Worker shut down cleanly")
 
+    async def _cleanup_pre_init_resources() -> None:
+        """Close local HTTP/RPC client pools if a bootstrap attempt fails before post_init runs."""
+        for res_obj in (price_http_client, lb_http_client, http_client, rpc_pool):
+            try:
+                await res_obj.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    # Pure PTB default HTTPXRequest for both bot API and get_updates (no custom timeout overrides)
     app = (
         ApplicationBuilder()
         .token(settings.bot_token)
-        .request(build_telegram_request())
-        .get_updates_request(build_telegram_get_updates_request())
         .post_init(post_init)
         .post_shutdown(post_shutdown)
         .build()
@@ -717,6 +735,7 @@ def build_application(settings: Settings) -> Application:
     app.bot_data["settings"] = settings
     app.bot_data["health_state"] = health_state
     app.bot_data["health_server"] = health_server
+    app.bot_data["_cleanup_pre_init_resources"] = _cleanup_pre_init_resources
 
     register_start_handlers(app)
     register_browse_handlers(app)
@@ -738,9 +757,47 @@ async def _sleep_or_stop(stop_event: asyncio.Event, delay_seconds: float) -> boo
         return stop_event.is_set()
 
 
+async def _teardown_failed_bootstrap_app(app: Any) -> None:
+    """Close all resources on a failed bootstrap Application so retries never reuse poisoned HTTP pools."""
+    if app is None:
+        return
+    updater = getattr(app, "updater", None)
+    if updater is not None and getattr(updater, "running", False):
+        try:
+            await updater.stop()
+        except Exception:  # noqa: BLE001
+            pass
+    if getattr(app, "running", False) and hasattr(app, "stop"):
+        try:
+            await app.stop()
+        except Exception:  # noqa: BLE001
+            pass
+    if hasattr(app, "shutdown"):
+        try:
+            await app.shutdown()
+        except Exception:  # noqa: BLE001
+            pass
+    bot_obj = getattr(app, "bot", None)
+    if bot_obj is not None and hasattr(bot_obj, "shutdown"):
+        try:
+            await bot_obj.shutdown()
+        except Exception:  # noqa: BLE001
+            pass
+    bot_data = getattr(app, "bot_data", None)
+    if isinstance(bot_data, dict):
+        cleanup_fn = bot_data.get("_cleanup_pre_init_resources")
+        if callable(cleanup_fn):
+            try:
+                await cleanup_fn()
+            except Exception:  # noqa: BLE001
+                pass
+
+
 async def run_application_resilient(
-    app: Any,
+    app_or_factory: Any,
     *,
+    health_state: HealthState | None = None,
+    health_server: HealthServer | None = None,
     stop_event: asyncio.Event | None = None,
     install_signal_handlers: bool = True,
     drop_pending_updates: bool = False,
@@ -748,25 +805,32 @@ async def run_application_resilient(
     clock: Callable[[], float] = time.monotonic,
     prolonged_threshold_seconds: float = TELEGRAM_BOOTSTRAP_PROLONGED_FAILURE_SECONDS,
 ) -> dict[str, Any]:
-    """Start HealthServer BEFORE Telegram bootstrap and retry initialize/polling indefinitely on network timeouts.
+    """Strict startup order: HealthServer -> Telegram initialize/polling (fresh client per retry) -> DB/checkers/schedulers.
 
-    Never exits process on transient Telegram TimedOut/NetworkError; supports graceful shutdown
-    during retry sleep, logs every retry without secrets, writes an error_log entry on prolonged
-    failure (>5 min), and alerts the owner once connected.
+    - Nothing DB/session/single-screen runs before Telegram connects.
+    - When app_or_factory is a callable factory, each retry builds a brand-new Application/Bot/HTTPXRequest
+      and tears down the failed one so no poisoned connection pool or partial-init state is ever reused.
+    - Never exits on transient Telegram TimedOut/NetworkError; supports immediate graceful shutdown during
+      retry sleep; logs HTTP status + elapsed per attempt (no token/URL); writes error_log + owner alert
+      after >5 min prolonged delay.
     """
     stop_ev = stop_event or asyncio.Event()
     calc_backoff = backoff_fn or compute_bootstrap_backoff
-    bot_data = getattr(app, "bot_data", None)
-    if not isinstance(bot_data, dict):
-        bot_data = {}
-    settings = bot_data.get("settings")
-    secrets: list[str] = (
-        list(settings.secrets_for_redaction())
-        if settings is not None and hasattr(settings, "secrets_for_redaction")
-        else []
-    )
-    health_server = bot_data.get("health_server")
-    health_state = bot_data.get("health_state")
+    is_factory = callable(app_or_factory)
+
+    active_app: Any | None = None if is_factory else app_or_factory
+    if active_app is not None:
+        init_bd = getattr(active_app, "bot_data", None)
+        if isinstance(init_bd, dict):
+            health_state = health_state or init_bd.get("health_state")
+            health_server = health_server or init_bd.get("health_server")
+
+    def _get_secrets(app_obj: Any | None) -> list[str]:
+        bd = getattr(app_obj, "bot_data", None) if app_obj is not None else None
+        st = bd.get("settings") if isinstance(bd, dict) else None
+        if st is not None and hasattr(st, "secrets_for_redaction"):
+            return list(st.secrets_for_redaction())
+        return []
 
     installed_signals: list[signal.Signals] = []
     if install_signal_handlers:
@@ -779,8 +843,10 @@ async def run_application_resilient(
                 pass
 
     stats: dict[str, Any] = {
+        "bootstrap_attempts": 0,
         "initialize_attempts": 0,
         "polling_attempts": 0,
+        "fresh_clients_built": 0,
         "connected": False,
         "prolonged_failure_triggered": False,
         "owner_alert_sent": False,
@@ -789,72 +855,107 @@ async def run_application_resilient(
     post_init_ran = False
     app_started = False
     polling_started = False
+    health_bind_error: Exception | None = None
 
-    # 1. Start lightweight HTTP health server FIRST (before ANY Telegram network call)
-    #    so Render immediately sees the bound port with bot_polling=false until connected.
+    # 1. Start lightweight HTTP health server FIRST (before ANY Telegram or DB call)
+    #    so Render sees the bound port immediately with bot_polling=false until connected.
     if health_state is not None:
         health_state.set_bot_polling(False)
     if health_server is not None and not getattr(health_server, "is_running", False):
         try:
             await health_server.start()
         except Exception as bind_exc:  # noqa: BLE001
-            bot_data["health_bind_error"] = bind_exc
+            health_bind_error = bind_exc
             logger.critical(
                 "Health HTTP server failed to bind on 0.0.0.0:%s: %s",
                 getattr(health_server, "port", "?"),
-                _safe_bootstrap_error_summary(bind_exc, secrets=secrets),
+                _safe_bootstrap_error_summary(bind_exc, secrets=_get_secrets(active_app)),
             )
 
     bootstrap_started_at = float(clock())
-    prolonged_logged_to_db = False
     prolonged_failure_elapsed = 0.0
     prolonged_last_error = ""
     total_retry_failures = 0
 
-    async def _record_prolonged_error_log(stage: str, elapsed_s: float, err_summary: str, attempts: int) -> bool:
-        err_log = bot_data.get("error_log")
-        if err_log is None:
-            return False
-        try:
-            await err_log.log(
-                severity="ERROR",
-                component="telegram",
-                error_type="TelegramBootstrapTimeout",
-                message=(
-                    f"Telegram {stage} bootstrap delayed for {int(elapsed_s)}s "
-                    f"across {attempts} attempt(s); last error: {err_summary}"
-                ),
-                retry_count=attempts,
-                bot_action="retrying Telegram bootstrap with exponential backoff (cap 120s)",
-            )
-            return True
-        except Exception as log_exc:  # noqa: BLE001
-            logger.debug("Could not persist TelegramBootstrapTimeout to error_log: %s", type(log_exc).__name__)
-            return False
+    def _polling_error_callback(exc: TelegramError) -> None:
+        status_code = _extract_http_status(exc)
+        logger.warning(
+            "Telegram updater polling error (auto-recovering; http_status=%s): %s",
+            status_code if status_code is not None else "none",
+            _safe_bootstrap_error_summary(exc, secrets=_get_secrets(active_app)),
+        )
 
-    async def _run_stage_with_retry(stage_name: str, action_coro_factory: Callable[[], Any]) -> bool:
-        nonlocal prolonged_logged_to_db, prolonged_failure_elapsed, prolonged_last_error, total_retry_failures
+    try:
+        # 2. Telegram initialize + start_polling retry loop (fresh client on every retry!)
         attempt = 0
         while not stop_ev.is_set():
             attempt += 1
-            if stage_name == "initialize":
-                stats["initialize_attempts"] = attempt
-            else:
-                stats["polling_attempts"] = attempt
+            stats["bootstrap_attempts"] = attempt
+            if is_factory:
+                active_app = app_or_factory()
+                stats["fresh_clients_built"] += 1
+                bd_new = getattr(active_app, "bot_data", None)
+                if isinstance(bd_new, dict):
+                    if health_state is None:
+                        health_state = bd_new.get("health_state")
+                    if health_server is None:
+                        health_server = bd_new.get("health_server")
+                        if health_server is not None and not getattr(health_server, "is_running", False):
+                            try:
+                                await health_server.start()
+                            except Exception as bind_exc:  # noqa: BLE001
+                                health_bind_error = bind_exc
+                    if health_bind_error is not None:
+                        bd_new["health_bind_error"] = health_bind_error
+            elif health_bind_error is not None:
+                bd_cur = getattr(active_app, "bot_data", None)
+                if isinstance(bd_cur, dict):
+                    bd_cur["health_bind_error"] = health_bind_error
+
+            secrets = _get_secrets(active_app)
+            attempt_started_at = float(clock())
+            stage = "initialize"
             try:
-                await action_coro_factory()
-                return True
+                stats["initialize_attempts"] += 1
+                await active_app.initialize()
+
+                updater = getattr(active_app, "updater", None)
+                if updater is not None:
+                    stage = "start_polling"
+                    stats["polling_attempts"] += 1
+                    await updater.start_polling(
+                        drop_pending_updates=drop_pending_updates,
+                        bootstrap_retries=0,
+                        error_callback=_polling_error_callback,
+                    )
+                    polling_started = True
+
+                attempt_elapsed_s = max(0.0, float(clock()) - attempt_started_at)
+                logger.info(
+                    "Telegram bootstrap connected on attempt #%d (attempt_elapsed=%.2fs, total_elapsed=%.2fs)",
+                    attempt,
+                    attempt_elapsed_s,
+                    max(0.0, float(clock()) - bootstrap_started_at),
+                )
+                break
             except InvalidToken as auth_exc:
+                attempt_elapsed_s = max(0.0, float(clock()) - attempt_started_at)
+                status_code = _extract_http_status(auth_exc)
                 logger.critical(
-                    "Telegram %s failed with InvalidToken (check BOT_TOKEN env var): %s",
-                    stage_name,
+                    "Telegram bootstrap %s failed with InvalidToken (http_status=%s, attempt_elapsed=%.2fs): %s",
+                    stage,
+                    status_code if status_code is not None else "401",
+                    attempt_elapsed_s,
                     _safe_bootstrap_error_summary(auth_exc, secrets=secrets),
                 )
                 raise
             except _TRANSIENT_TELEGRAM_ERRORS as exc:
                 total_retry_failures += 1
+                now_t = float(clock())
+                attempt_elapsed_s = max(0.0, now_t - attempt_started_at)
+                total_elapsed_s = max(0.0, now_t - bootstrap_started_at)
+                status_code = _extract_http_status(exc)
                 err_summary = _safe_bootstrap_error_summary(exc, secrets=secrets)
-                elapsed_s = max(0.0, float(clock()) - bootstrap_started_at)
                 delay_s = float(calc_backoff(attempt))
                 if isinstance(exc, RetryAfter):
                     ra = getattr(exc, "retry_after", 0)
@@ -862,93 +963,110 @@ async def run_application_resilient(
                     delay_s = min(max(delay_s, ra_s), 300.0)
 
                 logger.warning(
-                    "Telegram bootstrap %s attempt #%d failed (%s, elapsed=%.1fs); retrying in %.1fs",
-                    stage_name,
+                    "Telegram bootstrap %s attempt #%d failed (error=%s, http_status=%s, attempt_elapsed=%.2fs, total_elapsed=%.1fs); %sretrying in %.1fs",
+                    stage,
                     attempt,
                     err_summary,
-                    elapsed_s,
+                    status_code if status_code is not None else "none",
+                    attempt_elapsed_s,
+                    total_elapsed_s,
+                    "closing client and " if is_factory else "",
                     delay_s,
                 )
 
-                if elapsed_s >= prolonged_threshold_seconds:
-                    prolonged_failure_elapsed = elapsed_s
+                if total_elapsed_s >= prolonged_threshold_seconds:
+                    prolonged_failure_elapsed = total_elapsed_s
                     prolonged_last_error = err_summary
                     if not stats["prolonged_failure_triggered"]:
                         stats["prolonged_failure_triggered"] = True
                         logger.error(
-                            "Telegram bootstrap prolonged failure (>%ds): stage=%s attempts=%d elapsed=%.1fs last_error=%s",
+                            "Telegram bootstrap prolonged failure (>%ds): stage=%s attempts=%d http_status=%s total_elapsed=%.1fs last_error=%s",
                             int(prolonged_threshold_seconds),
-                            stage_name,
+                            stage,
                             total_retry_failures,
-                            elapsed_s,
+                            status_code if status_code is not None else "none",
+                            total_elapsed_s,
                             err_summary,
                         )
-                    if not prolonged_logged_to_db:
-                        prolonged_logged_to_db = await _record_prolonged_error_log(
-                            stage_name, elapsed_s, err_summary, total_retry_failures
-                        )
+
+                # Always close failed attempt's httpx pools & state before sleeping/rebuilding!
+                polling_started = False
+                if is_factory:
+                    await _teardown_failed_bootstrap_app(active_app)
+                    active_app = None
+                else:
+                    # Single-app mode (unit tests): stop updater if half-started and shut down bot httpx clients
+                    upd_cur = getattr(active_app, "updater", None)
+                    if upd_cur is not None and getattr(upd_cur, "running", False):
+                        try:
+                            await upd_cur.stop()
+                        except Exception:  # noqa: BLE001
+                            pass
+                    bot_cur = getattr(active_app, "bot", None)
+                    if bot_cur is not None and hasattr(bot_cur, "shutdown"):
+                        try:
+                            await bot_cur.shutdown()
+                        except Exception:  # noqa: BLE001
+                            pass
 
                 if await _sleep_or_stop(stop_ev, delay_s):
                     stats["shutdown_during_retry"] = True
                     logger.info(
                         "Graceful shutdown requested during Telegram %s retry sleep (attempt #%d)",
-                        stage_name,
+                        stage,
                         attempt,
                     )
-                    return False
-        stats["shutdown_during_retry"] = True
-        return False
-
-    def _polling_error_callback(exc: TelegramError) -> None:
-        logger.warning(
-            "Telegram updater polling error (auto-recovering): %s",
-            _safe_bootstrap_error_summary(exc, secrets=secrets),
-        )
-
-    try:
-        # 2. Retry Application.initialize() (calls Telegram getMe) with exponential backoff + jitter
-        if not await _run_stage_with_retry("initialize", app.initialize):
+                    return stats
+        else:
+            stats["shutdown_during_retry"] = True
             return stats
 
-        # 3. Run post_init (DB pool, error_log, checkers, schedulers) once Telegram initialized
-        post_init_fn = getattr(app, "post_init", None)
+        # 3. ONLY AFTER Telegram initialize + polling are connected: run post_init (DB, checkers, schedulers)
+        post_init_fn = getattr(active_app, "post_init", None)
         if post_init_fn is not None:
-            await post_init_fn(app)
+            await post_init_fn(active_app)
             post_init_ran = True
 
-        # 4. Start Application update processing loop
-        await app.start()
+        # 4. Start Application update dispatch loop now that DB & bot_data are fully initialized
+        await active_app.start()
         app_started = True
 
-        # 5. Retry Updater.start_polling() with the same resilient backoff
-        updater = getattr(app, "updater", None)
-        if updater is not None:
-            if not await _run_stage_with_retry(
-                "start_polling",
-                lambda: updater.start_polling(
-                    drop_pending_updates=drop_pending_updates,
-                    bootstrap_retries=0,
-                    error_callback=_polling_error_callback,
-                ),
-            ):
-                return stats
-            polling_started = True
-
-        # 6. Connected! Flip health polling=True and emit prolonged-failure error_log + owner alert if applicable
+        # 5. Mark healthy & polling=True; emit prolonged-failure error_log + owner alert if applicable
         stats["connected"] = True
+        updater = getattr(active_app, "updater", None)
         if health_state is not None:
             if updater is not None:
                 health_state.set_polling_probe(lambda: bool(updater.running))
             health_state.set_bot_polling(True)
 
+        bot_data = getattr(active_app, "bot_data", None)
+        if not isinstance(bot_data, dict):
+            bot_data = {}
         if stats["prolonged_failure_triggered"]:
             total_elapsed = max(prolonged_failure_elapsed, max(0.0, float(clock()) - bootstrap_started_at))
-            if not prolonged_logged_to_db:
-                prolonged_logged_to_db = await _record_prolonged_error_log(
-                    "bootstrap", total_elapsed, prolonged_last_error, total_retry_failures
-                )
-            owner_id = getattr(settings, "owner_telegram_id", None) if settings is not None else bot_data.get("owner_telegram_id")
-            bot_obj = getattr(app, "bot", None)
+            err_log = bot_data.get("error_log")
+            if err_log is not None:
+                try:
+                    await err_log.log(
+                        severity="ERROR",
+                        component="telegram",
+                        error_type="TelegramBootstrapTimeout",
+                        message=(
+                            f"Telegram bootstrap delayed for {int(total_elapsed)}s "
+                            f"across {total_retry_failures} attempt(s); last error: {prolonged_last_error}"
+                        ),
+                        retry_count=total_retry_failures,
+                        bot_action="recovered after rebuilding fresh Telegram client with backoff (cap 120s)",
+                    )
+                except Exception as log_exc:  # noqa: BLE001
+                    logger.debug("Could not persist TelegramBootstrapTimeout to error_log: %s", type(log_exc).__name__)
+            settings_obj = bot_data.get("settings")
+            owner_id = (
+                getattr(settings_obj, "owner_telegram_id", None)
+                if settings_obj is not None
+                else bot_data.get("owner_telegram_id")
+            )
+            bot_obj = getattr(active_app, "bot", None)
             if owner_id and bot_obj is not None and hasattr(bot_obj, "send_message"):
                 from html import escape as _html_escape
 
@@ -972,14 +1090,8 @@ async def run_application_resilient(
                         "Failed sending Telegram bootstrap recovery owner alert: %s",
                         type(alert_exc).__name__,
                     )
-        elif total_retry_failures > 0:
-            logger.info(
-                "Telegram bootstrap connected after %d transient retry attempt(s) (elapsed=%.1fs)",
-                total_retry_failures,
-                max(0.0, float(clock()) - bootstrap_started_at),
-            )
 
-        # 7. Keep running until SIGINT/SIGTERM or stop_event is set
+        # 6. Keep running until SIGINT/SIGTERM or stop_event is set
         await stop_ev.wait()
         return stats
     finally:
@@ -987,38 +1099,46 @@ async def run_application_resilient(
             health_state.set_polling_probe(None)
             health_state.set_bot_polling(False)
 
-        updater = getattr(app, "updater", None)
-        if polling_started and updater is not None and getattr(updater, "running", False):
-            try:
-                await updater.stop()
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Error stopping Telegram updater: %s", type(exc).__name__)
+        if active_app is not None:
+            updater = getattr(active_app, "updater", None)
+            if polling_started and updater is not None and getattr(updater, "running", False):
+                try:
+                    await updater.stop()
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Error stopping Telegram updater: %s", type(exc).__name__)
 
-        if app_started and getattr(app, "running", False):
-            try:
-                await app.stop()
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Error stopping Telegram application: %s", type(exc).__name__)
+            if app_started and getattr(active_app, "running", False):
+                try:
+                    await active_app.stop()
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Error stopping Telegram application: %s", type(exc).__name__)
 
-        post_shutdown_fn = getattr(app, "post_shutdown", None)
-        if post_init_ran and post_shutdown_fn is not None:
-            try:
-                await post_shutdown_fn(app)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Error running post_shutdown: %s", type(exc).__name__)
+            post_shutdown_fn = getattr(active_app, "post_shutdown", None)
+            if post_init_ran and post_shutdown_fn is not None:
+                try:
+                    await post_shutdown_fn(active_app)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Error running post_shutdown: %s", type(exc).__name__)
+            elif not post_init_ran:
+                bd_fin = getattr(active_app, "bot_data", None)
+                if isinstance(bd_fin, dict) and callable(bd_fin.get("_cleanup_pre_init_resources")):
+                    try:
+                        await bd_fin["_cleanup_pre_init_resources"]()
+                    except Exception:  # noqa: BLE001
+                        pass
 
-        if hasattr(app, "shutdown"):
-            try:
-                await app.shutdown()
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Error shutting down Telegram application: %s", type(exc).__name__)
+            if hasattr(active_app, "shutdown"):
+                try:
+                    await active_app.shutdown()
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Error shutting down Telegram application: %s", type(exc).__name__)
 
-        bot_obj = getattr(app, "bot", None)
-        if bot_obj is not None and hasattr(bot_obj, "shutdown"):
-            try:
-                await bot_obj.shutdown()
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("Bot request shutdown note: %s", type(exc).__name__)
+            bot_obj = getattr(active_app, "bot", None)
+            if bot_obj is not None and hasattr(bot_obj, "shutdown"):
+                try:
+                    await bot_obj.shutdown()
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Bot request shutdown note: %s", type(exc).__name__)
 
         if health_server is not None and getattr(health_server, "is_running", False):
             try:
@@ -1041,9 +1161,25 @@ def main() -> None:
         level=settings.log_level,
         secrets=settings.secrets_for_redaction(),
     )
-    app = build_application(settings)
+    shared_health_state = HealthState(active_checkers={"announcements", "leaderboard", "onchain"})
+    shared_health_server = HealthServer(shared_health_state, host="0.0.0.0", port=get_health_port())
+
+    def _app_factory() -> Application:
+        return build_application(
+            settings,
+            health_state=shared_health_state,
+            health_server=shared_health_server,
+        )
+
     try:
-        asyncio.run(run_application_resilient(app, drop_pending_updates=False))
+        asyncio.run(
+            run_application_resilient(
+                _app_factory,
+                health_state=shared_health_state,
+                health_server=shared_health_server,
+                drop_pending_updates=False,
+            )
+        )
     except KeyboardInterrupt:
         logger.info("Worker interrupted; exited cleanly")
 

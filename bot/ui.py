@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
 import weakref
 from datetime import datetime, timezone
@@ -13,6 +14,7 @@ from telegram import ReplyKeyboardMarkup, Update
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, Forbidden, TelegramError
 
+from bot.config import parse_bool_env
 from bot.formatting import strip_html_to_plain_text
 
 logger = logging.getLogger(__name__)
@@ -494,6 +496,15 @@ def _parse_extra_screen_msgs(raw_extras: Any) -> list[tuple[int, datetime | None
     return out
 
 
+def is_single_screen_enabled(context: Any | None = None) -> bool:
+    """Return True when single-screen replace/delete mode is active (SINGLE_SCREEN_ENABLED kill-switch)."""
+    if context is not None and hasattr(context, "bot_data") and isinstance(context.bot_data, dict):
+        settings = context.bot_data.get("settings")
+        if settings is not None and hasattr(settings, "single_screen_enabled"):
+            return bool(settings.single_screen_enabled)
+    return parse_bool_env(os.getenv("SINGLE_SCREEN_ENABLED"), default=True)
+
+
 async def show_screen(
     update: Update,
     context: Any,
@@ -510,18 +521,47 @@ async def show_screen(
     prefer_edit: bool = False,
     now_utc: datetime | None = None,
 ) -> Any:
-    """Single-screen navigation: prefer edit-in-place when enabled & ReplyKeyboard unchanged, else send new + delete old.
+    """Single-screen navigation (switchable via SINGLE_SCREEN_ENABLED env kill-switch).
 
-    Persists current screen_message_id + sent_at per user across restarts (with zero extra DB reads),
-    never deletes notifications or user messages, and silently ignores >=48h or already-deleted messages.
+    When SINGLE_SCREEN_ENABLED=false, sends normally without edit/delete or screen_message_id tracking.
+    When enabled (default), prefers edit-in-place when requested & ReplyKeyboard unchanged, else sends
+    new + deletes old (persisted across restarts with zero extra DB reads).
     """
     db = context.bot_data["db"]
     cache = context.bot_data.get("cache")
     bot = getattr(context, "bot", None)
     user_id = update.effective_user.id
+    error_log = context.bot_data.get("error_log") if hasattr(context, "bot_data") else None
+
+    # Kill-switch: classic multi-message ReplyKeyboard mode (no edit, no delete, no screen tracking)
+    if not is_single_screen_enabled(context):
+        kb = build_reply_keyboard(rows, one_time=one_time)
+        sent_msg = await send_html_reply_safe(
+            update.effective_message,
+            text,
+            parse_mode=parse_mode,
+            reply_markup=kb,
+            error_log=error_log,
+            component="telegram",
+        )
+        session = await db.save_user_session(
+            user_id,
+            screen=screen,
+            language=lang,
+            button_map=button_map,
+            keyboard_rows=rows,
+            state_json=dict(state_json or {}),
+            ttl_seconds=ttl_seconds,
+        )
+        session.pop("_prev_screen_message_id", None)
+        session.pop("_prev_screen_message_sent_at", None)
+        session.pop("_prev_extra_screen_msgs", None)
+        if cache is not None:
+            cache.set_session(user_id, session)
+        return sent_msg
+
     chat_id = _resolve_chat_id(update, user_id)
     now_dt = _ensure_utc(now_utc) or datetime.now(timezone.utc)
-    error_log = context.bot_data.get("error_log") if hasattr(context, "bot_data") else None
     incoming_txt = (getattr(update.effective_message, "text", None) or "").strip()
     is_slash_cmd = incoming_txt.startswith("/")
 
@@ -665,10 +705,19 @@ async def send_transient_screen(
     if update.effective_user is None or update.effective_message is None:
         return None
     bot_data = context.bot_data if hasattr(context, "bot_data") and isinstance(context.bot_data, dict) else {}
+    error_log = bot_data.get("error_log")
+    if not is_single_screen_enabled(context):
+        return await send_html_reply_safe(
+            update.effective_message,
+            text,
+            parse_mode=parse_mode,
+            reply_markup=None,
+            error_log=error_log,
+            component="telegram",
+        )
     db = bot_data.get("db")
     cache = bot_data.get("cache")
     bot = getattr(context, "bot", None)
-    error_log = bot_data.get("error_log")
     user_id = update.effective_user.id
     chat_id = _resolve_chat_id(update, user_id)
     now_dt = _ensure_utc(now_utc) or datetime.now(timezone.utc)
@@ -729,6 +778,8 @@ async def track_extra_screen_message(
 
     Does NOT delete the user's current active screen and does NOT alter session screen/button_map.
     """
+    if not is_single_screen_enabled(context):
+        return
     mid = _extract_sent_message_id(sent_msg)
     if mid is None:
         return

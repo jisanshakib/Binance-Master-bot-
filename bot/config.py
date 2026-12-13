@@ -12,30 +12,34 @@ from urllib.parse import parse_qs, unquote, urlparse
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-BOT_VERSION = "1.11.1"
+BOT_VERSION = "1.11.2"
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_LEADERBOARD_PROBE_SECONDS = 300
 MIN_LEADERBOARD_PROBE_SECONDS = 120
 EVENT_RETENTION_DAYS = 20
 
-# Telegram Bot API HTTPXRequest timeouts (seconds) — sensibly increased over PTB defaults
-# (5s connect / 5s read / 1s pool) to survive Render cold-start egress jitter and bursts:
-TELEGRAM_CONNECT_TIMEOUT_SECONDS = 15.0
-TELEGRAM_READ_TIMEOUT_SECONDS = 30.0
-TELEGRAM_WRITE_TIMEOUT_SECONDS = 20.0
-TELEGRAM_POOL_TIMEOUT_SECONDS = 10.0
-TELEGRAM_MEDIA_WRITE_TIMEOUT_SECONDS = 30.0
-# Dedicated long-polling (getUpdates) timeouts:
-TELEGRAM_GET_UPDATES_CONNECT_TIMEOUT_SECONDS = 15.0
-TELEGRAM_GET_UPDATES_READ_TIMEOUT_SECONDS = 35.0
-TELEGRAM_GET_UPDATES_WRITE_TIMEOUT_SECONDS = 15.0
-TELEGRAM_GET_UPDATES_POOL_TIMEOUT_SECONDS = 10.0
-
-# Telegram bootstrap retry backoff schedule (seconds) & prolonged failure threshold:
+# Telegram bootstrap retry backoff schedule (seconds) & prolonged failure threshold.
+# Telegram HTTPXRequest uses PTB library defaults (connect/read/write/pool) unchanged.
 TELEGRAM_BOOTSTRAP_BACKOFF_STEPS: tuple[float, ...] = (5.0, 15.0, 30.0, 60.0, 120.0)
 TELEGRAM_BOOTSTRAP_BACKOFF_CAP_SECONDS = 120.0
 TELEGRAM_BOOTSTRAP_BACKOFF_JITTER_RATIO = 0.20
 TELEGRAM_BOOTSTRAP_PROLONGED_FAILURE_SECONDS = 300.0  # >5 min triggers error_log + owner alert once connected
+
+
+def parse_bool_env(raw: Any, *, default: bool = True) -> bool:
+    """Parse common boolean env var strings ('true'/'1'/'yes'/'on' vs 'false'/'0'/'no'/'off')."""
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    s = str(raw).strip().lower()
+    if not s:
+        return default
+    if s in ("0", "false", "no", "off", "n"):
+        return False
+    if s in ("1", "true", "yes", "on", "y"):
+        return True
+    return default
 
 
 def parse_owner_telegram_id(raw: Any) -> int:
@@ -72,6 +76,7 @@ class Settings(BaseModel):
     coingecko_api_key: str = Field(default="")
     tz: str = Field(default="Asia/Dhaka")
     log_level: str = Field(default="INFO")
+    single_screen_enabled: bool = Field(default=True)
 
     @field_validator("owner_telegram_id", mode="before")
     @classmethod
@@ -407,4 +412,5 @@ def load_settings(env_file: str | None = ".env") -> Settings:
         legacy_leaderboard_poll_env_value=legacy_poll_raw,
         tz=os.getenv("TZ", "Asia/Dhaka").strip() or "Asia/Dhaka",
         log_level=os.getenv("LOG_LEVEL", "INFO").strip() or "INFO",
+        single_screen_enabled=parse_bool_env(os.getenv("SINGLE_SCREEN_ENABLED"), default=True),
     )
