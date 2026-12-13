@@ -71,8 +71,10 @@ binance-events-bot/
 
 ### 3. Create Supabase Project, Run `db/schema.sql`, & Get `DATABASE_URL` (Transaction Pooler)
 1. Go to [https://supabase.com](https://supabase.com) and create a new project.
-2. Open **SQL Editor** in Supabase, paste the entire contents of [`db/schema.sql`](db/schema.sql), and click **Run** once to create all tables, indexes, and the exact 3-category tree.
-   *(Run `db/schema.sql` once directly in the Supabase SQL Editor — **not** through the transaction pooler. On startup, the bot verifies connectivity and confirms all required tables exist.)*
+2. Open **SQL Editor** in Supabase, paste the entire contents of [`db/schema.sql`](db/schema.sql), and click **Run**.
+   - **`db/schema.sql` is the ONE complete database SQL file** — no separate migration files are needed.
+   - Safe to run on a brand-new empty database **and** safe to re-run anytime on an existing live database (idempotent, zero data loss; never drops tables or deletes data).
+   - *(Run `db/schema.sql` directly in the Supabase SQL Editor — **not** through the transaction pooler. On startup, the bot verifies connectivity, tables, columns, and check constraints and logs a clear warning if `db/schema.sql` needs re-running.)*
 3. In your Supabase dashboard, click **Connect** → choose **Transaction pooler** (chosen by owner for Render compatibility):
    - Copy the URI, replace `[YOUR-PASSWORD]` with your database password (URL-encode special characters if any), and append `?sslmode=require`.
    - Host format: `aws-<n>-<region>.pooler.supabase.com`

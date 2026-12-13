@@ -65,7 +65,7 @@ async def test_error_logged_with_log_id_severity_component_and_secret_redaction(
         )
 
     assert entry is not None
-    assert re.fullmatch(r"ERR-20261212-\d{4}", entry["log_id"])
+    assert re.fullmatch(r"ERR-20261212-\d{4}-[0-9A-F]{4}", entry["log_id"])
     assert entry["severity"] == "ERROR"
     assert entry["component"] == "leaderboard"
     assert "test_error_logs.py" in entry["traceback_short"]

@@ -692,6 +692,11 @@ class InMemoryDatabase:
                     row["severity"] = severity
                 return copy.deepcopy(row), False
 
+        if any(r["log_id"] == log_id for r in self.store.error_logs):
+            raise RuntimeError(
+                f'duplicate key value violates unique constraint "error_logs_log_id_key": {log_id}'
+            )
+
         row = {
             "id": len(self.store.error_logs) + 1,
             "log_id": log_id,

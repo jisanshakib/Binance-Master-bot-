@@ -36,6 +36,8 @@ from bot.services.events import EventService
 from bot.services.explanation import EventExplanationService
 from bot.services.gemini import GeminiAdvisor
 from bot.services.prices import (
+    SOURCE_BINANCE_FUTURES,
+    SOURCE_BINANCE_GCP,
     SPOT_TICKER_FALLBACK_URL,
     SPOT_TICKER_PRIMARY_URL,
     TokenPriceService,
@@ -49,9 +51,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 @pytest.mark.asyncio
 async def test_gemini_default_model_35_flash_lite_request_shape_and_model_not_found_cooldown() -> None:
     """Default model is gemini-3.5-flash-lite; model_not_found triggers 1h cooldown and stops backfill loops."""
-    assert BOT_VERSION == "1.4.1"
+    assert BOT_VERSION == "1.4.3"
     assert DEFAULT_GEMINI_MODEL == "gemini-3.5-flash-lite"
-    assert HealthState().build_payload()["version"] == "1.4.1"
+    assert HealthState().build_payload()["version"] == "1.4.3"
 
     cfg = Settings(
         bot_token="123456789:ABCDEF1234567890ABCDEF1234567890",
@@ -312,7 +314,7 @@ async def test_price_ticker_mirror_primary_fallback_and_418_403_long_backoff() -
         url = str(request.url)
         calls.append(url)
         host = request.url.host
-        code = modes["primary"] if host == "data-api.binance.vision" else modes["fallback"]
+        code = modes["primary"] if host == "api-gcp.binance.com" else modes["fallback"]
         if code != 200:
             return httpx.Response(code, text=f"Blocked {code}")
         q_syms = request.url.params.get("symbols")
@@ -330,43 +332,45 @@ async def test_price_ticker_mirror_primary_fallback_and_418_403_long_backoff() -
     try:
         svc = TokenPriceService(
             http,
+            coingecko_url=None,
             ttl_seconds=300,
             max_stale_seconds=3600,
-            block_backoff_steps=(1800.0, 3600.0),
+            block_backoff_seconds=3600.0,
             error_log=err_log,
         )
         t0 = datetime(2026, 12, 13, 5, 0, tzinfo=timezone.utc)
 
-        # 1. Primary mirror (data-api.binance.vision) succeeds in 1 call (never touches api.binance.com)
+        # 1. Primary (api-gcp.binance.com) succeeds in 1 call (never touches fapi)
         res = await svc.refresh_tokens(["BNB", "SENT"], now_utc=t0)
         assert len(calls) == 1
         assert calls[0].startswith(SPOT_TICKER_PRIMARY_URL)
         assert res["BNB"].price_usdt == Decimal("453.86000000")
 
-        # 2. Primary returns HTTP 418 at t0 + 6m -> backs off primary 30m and falls back to api.binance.com
+        # 2. Primary returns HTTP 418 at t0 + 6m -> rests primary 60m and falls back to fapi.binance.com
         modes["primary"] = 418
         modes["fallback"] = 200
         t1 = t0 + timedelta(minutes=6)
         res2 = await svc.refresh_tokens(["BNB", "SENT"], now_utc=t1)
-        assert len(calls) == 3
         assert calls[1].startswith(SPOT_TICKER_PRIMARY_URL)
         assert calls[2].startswith(SPOT_TICKER_FALLBACK_URL)
-        assert svc.endpoint_block_remaining(SPOT_TICKER_PRIMARY_URL, now_utc=t1) == pytest.approx(1800.0)
+        assert svc.source_block_remaining(SOURCE_BINANCE_GCP, now_utc=t1) == pytest.approx(3600.0)
         assert res2["BNB"].price_usdt == Decimal("453.86000000")
 
-        # 3. At t0 + 12m: primary is still in 30m backoff -> goes straight to fallback; fallback returns 418!
+        # 3. At t0 + 12m: primary still resting -> goes straight to fallback; fallback returns 418!
         modes["fallback"] = 418
         t2 = t0 + timedelta(minutes=12)
+        calls_before_t2 = len(calls)
         await svc.refresh_tokens(["BNB", "SENT"], now_utc=t2)
-        assert len(calls) == 4  # Only fallback tried (primary skipped due to backoff!)
-        assert calls[3].startswith(SPOT_TICKER_FALLBACK_URL)
-        assert svc.endpoint_block_remaining(SPOT_TICKER_FALLBACK_URL, now_utc=t2) == pytest.approx(1800.0)
+        assert len(calls) == calls_before_t2 + 1
+        assert calls[-1].startswith(SPOT_TICKER_FALLBACK_URL)
+        assert svc.source_block_remaining(SOURCE_BINANCE_FUTURES, now_utc=t2) == pytest.approx(3600.0)
 
-        # 4. Repeated 5-min cycles while BOTH blocked (+17m, +22m, +27m) -> ZERO HTTP calls!
+        # 4. Repeated 5-min cycles while BOTH resting (+17m, +22m, +27m) -> ZERO HTTP calls!
+        calls_after_block = len(calls)
         for mins in (17, 22, 27):
             t_mid = t0 + timedelta(minutes=mins)
             r_mid = await svc.refresh_tokens(["BNB", "SENT"], now_utc=t_mid)
-            assert len(calls) == 4  # Never probes into block every 5 min!
+            assert len(calls) == calls_after_block  # Never probes into block every 5 min!
             # Last good price (<1h from t1) still served as stale with its original timestamp
             assert r_mid["BNB"].is_stale is True
             assert r_mid["BNB"].fetched_at == t1
@@ -378,11 +382,10 @@ async def test_price_ticker_mirror_primary_fallback_and_418_403_long_backoff() -
         # 5. Once >=1h past t1 (t0 + 67m) while blocked -> stale quote expires, $ value hidden (None)
         modes["primary"] = 403
         modes["fallback"] = 403
-        http._backoff_until.clear()  # fast-forward http_client's wall-clock monotonic backoff
+        http._backoff_until.clear()
         t_expired = t0 + timedelta(minutes=67)
         await svc.refresh_tokens(["BNB", "SENT"], now_utc=t_expired)
-        # Second consecutive block escalates to 60-minute backoff!
-        assert svc.endpoint_block_remaining(SPOT_TICKER_PRIMARY_URL, now_utc=t_expired) == pytest.approx(3600.0)
+        assert svc.source_block_remaining(SOURCE_BINANCE_GCP, now_utc=t_expired) == pytest.approx(3600.0)
         assert svc.get_cached_quote("BNB", now_utc=t_expired) is None
     finally:
         await http.close()

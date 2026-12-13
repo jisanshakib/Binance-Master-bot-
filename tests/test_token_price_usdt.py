@@ -127,7 +127,15 @@ async def test_price_cache_5min_shared_batch_unknown_and_stale_failure_behavior(
         transport=httpx.MockTransport(_mock_binance), follow_redirects=False
     )
     try:
-        svc = TokenPriceService(http, ttl_seconds=300, max_stale_seconds=3600, error_log=err_log, cache=cache)
+        svc = TokenPriceService(
+            http,
+            futures_url=None,
+            coingecko_url=None,
+            ttl_seconds=300,
+            max_stale_seconds=3600,
+            error_log=err_log,
+            cache=cache,
+        )
         t0 = datetime(2026, 12, 13, 1, 0, tzinfo=timezone.utc)
 
         # 1. Stablecoin needs ZERO HTTP calls
@@ -153,11 +161,11 @@ async def test_price_cache_5min_shared_batch_unknown_and_stale_failure_behavior(
         await svc.refresh_tokens(["STRN"], now_utc=t0 + timedelta(minutes=4))
         assert len(calls) == calls_before_repeat
 
-        # 5. Failure after 5m TTL (at t0 + 20m): tries primary + fallback, keeps last good price (<1h) marked stale + logs ONCE per incident
+        # 5. Failure after 5m TTL (at t0 + 20m): keeps last good price (<1h) marked stale + logs ONCE per incident
         mode["fail"] = True
         calls_before_fail = len(calls)
         await svc.refresh_tokens(["BNB", "SENT"], now_utc=t0 + timedelta(minutes=20))
-        assert len(calls) == calls_before_fail + 2  # primary mirror + api.binance.com fallback
+        assert len(calls) == calls_before_fail + 1
         stale_bnb = svc.get_cached_quote("BNB", now_utc=t0 + timedelta(minutes=20))
         assert stale_bnb is not None
         assert stale_bnb.is_stale is True
