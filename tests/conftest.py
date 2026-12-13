@@ -382,6 +382,32 @@ class InMemoryDatabase:
             and not e["needs_review"]
         ]
 
+    async def list_spot_events_for_event_id_setup(
+        self, language: str = "en"
+    ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+        pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        for ev in self.store.events.values():
+            if (
+                ev["event_type"] == "spot_tournament"
+                and ev["status"] in ("running", "upcoming")
+                and not ev["is_hidden"]
+                and not ev["needs_review"]
+            ):
+                det = await self.get_event_detail(ev["id"], language) or await self.get_event_detail(
+                    ev["id"], "en"
+                )
+                if det:
+                    pairs.append((copy.deepcopy(ev), det))
+
+        def _sort_key(pair: tuple[dict[str, Any], dict[str, Any]]) -> Any:
+            e = pair[0]
+            s_ts = e["start_at"].timestamp() if isinstance(e.get("start_at"), datetime) else 0.0
+            c_ts = e["created_at"].timestamp() if isinstance(e.get("created_at"), datetime) else 0.0
+            return (0 if e["status"] == "running" else 1, -s_ts, -c_ts)
+
+        pairs.sort(key=_sort_key)
+        return pairs
+
     async def list_published_non_ended_events(self) -> list[dict[str, Any]]:
         return [
             copy.deepcopy(e)

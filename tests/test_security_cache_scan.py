@@ -233,14 +233,14 @@ async def test_cache_hits_invalidation_and_bn_en_isolation() -> None:
     u_en_hit = FakeUpdate(6101, text="open")
     await browse_handlers.show_event_detail(u_en_hit, ctx, ev_id)
     assert db.total_reads() == reads_after_first
-    assert "Binance Spot Trading Tournament Season 16" in u_en_hit.effective_message.replies[0]["text"]
+    assert "Spot Season 16 — 400 BNB" in u_en_hit.effective_message.replies[0]["text"]
 
     # Open SAME event in BN -> separate BN cache!
     u_bn = FakeUpdate(6102, text="open")
     await browse_handlers.show_event_detail(u_bn, ctx, ev_id)
     bn_text = u_bn.effective_message.replies[0]["text"]
     assert "স্পট টুর্নামেন্ট সিজন ১৬ (বাংলা)" in bn_text
-    assert "যোগ্য ট্রেডিং পেয়ার" in bn_text
+    assert "Pair: ETH/USDC, SIGN/USDT | সর্বনিম্ন: 500 USD" in bn_text
 
     # Second BN open -> ZERO DB reads!
     reads_after_bn = db.total_reads()

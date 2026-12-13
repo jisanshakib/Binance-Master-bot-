@@ -732,7 +732,7 @@ async def test_update_leaderboard_button_progress_rich_bn_en_summary_and_public_
         assert "Leaderboard Updated" in summary_msg
         assert "150 users (1,150 ranked participants)" in summary_msg
         assert "$78,000" in summary_msg
-        assert "SENT (cap 2,000 SENT per user)" in summary_msg
+        assert "SENT (cap 2,000)" in summary_msg
         assert "2026-12-12 17:59 UTC / 23:59 Dhaka" in summary_msg
         assert "Pages: <b>12</b>" in summary_msg
         assert "Duration:" in summary_msg

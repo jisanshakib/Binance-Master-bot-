@@ -110,18 +110,19 @@ async def test_short_spot_card_bn_and_en_no_leaderboard_shows_only_7_fields_and_
     assert len(det_en["rank_table_json"]) == 10
     assert len(det_en["extra_json"]["sprint_rounds"]) == 2
 
-    # EN short card
+    # EN compact card
     en_card = render_event_detail(ev, det_en, "en", snapshot=None)
-    assert "Spot Trading Tournament Season 15" in en_card
-    assert "🟢 Running" in en_card
-    assert "2026-12-09 10:00 UTC / 16:00 Dhaka" in en_card
-    assert "2026-12-16 10:00 UTC / 16:00 Dhaka" in en_card
-    assert "ALGO/USDC, SENT/USDT, STRK/USDC" in en_card
-    assert "500 USD equivalent" in en_card
-    assert "8,000,000 SENT" in en_card
-    assert "After Top 1,000: not published by Binance yet" in en_card
-    assert "https://www.binance.com/en/support/announcement/detail/spot-s15-short" in en_card
-    assert "Last Updated" in en_card
+    assert "🏆 <b>Spot Season 15 — 8,000,000 SENT</b>" in en_card
+    assert "🟢 Running | Ends: 2026-12-16 16:00 Dhaka" in en_card
+    assert "Pairs: ALGO/USDC, SENT/USDT, STRK/USDC | Min: 500 USD" in en_card
+    assert "After Top 1,000: not published yet" in en_card
+    assert 'href="https://www.binance.com/en/support/announcement/detail/spot-s15-short"' in en_card
+    assert ">Official Binance Link</a>" in en_card
+    assert "Last Updated" not in en_card
+    assert "Starts:" not in en_card
+    assert "Period:" not in en_card
+    assert "Prize Pool:" not in en_card
+    assert "UTC" not in en_card
     # No zeros / invented numbers
     assert "0 users" not in en_card
     assert "$0" not in en_card
@@ -129,15 +130,14 @@ async def test_short_spot_card_bn_and_en_no_leaderboard_shows_only_7_fields_and_
     for forbidden in REMOVED_PHRASES_EN:
         assert forbidden not in en_card
 
-    # BN short card
+    # BN compact card
     bn_card = render_event_detail(ev, det_bn, "bn", snapshot=None)
-    assert "🟢 চলমান" in bn_card
-    assert "2026-12-09 10:00 UTC / 16:00 Dhaka" in bn_card
-    assert "ALGO/USDC, SENT/USDT, STRK/USDC" in bn_card
-    assert "8,000,000 SENT" in bn_card
-    assert "Top 1,000-এর পরে: Binance এখনো প্রকাশ করেনি" in bn_card
-    assert "অফিসিয়াল বাইন্যান্স লিংক" in bn_card
-    assert "সর্বশেষ আপডেট" in bn_card
+    assert "🏆 <b>Spot Season 15 — 8,000,000 SENT</b>" in bn_card
+    assert "🟢 চলছে | শেষ: 2026-12-16 বিকাল ৪:০০ Dhaka" in bn_card
+    assert "Pair: ALGO/USDC, SENT/USDT, STRK/USDC | সর্বনিম্ন: 500 USD" in bn_card
+    assert "Top 1,000-এর পরে: এখনো প্রকাশিত হয়নি" in bn_card
+    assert ">অফিসিয়াল Binance লিংক</a>" in bn_card
+    assert "সর্বশেষ আপডেট" not in bn_card
     assert "0 জন" not in bn_card
     assert "$0" not in bn_card
     assert not SCI_NOTATION_RE.search(bn_card)
@@ -200,22 +200,20 @@ async def test_short_spot_card_with_mock_after_1000_data_exact_decimal_math_and_
     snap = await db.get_latest_leaderboard(ev["id"])
     assert snap is not None
 
-    # Render EN card
+    # Render EN compact card
     en_card = render_event_detail(ev, det_en, "en", snapshot=snap)
-    assert "After Top 1,000:</b> 508 users" in en_card
-    assert "Their total volume:</b> $267,000" in en_card
-    assert "Per 1,000 volume:</b> ~5,993 SENT (cap 2,000 SENT per user)" in en_card
-    assert "Leaderboard updated:</b> 2026-12-12 14:00 UTC / 20:00 Dhaka" in en_card
-    # Top 10 username MUST NOT appear in short Spot card
+    assert "After Top 1,000: 508 users | $267,000 volume" in en_card
+    assert "Per 1,000 volume: ~5,993 SENT (cap 2,000)" in en_card
+    assert "Leaderboard: 2026-12-12 20:00 Dhaka" in en_card
+    # Top 10 username MUST NOT appear in compact Spot card
     assert "wh***1" not in en_card
     assert not SCI_NOTATION_RE.search(en_card)
 
-    # Render BN card
+    # Render BN compact card
     bn_card = render_event_detail(ev, det_bn, "bn", snapshot=snap)
-    assert "Top 1,000-এর পরে:</b> 508 জন ব্যবহারকারী" in bn_card
-    assert "তাদের মোট ভলিউম:</b> $267,000" in bn_card
-    assert "প্রতি 1,000 ভলিউমে:</b> ~5,993 SENT (সর্বোচ্চ 2,000 SENT প্রতি ব্যবহারকারী)" in bn_card
-    assert "লিডারবোর্ড আপডেট:</b> 2026-12-12 14:00 UTC / 20:00 Dhaka" in bn_card
+    assert "Top 1,000-এর পরে: ৫০৮ জন | $267,000 volume" in bn_card
+    assert "প্রতি 1,000 volume-এ: ~5,993 SENT (cap 2,000)" in bn_card
+    assert "লিডারবোর্ড: 2026-12-12 রাত ৮:০০ Dhaka" in bn_card
     assert "wh***1" not in bn_card
 
     # Verify per-snapshot-hash caching (cache key exists and hits without recomputing)
@@ -278,7 +276,7 @@ async def test_failed_leaderboard_fetch_logs_error_and_card_shows_not_published(
     snap = await db.get_latest_leaderboard(ev["id"])
     assert snap is None
     card = render_event_detail(ev, det_en, "en", snapshot=snap)
-    assert "After Top 1,000: not published by Binance yet" in card
+    assert "After Top 1,000: not published yet" in card
     assert "0 users" not in card
     assert "$0" not in card
 

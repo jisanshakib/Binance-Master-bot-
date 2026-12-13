@@ -291,17 +291,17 @@ async def test_acceptance_04_spot_season_16_and_rank_reconciliation() -> None:
     assert len(det["rank_table_json"]) == 10
     assert len(det["extra_json"]["sprint_rounds"]) == 2
 
-    # User-facing Spot card is the short version
+    # User-facing Spot card is the compact version
     rendered = render_event_detail(ev, det, "en")
-    assert "400 BNB" in rendered
+    assert "Spot Season 16 — 400 BNB" in rendered
     assert "ETH/USDC, SIGN/USDT" in rendered
-    assert "500 USD" in rendered
-    assert "2026-12-10 10:00 UTC / 16:00 Dhaka" in rendered
-    assert "2026-12-17 10:00 UTC / 16:00 Dhaka" in rendered
-    assert "After Top 1,000: not published by Binance yet" in rendered
+    assert "Min: 500 USD" in rendered
+    assert "Ends: 2026-12-17 16:00 Dhaka" in rendered
+    assert "After Top 1,000: not published yet" in rendered
     assert "Main Rank Table" not in rendered
     assert "Sprint Rounds" not in rendered
-    assert "https://www.binance.com/en/support/announcement/detail/spot-tournament-s16" in rendered
+    assert 'href="https://www.binance.com/en/support/announcement/detail/spot-tournament-s16"' in rendered
+    assert ">Official Binance Link</a>" in rendered
 
     broken_body = SEASON_16_ANNOUNCEMENT.replace(
         "201-1000: equal split of 160 BNB", "201-1000: equal split of 100 BNB"
@@ -565,7 +565,9 @@ async def test_acceptance_07_leaderboard_change_notifies_once_per_hash() -> None
     assert await lb_checker.process_snapshot(ev, snap_v1, total_participants=412) is True
     assert len(bot.sent_messages) == 2
     assert all(isinstance(m["reply_markup"], ReplyKeyboardMarkup) for m in bot.sent_messages)
-    assert any("al***1" in m["text"] for m in bot.sent_messages)
+    # Revised short card: NO Top 1 name, <=5 lines, short season name + official hyperlink
+    assert all("al***1" not in m["text"] for m in bot.sent_messages)
+    assert all(len(m["text"].splitlines()) <= 5 for m in bot.sent_messages)
 
     snap_count_before = len(db.store.leaderboard_snapshots)
     assert await lb_checker.process_snapshot(ev, snap_v1, total_participants=412) is False
@@ -947,7 +949,7 @@ async def test_all_remaining_templates_and_7day_ended_rule() -> None:
     team_text = render_event_detail(team_ev, team_det, "en")
     assert "650,000 USDC" in team_text
     assert "BTC/USDC, ETH/USDC" in team_text
-    assert "After Top 1,000: not published by Binance yet" in team_text
+    assert "After Top 1,000: not published yet" in team_text
 
     ap_cand = EventCandidate(
         source="binance_alpha",
