@@ -12,11 +12,30 @@ from urllib.parse import parse_qs, unquote, urlparse
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-BOT_VERSION = "1.11.0"
+BOT_VERSION = "1.11.1"
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_LEADERBOARD_PROBE_SECONDS = 300
 MIN_LEADERBOARD_PROBE_SECONDS = 120
 EVENT_RETENTION_DAYS = 20
+
+# Telegram Bot API HTTPXRequest timeouts (seconds) — sensibly increased over PTB defaults
+# (5s connect / 5s read / 1s pool) to survive Render cold-start egress jitter and bursts:
+TELEGRAM_CONNECT_TIMEOUT_SECONDS = 15.0
+TELEGRAM_READ_TIMEOUT_SECONDS = 30.0
+TELEGRAM_WRITE_TIMEOUT_SECONDS = 20.0
+TELEGRAM_POOL_TIMEOUT_SECONDS = 10.0
+TELEGRAM_MEDIA_WRITE_TIMEOUT_SECONDS = 30.0
+# Dedicated long-polling (getUpdates) timeouts:
+TELEGRAM_GET_UPDATES_CONNECT_TIMEOUT_SECONDS = 15.0
+TELEGRAM_GET_UPDATES_READ_TIMEOUT_SECONDS = 35.0
+TELEGRAM_GET_UPDATES_WRITE_TIMEOUT_SECONDS = 15.0
+TELEGRAM_GET_UPDATES_POOL_TIMEOUT_SECONDS = 10.0
+
+# Telegram bootstrap retry backoff schedule (seconds) & prolonged failure threshold:
+TELEGRAM_BOOTSTRAP_BACKOFF_STEPS: tuple[float, ...] = (5.0, 15.0, 30.0, 60.0, 120.0)
+TELEGRAM_BOOTSTRAP_BACKOFF_CAP_SECONDS = 120.0
+TELEGRAM_BOOTSTRAP_BACKOFF_JITTER_RATIO = 0.20
+TELEGRAM_BOOTSTRAP_PROLONGED_FAILURE_SECONDS = 300.0  # >5 min triggers error_log + owner alert once connected
 
 
 def parse_owner_telegram_id(raw: Any) -> int:
