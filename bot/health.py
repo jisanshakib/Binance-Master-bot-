@@ -188,10 +188,12 @@ class HealthServer:
         *,
         host: str = "0.0.0.0",
         port: int | None = None,
+        webapp_router: Any | None = None,
     ) -> None:
         self.state = state
         self.host = host
         self.port = get_health_port() if port is None else int(port)
+        self.webapp_router = webapp_router
         self._server: asyncio.AbstractServer | None = None
         self.bound_port: int | None = None
         self._conn_sem = asyncio.Semaphore(MAX_CONCURRENT_CONNECTIONS)
@@ -262,7 +264,64 @@ class HealthServer:
 
                 method = parts[0].upper()
                 target = parts[1]
-                path = target.split("?", 1)[0]
+                if "?" in target:
+                    path, query = target.split("?", 1)
+                else:
+                    path, query = target, ""
+
+                # Route /webapp and /api/webapp/* to pluggable WebAppRouter when attached
+                if self.webapp_router is not None and (
+                    path == "/webapp"
+                    or path.startswith("/webapp/")
+                    or path.startswith("/api/webapp")
+                ):
+                    req_headers: dict[str, str] = {}
+                    for hline in raw.split(b"\r\n")[1:]:
+                        if not hline or b":" not in hline:
+                            continue
+                        hk, hv = hline.split(b":", 1)
+                        req_headers[hk.decode("latin-1", errors="ignore").strip().lower()] = (
+                            hv.decode("latin-1", errors="ignore").strip()
+                        )
+                    content_length = 0
+                    if "content-length" in req_headers:
+                        try:
+                            content_length = max(0, int(req_headers["content-length"]))
+                        except ValueError:
+                            await self._write_response(
+                                writer, 400, "Bad Request", b'{"error":"invalid_content_length"}', head=False
+                            )
+                            return
+                    if content_length > 32_768:
+                        await self._write_response(
+                            writer, 413, "Payload Too Large", b'{"error":"payload_too_large"}', head=False
+                        )
+                        return
+                    body_bytes = b""
+                    if content_length > 0:
+                        try:
+                            body_bytes = await asyncio.wait_for(
+                                reader.readexactly(content_length),
+                                timeout=READ_TIMEOUT_SECONDS,
+                            )
+                        except (asyncio.IncompleteReadError, asyncio.TimeoutError, ConnectionError):
+                            await self._write_response(
+                                writer, 400, "Bad Request", b'{"error":"incomplete_body"}', head=False
+                            )
+                            return
+                    st_code, st_reason, ctype, resp_body, x_hdrs = await self.webapp_router.handle(
+                        method, path, query, req_headers, body_bytes
+                    )
+                    await self._write_response(
+                        writer,
+                        st_code,
+                        st_reason,
+                        resp_body,
+                        head=(method == "HEAD"),
+                        content_type=ctype,
+                        extra_headers=x_hdrs,
+                    )
+                    return
 
                 if path not in HEALTH_PATHS:
                     await self._write_response(
@@ -311,15 +370,18 @@ class HealthServer:
         body: bytes,
         *,
         head: bool,
+        content_type: str = "application/json; charset=utf-8",
         extra_headers: dict[str, str] | None = None,
     ) -> None:
+        has_cc = bool(extra_headers and any(k.lower() == "cache-control" for k in extra_headers))
         headers = [
             f"HTTP/1.1 {status_code} {reason}",
-            "Content-Type: application/json; charset=utf-8",
+            f"Content-Type: {content_type}",
             f"Content-Length: {len(body)}",
-            "Cache-Control: no-store",
             "Connection: close",
         ]
+        if not has_cc:
+            headers.append("Cache-Control: no-store")
         if extra_headers:
             for k, v in extra_headers.items():
                 headers.append(f"{k}: {v}")

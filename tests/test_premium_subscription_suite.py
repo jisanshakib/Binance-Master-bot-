@@ -1,0 +1,512 @@
+"""Comprehensive acceptance test suite for BME Premium Subscription System (v2.0.0)."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import time
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlencode
+
+import httpx
+import pytest
+
+from bot.cache import BotCache
+from bot.config import BOT_VERSION, Settings
+from bot.handlers import start as start_handlers
+from bot.health import HealthServer, HealthState
+from bot.i18n import BTN_LANG_BN, BTN_LANG_EN
+from bot.services.events import EventCandidate, EventService
+from bot.services.notify import NotificationService
+from bot.services.subscription import (
+    BSC_USDT_CONTRACT,
+    ERC20_TRANSFER_TOPIC,
+    PaymentVerifyService,
+    SubscriptionService,
+    compute_days_left,
+)
+from bot.webapp import WebAppRouter, validate_telegram_init_data
+from tests.conftest import FakeBot, FakeContext, FakeUpdate, InMemoryDatabase, InMemoryStore, tap_button
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+TEST_BOT_TOKEN = "987654321:TEST_TOKEN_BME_PREMIUM_SECRET"
+OWNER_ID = 990001
+ADMIN_ID = 990002
+USER_A = 990101
+USER_B = 990102
+OWNER_WALLET = "0x742d35Cc6634C0532925a3b844Bc454e4438f44e"
+SENDER_WALLET = "0x1111111111111111111111111111111111111111"
+NOW_REF = datetime(2026, 12, 15, 10, 0, tzinfo=timezone.utc)
+
+
+def _make_init_data(
+    user_id: int,
+    *,
+    username: str = "tester",
+    bot_token: str = TEST_BOT_TOKEN,
+    auth_date: int | None = None,
+    tamper_hash: bool = False,
+) -> str:
+    ad = int(auth_date if auth_date is not None else time.time())
+    user_json = json.dumps(
+        {"id": user_id, "first_name": "Test", "username": username, "language_code": "en"},
+        separators=(",", ":"),
+    )
+    fields = {"auth_date": str(ad), "query_id": "AAHdF6IQAAAAAN0XohDhrOrc", "user": user_json}
+    dcs = "\n".join(f"{k}={fields[k]}" for k in sorted(fields))
+    secret = hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).digest()
+    sig = hmac.new(secret, dcs.encode("utf-8"), hashlib.sha256).hexdigest()
+    if tamper_hash:
+        sig = ("0" if sig[0] != "0" else "1") + sig[1:]
+    fields["hash"] = sig
+    return urlencode(fields)
+
+
+def _pad_topic_addr(addr: str) -> str:
+    return "0x" + ("0" * 24) + addr.lower().replace("0x", "")
+
+
+def _encode_usdt_wei_hex(usdt_str: str) -> str:
+    wei = int(Decimal(usdt_str) * (Decimal(10) ** 18))
+    return hex(wei)
+
+
+def _make_mock_rpc(
+    *,
+    tx_status: str = "0x1",
+    contract: str = BSC_USDT_CONTRACT,
+    sender: str = SENDER_WALLET,
+    recipient: str = OWNER_WALLET,
+    amount_usdt: str = "5",
+    tx_timestamp: datetime = NOW_REF - timedelta(seconds=30),
+    missing_receipt: bool = False,
+) -> Any:
+    async def _rpc(method: str, params: list[Any]) -> Any:
+        if method == "eth_getTransactionReceipt":
+            if missing_receipt:
+                return None
+            return {
+                "status": tx_status,
+                "blockNumber": hex(45_000_001),
+                "logs": [
+                    {
+                        "address": contract,
+                        "topics": [
+                            ERC20_TRANSFER_TOPIC,
+                            _pad_topic_addr(sender),
+                            _pad_topic_addr(recipient),
+                        ],
+                        "data": _encode_usdt_wei_hex(amount_usdt),
+                    }
+                ],
+            }
+        if method == "eth_getBlockByNumber":
+            return {"timestamp": hex(int(tx_timestamp.timestamp()))}
+        return None
+
+    return _rpc
+
+
+@pytest.mark.asyncio
+async def test_v200_start_flow_inline_webapp_strict_gating_notifications_and_free_toggle() -> None:
+    """§1 & §5: /start asks BN/EN, presents persuasive pitch + inline WebApp button,
+    strictly gates premium browse actions & notifications server-side, and respects owner free toggles."""
+    db = InMemoryDatabase()
+    bot = FakeBot()
+    cache = BotCache()
+    await db.ensure_owner(OWNER_ID)
+
+    sub_svc = SubscriptionService(
+        db=db,
+        premium_enabled=True,
+        webapp_url="https://bme.example.com/webapp",
+        bot=bot,
+        owner_telegram_id=OWNER_ID,
+    )
+    notifier = NotificationService(
+        db=db, bot=bot, cache=cache, owner_telegram_id=OWNER_ID, subscription_service=sub_svc
+    )
+    ev_svc = EventService(db=db, notifier=notifier, cache=cache)
+    ctx = FakeContext(
+        bot,
+        {
+            "db": db,
+            "cache": cache,
+            "subscription_service": sub_svc,
+            "notifier": notifier,
+            "event_service": ev_svc,
+        },
+    )
+
+    # 1. /start asks language first (reply keyboard)
+    u_start = FakeUpdate(USER_A, username="free_user", text="/start")
+    await start_handlers.start_command(u_start, ctx)
+    assert "language" in u_start.effective_message.replies[-1]["text"].lower()
+
+    # 2. User picks Bangla -> gets persuasive BN pitch + inline WebApp button!
+    u_bn = FakeUpdate(USER_A, username="free_user", text=BTN_LANG_BN)
+    await start_handlers.dispatch_text_message(u_bn, ctx)
+    pitch_reply = u_bn.effective_message.replies[-1]
+    assert "প্রিমিয়াম অ্যাক্সেস" in pitch_reply["text"]
+    rm = pitch_reply["reply_markup"]
+    assert hasattr(rm, "inline_keyboard")
+    btn = rm.inline_keyboard[0][0]
+    assert btn.web_app is not None and btn.web_app.url == "https://bme.example.com/webapp"
+
+    # 3. Non-premium user taps gated category -> blocked server-side with inline WebApp button!
+    r_gate = await tap_button(USER_A, "🏦 বাইন্যান্স ইন্টারনাল", ctx)
+    assert "প্রিমিয়াম ফিচার লক" in r_gate["text"]
+    assert r_gate["reply_markup"].inline_keyboard[0][0].web_app.url == "https://bme.example.com/webapp"
+
+    # 4. Non-premium user receives ZERO premium notifications; active premium user DOES receive!
+    await db.upsert_user(USER_B, "paid_user")
+    await db.set_user_language(USER_B, "en")
+    await sub_svc.grant_subscription(
+        USER_B, days=30, actor_id=OWNER_ID, actor_role="owner", now_utc=NOW_REF
+    )
+    cand = EventCandidate(
+        source="binance_web3_booster",
+        source_event_id="gate-notif-1",
+        event_type="booster",
+        start_at=NOW_REF - timedelta(hours=1),
+        end_at=NOW_REF + timedelta(days=5),
+        prize_pool_text="20,000 GATE",
+        prize_pool_amount=Decimal("20000"),
+        prize_token="GATE",
+        official_url="https://web3.binance.com/en/booster/gate-1",
+        detail_en={
+            "title": "Gated Booster Event",
+            "short_title": "Gated Booster",
+            "how_to_join": "Join",
+            "extra_json": {"quests": [{"action": "Check-in", "verification": "Wallet"}]},
+        },
+    )
+    bot.sent_messages.clear()
+    await ev_svc.ingest_candidate(cand, now_utc=NOW_REF, notify=True)
+    recipients = {m["chat_id"] for m in bot.sent_messages}
+    assert USER_B in recipients
+    assert USER_A not in recipients
+
+    # 5. Owner flips 'calculators' to FREE -> free user immediately gains calculator access!
+    assert await sub_svc.has_feature_access(USER_A, "calculators", now_utc=NOW_REF) is False
+    await sub_svc.update_settings({"feature_flags": {"calculators": True}}, actor_id=OWNER_ID, actor_role="owner")
+    assert await sub_svc.has_feature_access(USER_A, "calculators", now_utc=NOW_REF) is True
+    assert await sub_svc.has_feature_access(USER_A, "binance_internal", now_utc=NOW_REF) is False
+
+    # 6. Rollout flag PREMIUM_ENABLED=false -> grandfathered free access!
+    sub_svc_off = SubscriptionService(db=db, premium_enabled=False, owner_telegram_id=OWNER_ID)
+    assert await sub_svc_off.has_feature_access(USER_A, "binance_internal", now_utc=NOW_REF) is True
+
+
+@pytest.mark.asyncio
+async def test_v200_bsc_usdt_payment_verify_all_fixtures_and_atomic_uniqueness() -> None:
+    """§4 & FINAL AUDIT: valid / reused / old / wrong contract / wrong recipient /
+    wrong sender / underpay (exact diff BN+EN) / overpay (accepted) / failed tx / rate limit."""
+    db = InMemoryDatabase()
+    bot = FakeBot()
+    await db.ensure_owner(OWNER_ID)
+    await db.upsert_user(USER_A, "payer_bn")
+    await db.set_user_language(USER_A, "bn")
+
+    sub_svc = SubscriptionService(db=db, premium_enabled=True, bot=bot, owner_telegram_id=OWNER_ID)
+    await sub_svc.update_settings(
+        {"monthly_fee_usdt": "5", "payment_wallet": OWNER_WALLET},
+        actor_id=OWNER_ID,
+        actor_role="owner",
+    )
+
+    tx_base = "0x" + "a" * 64
+
+    # A. Wrong token contract -> rejected
+    v_wrong_contract = PaymentVerifyService(
+        db,
+        sub_svc,
+        rpc_call=_make_mock_rpc(contract="0x000000000000000000000000000000000000dead"),
+    )
+    res_wc = await v_wrong_contract.verify_and_activate(
+        user_id=USER_A, sender_wallet=SENDER_WALLET, tx_hash=tx_base, months=1, now_utc=NOW_REF
+    )
+    assert res_wc.ok is False and res_wc.code == "wrong_contract"
+
+    # B. Wrong recipient -> rejected
+    v_wrong_to = PaymentVerifyService(
+        db,
+        sub_svc,
+        rpc_call=_make_mock_rpc(recipient="0x2222222222222222222222222222222222222222"),
+    )
+    res_wt = await v_wrong_to.verify_and_activate(
+        user_id=USER_A, sender_wallet=SENDER_WALLET, tx_hash=tx_base, months=1, now_utc=NOW_REF
+    )
+    assert res_wt.ok is False and res_wt.code == "wrong_recipient"
+
+    # C. Underpay (3.5 USDT vs 5 USDT) -> rejected with exact 1.5 USDT difference in BN + EN!
+    v_under = PaymentVerifyService(db, sub_svc, rpc_call=_make_mock_rpc(amount_usdt="3.5"))
+    res_un = await v_under.verify_and_activate(
+        user_id=USER_A, sender_wallet=SENDER_WALLET, tx_hash=tx_base, months=1, now_utc=NOW_REF
+    )
+    assert res_un.ok is False and res_un.code == "underpaid"
+    assert res_un.short_by == Decimal("1.50")
+    assert "1.5 USDT" in res_un.message_en and "1.5 USDT" in res_un.message_bn
+
+    # D. Old transaction (>2.5 min) -> rejected!
+    v_old = PaymentVerifyService(
+        db,
+        sub_svc,
+        rpc_call=_make_mock_rpc(tx_timestamp=NOW_REF - timedelta(minutes=5)),
+    )
+    res_old = await v_old.verify_and_activate(
+        user_id=USER_A, sender_wallet=SENDER_WALLET, tx_hash=tx_base, months=1, now_utc=NOW_REF
+    )
+    assert res_old.ok is False and res_old.code == "tx_too_old"
+
+    # E. Failed on-chain tx (status 0x0) -> rejected!
+    v_rev = PaymentVerifyService(db, sub_svc, rpc_call=_make_mock_rpc(tx_status="0x0"))
+    res_rev = await v_rev.verify_and_activate(
+        user_id=USER_A, sender_wallet=SENDER_WALLET, tx_hash=tx_base, months=1, now_utc=NOW_REF
+    )
+    assert res_rev.ok is False and res_rev.code == "tx_failed_onchain"
+
+    # F. Valid exact payment -> activates 30 days instantly & messages user!
+    v_ok = PaymentVerifyService(db, sub_svc, rpc_call=_make_mock_rpc(amount_usdt="5"), rate_limit_max=20)
+    res_ok = await v_ok.verify_and_activate(
+        user_id=USER_A, sender_wallet=SENDER_WALLET, tx_hash=tx_base, months=1, now_utc=NOW_REF
+    )
+    assert res_ok.ok is True and res_ok.code == "activated" and res_ok.days_granted == 30
+    assert await sub_svc.is_user_premium(USER_A, now_utc=NOW_REF) is True
+    assert any(m["chat_id"] == USER_A and "30 দিন" in m["text"] for m in bot.sent_messages)
+
+    # G. Reused tx_hash -> STRICTLY rejected (absolute uniqueness)!
+    res_dup = await v_ok.verify_and_activate(
+        user_id=USER_A, sender_wallet=SENDER_WALLET, tx_hash=tx_base, months=1, now_utc=NOW_REF
+    )
+    assert res_dup.ok is False and res_dup.code == "tx_already_used"
+
+    # H. Overpayment (7.5 USDT for 5 USDT) -> accepted, adds +30 days (early renew = 60 days!), notes extra!
+    tx_over = "0x" + "b" * 64
+    v_over = PaymentVerifyService(db, sub_svc, rpc_call=_make_mock_rpc(amount_usdt="7.5"), rate_limit_max=20)
+    res_over = await v_over.verify_and_activate(
+        user_id=USER_A, sender_wallet=SENDER_WALLET, tx_hash=tx_over, months=1, now_utc=NOW_REF
+    )
+    assert res_over.ok is True and res_over.overpaid_by == Decimal("2.50")
+    assert res_over.payment["status"] == "overpaid"
+    assert "2.5 USDT" in res_over.message_en and "2.5 USDT" in res_over.message_bn
+    sub_after = await sub_svc.get_subscription(USER_A, bypass_cache=True)
+    assert compute_days_left(sub_after, now_utc=NOW_REF) == 60
+
+    # I. Rate-limit verify attempts
+    v_rl = PaymentVerifyService(db, sub_svc, rpc_call=_make_mock_rpc(missing_receipt=True), rate_limit_max=2)
+    tx_rl = "0x" + "c" * 64
+    r1 = await v_rl.verify_and_activate(user_id=USER_B, sender_wallet=SENDER_WALLET, tx_hash=tx_rl, months=1, now_utc=NOW_REF)
+    r2 = await v_rl.verify_and_activate(user_id=USER_B, sender_wallet=SENDER_WALLET, tx_hash=tx_rl, months=1, now_utc=NOW_REF)
+    r3 = await v_rl.verify_and_activate(user_id=USER_B, sender_wallet=SENDER_WALLET, tx_hash=tx_rl, months=1, now_utc=NOW_REF)
+    assert r1.code == "tx_not_found" and r2.code == "tx_not_found" and r3.code == "rate_limited"
+
+
+@pytest.mark.asyncio
+async def test_v200_early_renew_math_2day_reminder_and_restart_safe_expiry() -> None:
+    """§3 & §6E: 2 days left + 30 days = 32 days; 2-day renew reminder fires ONCE across restarts;
+    expiry turns premium off and notifies ONCE."""
+    store = InMemoryStore()
+    db = InMemoryDatabase(store)
+    bot = FakeBot()
+    await db.ensure_owner(OWNER_ID)
+    await db.upsert_user(USER_A, "renew_user")
+    await db.set_user_language(USER_A, "en")
+
+    sub_svc = SubscriptionService(
+        db=db,
+        premium_enabled=True,
+        webapp_url="https://bme.example.com/webapp",
+        bot=bot,
+        owner_telegram_id=OWNER_ID,
+    )
+
+    # Grant 2 days remaining -> 2-day reminder fires ONCE, even after simulated restart!
+    await sub_svc.grant_subscription(USER_A, days=2, actor_id=OWNER_ID, actor_role="owner", now_utc=NOW_REF)
+    res1 = await sub_svc.process_daily_expiries_and_reminders(now_utc=NOW_REF + timedelta(hours=1))
+    assert res1 == {"reminded": 1, "expired": 0}
+    assert len(bot.sent_messages) == 1
+    assert "expires in" in bot.sent_messages[0]["text"].lower()
+    assert bot.sent_messages[0]["reply_markup"].inline_keyboard[0][0].web_app.url == "https://bme.example.com/webapp"
+
+    # Simulate worker restart (new SubscriptionService over same persisted store) -> 0 duplicate reminders!
+    sub_svc_restarted = SubscriptionService(
+        db=InMemoryDatabase(store), premium_enabled=True, bot=bot, owner_telegram_id=OWNER_ID
+    )
+    res2 = await sub_svc_restarted.process_daily_expiries_and_reminders(now_utc=NOW_REF + timedelta(hours=2))
+    assert res2 == {"reminded": 0, "expired": 0}
+
+    # Early renew with 2 days left (+30 days -> exactly 32 days left!)
+    await sub_svc_restarted.grant_subscription(USER_A, days=30, actor_id=OWNER_ID, actor_role="owner", now_utc=NOW_REF)
+    sub_now = await sub_svc_restarted.get_subscription(USER_A, bypass_cache=True)
+    assert compute_days_left(sub_now, now_utc=NOW_REF) == 32
+
+    # Fast-forward past expiry -> premium turns OFF & expiry alert sent ONCE!
+    after_exp = NOW_REF + timedelta(days=33)
+    res_exp = await sub_svc_restarted.process_daily_expiries_and_reminders(now_utc=after_exp)
+    assert res_exp["expired"] == 1
+    assert await sub_svc_restarted.is_user_premium(USER_A, now_utc=after_exp, bypass_cache=True) is False
+    # Re-run -> 0 duplicate expiry notices
+    res_exp2 = await sub_svc_restarted.process_daily_expiries_and_reminders(now_utc=after_exp + timedelta(hours=1))
+    assert res_exp2 == {"reminded": 0, "expired": 0}
+
+
+@pytest.mark.asyncio
+async def test_v200_permissions_unlimited_owner_only_channel_admin_flow_and_live_webapp_http() -> None:
+    """§2, §3, §5: initData HMAC auth, Owner vs Admin unlimited/settings permissions,
+    Channel Admin 5,000+ approval -> free unlimited, admin-only payment privacy, live HealthServer /webapp."""
+    db = InMemoryDatabase()
+    bot = FakeBot()
+    await db.ensure_owner(OWNER_ID)
+    await db.add_admin(OWNER_ID, ADMIN_ID, "admin_bme")
+    await db.upsert_user(USER_A, "chan_owner")
+    await db.set_user_language(USER_A, "bn")
+
+    sub_svc = SubscriptionService(
+        db=db,
+        premium_enabled=True,
+        webapp_url="https://bme.example.com/webapp",
+        bot=bot,
+        owner_telegram_id=OWNER_ID,
+    )
+    verifier = PaymentVerifyService(db, sub_svc, rpc_call=_make_mock_rpc())
+    router = WebAppRouter(
+        db=db,
+        bot_token=TEST_BOT_TOKEN,
+        owner_telegram_id=OWNER_ID,
+        subscription_service=sub_svc,
+        payment_verifier=verifier,
+    )
+
+    # 1. initData HMAC validation (valid / tampered / expired)
+    good_owner = _make_init_data(OWNER_ID, username="owner_bme")
+    good_admin = _make_init_data(ADMIN_ID, username="admin_bme")
+    good_user = _make_init_data(USER_A, username="chan_owner")
+    bad_hash = _make_init_data(OWNER_ID, tamper_hash=True)
+    old_init = _make_init_data(OWNER_ID, auth_date=int(time.time()) - 90_000)
+
+    assert validate_telegram_init_data(good_owner, TEST_BOT_TOKEN)["user_id"] == OWNER_ID
+    with pytest.raises(ValueError, match="invalid_hash"):
+        validate_telegram_init_data(bad_hash, TEST_BOT_TOKEN)
+    with pytest.raises(ValueError, match="expired_init_data"):
+        validate_telegram_init_data(old_init, TEST_BOT_TOKEN)
+
+    # 2. Start real HealthServer with WebAppRouter on ephemeral localhost port & test live HTTP!
+    server = HealthServer(HealthState(db=db), host="127.0.0.1", port=0, webapp_router=router)
+    port = await server.start()
+    try:
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=5.0) as client:
+            # Health endpoint untouched
+            r_h = await client.get("/healthz")
+            assert r_h.status_code == 200 and r_h.json()["version"] == "2.0.0"
+
+            # Static Web App HTML + transparent BME logo PNG served cleanly
+            r_html = await client.get("/webapp")
+            assert r_html.status_code == 200 and "Binance Master Event" in r_html.text and "bmeDotWave" in r_html.text
+            r_png = await client.get("/webapp/bme_logo.png")
+            assert r_png.status_code == 200 and r_png.content[:4] == b"\x89PNG"
+
+            # Unauthenticated / tampered API rejected (401)
+            r_401 = await client.post("/api/webapp/auth", headers={"X-Telegram-Init-Data": bad_hash})
+            assert r_401.status_code == 401
+
+            # Public user CANNOT access admin overview / payment privacy (403!)
+            r_403 = await client.get("/api/webapp/admin/overview", headers={"X-Telegram-Init-Data": good_user})
+            assert r_403.status_code == 403
+
+            # Admin CAN set monthly_fee_usdt, but CANNOT change wallet / support / feature flags / grant unlimited!
+            r_adm_fee = await client.post(
+                "/api/webapp/admin/settings",
+                headers={"X-Telegram-Init-Data": good_admin},
+                json={"monthly_fee_usdt": "6"},
+            )
+            assert r_adm_fee.status_code == 200 and r_adm_fee.json()["settings"]["monthly_fee_usdt"] == "6"
+
+            r_adm_wal = await client.post(
+                "/api/webapp/admin/settings",
+                headers={"X-Telegram-Init-Data": good_admin},
+                json={"payment_wallet": OWNER_WALLET},
+            )
+            assert r_adm_wal.status_code == 403 and r_adm_wal.json()["error"] == "owner_only_setting"
+
+            r_adm_unlim = await client.post(
+                "/api/webapp/admin/users/grant",
+                headers={"X-Telegram-Init-Data": good_admin},
+                json={"user_id": USER_B, "unlimited": True},
+            )
+            assert r_adm_unlim.status_code == 403 and r_adm_unlim.json()["error"] == "owner_only_unlimited"
+
+            # Owner CAN set wallet, multiple support usernames, feature flags, and grant Unlimited!
+            r_own_cfg = await client.post(
+                "/api/webapp/admin/settings",
+                headers={"X-Telegram-Init-Data": good_owner},
+                json={
+                    "payment_wallet": OWNER_WALLET,
+                    "support_usernames": "@bme_help1, @bme_help2",
+                    "feature_flags": {"calculators": True},
+                },
+            )
+            assert r_own_cfg.status_code == 200
+            assert r_own_cfg.json()["settings"]["support_usernames"] == ["bme_help1", "bme_help2"]
+
+            r_own_unlim = await client.post(
+                "/api/webapp/admin/users/grant",
+                headers={"X-Telegram-Init-Data": good_owner},
+                json={"user_id": USER_B, "unlimited": True},
+            )
+            assert r_own_unlim.status_code == 200 and r_own_unlim.json()["subscription"]["unlimited"] is True
+
+            # Channel Admin flow: <5,000 rejected; >=5,000 pending -> admin approves -> free unlimited!
+            r_ch_low = await client.post(
+                "/api/webapp/channel-admin/apply",
+                headers={"X-Telegram-Init-Data": good_user},
+                json={"username": "@chan_owner", "channel_link": "https://t.me/small_ch", "subs": 4999},
+            )
+            assert r_ch_low.status_code == 400 and "min_subs_required" in r_ch_low.json()["error"]
+
+            r_ch_ok = await client.post(
+                "/api/webapp/channel-admin/apply",
+                headers={"X-Telegram-Init-Data": good_user},
+                json={"username": "@chan_owner", "channel_link": "https://t.me/crypto_bd_pro", "subs": 8500},
+            )
+            assert r_ch_ok.status_code == 200
+            app_id = r_ch_ok.json()["application"]["id"]
+
+            r_rev = await client.post(
+                "/api/webapp/admin/applications/review",
+                headers={"X-Telegram-Init-Data": good_admin},
+                json={"application_id": app_id, "approve": True, "note": "Verified 8.5k channel"},
+            )
+            assert r_rev.status_code == 200 and r_rev.json()["subscription"]["unlimited"] is True
+            assert await sub_svc.is_user_premium(USER_A, bypass_cache=True) is True
+    finally:
+        await server.stop()
+
+
+def test_v200_schema_sql_contains_all_premium_tables_and_version() -> None:
+    """Confirm single idempotent db/schema.sql includes all 5 premium tables + tx_hash UNIQUE + v2.0.0."""
+    assert BOT_VERSION == "2.0.0"
+    assert HealthState().build_payload()["version"] == "2.0.0"
+    sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
+    assert "Schema Version : 2.0.0" in sql[:400]
+    for tbl in (
+        "public.subscriptions",
+        "public.payments",
+        "public.channel_admin_applications",
+        "public.premium_settings",
+        "public.feature_flags",
+    ):
+        assert f"CREATE TABLE IF NOT EXISTS {tbl}" in sql
+    assert "tx_hash         TEXT NOT NULL UNIQUE" in sql
+    # Config rollout defaults
+    s = Settings(
+        bot_token=TEST_BOT_TOKEN,
+        owner_telegram_id=OWNER_ID,
+        database_url="postgresql://postgres.ref:pw@aws-0-ap-southeast-1.pooler.supabase.com:6543/postgres?sslmode=require",
+    )
+    assert s.premium_enabled is False
+    assert s.webapp_url == ""

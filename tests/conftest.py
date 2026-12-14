@@ -116,6 +116,26 @@ class InMemoryStore:
         self.rate_penalties: dict[int, dict[str, Any]] = {}
         self.event_retention_tombstones: dict[tuple[str, str], dict[str, Any]] = {}
         self.ended_first_seen_markers: dict[tuple[str, str], dict[str, Any]] = {}
+        self.subscriptions: dict[int, dict[str, Any]] = {}
+        self.payments: dict[str, dict[str, Any]] = {}
+        self.channel_admin_applications: dict[str, dict[str, Any]] = {}
+        self.premium_settings: dict[str, Any] = {
+            "monthly_fee_usdt": "5",
+            "payment_wallet": "",
+            "support_usernames": [],
+            "min_months": 1,
+            "max_months": 12,
+            "min_channel_subs": 5000,
+        }
+        self.feature_flags: dict[str, bool] = {
+            "binance_internal": False,
+            "binance_web3": False,
+            "binance_alpha": False,
+            "calculators": False,
+            "notifications": False,
+            "live_data": False,
+            "equal_share_priority": False,
+        }
 
 
 class InMemoryDatabase:
@@ -1609,6 +1629,266 @@ class InMemoryDatabase:
             if row.get("penalties_today_date") == today_d:
                 today_total += int(row.get("penalties_today") or 0)
         return {"currently_paused": paused, "penalties_today": today_total}
+
+    # ------------------------------------------------------------------
+    # BME Premium Subscription System (v2.0.0 in-memory mirror)
+    # ------------------------------------------------------------------
+    async def get_subscription(self, user_id: int) -> dict[str, Any] | None:
+        row = self.store.subscriptions.get(int(user_id))
+        return copy.deepcopy(row) if row else None
+
+    async def upsert_subscription(
+        self,
+        user_id: int,
+        *,
+        plan: str,
+        starts_at: datetime,
+        expires_at: datetime | None,
+        unlimited: bool,
+        source: str,
+        status: str = "active",
+        granted_by: int | None = None,
+        note: str | None = None,
+        reset_reminders: bool = True,
+    ) -> dict[str, Any]:
+        uid = int(user_id)
+        if uid not in self.store.users:
+            await self.upsert_user(uid, None)
+        prev = self.store.subscriptions.get(uid) or {}
+        row = {
+            "user_id": uid,
+            "plan": plan,
+            "starts_at": starts_at,
+            "expires_at": expires_at,
+            "unlimited": bool(unlimited),
+            "source": source,
+            "status": status,
+            "renew_reminder_sent_for": None if reset_reminders else prev.get("renew_reminder_sent_for"),
+            "expiry_notified_for": None if reset_reminders else prev.get("expiry_notified_for"),
+            "granted_by": granted_by,
+            "note": note if note is not None else prev.get("note"),
+            "updated_at": datetime.now(timezone.utc),
+        }
+        self.store.subscriptions[uid] = row
+        return copy.deepcopy(row)
+
+    async def mark_subscription_status(
+        self,
+        user_id: int,
+        status: str,
+        *,
+        unlimited: bool | None = None,
+        expiry_notified_for: datetime | None = None,
+        renew_reminder_sent_for: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        uid = int(user_id)
+        row = self.store.subscriptions.get(uid)
+        if not row:
+            return None
+        row["status"] = status
+        if unlimited is not None:
+            row["unlimited"] = bool(unlimited)
+        if expiry_notified_for is not None:
+            row["expiry_notified_for"] = expiry_notified_for
+        if renew_reminder_sent_for is not None:
+            row["renew_reminder_sent_for"] = renew_reminder_sent_for
+        row["updated_at"] = datetime.now(timezone.utc)
+        return copy.deepcopy(row)
+
+    async def list_subscriptions(self, *, limit: int = 200) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for uid, s in self.store.subscriptions.items():
+            u = self.store.users.get(uid) or {}
+            merged = copy.deepcopy(s)
+            merged["username"] = u.get("username")
+            merged["language"] = u.get("language")
+            out.append(merged)
+        out.sort(key=lambda r: (0 if r["status"] == "active" else 1, 0 if r["unlimited"] else 1), reverse=False)
+        return out[:limit]
+
+    async def list_subscriptions_needing_reminder(
+        self, now_utc: datetime, horizon_hours: int = 48
+    ) -> list[dict[str, Any]]:
+        cutoff = now_utc + timedelta(hours=horizon_hours)
+        out: list[dict[str, Any]] = []
+        for uid, s in self.store.subscriptions.items():
+            if s.get("status") != "active" or s.get("unlimited"):
+                continue
+            exp = s.get("expires_at")
+            if not isinstance(exp, datetime):
+                continue
+            if now_utc < exp <= cutoff and s.get("renew_reminder_sent_for") != exp:
+                u = self.store.users.get(uid) or {}
+                merged = copy.deepcopy(s)
+                merged["username"] = u.get("username")
+                merged["language"] = u.get("language")
+                out.append(merged)
+        return out
+
+    async def list_expired_active_subscriptions(self, now_utc: datetime) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for uid, s in self.store.subscriptions.items():
+            if s.get("status") != "active" or s.get("unlimited"):
+                continue
+            exp = s.get("expires_at")
+            if isinstance(exp, datetime) and exp <= now_utc:
+                u = self.store.users.get(uid) or {}
+                merged = copy.deepcopy(s)
+                merged["username"] = u.get("username")
+                merged["language"] = u.get("language")
+                out.append(merged)
+        return out
+
+    async def get_payment_by_tx_hash(self, tx_hash: str) -> dict[str, Any] | None:
+        row = self.store.payments.get((tx_hash or "").strip().lower())
+        return copy.deepcopy(row) if row else None
+
+    async def record_payment_and_activate_subscription(
+        self,
+        *,
+        tx_hash: str,
+        user_id: int,
+        plan: str,
+        plan_months: int,
+        days_granted: int,
+        required_amount: Decimal,
+        amount: Decimal,
+        sender: str,
+        recipient: str,
+        token_contract: str,
+        block_number: int | None,
+        tx_timestamp: datetime | None,
+        payment_status: str,
+        starts_at: datetime,
+        expires_at: datetime,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        h = tx_hash.strip().lower()
+        if h in self.store.payments:
+            raise ValueError("tx_already_used")
+        uid = int(user_id)
+        if uid not in self.store.users:
+            await self.upsert_user(uid, None)
+        pay_row = {
+            "id": str(uuid.uuid4()),
+            "tx_hash": h,
+            "user_id": uid,
+            "plan_months": int(plan_months),
+            "days_granted": int(days_granted),
+            "required_amount": Decimal(str(required_amount)),
+            "amount": Decimal(str(amount)),
+            "sender": sender.strip().lower(),
+            "recipient": recipient.strip().lower(),
+            "token_contract": token_contract.strip().lower(),
+            "block_number": block_number,
+            "tx_timestamp": tx_timestamp,
+            "status": payment_status,
+            "verified_at": datetime.now(timezone.utc),
+        }
+        self.store.payments[h] = pay_row
+        sub_row = await self.upsert_subscription(
+            uid,
+            plan=plan,
+            starts_at=starts_at,
+            expires_at=expires_at,
+            unlimited=False,
+            source="payment",
+            status="active",
+            reset_reminders=True,
+        )
+        return copy.deepcopy(pay_row), copy.deepcopy(sub_row)
+
+    async def list_recent_payments(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        rows = sorted(
+            self.store.payments.values(),
+            key=lambda r: r.get("verified_at") or datetime.min.replace(tzinfo=timezone.utc),
+            reverse=True,
+        )
+        out = []
+        for r in rows[:limit]:
+            m = copy.deepcopy(r)
+            u = self.store.users.get(int(r["user_id"])) or {}
+            m["username"] = u.get("username")
+            out.append(m)
+        return out
+
+    async def create_channel_admin_application(
+        self,
+        *,
+        user_id: int,
+        username: str,
+        channel_link: str,
+        subs: int,
+    ) -> dict[str, Any]:
+        uid = int(user_id)
+        if uid not in self.store.users:
+            await self.upsert_user(uid, username)
+        app_id = str(uuid.uuid4())
+        row = {
+            "id": app_id,
+            "user_id": uid,
+            "username": username.lstrip("@"),
+            "channel_link": channel_link.strip(),
+            "subs": int(subs),
+            "status": "pending",
+            "review_note": None,
+            "reviewed_by": None,
+            "reviewed_at": None,
+            "created_at": datetime.now(timezone.utc),
+        }
+        self.store.channel_admin_applications[app_id] = row
+        return copy.deepcopy(row)
+
+    async def get_channel_admin_application(self, app_id: str) -> dict[str, Any] | None:
+        row = self.store.channel_admin_applications.get(str(app_id))
+        return copy.deepcopy(row) if row else None
+
+    async def get_latest_channel_admin_application_for_user(self, user_id: int) -> dict[str, Any] | None:
+        uid = int(user_id)
+        matches = [
+            r for r in self.store.channel_admin_applications.values() if int(r["user_id"]) == uid
+        ]
+        if not matches:
+            return None
+        matches.sort(key=lambda r: r["created_at"], reverse=True)
+        return copy.deepcopy(matches[0])
+
+    async def list_channel_admin_applications(
+        self, *, status: str | None = None, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        rows = list(self.store.channel_admin_applications.values())
+        if status:
+            rows = [r for r in rows if r["status"] == status]
+        rows.sort(key=lambda r: (0 if r["status"] == "pending" else 1, -r["created_at"].timestamp()))
+        return copy.deepcopy(rows[:limit])
+
+    async def update_channel_admin_application_status(
+        self,
+        app_id: str,
+        *,
+        status: str,
+        reviewed_by: int,
+        review_note: str | None = None,
+    ) -> dict[str, Any] | None:
+        row = self.store.channel_admin_applications.get(str(app_id))
+        if not row:
+            return None
+        row["status"] = status
+        row["reviewed_by"] = int(reviewed_by)
+        row["review_note"] = review_note
+        row["reviewed_at"] = datetime.now(timezone.utc)
+        return copy.deepcopy(row)
+
+    async def get_all_premium_settings(self) -> dict[str, Any]:
+        return copy.deepcopy(self.store.premium_settings)
+
+    async def set_premium_setting(self, key: str, value: Any, *, updated_by: int | None = None) -> None:
+        self.store.premium_settings[str(key)] = copy.deepcopy(value)
+
+    async def get_all_feature_flags(self) -> dict[str, bool]:
+        return dict(self.store.feature_flags)
+
+    async def set_feature_flag(self, feature: str, is_free: bool, *, updated_by: int | None = None) -> None:
+        self.store.feature_flags[str(feature)] = bool(is_free)
 
 
 # ------------------------------------------------------------------

@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-BOT_VERSION = "1.23.1"
+BOT_VERSION = "2.0.0"
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_LEADERBOARD_PROBE_SECONDS = 300
 MIN_LEADERBOARD_PROBE_SECONDS = 120
@@ -77,6 +77,8 @@ class Settings(BaseModel):
     tz: str = Field(default="Asia/Dhaka")
     log_level: str = Field(default="INFO")
     single_screen_enabled: bool = Field(default=True)
+    premium_enabled: bool = Field(default=False)
+    webapp_url: str = Field(default="")
 
     @field_validator("owner_telegram_id", mode="before")
     @classmethod
@@ -211,6 +213,17 @@ class Settings(BaseModel):
         parsed = urlparse(cleaned)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             raise ValueError("RPC URL must be a valid http(s) URL")
+        return cleaned
+
+    @field_validator("webapp_url")
+    @classmethod
+    def validate_webapp_url(cls, value: str) -> str:
+        cleaned = (value or "").strip().rstrip("/")
+        if not cleaned:
+            return ""
+        parsed = urlparse(cleaned)
+        if parsed.scheme not in ("https", "http") or not parsed.netloc:
+            raise ValueError("WEBAPP_URL must be a valid https:// URL")
         return cleaned
 
     @field_validator("log_level")
@@ -413,4 +426,6 @@ def load_settings(env_file: str | None = ".env") -> Settings:
         tz=os.getenv("TZ", "Asia/Dhaka").strip() or "Asia/Dhaka",
         log_level=os.getenv("LOG_LEVEL", "INFO").strip() or "INFO",
         single_screen_enabled=parse_bool_env(os.getenv("SINGLE_SCREEN_ENABLED"), default=True),
+        premium_enabled=parse_bool_env(os.getenv("PREMIUM_ENABLED"), default=False),
+        webapp_url=os.getenv("WEBAPP_URL", "").strip(),
     )

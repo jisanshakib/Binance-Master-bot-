@@ -33,12 +33,16 @@ from tests.test_acceptance import NOW_REF, OWNER_ID, SEASON_16_ANNOUNCEMENT
 
 
 def test_zero_inline_buttons_in_bot_codebase() -> None:
+    """Reply-keyboard ONLY everywhere, with the sole owner-approved WebAppInfo inline button in subscription.py."""
     bot_dir = Path(__file__).resolve().parent.parent / "bot"
     for py_file in bot_dir.rglob("*.py"):
         src = py_file.read_text(encoding="utf-8")
+        assert "CallbackQueryHandler" not in src, f"Found CallbackQueryHandler in {py_file}"
+        if py_file.name == "subscription.py":
+            assert "WebAppInfo" in src and "callback_data" not in src
+            continue
         assert "InlineKeyboardMarkup" not in src, f"Found InlineKeyboardMarkup in {py_file}"
         assert "InlineKeyboardButton" not in src, f"Found InlineKeyboardButton in {py_file}"
-        assert "CallbackQueryHandler" not in src, f"Found CallbackQueryHandler in {py_file}"
 
 
 @pytest.mark.asyncio
@@ -1019,11 +1023,11 @@ async def test_public_typed_label_and_demoted_admin_strictly_blocked() -> None:
 
 def test_schema_sql_category_visibility_idempotent_and_version_bumped() -> None:
     """Verify db/schema.sql has idempotent categories.is_visible + notifications_log.suppressed without resetting visibility on upsert."""
-    assert BOT_VERSION == "1.23.1"
-    assert HealthState().build_payload()["version"] == "1.23.1"
+    assert BOT_VERSION == "2.0.0"
+    assert HealthState().build_payload()["version"] == "2.0.0"
 
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 1.23.1" in raw_sql
+    assert "Schema Version : 2.0.0" in raw_sql
     assert re.search(
         r"ALTER\s+TABLE\s+public\.categories\s+ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+is_visible\s+boolean\s+NOT\s+NULL\s+DEFAULT\s+true",
         raw_sql,
@@ -1830,10 +1834,10 @@ async def test_9_10_11_12_user_msg_delete_protected_notifs_48h_failure_calculato
     assert bot.deleted_messages == []
 
     # Version 1.21.0 & single db/schema.sql check
-    assert BOT_VERSION == "1.23.1"
-    assert HealthState().build_payload()["version"] == "1.23.1"
+    assert BOT_VERSION == "2.0.0"
+    assert HealthState().build_payload()["version"] == "2.0.0"
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 1.23.1" in raw_sql[:400]
+    assert "Schema Version : 2.0.0" in raw_sql[:400]
     assert "'pending_review'" in raw_sql
     assert "idx_events_needs_review_subcat_created" in raw_sql
     assert "flagged before reason tracking" in raw_sql
@@ -2746,10 +2750,10 @@ async def test_restart_persistence_rapid_taps_zero_orphans_and_rate_limit_cleanu
 
 
 def test_version_1110_and_single_schema_sql_retention_and_screen_columns() -> None:
-    assert BOT_VERSION == "1.23.1"
-    assert HealthState().build_payload()["version"] == "1.23.1"
+    assert BOT_VERSION == "2.0.0"
+    assert HealthState().build_payload()["version"] == "2.0.0"
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 1.23.1" in raw_sql[:400]
+    assert "Schema Version : 2.0.0" in raw_sql[:400]
     assert "CREATE TABLE IF NOT EXISTS public.event_retention_tombstones" in raw_sql
     assert "screen_message_id bigint" in raw_sql
     assert "screen_message_sent_at timestamptz" in raw_sql
@@ -3650,12 +3654,12 @@ async def test_v1190_running_to_ended_kept_visible_20_days_then_cleared_and_tomb
 
 
 def test_v1190_version_and_single_schema_sql() -> None:
-    assert BOT_VERSION == "1.23.1"
-    assert HealthState().build_payload()["version"] == "1.23.1"
+    assert BOT_VERSION == "2.0.0"
+    assert HealthState().build_payload()["version"] == "2.0.0"
     sql_files = list((REPO_ROOT / "db").glob("*.sql"))
     assert len(sql_files) == 1 and sql_files[0].name == "schema.sql"
     raw_sql = sql_files[0].read_text(encoding="utf-8")
-    assert "Schema Version : 1.23.1" in raw_sql[:400]
+    assert "Schema Version : 2.0.0" in raw_sql[:400]
 
 
 @pytest.mark.asyncio

@@ -1,0 +1,1375 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<title>Binance Master Event — Premium</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root {
+    --bg: #0B0E11;
+    --bg-elev: #111622;
+    --surface: #161C2B;
+    --surface-2: #1D2538;
+    --border: #263046;
+    --border-strong: #34415E;
+    --yellow: #F0B90B;
+    --yellow-hi: #FCD535;
+    --yellow-dim: rgba(240, 185, 11, 0.14);
+    --text: #EAECEF;
+    --text-soft: #B7BDC6;
+    --muted: #848E9C;
+    --green: #0ECB81;
+    --green-dim: rgba(14, 203, 129, 0.14);
+    --red: #F6465D;
+    --red-dim: rgba(246, 70, 93, 0.14);
+    --radius: 12px;
+    --radius-sm: 8px;
+    --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, "Noto Sans Bengali", sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font);
+    font-size: 14px;
+    line-height: 1.45;
+    min-height: 100vh;
+    overflow-x: hidden;
+  }
+
+  /* Locked BME Splash Screen: static transparent logo + 3 fast waving yellow dots + smooth fade-out (~0.9s) */
+  #bme-splash {
+    position: fixed;
+    inset: 0;
+    z-index: 9999;
+    background: var(--bg);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 18px;
+    transition: opacity 0.32s ease, visibility 0.32s ease;
+  }
+  #bme-splash.fade-out {
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+  }
+  .splash-logo-frame {
+    width: 250px;
+    height: 204px;
+    overflow: hidden;
+    display: flex;
+    align-items: flex-start;
+    justify-content: center;
+  }
+  .splash-logo-frame img {
+    width: 250px;
+    height: auto;
+    margin-top: -12px;
+    display: block;
+    user-select: none;
+  }
+  .splash-dots {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    height: 20px;
+  }
+  .splash-dots span {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: var(--yellow);
+    display: inline-block;
+    animation: bmeDotWave 0.56s ease-in-out infinite;
+  }
+  .splash-dots span:nth-child(2) { animation-delay: 0.11s; }
+  .splash-dots span:nth-child(3) { animation-delay: 0.22s; }
+  @keyframes bmeDotWave {
+    0%, 100% { transform: translateY(0); opacity: 0.55; }
+    50% { transform: translateY(-7px); opacity: 1; background: var(--yellow-hi); }
+  }
+
+  /* App Shell */
+  .app-shell {
+    width: 100%;
+    max-width: 520px;
+    margin: 0 auto;
+    padding: 12px 12px 72px;
+  }
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 12px;
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    margin-bottom: 12px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+  .brand-icon {
+    width: 34px;
+    height: 34px;
+    border-radius: 8px;
+    background: #080A0D;
+    border: 1px solid var(--border-strong);
+    overflow: hidden;
+    flex-shrink: 0;
+    display: flex;
+    align-items: flex-start;
+    justify-content: center;
+  }
+  .brand-icon img {
+    width: 48px;
+    height: auto;
+    margin-top: -5px;
+  }
+  .brand-title {
+    font-weight: 700;
+    font-size: 14px;
+    color: var(--text);
+    letter-spacing: 0.1px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .brand-sub {
+    font-size: 11px;
+    color: var(--yellow);
+    font-weight: 600;
+  }
+  .topbar-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+  .role-pill {
+    font-size: 10px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    padding: 3px 7px;
+    border-radius: 6px;
+    background: var(--yellow-dim);
+    color: var(--yellow-hi);
+    border: 1px solid rgba(240, 185, 11, 0.35);
+  }
+  .lang-switch {
+    display: inline-flex;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 2px;
+  }
+  .lang-switch button {
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 700;
+    padding: 4px 8px;
+    border-radius: 6px;
+    cursor: pointer;
+  }
+  .lang-switch button.active {
+    background: var(--yellow);
+    color: #0B0E11;
+  }
+
+  /* Navigation Tabs */
+  .tabs {
+    display: flex;
+    gap: 6px;
+    overflow-x: auto;
+    padding-bottom: 4px;
+    margin-bottom: 14px;
+    scrollbar-width: none;
+  }
+  .tabs::-webkit-scrollbar { display: none; }
+  .tab-btn {
+    flex: 0 0 auto;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text-soft);
+    font-size: 12px;
+    font-weight: 600;
+    padding: 8px 12px;
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+    transition: border-color 0.15s, background 0.15s, color 0.15s;
+  }
+  .tab-btn.active {
+    background: var(--yellow);
+    color: #0B0E11;
+    border-color: var(--yellow);
+    font-weight: 700;
+  }
+  .tab-btn.admin-tab {
+    border-color: rgba(240, 185, 11, 0.38);
+  }
+
+  /* Cards & Layout */
+  .page { display: none; }
+  .page.active { display: block; }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px;
+    margin-bottom: 12px;
+  }
+  .card-title {
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--text);
+    margin-bottom: 10px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    font-weight: 700;
+    padding: 3px 8px;
+    border-radius: 6px;
+  }
+  .badge-green { background: var(--green-dim); color: var(--green); border: 1px solid rgba(14,203,129,0.3); }
+  .badge-yellow { background: var(--yellow-dim); color: var(--yellow-hi); border: 1px solid rgba(240,185,11,0.35); }
+  .badge-red { background: var(--red-dim); color: var(--red); border: 1px solid rgba(246,70,93,0.3); }
+  .badge-muted { background: var(--surface-2); color: var(--muted); border: 1px solid var(--border); }
+
+  /* Status Banner */
+  .status-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    margin-top: 8px;
+  }
+  .metric-box {
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 10px;
+  }
+  .metric-label { font-size: 11px; color: var(--muted); margin-bottom: 3px; }
+  .metric-val { font-size: 16px; font-weight: 700; color: var(--text); font-variant-numeric: tabular-nums; }
+  .metric-val.yellow { color: var(--yellow-hi); }
+  .metric-val.green { color: var(--green); }
+
+  /* Plan Selector */
+  .plan-grid {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+  .plan-card {
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 12px 10px;
+    cursor: pointer;
+    text-align: left;
+    transition: border-color 0.15s, background 0.15s;
+  }
+  .plan-card.selected {
+    border-color: var(--yellow);
+    background: rgba(240, 185, 11, 0.08);
+  }
+  .plan-name { font-size: 13px; font-weight: 700; color: var(--text); }
+  .plan-days { font-size: 11px; color: var(--muted); margin: 2px 0 6px; }
+  .plan-price { font-size: 17px; font-weight: 800; color: var(--yellow-hi); font-variant-numeric: tabular-nums; }
+
+  .summary-strip {
+    background: var(--bg-elev);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+    padding: 11px 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin: 10px 0 12px;
+  }
+  .summary-strip .lbl { font-size: 12px; color: var(--text-soft); }
+  .summary-strip .amt { font-size: 18px; font-weight: 800; color: var(--yellow-hi); font-variant-numeric: tabular-nums; }
+
+  /* Form Elements */
+  .field { margin-bottom: 10px; }
+  .field label {
+    display: block;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-soft);
+    margin-bottom: 5px;
+  }
+  .input, .select {
+    width: 100%;
+    background: var(--bg);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+    color: var(--text);
+    font-size: 13px;
+    padding: 10px 11px;
+    outline: none;
+    font-family: var(--font);
+  }
+  .input.mono { font-family: var(--mono); font-size: 12px; }
+  .input:focus { border-color: var(--yellow); }
+  .input:disabled { opacity: 0.55; cursor: not-allowed; }
+  .row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+
+  .btn {
+    width: 100%;
+    border: none;
+    border-radius: var(--radius-sm);
+    padding: 11px 14px;
+    font-size: 13px;
+    font-weight: 700;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    text-decoration: none;
+  }
+  .btn-primary { background: var(--yellow); color: #0B0E11; }
+  .btn-primary:hover { background: var(--yellow-hi); }
+  .btn-secondary { background: var(--surface-2); color: var(--text); border: 1px solid var(--border-strong); }
+  .btn-danger { background: var(--red-dim); color: var(--red); border: 1px solid rgba(246,70,93,0.4); }
+  .btn-green { background: var(--green-dim); color: var(--green); border: 1px solid rgba(14,203,129,0.4); }
+  .btn-sm { width: auto; padding: 6px 10px; font-size: 11px; border-radius: 6px; }
+  .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+  /* Address Copy Box */
+  .copy-box {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    background: var(--bg);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+    padding: 9px 10px;
+  }
+  .copy-box code {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--text);
+    word-break: break-all;
+    min-width: 0;
+    flex: 1;
+  }
+
+  /* Feature List & Toggles */
+  .feat-list { list-style: none; display: grid; gap: 7px; }
+  .feat-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 10px;
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    font-size: 12px;
+  }
+  .toggle {
+    position: relative;
+    width: 40px;
+    height: 22px;
+    flex-shrink: 0;
+  }
+  .toggle input { opacity: 0; width: 0; height: 0; }
+  .toggle-slider {
+    position: absolute;
+    inset: 0;
+    background: var(--surface-2);
+    border: 1px solid var(--border-strong);
+    border-radius: 999px;
+    cursor: pointer;
+    transition: 0.15s;
+  }
+  .toggle-slider:before {
+    content: "";
+    position: absolute;
+    height: 16px;
+    width: 16px;
+    left: 2px;
+    bottom: 2px;
+    background: var(--text-soft);
+    border-radius: 50%;
+    transition: 0.15s;
+  }
+  .toggle input:checked + .toggle-slider { background: var(--yellow); border-color: var(--yellow); }
+  .toggle input:checked + .toggle-slider:before { transform: translateX(18px); background: #0B0E11; }
+  .toggle input:disabled + .toggle-slider { opacity: 0.45; cursor: not-allowed; }
+
+  /* Alerts */
+  .alert {
+    border-radius: var(--radius-sm);
+    padding: 10px 12px;
+    font-size: 12px;
+    margin-bottom: 10px;
+    border: 1px solid transparent;
+  }
+  .alert-warn { background: var(--yellow-dim); border-color: rgba(240,185,11,0.35); color: var(--yellow-hi); }
+  .alert-ok { background: var(--green-dim); border-color: rgba(14,203,129,0.35); color: var(--green); }
+  .alert-err { background: var(--red-dim); border-color: rgba(246,70,93,0.35); color: var(--red); }
+
+  /* Admin Lists */
+  .list-item {
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 10px;
+    margin-bottom: 8px;
+  }
+  .list-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 4px;
+  }
+  .list-meta { font-size: 11px; color: var(--muted); word-break: break-word; }
+  .btn-row { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+  .muted { color: var(--muted); font-size: 12px; }
+  .mono { font-family: var(--mono); }
+  .hidden { display: none !important; }
+  .check-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--text-soft);
+    margin: 8px 0 12px;
+  }
+</style>
+</head>
+<body>
+
+<!-- Locked Loading Animation: static transparent BME logo + 3 fast waving yellow dots + smooth fade out (~0.9s) -->
+<div id="bme-splash" aria-hidden="true">
+  <div class="splash-logo-frame">
+    <img src="/webapp/bme_logo.png" alt="Binance Master Event" />
+  </div>
+  <div class="splash-dots"><span></span><span></span><span></span></div>
+</div>
+
+<div class="app-shell">
+  <!-- Header -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-icon"><img src="/webapp/bme_logo.png" alt="BME" /></div>
+      <div>
+        <div class="brand-title">Binance Master Event</div>
+        <div class="brand-sub" data-i18n="brand_sub">Premium Access Portal</div>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <span id="role-badge" class="role-pill hidden">OWNER</span>
+      <div class="lang-switch">
+        <button id="lang-bn" type="button" onclick="setLang('bn')">বাংলা</button>
+        <button id="lang-en" type="button" onclick="setLang('en')" class="active">EN</button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Tabs -->
+  <nav class="tabs" id="main-tabs">
+    <button class="tab-btn active" data-tab="plans" onclick="switchTab('plans')" data-i18n="tab_plans">Plans</button>
+    <button class="tab-btn" data-tab="pay" onclick="switchTab('pay')" data-i18n="tab_pay">Pay USDT</button>
+    <button class="tab-btn" data-tab="channel" onclick="switchTab('channel')" data-i18n="tab_channel">Channel Admin</button>
+    <button class="tab-btn" data-tab="support" onclick="switchTab('support')" data-i18n="tab_support">Support</button>
+    <button class="tab-btn admin-tab hidden" id="tab-btn-admin" data-tab="admin" onclick="switchTab('admin')" data-i18n="tab_admin">Admin Panel</button>
+    <button class="tab-btn admin-tab hidden" id="tab-btn-users" data-tab="users" onclick="switchTab('users')" data-i18n="tab_users">Users</button>
+  </nav>
+
+  <div id="global-banner" class="alert alert-err hidden"></div>
+
+  <!-- PAGE 1: PLANS & SUBSCRIBE -->
+  <section id="page-plans" class="page active">
+    <div class="card">
+      <div class="card-title">
+        <span data-i18n="sub_status_title">Subscription Status</span>
+        <span id="sub-status-badge" class="badge badge-muted">FREE</span>
+      </div>
+      <div class="status-grid">
+        <div class="metric-box">
+          <div class="metric-label" data-i18n="days_left_lbl">Remaining</div>
+          <div class="metric-val yellow" id="sub-days-left">0d</div>
+        </div>
+        <div class="metric-box">
+          <div class="metric-label" data-i18n="expires_lbl">Expires (Dhaka)</div>
+          <div class="metric-val" id="sub-expires" style="font-size:13px">—</div>
+        </div>
+      </div>
+      <div class="muted" style="margin-top:8px" data-i18n="early_renew_note">Early renewal adds remaining days on top of your new term.</div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span data-i18n="choose_plan_title">Choose Duration (1M – 1Y)</span>
+        <span class="badge badge-yellow" id="monthly-fee-chip">$5 / mo</span>
+      </div>
+      <div class="plan-grid" id="plan-grid"></div>
+      <div class="field">
+        <label for="custom-months" data-i18n="custom_months_lbl">Custom Months (1 – 12)</label>
+        <input id="custom-months" class="input" type="number" min="1" max="12" value="1" oninput="onCustomMonthsInput()" />
+      </div>
+      <div class="summary-strip">
+        <div>
+          <div class="lbl" data-i18n="exact_due_lbl">Exact Total (No Hidden Charges)</div>
+          <div class="muted" id="quote-formula">5 USDT × 1 mo (30 days)</div>
+        </div>
+        <div class="amt" id="quote-total">5 USDT</div>
+      </div>
+      <button class="btn btn-primary" type="button" onclick="switchTab('pay')" data-i18n="btn_proceed_pay">Continue to USDT (BSC) Payment →</button>
+    </div>
+
+    <div class="card">
+      <div class="card-title" data-i18n="included_features_title">Included Premium Features</div>
+      <ul class="feat-list" id="public-features-list"></ul>
+    </div>
+  </section>
+
+  <!-- PAGE 2: PAYMENT VERIFY (USDT BSC ONLY) -->
+  <section id="page-pay" class="page">
+    <div class="card">
+      <div class="card-title">
+        <span data-i18n="pay_title">USDT (BSC / BEP-20) Payment</span>
+        <span class="badge badge-yellow">BSC ONLY</span>
+      </div>
+      <div class="alert alert-warn" data-i18n="pay_security_note">
+        Send ONLY official USDT on BNB Smart Chain (BEP-20). Never share your seed phrase or private key.
+      </div>
+      <div class="summary-strip" style="margin-top:0">
+        <div>
+          <div class="lbl" data-i18n="pay_exact_lbl">Exact Amount to Send</div>
+          <div class="muted" id="pay-plan-desc">1 month (30 days)</div>
+        </div>
+        <div class="amt" id="pay-exact-amt">5 USDT</div>
+      </div>
+
+      <div class="field">
+        <label data-i18n="owner_wallet_lbl">Official Receiving Wallet (BSC)</label>
+        <div class="copy-box">
+          <code id="owner-wallet-text">Not configured yet</code>
+          <button class="btn btn-secondary btn-sm" type="button" onclick="copyText('owner-wallet-text')" data-i18n="btn_copy">Copy</button>
+        </div>
+      </div>
+      <div class="field">
+        <label data-i18n="usdt_contract_lbl">Official USDT Contract (BSC)</label>
+        <div class="copy-box">
+          <code id="usdt-contract-text">0x55d398326f99059fF775485246999027B3197955</code>
+          <button class="btn btn-secondary btn-sm" type="button" onclick="copyText('usdt-contract-text')" data-i18n="btn_copy">Copy</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title" data-i18n="verify_title">Auto-Verify Payment On-Chain</div>
+      <div class="muted" style="margin-bottom:10px" data-i18n="verify_window_note">
+        Submit within ~2 minutes of transfer. Underpayments show exact shortfall; overpayments activate immediately (extra is not auto-refunded — contact Support).
+      </div>
+      <div class="field">
+        <label for="sender-wallet" data-i18n="sender_wallet_lbl">Your Sender Wallet Address (0x...)</label>
+        <input id="sender-wallet" class="input mono" placeholder="0x..." autocomplete="off" />
+      </div>
+      <div class="field">
+        <label for="tx-hash" data-i18n="tx_hash_lbl">BSC Transaction Hash / TxID (0x...)</label>
+        <input id="tx-hash" class="input mono" placeholder="0x..." autocomplete="off" />
+      </div>
+      <div id="verify-result" class="alert hidden"></div>
+      <button id="btn-verify-tx" class="btn btn-primary" type="button" onclick="submitPaymentVerify()" data-i18n="btn_verify_activate">Verify &amp; Activate Instantly</button>
+    </div>
+  </section>
+
+  <!-- PAGE 3: CHANNEL ADMIN FREE UNLIMITED FORM -->
+  <section id="page-channel" class="page">
+    <div class="card">
+      <div class="card-title">
+        <span data-i18n="ch_title">Channel Admin — Free Unlimited</span>
+        <span class="badge badge-green">5,000+ SUBS</span>
+      </div>
+      <p class="muted" style="margin-bottom:12px" data-i18n="ch_desc">
+        Run a Telegram channel with 5,000+ subscribers? Apply below for free unlimited BME Premium access after owner/admin verification.
+      </p>
+      <div id="ch-status-box" class="alert hidden"></div>
+      <div class="field">
+        <label for="ch-username" data-i18n="ch_username_lbl">Your Telegram Username</label>
+        <input id="ch-username" class="input" placeholder="@yourusername" />
+      </div>
+      <div class="field">
+        <label for="ch-link" data-i18n="ch_link_lbl">Telegram Channel Link</label>
+        <input id="ch-link" class="input" placeholder="https://t.me/yourchannel" />
+      </div>
+      <div class="field">
+        <label for="ch-subs" data-i18n="ch_subs_lbl">Subscriber Count (minimum 5,000)</label>
+        <input id="ch-subs" class="input" type="number" min="5000" placeholder="5000" />
+      </div>
+      <div id="ch-form-msg" class="alert hidden"></div>
+      <button id="btn-ch-apply" class="btn btn-primary" type="button" onclick="submitChannelApply()" data-i18n="btn_ch_submit">Submit Application</button>
+    </div>
+  </section>
+
+  <!-- PAGE 4: SUPPORT -->
+  <section id="page-support" class="page">
+    <div class="card">
+      <div class="card-title" data-i18n="sup_title">Payment &amp; Account Support</div>
+      <p class="muted" style="margin-bottom:12px" data-i18n="sup_desc">
+        Need help with a BSC USDT transaction, overpayment inquiry, or renewal? Contact an official BME support admin below:
+      </p>
+      <div id="support-list"></div>
+    </div>
+  </section>
+
+  <!-- PAGE 5: ADMIN DASHBOARD (OWNER + ADMIN) -->
+  <section id="page-admin" class="page">
+    <div class="card">
+      <div class="card-title">
+        <span data-i18n="adm_dash_title">Admin Dashboard</span>
+        <span id="adm-role-chip" class="badge badge-yellow">OWNER</span>
+      </div>
+      <div class="status-grid">
+        <div class="metric-box">
+          <div class="metric-label" data-i18n="stat_total_prem">Total Premium Users</div>
+          <div class="metric-val" id="stat-total">0</div>
+        </div>
+        <div class="metric-box">
+          <div class="metric-label" data-i18n="stat_active">Active Now</div>
+          <div class="metric-val green" id="stat-active">0</div>
+        </div>
+        <div class="metric-box">
+          <div class="metric-label" data-i18n="stat_unlimited">Unlimited</div>
+          <div class="metric-val yellow" id="stat-unlimited">0</div>
+        </div>
+        <div class="metric-box">
+          <div class="metric-label" data-i18n="stat_pending_apps">Pending Channel Apps</div>
+          <div class="metric-val" id="stat-apps">0</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span data-i18n="adm_settings_title">Pricing &amp; Owner Configuration</span>
+        <span class="badge badge-muted" id="owner-lock-note">Owner Only</span>
+      </div>
+      <div class="field">
+        <label for="adm-fee" data-i18n="adm_fee_lbl">Monthly Fee (USDT — Owner &amp; Admins)</label>
+        <input id="adm-fee" class="input" type="number" step="0.01" min="0.01" />
+      </div>
+      <div class="field">
+        <label for="adm-wallet" data-i18n="adm_wallet_lbl">Receiving BSC Wallet (Owner Only)</label>
+        <input id="adm-wallet" class="input mono" placeholder="0x..." />
+      </div>
+      <div class="field">
+        <label for="adm-support" data-i18n="adm_support_lbl">Support Usernames, comma-separated (Owner Only)</label>
+        <input id="adm-support" class="input" placeholder="@admin1, @admin2" />
+      </div>
+      <div id="adm-settings-msg" class="alert hidden"></div>
+      <button class="btn btn-primary" type="button" onclick="saveAdminSettings()" data-i18n="btn_save_settings">Save Settings</button>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span data-i18n="adm_flags_title">Free vs Premium Feature Toggles</span>
+        <span class="badge badge-yellow" data-i18n="owner_only_badge">Owner Only</span>
+      </div>
+      <div class="muted" style="margin-bottom:8px" data-i18n="adm_flags_desc">Toggle ON = Free for everyone; OFF = Premium only.</div>
+      <ul class="feat-list" id="admin-feature-toggles"></ul>
+    </div>
+
+    <div class="card">
+      <div class="card-title" data-i18n="adm_apps_title">Channel Admin Applications</div>
+      <div id="admin-apps-list"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-title" data-i18n="adm_payments_title">Recent Verified Payments (Admin Only)</div>
+      <div id="admin-payments-list"></div>
+    </div>
+  </section>
+
+  <!-- PAGE 6: USER MANAGEMENT (OWNER + ADMIN) -->
+  <section id="page-users" class="page">
+    <div class="card">
+      <div class="card-title" data-i18n="um_add_title">Add / Extend Premium User</div>
+      <div class="row-2">
+        <div class="field">
+          <label for="um-uid" data-i18n="um_uid_lbl">Telegram User ID</label>
+          <input id="um-uid" class="input mono" type="number" placeholder="123456789" />
+        </div>
+        <div class="field">
+          <label for="um-days" data-i18n="um_days_lbl">Days to Add</label>
+          <input id="um-days" class="input" type="number" min="1" max="3650" value="30" />
+        </div>
+      </div>
+      <label class="check-row hidden" id="um-unlimited-wrap">
+        <input type="checkbox" id="um-unlimited" onchange="toggleUnlimitedDays()" />
+        <span data-i18n="um_unlimited_lbl">Grant Unlimited Access (Owner Only)</span>
+      </label>
+      <div id="um-msg" class="alert hidden"></div>
+      <button class="btn btn-primary" type="button" onclick="adminGrantUser()" data-i18n="btn_um_grant">Add / Extend Subscription</button>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span data-i18n="um_list_title">Premium Subscribers</span>
+        <button class="btn btn-secondary btn-sm" type="button" onclick="loadAdminUsers()" data-i18n="btn_refresh">Refresh</button>
+      </div>
+      <div id="admin-users-list"></div>
+    </div>
+  </section>
+</div>
+
+<script>
+const I18N = {
+  en: {
+    brand_sub: "Premium Access Portal",
+    tab_plans: "Plans",
+    tab_pay: "Pay USDT",
+    tab_channel: "Channel Admin",
+    tab_support: "Support",
+    tab_admin: "Admin Panel",
+    tab_users: "Users",
+    sub_status_title: "Subscription Status",
+    days_left_lbl: "Remaining",
+    expires_lbl: "Expires (Dhaka)",
+    early_renew_note: "Early renewal adds remaining days on top of your new term.",
+    choose_plan_title: "Choose Duration (1M – 1Y)",
+    custom_months_lbl: "Custom Months (1 – 12)",
+    exact_due_lbl: "Exact Total (No Hidden Charges)",
+    btn_proceed_pay: "Continue to USDT (BSC) Payment →",
+    included_features_title: "Included Premium Features",
+    pay_title: "USDT (BSC / BEP-20) Payment",
+    pay_security_note: "Send ONLY official USDT on BNB Smart Chain (BEP-20). Never share your seed phrase or private key.",
+    pay_exact_lbl: "Exact Amount to Send",
+    owner_wallet_lbl: "Official Receiving Wallet (BSC)",
+    usdt_contract_lbl: "Official USDT Contract (BSC)",
+    btn_copy: "Copy",
+    verify_title: "Auto-Verify Payment On-Chain",
+    verify_window_note: "Submit within ~2 minutes of transfer. Underpayments show exact shortfall; overpayments activate immediately (extra is not auto-refunded — contact Support).",
+    sender_wallet_lbl: "Your Sender Wallet Address (0x...)",
+    tx_hash_lbl: "BSC Transaction Hash / TxID (0x...)",
+    btn_verify_activate: "Verify & Activate Instantly",
+    ch_title: "Channel Admin — Free Unlimited",
+    ch_desc: "Run a Telegram channel with 5,000+ subscribers? Apply below for free unlimited BME Premium access after owner/admin verification.",
+    ch_username_lbl: "Your Telegram Username",
+    ch_link_lbl: "Telegram Channel Link",
+    ch_subs_lbl: "Subscriber Count (minimum 5,000)",
+    btn_ch_submit: "Submit Application",
+    sup_title: "Payment & Account Support",
+    sup_desc: "Need help with a BSC USDT transaction, overpayment inquiry, or renewal? Contact an official BME support admin below:",
+    adm_dash_title: "Admin Dashboard",
+    stat_total_prem: "Total Premium Users",
+    stat_active: "Active Now",
+    stat_unlimited: "Unlimited",
+    stat_pending_apps: "Pending Channel Apps",
+    adm_settings_title: "Pricing & Owner Configuration",
+    adm_fee_lbl: "Monthly Fee (USDT — Owner & Admins)",
+    adm_wallet_lbl: "Receiving BSC Wallet (Owner Only)",
+    adm_support_lbl: "Support Usernames, comma-separated (Owner Only)",
+    btn_save_settings: "Save Settings",
+    adm_flags_title: "Free vs Premium Feature Toggles",
+    owner_only_badge: "Owner Only",
+    adm_flags_desc: "Toggle ON = Free for everyone; OFF = Premium only.",
+    adm_apps_title: "Channel Admin Applications",
+    adm_payments_title: "Recent Verified Payments (Admin Only)",
+    um_add_title: "Add / Extend Premium User",
+    um_uid_lbl: "Telegram User ID",
+    um_days_lbl: "Days to Add",
+    um_unlimited_lbl: "Grant Unlimited Access (Owner Only)",
+    btn_um_grant: "Add / Extend Subscription",
+    um_list_title: "Premium Subscribers",
+    btn_refresh: "Refresh",
+    feat_binance_internal: "Binance Internal (Spot Tournaments)",
+    feat_binance_web3: "Binance Web3 (DeFi, Booster, Pre-TGE)",
+    feat_binance_alpha: "Binance Alpha (Points & Trading)",
+    feat_calculators: "Spot & Alpha Reward Calculators",
+    feat_notifications: "Instant Live Push Notifications",
+    feat_live_data: "Live Leaderboards & On-Chain Counts",
+    feat_equal_share_priority: "Equal-Share Priority Alerts",
+    status_active: "ACTIVE",
+    status_unlimited: "UNLIMITED",
+    status_free: "FREE",
+    status_expired: "EXPIRED",
+    free_tag: "FREE",
+    prem_tag: "PREMIUM",
+    days_word: "days",
+    months_word: "mo",
+    no_support: "No support username configured yet.",
+    no_apps: "No channel admin applications yet.",
+    no_payments: "No verified payments yet.",
+    no_users: "No subscribers yet.",
+    btn_approve: "Approve (Free Unlimited)",
+    btn_reject: "Reject",
+    btn_cancel_sub: "Cancel",
+  },
+  bn: {
+    brand_sub: "প্রিমিয়াম অ্যাক্সেস পোর্টাল",
+    tab_plans: "প্ল্যান",
+    tab_pay: "USDT পেমেন্ট",
+    tab_channel: "চ্যানেল অ্যাডমিন",
+    tab_support: "সাপোর্ট",
+    tab_admin: "অ্যাডমিন প্যানেল",
+    tab_users: "ইউজার",
+    sub_status_title: "সাবস্ক্রিপশন স্ট্যাটাস",
+    days_left_lbl: "বাকি সময়",
+    expires_lbl: "মেয়াদ শেষ (ঢাকা)",
+    early_renew_note: "আগেই রিনিউ করলে বাকি দিন নতুন মেয়াদের সাথে যোগ হবে।",
+    choose_plan_title: "মেয়াদ বেছে নিন (১ মাস – ১ বছর)",
+    custom_months_lbl: "কাস্টম মাস (১ – ১২)",
+    exact_due_lbl: "মোট ফি (কোনো গোপন চার্জ নেই)",
+    btn_proceed_pay: "USDT (BSC) পেমেন্টে যান →",
+    included_features_title: "প্রিমিয়াম ফিচারসমূহ",
+    pay_title: "USDT (BSC / BEP-20) পেমেন্ট",
+    pay_security_note: "শুধুমাত্র BNB Smart Chain (BEP-20) অফিসিয়াল USDT পাঠান। কখনোই সিড ফ্রেজ বা প্রাইভেট কী দেবেন না।",
+    pay_exact_lbl: "সঠিক পরিমাণ পাঠান",
+    owner_wallet_lbl: "অফিসিয়াল রিসিভিং ওয়ালেট (BSC)",
+    usdt_contract_lbl: "অফিসিয়াল USDT কন্ট্রাক্ট (BSC)",
+    btn_copy: "কপি",
+    verify_title: "অন-চেইন পেমেন্ট অটো-ভেরিফাই",
+    verify_window_note: "ট্রান্সফারের ~২ মিনিটের মধ্যে সাবমিট করুন। কম পাঠালে পার্থক্য দেখানো হবে; বেশি পাঠালে অটো রিফান্ড নয় (সাপোর্টে যোগাযোগ করুন)।",
+    sender_wallet_lbl: "আপনার Sender ওয়ালেট অ্যাড্রেস (0x...)",
+    tx_hash_lbl: "BSC Transaction Hash / TxID (0x...)",
+    btn_verify_activate: "ভেরিফাই করে সাথে সাথে চালু করুন",
+    ch_title: "চ্যানেল অ্যাডমিন — ফ্রি আনলিমিটেড",
+    ch_desc: "আপনার টেলিগ্রাম চ্যানেলে ৫,০০০+ সাবস্ক্রাইবার থাকলে ফ্রি আনলিমিটেড প্রিমিয়ামের জন্য আবেদন করুন (ওনার/অ্যাডমিন যাচাই করবেন)।",
+    ch_username_lbl: "আপনার টেলিগ্রাম ইউজারনেম",
+    ch_link_lbl: "টেলিগ্রাম চ্যানেল লিংক",
+    ch_subs_lbl: "সাবস্ক্রাইবার সংখ্যা (সর্বনিম্ন ৫,০০০)",
+    btn_ch_submit: "আবেদন জমা দিন",
+    sup_title: "পেমেন্ট ও অ্যাকাউন্ট সাপোর্ট",
+    sup_desc: "BSC USDT পেমেন্ট, অতিরিক্ত অর্থ বা রিনিউ সংক্রান্ত সাহায্যের জন্য অফিসিয়াল সাপোর্ট অ্যাডমিনের সাথে যোগাযোগ করুন:",
+    adm_dash_title: "অ্যাডমিন ড্যাশবোর্ড",
+    stat_total_prem: "মোট প্রিমিয়াম ইউজার",
+    stat_active: "সক্রিয় এখন",
+    stat_unlimited: "আনলিমিটেড",
+    stat_pending_apps: "পেন্ডিং চ্যানেল আবেদন",
+    adm_settings_title: "ফি ও ওনার কনফিগারেশন",
+    adm_fee_lbl: "মাসিক ফি (USDT — ওনার ও অ্যাডমিন)",
+    adm_wallet_lbl: "রিসিভিং BSC ওয়ালেট (শুধু ওনার)",
+    adm_support_lbl: "সাপোর্ট ইউজারনেম, কমা দিয়ে (শুধু ওনার)",
+    btn_save_settings: "সেটিংস সেভ করুন",
+    adm_flags_title: "ফ্রি বনাম প্রিমিয়াম ফিচার টগল",
+    owner_only_badge: "শুধু ওনার",
+    adm_flags_desc: "ON = সবার জন্য ফ্রি; OFF = শুধু প্রিমিয়াম।",
+    adm_apps_title: "চ্যানেল অ্যাডমিন আবেদনসমূহ",
+    adm_payments_title: "সাম্প্রতিক ভেরিফায়েড পেমেন্ট (শুধু অ্যাডমিন)",
+    um_add_title: "প্রিমিয়াম ইউজার যোগ / বাড়ান",
+    um_uid_lbl: "টেলিগ্রাম ইউজার আইডি",
+    um_days_lbl: "যোগ করার দিন",
+    um_unlimited_lbl: "আনলিমিটেড অ্যাক্সেস দিন (শুধু ওনার)",
+    btn_um_grant: "সাবস্ক্রিপশন যোগ / বাড়ান",
+    um_list_title: "প্রিমিয়াম সাবস্ক্রাইবার তালিকা",
+    btn_refresh: "রিফ্রেশ",
+    feat_binance_internal: "বাইন্যান্স ইন্টারনাল (স্পট টুর্নামেন্ট)",
+    feat_binance_web3: "বাইন্যান্স ওয়েব৩ (DeFi, বুস্টার, Pre-TGE)",
+    feat_binance_alpha: "বাইন্যান্স আলফা (পয়েন্টস ও ট্রেডিং)",
+    feat_calculators: "স্পট ও আলফা রিওয়ার্ড ক্যালকুলেটর",
+    feat_notifications: "তাৎক্ষণিক লাইভ পুশ নোটিফিকেশন",
+    feat_live_data: "লাইভ লিডারবোর্ড ও অন-চেইন ডেটা",
+    feat_equal_share_priority: "সমান ভাগের ইভেন্ট প্রায়োরিটি অ্যালার্ট",
+    status_active: "সক্রিয়",
+    status_unlimited: "আনলিমিটেড",
+    status_free: "ফ্রি",
+    status_expired: "মেয়াদ শেষ",
+    free_tag: "ফ্রি",
+    prem_tag: "প্রিমিয়াম",
+    days_word: "দিন",
+    months_word: "মাস",
+    no_support: "এখনো কোনো সাপোর্ট ইউজারনেম সেট করা হয়নি।",
+    no_apps: "কোনো চ্যানেল অ্যাডমিন আবেদন নেই।",
+    no_payments: "কোনো ভেরিফায়েড পেমেন্ট নেই।",
+    no_users: "কোনো সাবস্ক্রাইবার নেই।",
+    btn_approve: "অনুমোদন (ফ্রি আনলিমিটেড)",
+    btn_reject: "বাতিল",
+    btn_cancel_sub: "বাতিল করুন",
+  }
+};
+
+const STATE = {
+  lang: "en",
+  role: "public",
+  initData: "",
+  selectedMonths: 1,
+  monthlyFee: 5,
+  bootstrap: null,
+  adminOverview: null,
+  adminUsers: [],
+  adminApps: [],
+  previewMode: false,
+};
+
+function tr(k) { return (I18N[STATE.lang] && I18N[STATE.lang][k]) || I18N.en[k] || k; }
+
+function applyTranslations() {
+  document.getElementById("lang-bn").classList.toggle("active", STATE.lang === "bn");
+  document.getElementById("lang-en").classList.toggle("active", STATE.lang === "en");
+  document.querySelectorAll("[data-i18n]").forEach(el => {
+    el.textContent = tr(el.getAttribute("data-i18n"));
+  });
+  renderPlans();
+  renderBootstrap();
+  if (STATE.role === "owner" || STATE.role === "admin") {
+    renderAdminOverview();
+    renderAdminUsers();
+    renderAdminApps();
+  }
+}
+
+function setLang(l) {
+  STATE.lang = l === "bn" ? "bn" : "en";
+  applyTranslations();
+}
+
+function switchTab(tab) {
+  document.querySelectorAll(".page").forEach(p => p.classList.remove("active"));
+  document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("active", b.getAttribute("data-tab") === tab));
+  const pg = document.getElementById("page-" + tab);
+  if (pg) pg.classList.add("active");
+  if ((tab === "admin" || tab === "users") && !STATE.previewMode && (STATE.role === "owner" || STATE.role === "admin")) {
+    loadAdminOverview();
+    loadAdminUsers();
+    loadAdminApps();
+  }
+}
+
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+async function api(path, method = "GET", body = null) {
+  const opts = {
+    method,
+    headers: { "X-Telegram-Init-Data": STATE.initData }
+  };
+  if (body !== null) {
+    opts.headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(body);
+  }
+  const res = await fetch(path, opts);
+  const data = await res.json().catch(() => ({ ok: false, error: "invalid_response" }));
+  return { status: res.status, data };
+}
+
+function selectMonths(m) {
+  STATE.selectedMonths = Math.max(1, Math.min(12, parseInt(m, 10) || 1));
+  document.getElementById("custom-months").value = String(STATE.selectedMonths);
+  renderPlans();
+}
+
+function onCustomMonthsInput() {
+  const v = parseInt(document.getElementById("custom-months").value, 10);
+  if (!isNaN(v) && v >= 1 && v <= 12) {
+    STATE.selectedMonths = v;
+    renderPlans();
+  }
+}
+
+function renderPlans() {
+  const fee = STATE.monthlyFee;
+  const presets = [
+    { m: 1, d: 30, en: "1 Month", bn: "১ মাস" },
+    { m: 3, d: 90, en: "3 Months", bn: "৩ মাস" },
+    { m: 6, d: 180, en: "6 Months", bn: "৬ মাস" },
+    { m: 12, d: 365, en: "1 Year", bn: "১ বছর" },
+  ];
+  const grid = document.getElementById("plan-grid");
+  grid.innerHTML = presets.map(p => {
+    const amt = +(fee * p.m).toFixed(2);
+    const sel = STATE.selectedMonths === p.m ? "selected" : "";
+    const title = STATE.lang === "bn" ? p.bn : p.en;
+    return `<button type="button" class="plan-card ${sel}" onclick="selectMonths(${p.m})">
+      <div class="plan-name">${title}</div>
+      <div class="plan-days">${p.d} ${tr("days_word")}</div>
+      <div class="plan-price">${amt} USDT</div>
+    </button>`;
+  }).join("");
+
+  const m = STATE.selectedMonths;
+  const days = m === 12 ? 365 : m * 30;
+  const total = +(fee * m).toFixed(2);
+  document.getElementById("monthly-fee-chip").textContent = `${fee} USDT / ${tr("months_word")}`;
+  document.getElementById("quote-formula").textContent = `${fee} USDT × ${m} ${tr("months_word")} (${days} ${tr("days_word")})`;
+  document.getElementById("quote-total").textContent = `${total} USDT`;
+  document.getElementById("pay-exact-amt").textContent = `${total} USDT`;
+  document.getElementById("pay-plan-desc").textContent = `${m} ${tr("months_word")} (${days} ${tr("days_word")})`;
+}
+
+function renderBootstrap() {
+  const b = STATE.bootstrap;
+  if (!b) return;
+  const sub = b.subscription || {};
+  const cfg = b.public_config || {};
+  const flags = b.feature_flags || {};
+  STATE.monthlyFee = parseFloat(cfg.monthly_fee_usdt || "5") || 5;
+
+  const badge = document.getElementById("sub-status-badge");
+  if (sub.active && sub.unlimited) {
+    badge.className = "badge badge-yellow";
+    badge.textContent = tr("status_unlimited");
+    document.getElementById("sub-days-left").textContent = "∞";
+    document.getElementById("sub-expires").textContent = tr("status_unlimited");
+  } else if (sub.active) {
+    badge.className = "badge badge-green";
+    badge.textContent = tr("status_active");
+    document.getElementById("sub-days-left").textContent = `${sub.days_left || 0} ${tr("days_word")}`;
+    document.getElementById("sub-expires").textContent = STATE.lang === "bn" ? (sub.expires_dhaka_bn || "—") : (sub.expires_dhaka_en || "—");
+  } else {
+    badge.className = "badge badge-muted";
+    badge.textContent = sub.status === "expired" ? tr("status_expired") : tr("status_free");
+    document.getElementById("sub-days-left").textContent = `0 ${tr("days_word")}`;
+    document.getElementById("sub-expires").textContent = "—";
+  }
+
+  document.getElementById("owner-wallet-text").textContent = cfg.payment_wallet || "—";
+  document.getElementById("usdt-contract-text").textContent = cfg.usdt_contract || "0x55d398326f99059fF775485246999027B3197955";
+
+  // Features list
+  const featKeys = ["binance_internal","binance_web3","binance_alpha","calculators","notifications","live_data","equal_share_priority"];
+  document.getElementById("public-features-list").innerHTML = featKeys.map(fk => {
+    const isFree = !!flags[fk];
+    return `<li class="feat-item">
+      <span>${esc(tr("feat_" + fk))}</span>
+      <span class="badge ${isFree ? "badge-green" : "badge-yellow"}">${isFree ? tr("free_tag") : tr("prem_tag")}</span>
+    </li>`;
+  }).join("");
+
+  // Support usernames
+  const sups = cfg.support_usernames || [];
+  const supEl = document.getElementById("support-list");
+  if (!sups.length) {
+    supEl.innerHTML = `<div class="muted">${esc(tr("no_support"))}</div>`;
+  } else {
+    supEl.innerHTML = sups.map(u => {
+      const clean = String(u).replace(/^@/, "");
+      return `<div class="list-item" style="display:flex;align-items:center;justify-content:space-between">
+        <div><strong>@${esc(clean)}</strong><div class="list-meta">Telegram Official Support</div></div>
+        <a class="btn btn-primary btn-sm" href="https://t.me/${encodeURIComponent(clean)}" target="_blank" rel="noopener">Open Chat</a>
+      </div>`;
+    }).join("");
+  }
+
+  // Channel admin application status
+  const app = b.channel_application;
+  const chBox = document.getElementById("ch-status-box");
+  if (app) {
+    chBox.classList.remove("hidden", "alert-warn", "alert-ok", "alert-err");
+    if (app.status === "approved") {
+      chBox.classList.add("alert-ok");
+      chBox.textContent = STATE.lang === "bn"
+        ? `✅ অনুমোদিত! আপনার চ্যানেল (${app.channel_link}) অনুমোদিত হয়েছে — ফ্রি আনলিমিটেড চালু।`
+        : `✅ Approved! Your channel (${app.channel_link}) is verified — Free Unlimited active.`;
+    } else if (app.status === "rejected") {
+      chBox.classList.add("alert-err");
+      chBox.textContent = STATE.lang === "bn"
+        ? `❌ বাতিল হয়েছে (${app.channel_link})${app.review_note ? ": " + app.review_note : ""}`
+        : `❌ Rejected (${app.channel_link})${app.review_note ? ": " + app.review_note : ""}`;
+    } else {
+      chBox.classList.add("alert-warn");
+      chBox.textContent = STATE.lang === "bn"
+        ? `⏳ যাচাইয়ের অপেক্ষায়: ${app.channel_link} (${app.subs} সাবস্ক্রাইবার)`
+        : `⏳ Pending verification: ${app.channel_link} (${app.subs} subscribers)`;
+    }
+  } else {
+    chBox.classList.add("hidden");
+  }
+
+  if (b.user && b.user.username && !document.getElementById("ch-username").value) {
+    document.getElementById("ch-username").value = "@" + b.user.username;
+  }
+
+  // Role visibility
+  const isAdmin = STATE.role === "owner" || STATE.role === "admin";
+  const isOwner = STATE.role === "owner";
+  document.getElementById("tab-btn-admin").classList.toggle("hidden", !isAdmin);
+  document.getElementById("tab-btn-users").classList.toggle("hidden", !isAdmin);
+  document.getElementById("role-badge").classList.toggle("hidden", !isAdmin);
+  document.getElementById("role-badge").textContent = STATE.role.toUpperCase();
+  document.getElementById("adm-role-chip").textContent = STATE.role.toUpperCase();
+  document.getElementById("um-unlimited-wrap").classList.toggle("hidden", !isOwner);
+  document.getElementById("adm-wallet").disabled = !isOwner;
+  document.getElementById("adm-support").disabled = !isOwner;
+}
+
+function copyText(elId) {
+  const txt = document.getElementById(elId).textContent.trim();
+  if (!txt || txt === "—") return;
+  if (navigator.clipboard) navigator.clipboard.writeText(txt).catch(() => {});
+}
+
+async function submitPaymentVerify() {
+  const sender = document.getElementById("sender-wallet").value.trim();
+  const tx = document.getElementById("tx-hash").value.trim();
+  const box = document.getElementById("verify-result");
+  const btn = document.getElementById("btn-verify-tx");
+  btn.disabled = true;
+  box.className = "alert alert-warn";
+  box.textContent = STATE.lang === "bn" ? "BSC ব্লকচেইনে যাচাই করা হচ্ছে…" : "Verifying transaction on BSC…";
+  try {
+    const { data } = await api("/api/webapp/payment/verify", "POST", {
+      sender_wallet: sender,
+      tx_hash: tx,
+      months: STATE.selectedMonths,
+    });
+    const msg = STATE.lang === "bn" ? (data.message_bn || data.error) : (data.message_en || data.error);
+    box.className = data.ok ? "alert alert-ok" : "alert alert-err";
+    box.textContent = msg;
+    if (data.ok) {
+      await loadBootstrap();
+    }
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function submitChannelApply() {
+  const msgEl = document.getElementById("ch-form-msg");
+  const { data } = await api("/api/webapp/channel-admin/apply", "POST", {
+    username: document.getElementById("ch-username").value.trim(),
+    channel_link: document.getElementById("ch-link").value.trim(),
+    subs: parseInt(document.getElementById("ch-subs").value, 10) || 0,
+  });
+  msgEl.className = data.ok ? "alert alert-ok" : "alert alert-err";
+  msgEl.textContent = data.ok
+    ? (STATE.lang === "bn" ? "আবেদন জমা হয়েছে! ওনার/অ্যাডমিন যাচাই করে জানাবেন।" : "Application submitted! Owner/admin will verify shortly.")
+    : (data.error || "Error");
+  if (data.ok) await loadBootstrap();
+}
+
+function renderAdminOverview() {
+  const ov = STATE.adminOverview;
+  if (!ov) return;
+  const st = ov.stats || {};
+  document.getElementById("stat-total").textContent = st.total_premium_users ?? 0;
+  document.getElementById("stat-active").textContent = st.active_count ?? 0;
+  document.getElementById("stat-unlimited").textContent = st.unlimited_count ?? 0;
+  document.getElementById("stat-apps").textContent = st.pending_channel_apps ?? 0;
+
+  const cfg = ov.settings || {};
+  document.getElementById("adm-fee").value = cfg.monthly_fee_usdt || "5";
+  document.getElementById("adm-wallet").value = cfg.payment_wallet || "";
+  document.getElementById("adm-support").value = (cfg.support_usernames || []).map(u => "@" + u).join(", ");
+
+  const isOwner = STATE.role === "owner";
+  const ff = ov.feature_flags || {};
+  const featKeys = ["binance_internal","binance_web3","binance_alpha","calculators","notifications","live_data","equal_share_priority"];
+  document.getElementById("admin-feature-toggles").innerHTML = featKeys.map(fk => `
+    <li class="feat-item">
+      <span>${esc(tr("feat_" + fk))}</span>
+      <label class="toggle">
+        <input type="checkbox" ${ff[fk] ? "checked" : ""} ${isOwner ? "" : "disabled"} onchange="toggleFeatureFlag('${fk}', this.checked)" />
+        <span class="toggle-slider"></span>
+      </label>
+    </li>`).join("");
+
+  const pays = ov.recent_payments || [];
+  const pEl = document.getElementById("admin-payments-list");
+  if (!pays.length) {
+    pEl.innerHTML = `<div class="muted">${esc(tr("no_payments"))}</div>`;
+  } else {
+    pEl.innerHTML = pays.map(p => `<div class="list-item">
+      <div class="list-head">
+        <strong>${esc(p.amount)} USDT (${p.days_granted}d)</strong>
+        <span class="badge ${p.status === "overpaid" ? "badge-yellow" : "badge-green"}">${esc(p.status.toUpperCase())}</span>
+      </div>
+      <div class="list-meta">User ${p.user_id}${p.username ? " (@" + esc(p.username) + ")" : ""} · <span class="mono">${esc(String(p.tx_hash).slice(0, 18))}…</span></div>
+    </div>`).join("");
+  }
+}
+
+function renderAdminApps() {
+  const el = document.getElementById("admin-apps-list");
+  const apps = STATE.adminApps || [];
+  if (!apps.length) {
+    el.innerHTML = `<div class="muted">${esc(tr("no_apps"))}</div>`;
+    return;
+  }
+  el.innerHTML = apps.map(a => `<div class="list-item">
+    <div class="list-head">
+      <strong>@${esc(a.username)} (${Number(a.subs).toLocaleString()} subs)</strong>
+      <span class="badge ${a.status === "approved" ? "badge-green" : a.status === "rejected" ? "badge-red" : "badge-yellow"}">${esc(a.status.toUpperCase())}</span>
+    </div>
+    <div class="list-meta">${esc(a.channel_link)} · UID ${a.user_id}</div>
+    ${a.status === "pending" ? `<div class="btn-row">
+      <button class="btn btn-green btn-sm" type="button" onclick="reviewApp('${esc(a.id)}', true)">${esc(tr("btn_approve"))}</button>
+      <button class="btn btn-danger btn-sm" type="button" onclick="reviewApp('${esc(a.id)}', false)">${esc(tr("btn_reject"))}</button>
+    </div>` : ""}
+  </div>`).join("");
+}
+
+function renderAdminUsers() {
+  const el = document.getElementById("admin-users-list");
+  const users = STATE.adminUsers || [];
+  if (!users.length) {
+    el.innerHTML = `<div class="muted">${esc(tr("no_users"))}</div>`;
+    return;
+  }
+  el.innerHTML = users.map(u => {
+    const left = u.unlimited ? "∞" : `${u.days_left || 0} ${tr("days_word")}`;
+    const bCls = u.active ? (u.unlimited ? "badge-yellow" : "badge-green") : "badge-red";
+    return `<div class="list-item">
+      <div class="list-head">
+        <strong>${u.username ? "@" + esc(u.username) : "UID " + u.user_id} <span class="muted">(${u.user_id})</span></strong>
+        <span class="badge ${bCls}">${esc(u.unlimited ? tr("status_unlimited") : left)}</span>
+      </div>
+      <div class="list-meta">Plan: ${esc(u.plan || "—")} · Source: ${esc(u.source || "—")} · Status: ${esc(u.status || "—")}</div>
+      ${u.active ? `<div class="btn-row"><button class="btn btn-danger btn-sm" type="button" onclick="adminCancelUser(${u.user_id})">${esc(tr("btn_cancel_sub"))}</button></div>` : ""}
+    </div>`;
+  }).join("");
+}
+
+function toggleUnlimitedDays() {
+  document.getElementById("um-days").disabled = document.getElementById("um-unlimited").checked;
+}
+
+async function saveAdminSettings() {
+  const body = { monthly_fee_usdt: document.getElementById("adm-fee").value.trim() };
+  if (STATE.role === "owner") {
+    body.payment_wallet = document.getElementById("adm-wallet").value.trim();
+    body.support_usernames = document.getElementById("adm-support").value.trim();
+  }
+  const msg = document.getElementById("adm-settings-msg");
+  const { data } = await api("/api/webapp/admin/settings", "POST", body);
+  msg.className = data.ok ? "alert alert-ok" : "alert alert-err";
+  msg.textContent = data.ok ? "Saved." : (data.error || "Failed");
+  if (data.ok) { await loadBootstrap(); await loadAdminOverview(); }
+}
+
+async function toggleFeatureFlag(fk, isFree) {
+  if (STATE.role !== "owner") return;
+  await api("/api/webapp/admin/settings", "POST", { feature_flags: { [fk]: isFree } });
+  await loadBootstrap();
+  await loadAdminOverview();
+}
+
+async function reviewApp(appId, approve) {
+  await api("/api/webapp/admin/applications/review", "POST", { application_id: appId, approve });
+  await loadAdminApps();
+  await loadAdminOverview();
+  await loadAdminUsers();
+}
+
+async function adminGrantUser() {
+  const uid = parseInt(document.getElementById("um-uid").value, 10) || 0;
+  const unlimited = STATE.role === "owner" && document.getElementById("um-unlimited").checked;
+  const days = parseInt(document.getElementById("um-days").value, 10) || 30;
+  const msg = document.getElementById("um-msg");
+  const { data } = await api("/api/webapp/admin/users/grant", "POST", { user_id: uid, days, unlimited });
+  msg.className = data.ok ? "alert alert-ok" : "alert alert-err";
+  msg.textContent = data.ok ? "Subscription updated." : (data.error || "Failed");
+  if (data.ok) { await loadAdminUsers(); await loadAdminOverview(); }
+}
+
+async function adminCancelUser(uid) {
+  await api("/api/webapp/admin/users/cancel", "POST", { user_id: uid });
+  await loadAdminUsers();
+  await loadAdminOverview();
+}
+
+async function loadBootstrap() {
+  const { data } = await api("/api/webapp/auth", "POST", {});
+  if (!data || !data.ok) {
+    const b = document.getElementById("global-banner");
+    b.classList.remove("hidden");
+    b.textContent = "Open this Web App from inside the Telegram bot to authenticate securely.";
+    return;
+  }
+  STATE.bootstrap = data;
+  STATE.role = (data.user && data.user.role) || "public";
+  STATE.lang = (data.user && data.user.language) || "en";
+  applyTranslations();
+}
+
+async function loadAdminOverview() {
+  const { data } = await api("/api/webapp/admin/overview", "GET");
+  if (data && data.ok) { STATE.adminOverview = data; renderAdminOverview(); }
+}
+async function loadAdminUsers() {
+  const { data } = await api("/api/webapp/admin/users", "GET");
+  if (data && data.ok) { STATE.adminUsers = data.users || []; renderAdminUsers(); }
+}
+async function loadAdminApps() {
+  const { data } = await api("/api/webapp/admin/applications", "GET");
+  if (data && data.ok) { STATE.adminApps = data.applications || []; renderAdminApps(); }
+}
+
+function loadPreviewMock(role, lang, page) {
+  STATE.previewMode = true;
+  STATE.role = role === "owner" ? "owner" : "public";
+  STATE.lang = lang === "bn" ? "bn" : "en";
+  STATE.bootstrap = {
+    ok: true,
+    user: { user_id: 100001, username: "bme_trader", language: STATE.lang, role: STATE.role },
+    subscription: { active: true, status: "active", plan: "monthly", unlimited: false, days_left: 18, expires_dhaka_en: "02 Jan 23:59", expires_dhaka_bn: "২ জানুয়ারি রাত ১১:৫৯", source: "payment" },
+    public_config: { monthly_fee_usdt: "5", payment_wallet: "0x742d35Cc6634C0532925a3b844Bc454e4438f44e", usdt_contract: "0x55d398326f99059fF775485246999027B3197955", support_usernames: ["bme_support", "bme_owner"] },
+    feature_flags: { binance_internal: false, binance_web3: false, binance_alpha: false, calculators: true, notifications: false, live_data: false, equal_share_priority: false },
+    channel_application: { id: "demo-1", username: "crypto_bd", channel_link: "https://t.me/cryptobd_official", subs: 12400, status: "pending" },
+  };
+  STATE.adminOverview = {
+    ok: true, role: STATE.role,
+    stats: { total_premium_users: 48, active_count: 39, unlimited_count: 4, expiring_soon_count: 3, pending_channel_apps: 2 },
+    settings: STATE.bootstrap.public_config,
+    feature_flags: STATE.bootstrap.feature_flags,
+    recent_payments: [
+      { tx_hash: "0x9b8e7d6c5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e0d9c8b7a6f5e4d3c2b1a0f9e8d", user_id: 710244, username: "dhaka_spot", amount: "15", required_amount: "15", days_granted: 90, status: "verified" },
+      { tx_hash: "0x1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809", user_id: 882109, username: "alpha_pro", amount: "5.5", required_amount: "5", days_granted: 30, status: "overpaid" },
+    ]
+  };
+  STATE.adminApps = [
+    { id: "app-1", user_id: 650112, username: "bd_alpha_news", channel_link: "https://t.me/bd_alpha_news", subs: 14500, status: "pending" },
+    { id: "app-2", user_id: 551009, username: "web3_radar", channel_link: "https://t.me/web3_radar", subs: 8200, status: "approved" },
+  ];
+  STATE.adminUsers = [
+    { user_id: 710244, username: "dhaka_spot", active: true, unlimited: false, days_left: 88, plan: "quarterly", source: "payment", status: "active" },
+    { user_id: 551009, username: "web3_radar", active: true, unlimited: true, days_left: null, plan: "channel_admin", source: "channel", status: "active" },
+    { user_id: 412008, username: "spot_s15", active: true, unlimited: false, days_left: 2, plan: "monthly", source: "payment", status: "active" },
+  ];
+  applyTranslations();
+  if (page) switchTab(page);
+}
+
+(function init() {
+  const params = new URLSearchParams(window.location.search);
+  const splash = document.getElementById("bme-splash");
+  const keepSplash = params.get("splash") === "1";
+  if (!keepSplash) {
+    // Locked loading animation: fast wave then smooth fade out within ~0.9s, never blocks!
+    setTimeout(() => splash.classList.add("fade-out"), 780);
+  }
+
+  if (params.get("preview")) {
+    loadPreviewMock(params.get("preview"), params.get("lang") || "en", params.get("page") || "plans");
+    return;
+  }
+
+  const tg = window.Telegram && window.Telegram.WebApp;
+  if (tg) {
+    tg.ready();
+    tg.expand();
+    STATE.initData = tg.initData || "";
+  }
+  loadBootstrap();
+})();
+</script>
+</body>
+</html>

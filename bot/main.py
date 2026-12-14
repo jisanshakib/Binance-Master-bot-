@@ -49,7 +49,9 @@ from bot.services.gemini import GeminiAdvisor
 from bot.services.notify import NotificationService
 from bot.services.prices import TokenPriceService
 from bot.services.scanner import FullScanService
+from bot.services.subscription import PaymentVerifyService, SubscriptionService
 from bot.services.translation import EventTranslationService
+from bot.webapp import WebAppRouter
 
 logger = logging.getLogger(__name__)
 
@@ -338,6 +340,25 @@ def build_application(
             error_log=error_log,
             cache=cache,
         )
+        subscription_service = SubscriptionService(
+            db=db,
+            premium_enabled=settings.premium_enabled,
+            webapp_url=settings.webapp_url,
+            bot=app.bot,
+            owner_telegram_id=settings.owner_telegram_id,
+        )
+        payment_verifier = PaymentVerifyService(
+            db=db,
+            subscription_service=subscription_service,
+            bsc_rpc_url=settings.bsc_rpc_url,
+        )
+        health_server.webapp_router = WebAppRouter(
+            db=db,
+            bot_token=settings.bot_token,
+            owner_telegram_id=settings.owner_telegram_id,
+            subscription_service=subscription_service,
+            payment_verifier=payment_verifier,
+        )
         notifier = NotificationService(
             db=db,
             bot=app.bot,
@@ -345,6 +366,7 @@ def build_application(
             error_log=error_log,
             owner_telegram_id=settings.owner_telegram_id,
             price_service=price_service,
+            subscription_service=subscription_service,
         )
         explanation_service = EventExplanationService(
             db=db, gemini=gemini, cache=cache, error_log=error_log
@@ -415,6 +437,8 @@ def build_application(
         app.bot_data["explanation_service"] = explanation_service
         app.bot_data["translation_service"] = translation_service
         app.bot_data["notifier"] = notifier
+        app.bot_data["subscription_service"] = subscription_service
+        app.bot_data["payment_verifier"] = payment_verifier
         app.bot_data["event_service"] = event_service
         app.bot_data["checkers"] = checkers
         app.bot_data["scanner"] = scanner
@@ -575,6 +599,15 @@ def build_application(
             seconds=300,
             jitter=25,
             id="bn_translation_backfill",
+            max_instances=1,
+            coalesce=True,
+        )
+        scheduler.add_job(
+            subscription_service.process_daily_expiries_and_reminders,
+            "interval",
+            hours=1,
+            jitter=60,
+            id="subscription_lifecycle",
             max_instances=1,
             coalesce=True,
         )

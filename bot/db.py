@@ -3127,3 +3127,426 @@ class Database:
                 (keep_n,),
             )
             return int(cur.rowcount or 0)
+
+    # ------------------------------------------------------------------
+    # BME Premium Subscription System (v2.0.0)
+    # ------------------------------------------------------------------
+    async def get_subscription(self, user_id: int) -> dict[str, Any] | None:
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM subscriptions WHERE user_id = %s",
+                (int(user_id),),
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def upsert_subscription(
+        self,
+        user_id: int,
+        *,
+        plan: str,
+        starts_at: datetime,
+        expires_at: datetime | None,
+        unlimited: bool,
+        source: str,
+        status: str = "active",
+        granted_by: int | None = None,
+        note: str | None = None,
+        reset_reminders: bool = True,
+    ) -> dict[str, Any]:
+        uid = int(user_id)
+        async with self._tx() as conn:
+            # Ensure user row exists for FK integrity (e.g. admin adding user by Telegram ID before /start)
+            await conn.execute(
+                """
+                INSERT INTO users (user_id, username)
+                VALUES (%s, NULL)
+                ON CONFLICT (user_id) DO NOTHING
+                """,
+                (uid,),
+            )
+            if reset_reminders:
+                cur = await conn.execute(
+                    """
+                    INSERT INTO subscriptions (
+                        user_id, plan, starts_at, expires_at, unlimited,
+                        source, status, renew_reminder_sent_for, expiry_notified_for,
+                        granted_by, note, updated_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, NULL, NULL, %s, %s, now())
+                    ON CONFLICT (user_id) DO UPDATE
+                    SET plan = EXCLUDED.plan,
+                        starts_at = EXCLUDED.starts_at,
+                        expires_at = EXCLUDED.expires_at,
+                        unlimited = EXCLUDED.unlimited,
+                        source = EXCLUDED.source,
+                        status = EXCLUDED.status,
+                        renew_reminder_sent_for = NULL,
+                        expiry_notified_for = NULL,
+                        granted_by = EXCLUDED.granted_by,
+                        note = COALESCE(EXCLUDED.note, subscriptions.note),
+                        updated_at = now()
+                    RETURNING *
+                    """,
+                    (uid, plan, starts_at, expires_at, bool(unlimited), source, status, granted_by, note),
+                )
+            else:
+                cur = await conn.execute(
+                    """
+                    INSERT INTO subscriptions (
+                        user_id, plan, starts_at, expires_at, unlimited,
+                        source, status, granted_by, note, updated_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, now())
+                    ON CONFLICT (user_id) DO UPDATE
+                    SET plan = EXCLUDED.plan,
+                        starts_at = EXCLUDED.starts_at,
+                        expires_at = EXCLUDED.expires_at,
+                        unlimited = EXCLUDED.unlimited,
+                        source = EXCLUDED.source,
+                        status = EXCLUDED.status,
+                        granted_by = EXCLUDED.granted_by,
+                        note = COALESCE(EXCLUDED.note, subscriptions.note),
+                        updated_at = now()
+                    RETURNING *
+                    """,
+                    (uid, plan, starts_at, expires_at, bool(unlimited), source, status, granted_by, note),
+                )
+            row = await cur.fetchone()
+            return dict(row)
+
+    async def mark_subscription_status(
+        self,
+        user_id: int,
+        status: str,
+        *,
+        unlimited: bool | None = None,
+        expiry_notified_for: datetime | None = None,
+        renew_reminder_sent_for: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        sets = ["status = %s", "updated_at = now()"]
+        params: list[Any] = [status]
+        if unlimited is not None:
+            sets.append("unlimited = %s")
+            params.append(bool(unlimited))
+        if expiry_notified_for is not None:
+            sets.append("expiry_notified_for = %s")
+            params.append(expiry_notified_for)
+        if renew_reminder_sent_for is not None:
+            sets.append("renew_reminder_sent_for = %s")
+            params.append(renew_reminder_sent_for)
+        params.append(int(user_id))
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                f"UPDATE subscriptions SET {', '.join(sets)} WHERE user_id = %s RETURNING *",
+                tuple(params),
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def list_subscriptions(self, *, limit: int = 200) -> list[dict[str, Any]]:
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                """
+                SELECT s.*, u.username, u.language
+                FROM subscriptions s
+                LEFT JOIN users u ON u.user_id = s.user_id
+                ORDER BY
+                    CASE s.status WHEN 'active' THEN 0 ELSE 1 END,
+                    s.unlimited DESC,
+                    s.expires_at DESC NULLS FIRST,
+                    s.updated_at DESC
+                LIMIT %s
+                """,
+                (max(1, min(int(limit), 1000)),),
+            )
+            rows = await cur.fetchall()
+            return [dict(r) for r in rows]
+
+    async def list_subscriptions_needing_reminder(
+        self, now_utc: datetime, horizon_hours: int = 48
+    ) -> list[dict[str, Any]]:
+        cutoff = now_utc + timedelta(hours=horizon_hours)
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                """
+                SELECT s.*, u.username, u.language
+                FROM subscriptions s
+                LEFT JOIN users u ON u.user_id = s.user_id
+                WHERE s.status = 'active'
+                  AND s.unlimited = false
+                  AND s.expires_at IS NOT NULL
+                  AND s.expires_at > %s
+                  AND s.expires_at <= %s
+                  AND (s.renew_reminder_sent_for IS NULL OR s.renew_reminder_sent_for != s.expires_at)
+                """,
+                (now_utc, cutoff),
+            )
+            rows = await cur.fetchall()
+            return [dict(r) for r in rows]
+
+    async def list_expired_active_subscriptions(self, now_utc: datetime) -> list[dict[str, Any]]:
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                """
+                SELECT s.*, u.username, u.language
+                FROM subscriptions s
+                LEFT JOIN users u ON u.user_id = s.user_id
+                WHERE s.status = 'active'
+                  AND s.unlimited = false
+                  AND s.expires_at IS NOT NULL
+                  AND s.expires_at <= %s
+                """,
+                (now_utc,),
+            )
+            rows = await cur.fetchall()
+            return [dict(r) for r in rows]
+
+    async def get_payment_by_tx_hash(self, tx_hash: str) -> dict[str, Any] | None:
+        h = (tx_hash or "").strip().lower()
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM payments WHERE tx_hash = %s",
+                (h,),
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def record_payment_and_activate_subscription(
+        self,
+        *,
+        tx_hash: str,
+        user_id: int,
+        plan: str,
+        plan_months: int,
+        days_granted: int,
+        required_amount: Decimal,
+        amount: Decimal,
+        sender: str,
+        recipient: str,
+        token_contract: str,
+        block_number: int | None,
+        tx_timestamp: datetime | None,
+        payment_status: str,
+        starts_at: datetime,
+        expires_at: datetime,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Atomic single-transaction insert of unique tx_hash + subscription activation/renewal."""
+        h = tx_hash.strip().lower()
+        uid = int(user_id)
+        async with self._tx() as conn:
+            await conn.execute(
+                "INSERT INTO users (user_id, username) VALUES (%s, NULL) ON CONFLICT (user_id) DO NOTHING",
+                (uid,),
+            )
+            cur_p = await conn.execute(
+                """
+                INSERT INTO payments (
+                    tx_hash, user_id, plan_months, days_granted,
+                    required_amount, amount, sender, recipient, token_contract,
+                    block_number, tx_timestamp, status, verified_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())
+                ON CONFLICT (tx_hash) DO NOTHING
+                RETURNING *
+                """,
+                (
+                    h,
+                    uid,
+                    int(plan_months),
+                    int(days_granted),
+                    required_amount,
+                    amount,
+                    sender.strip().lower(),
+                    recipient.strip().lower(),
+                    token_contract.strip().lower(),
+                    block_number,
+                    tx_timestamp,
+                    payment_status,
+                ),
+            )
+            pay_row = await cur_p.fetchone()
+            if pay_row is None:
+                raise ValueError("tx_already_used")
+
+            cur_s = await conn.execute(
+                """
+                INSERT INTO subscriptions (
+                    user_id, plan, starts_at, expires_at, unlimited,
+                    source, status, renew_reminder_sent_for, expiry_notified_for,
+                    updated_at
+                )
+                VALUES (%s, %s, %s, %s, false, 'payment', 'active', NULL, NULL, now())
+                ON CONFLICT (user_id) DO UPDATE
+                SET plan = EXCLUDED.plan,
+                    starts_at = EXCLUDED.starts_at,
+                    expires_at = EXCLUDED.expires_at,
+                    unlimited = false,
+                    source = 'payment',
+                    status = 'active',
+                    renew_reminder_sent_for = NULL,
+                    expiry_notified_for = NULL,
+                    updated_at = now()
+                RETURNING *
+                """,
+                (uid, plan, starts_at, expires_at),
+            )
+            sub_row = await cur_s.fetchone()
+            return dict(pay_row), dict(sub_row)
+
+    async def list_recent_payments(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                """
+                SELECT p.*, u.username
+                FROM payments p
+                LEFT JOIN users u ON u.user_id = p.user_id
+                ORDER BY p.verified_at DESC
+                LIMIT %s
+                """,
+                (max(1, min(int(limit), 200)),),
+            )
+            rows = await cur.fetchall()
+            return [dict(r) for r in rows]
+
+    async def create_channel_admin_application(
+        self,
+        *,
+        user_id: int,
+        username: str,
+        channel_link: str,
+        subs: int,
+    ) -> dict[str, Any]:
+        uid = int(user_id)
+        async with self._tx() as conn:
+            await conn.execute(
+                "INSERT INTO users (user_id, username) VALUES (%s, %s) ON CONFLICT (user_id) DO NOTHING",
+                (uid, username.lstrip("@") or None),
+            )
+            cur = await conn.execute(
+                """
+                INSERT INTO channel_admin_applications (user_id, username, channel_link, subs, status)
+                VALUES (%s, %s, %s, %s, 'pending')
+                RETURNING *
+                """,
+                (uid, username.lstrip("@"), channel_link.strip(), int(subs)),
+            )
+            row = await cur.fetchone()
+            return dict(row)
+
+    async def get_channel_admin_application(self, app_id: str | UUID) -> dict[str, Any] | None:
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM channel_admin_applications WHERE id = %s::uuid",
+                (_to_uuid_str(app_id),),
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def get_latest_channel_admin_application_for_user(self, user_id: int) -> dict[str, Any] | None:
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                """
+                SELECT * FROM channel_admin_applications
+                WHERE user_id = %s
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (int(user_id),),
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def list_channel_admin_applications(
+        self, *, status: str | None = None, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        async with self._tx() as conn:
+            if status:
+                cur = await conn.execute(
+                    """
+                    SELECT * FROM channel_admin_applications
+                    WHERE status = %s
+                    ORDER BY created_at DESC
+                    LIMIT %s
+                    """,
+                    (status, max(1, min(int(limit), 300))),
+                )
+            else:
+                cur = await conn.execute(
+                    """
+                    SELECT * FROM channel_admin_applications
+                    ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, created_at DESC
+                    LIMIT %s
+                    """,
+                    (max(1, min(int(limit), 300)),),
+                )
+            rows = await cur.fetchall()
+            return [dict(r) for r in rows]
+
+    async def update_channel_admin_application_status(
+        self,
+        app_id: str | UUID,
+        *,
+        status: str,
+        reviewed_by: int,
+        review_note: str | None = None,
+    ) -> dict[str, Any] | None:
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                """
+                UPDATE channel_admin_applications
+                SET status = %s,
+                    reviewed_by = %s,
+                    review_note = %s,
+                    reviewed_at = now()
+                WHERE id = %s::uuid
+                RETURNING *
+                """,
+                (status, int(reviewed_by), review_note, _to_uuid_str(app_id)),
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def get_all_premium_settings(self) -> dict[str, Any]:
+        async with self._tx() as conn:
+            cur = await conn.execute("SELECT key, value_json FROM premium_settings")
+            rows = await cur.fetchall()
+            out: dict[str, Any] = {}
+            for r in rows:
+                vj = r["value_json"]
+                out[str(r["key"])] = vj.get("value") if isinstance(vj, dict) and "value" in vj else vj
+            return out
+
+    async def set_premium_setting(self, key: str, value: Any, *, updated_by: int | None = None) -> None:
+        async with self._tx() as conn:
+            await conn.execute(
+                """
+                INSERT INTO premium_settings (key, value_json, updated_by, updated_at)
+                VALUES (%s, %s, %s, now())
+                ON CONFLICT (key) DO UPDATE
+                SET value_json = EXCLUDED.value_json,
+                    updated_by = EXCLUDED.updated_by,
+                    updated_at = now()
+                """,
+                (str(key), Jsonb({"value": value}), updated_by),
+            )
+
+    async def get_all_feature_flags(self) -> dict[str, bool]:
+        async with self._tx() as conn:
+            cur = await conn.execute("SELECT feature, is_free FROM feature_flags")
+            rows = await cur.fetchall()
+            return {str(r["feature"]): bool(r["is_free"]) for r in rows}
+
+    async def set_feature_flag(self, feature: str, is_free: bool, *, updated_by: int | None = None) -> None:
+        async with self._tx() as conn:
+            await conn.execute(
+                """
+                INSERT INTO feature_flags (feature, is_free, updated_by, updated_at)
+                VALUES (%s, %s, %s, now())
+                ON CONFLICT (feature) DO UPDATE
+                SET is_free = EXCLUDED.is_free,
+                    updated_by = EXCLUDED.updated_by,
+                    updated_at = now()
+                """,
+                (str(feature), bool(is_free), updated_by),
+            )

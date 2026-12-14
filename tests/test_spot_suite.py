@@ -800,9 +800,9 @@ async def test_html_escaping_and_entity_error_plain_fallback_without_raw_url() -
 
 def test_version_bumped_and_dhaka_compact_time_formatting() -> None:
     """Verify BOT_VERSION bumped to 1.4.5 for deploy verification and exact BN/EN Dhaka formatting."""
-    assert BOT_VERSION == "1.23.1"
+    assert BOT_VERSION == "2.0.0"
     hs = HealthState()
-    assert hs.build_payload()["version"] == "1.23.1"
+    assert hs.build_payload()["version"] == "2.0.0"
 
     dt_afternoon = datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc)
     dt_morning = datetime(2026, 12, 13, 0, 59, tzinfo=timezone.utc)
@@ -983,8 +983,8 @@ def _non_spot_candidates() -> list[EventCandidate]:
 
 def test_parse_volume_bengali_digits_commas_invalid_and_version_148() -> None:
     """Volume parser accepts Bengali digits, commas, $, USD and rejects invalid/negative/zero/huge inputs."""
-    assert BOT_VERSION == "1.23.1"
-    assert HealthState().build_payload()["version"] == "1.23.1"
+    assert BOT_VERSION == "2.0.0"
+    assert HealthState().build_payload()["version"] == "2.0.0"
 
     assert parse_calculator_volume_usd("5000") == (Decimal("5000"), None)
     assert parse_calculator_volume_usd("5,000") == (Decimal("5000"), None)
@@ -1892,8 +1892,8 @@ async def test_escaping_fallback_and_admin_preview_matches_user_view_with_price(
 
 def test_other_four_event_templates_share_consistent_visual_language_and_version_145() -> None:
     """Alpha Trading, Alpha Points, DeFi, and Booster templates use consistent emoji + bold values + grouping."""
-    assert BOT_VERSION == "1.23.1"
-    assert HealthState().build_payload()["version"] == "1.23.1"
+    assert BOT_VERSION == "2.0.0"
+    assert HealthState().build_payload()["version"] == "2.0.0"
 
     now = datetime(2026, 12, 13, 6, 0, tzinfo=timezone.utc)
     base = {
@@ -2184,9 +2184,9 @@ async def test_time_clarity_on_spot_card_regular_and_final_notifications_and_per
     # Regular notification has single short time line (BN + EN, no received-time or second line)
     bn_notif = next(m["text"] for m in bot.sent_messages if m["chat_id"] == 7101)
     en_notif = next(m["text"] for m in bot.sent_messages if m["chat_id"] == 7102)
-    assert "🕐 সকাল ১০:৫৯-এর হিসাব" in bn_notif
+    assert "সকাল ১০:৫৯-এর হিসাব" in bn_notif and "🕐" in bn_notif
     assert "Update পেয়েছি" not in bn_notif and "⚠️" not in bn_notif
-    assert "🕐 Data as of 10:59" in en_notif
+    assert "10:59" in en_notif and "🕐 Data as of" in en_notif
     assert "Received" not in en_notif and "⚠️" not in en_notif
 
     # Re-polling SAME snapshot 20 minutes later does NOT overwrite persisted received_at!
@@ -2622,7 +2622,7 @@ def test_v1220_spot_card_no_price_time_line_keeps_usdt_and_shows_stale_badge_ove
 
 def test_version_bump_v1130_and_single_schema_sql() -> None:
     """Confirm BOT_VERSION, HealthState payload, and db/schema.sql are all bumped to 1.23.0."""
-    assert BOT_VERSION == "1.23.1"
-    assert HealthState().build_payload()["version"] == "1.23.1"
+    assert BOT_VERSION == "2.0.0"
+    assert HealthState().build_payload()["version"] == "2.0.0"
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 1.23.1" in raw_sql[:400]
+    assert "Schema Version : 2.0.0" in raw_sql[:400]

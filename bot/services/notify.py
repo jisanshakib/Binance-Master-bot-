@@ -71,6 +71,7 @@ class NotificationService:
         error_log: Any | None = None,
         owner_telegram_id: int | None = None,
         price_service: Any | None = None,
+        subscription_service: Any | None = None,
     ) -> None:
         self.db = db
         self.bot = bot
@@ -79,6 +80,7 @@ class NotificationService:
         self.error_log = error_log
         self.owner_telegram_id = int(owner_telegram_id) if owner_telegram_id else None
         self.price_service = price_service
+        self.subscription_service = subscription_service
         self._broadcast_lock = asyncio.Lock()
         self._in_flight_dedupes: set[tuple[str, str, str]] = set()
         self._send_sem = asyncio.Semaphore(15)
@@ -87,6 +89,7 @@ class NotificationService:
         "spot_tournament": "binance_internal",
         "defi": "binance_web3",
         "booster": "binance_web3",
+        "pre_tge": "binance_web3",
         "alpha_trading": "binance_alpha",
         "alpha_points": "binance_alpha",
     }
@@ -426,6 +429,20 @@ class NotificationService:
                     users = await self.db.get_notifiable_users(category_key=cat_key)
                 except TypeError:
                     users = await self.db.get_notifiable_users()
+
+            # Strict server-side BME Premium notification gating (when PREMIUM_ENABLED=true)
+            if (
+                users
+                and self.subscription_service is not None
+                and getattr(self.subscription_service, "premium_enabled", False)
+            ):
+                gated_users: list[dict[str, Any]] = []
+                for u_row in users:
+                    if await self.subscription_service.has_notification_access(
+                        int(u_row["id"]), cat_key
+                    ):
+                        gated_users.append(u_row)
+                users = gated_users
 
             sent = 0
             failed = 0

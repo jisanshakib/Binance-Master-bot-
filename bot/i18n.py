@@ -580,6 +580,22 @@ STRINGS: dict[str, dict[str, str]] = {
         "btn_filter_hidden": "👁️ Hidden",
         "btn_filter_ended": "⚪ Ended",
         "btn_filter_deleted": "🗑️ Deleted",
+        "btn_open_premium_webapp": "⚡ Open BME Premium Portal",
+        "premium_pitch_message": (
+            "👑 <b>Binance Master Event (BME) — Premium Access</b>\n\n"
+            "Unlock the full edge across every verified Binance opportunity:\n"
+            "• 🏦 <b>Binance Internal</b> — Spot Trading Tournaments, live After-Top-1,000 counts &amp; exact per-1,000 USDT reward estimates\n"
+            "• 🌐 <b>Binance Web3</b> — DeFi Equal-Share priority alerts, live Booster participant/slot alerts &amp; Pre-TGE commit/allocation alerts\n"
+            "• ⚡ <b>Binance Alpha</b> — Alpha Points claims, threshold drops &amp; Alpha Trading full multiplier schedules\n"
+            "• 🧮 <b>Smart Calculators</b> — Spot Reward &amp; Alpha Effective Volume calculators\n"
+            "• 🔔 <b>Instant Push Alerts</b> — Real-time Dhaka countdowns, never miss a profitable window\n\n"
+            "Tap below to choose your plan (1M–1Y), verify USDT (BSC) instantly, or apply for Free Unlimited if you run a 5,000+ Telegram channel:"
+        ),
+        "premium_gate_denied": (
+            "🔒 <b>Premium Feature Locked</b>\n\n"
+            "An active <b>Binance Master Event (BME)</b> subscription is required to access this feature.\n"
+            "Tap below to activate instantly with USDT (BSC) or apply as a 5,000+ Channel Admin:"
+        ),
         "btn_filter_review": "⚠️ Needs Review",
         "admin_event_actions": (
             "🛠️ <b>Admin Event Controls</b>\n\n"
@@ -1377,6 +1393,22 @@ STRINGS: dict[str, dict[str, str]] = {
         "btn_filter_hidden": "👁️ লুকানো",
         "btn_filter_ended": "⚪ শেষ",
         "btn_filter_deleted": "🗑️ ডিলিটেড",
+        "btn_open_premium_webapp": "⚡ BME প্রিমিয়াম পোর্টাল খুলুন",
+        "premium_pitch_message": (
+            "👑 <b>Binance Master Event (BME) — প্রিমিয়াম অ্যাক্সেস</b>\n\n"
+            "বাইন্যান্সের প্রতিটি ভেরিফায়েড ইভেন্টে সবার আগে এগিয়ে থাকুন:\n"
+            "• 🏦 <b>বাইন্যান্স ইন্টারনাল</b> — স্পট ট্রেডিং টুর্নামেন্ট, লাইভ Top 1,000-এর পরের হিসাব ও প্রতি 1,000 ভলিউমে আনুমানিক USDT রিওয়ার্ড\n"
+            "• 🌐 <b>বাইন্যান্স ওয়েব৩</b> — DeFi সমান ভাগের প্রায়োরিটি অ্যালার্ট, বুস্টার লাইভ স্লট ও Pre-TGE Commit/বরাদ্দ অ্যালার্ট\n"
+            "• ⚡ <b>বাইন্যান্স আলফা</b> — আলফা পয়েন্টস ক্লেইম, থ্রেশহোল্ড ড্রপ ও আলফা ট্রেডিং সম্পূর্ণ মাল্টিপ্লায়ার সূচি\n"
+            "• 🧮 <b>স্মার্ট ক্যালকুলেটর</b> — স্পট রিওয়ার্ড ও আলফা ইফেক্টিভ ভলিউম ক্যালকুলেটর\n"
+            "• 🔔 <b>তাৎক্ষণিক পুশ নোটিফিকেশন</b> — ঢাকা সময়ের কাউন্টডাউনসহ রিয়েল-টাইম অ্যালার্ট\n\n"
+            "নিচের বাটনে ট্যাপ করে ১ মাস থেকে ১ বছরের প্ল্যান বেছে নিন, USDT (BSC) দিয়ে সাথে সাথে অ্যাক্টিভ করুন, অথবা ৫,০০০+ চ্যানেল অ্যাডমিন হলে ফ্রি আনলিমিটেডের জন্য আবেদন করুন:"
+        ),
+        "premium_gate_denied": (
+            "🔒 <b>প্রিমিয়াম ফিচার লক করা আছে</b>\n\n"
+            "এই ফিচারটি ব্যবহার করতে একটি সক্রিয় <b>Binance Master Event (BME)</b> প্রিমিয়াম সাবস্ক্রিপশন প্রয়োজন।\n"
+            "নিচের বাটনে ট্যাপ করে USDT (BSC) দিয়ে সাথে সাথে চালু করুন বা ৫,০০০+ চ্যানেল অ্যাডমিন আবেদন করুন:"
+        ),
         "btn_filter_review": "⚠️ রিভিউ প্রয়োজন",
         "admin_event_actions": (
             "🛠️ <b>অ্যাডমিন ইভেন্ট নিয়ন্ত্রণ</b>\n\n"

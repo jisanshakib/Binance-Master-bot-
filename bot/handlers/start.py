@@ -23,6 +23,7 @@ from bot.security import (
     get_configured_owner_id,
     resolve_user_role,
 )
+from bot.services.subscription import build_webapp_inline_markup
 from bot.ui import (
     load_user_session,
     mark_protected_notification_message,
@@ -292,11 +293,101 @@ async def show_language_choice(
     )
 
 
+async def send_premium_prompt(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    lang: str,
+    *,
+    is_gate_denial: bool = False,
+) -> None:
+    """Send persuasive BN/EN Premium prompt with inline WebApp button (sole approved inline exception)."""
+    if not update.effective_message or not update.effective_user:
+        return
+    norm = normalize_lang(lang)
+    sub_svc = context.bot_data.get("subscription_service")
+    webapp_url = getattr(sub_svc, "webapp_url", "") if sub_svc is not None else ""
+    if not webapp_url:
+        settings_obj = context.bot_data.get("settings")
+        webapp_url = getattr(settings_obj, "webapp_url", "") if settings_obj is not None else ""
+    text = t(norm, "premium_gate_denied" if is_gate_denial else "premium_pitch_message")
+    markup = build_webapp_inline_markup(t(norm, "btn_open_premium_webapp"), webapp_url)
+    sent = await update.effective_message.reply_text(
+        text,
+        parse_mode=ParseMode.HTML,
+        reply_markup=markup,
+        disable_web_page_preview=True,
+    )
+    await track_extra_screen_message(context, update.effective_user.id, sent)
+
+
+async def check_premium_access_or_prompt(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    feature_key: str,
+    *,
+    role: str = "public",
+) -> bool:
+    """Strict server-side feature gate; prompts with inline WebApp button when denied."""
+    sub_svc = context.bot_data.get("subscription_service")
+    if sub_svc is None or not getattr(sub_svc, "premium_enabled", False):
+        return True
+    if role in ("owner", "admin"):
+        return True
+    if not update.effective_user:
+        return False
+    user_id = int(update.effective_user.id)
+    if await sub_svc.has_feature_access(user_id, feature_key, role=role):
+        return True
+    user = await get_cached_user(context, user_id)
+    lang = normalize_lang((user or {}).get("language") or "en")
+    await send_premium_prompt(update, context, lang, is_gate_denial=True)
+    return False
+
+
+async def _resolve_feature_for_category_id(db: Any, category_id: int) -> str:
+    try:
+        cats = await db.list_categories()
+        for c in cats:
+            if int(c["id"]) == int(category_id):
+                return str(c.get("key") or "binance_internal")
+    except Exception:  # noqa: BLE001
+        pass
+    return "binance_internal"
+
+
+async def _resolve_feature_for_subcategory_id(db: Any, subcategory_id: int) -> str:
+    try:
+        sub = await db.get_subcategory(int(subcategory_id))
+        if sub and sub.get("category_key"):
+            return str(sub["category_key"])
+    except Exception:  # noqa: BLE001
+        pass
+    return "binance_internal"
+
+
+async def _resolve_feature_for_event_id(db: Any, event_id: str) -> str:
+    try:
+        ev = await db.get_event(event_id)
+        if ev:
+            et = str(ev.get("event_type") or "")
+            if et == "spot_tournament":
+                return "binance_internal"
+            if et in ("defi", "booster", "pre_tge"):
+                return "binance_web3"
+            if et in ("alpha_trading", "alpha_points"):
+                return "binance_alpha"
+    except Exception:  # noqa: BLE001
+        pass
+    return "binance_internal"
+
+
 async def show_main_menu(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
     lang: str | None = None,
     prefix_note: str | None = None,
+    *,
+    show_pitch_if_unsubscribed: bool = False,
 ) -> None:
     db = context.bot_data["db"]
     cache = context.bot_data.get("cache")
@@ -323,6 +414,11 @@ async def show_main_menu(
         button_map=bmap,
         lang=norm,
     )
+    if show_pitch_if_unsubscribed:
+        sub_svc = context.bot_data.get("subscription_service")
+        if sub_svc is not None and getattr(sub_svc, "premium_enabled", False):
+            if not await sub_svc.is_user_premium(user_id):
+                await send_premium_prompt(update, context, norm, is_gate_denial=False)
 
 
 async def show_role_home(
@@ -330,6 +426,8 @@ async def show_role_home(
     context: ContextTypes.DEFAULT_TYPE,
     lang: str | None = None,
     prefix_note: str | None = None,
+    *,
+    show_pitch_if_unsubscribed: bool = False,
 ) -> None:
     """Route to the exact home screen for the user's server-side role (owner/admin vs public)."""
     user_id = update.effective_user.id
@@ -339,7 +437,13 @@ async def show_role_home(
 
         await admin_handlers.show_admin_menu(update, context, prefix_note=prefix_note)
         return
-    await show_main_menu(update, context, lang=lang, prefix_note=prefix_note)
+    await show_main_menu(
+        update,
+        context,
+        lang=lang,
+        prefix_note=prefix_note,
+        show_pitch_if_unsubscribed=show_pitch_if_unsubscribed,
+    )
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -357,7 +461,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not user.get("language"):
         await show_language_choice(update, context)
         return
-    await show_role_home(update, context, lang=user["language"])
+    await show_role_home(update, context, lang=user["language"], show_pitch_if_unsubscribed=True)
 
 
 async def menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -376,7 +480,7 @@ async def menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not user.get("language"):
         await show_language_choice(update, context)
         return
-    await show_role_home(update, context, lang=user["language"])
+    await show_role_home(update, context, lang=user["language"], show_pitch_if_unsubscribed=True)
 
 
 async def handle_set_language(
@@ -391,7 +495,7 @@ async def handle_set_language(
     updated = await db.set_user_language(tg_user.id, lang)
     if cache is not None:
         cache.set_user(tg_user.id, updated)
-    await show_role_home(update, context, lang=lang)
+    await show_role_home(update, context, lang=lang, show_pitch_if_unsubscribed=True)
 
 
 async def dispatch_text_message(
@@ -439,6 +543,8 @@ async def dispatch_text_message(
                 from bot.handlers import admin as admin_handlers
 
                 await admin_handlers.show_admin_menu(update, context)
+                return
+            if not await check_premium_access_or_prompt(update, context, "calculators", role=role_check):
                 return
             from bot.handlers import browse as browse_handlers
 
@@ -510,47 +616,66 @@ async def _execute_mapped_action(
         await admin_handlers.show_admin_menu(update, context)
         return
 
+    db = context.bot_data["db"]
     if act == "main_menu":
         await show_main_menu(update, context)
         return
     if act == "cat":
-        await browse_handlers.show_category(
-            update, context, int(action_obj["category_id"])
-        )
+        cat_id = int(action_obj["category_id"])
+        feat = await _resolve_feature_for_category_id(db, cat_id)
+        if not await check_premium_access_or_prompt(update, context, feat, role=role):
+            return
+        await browse_handlers.show_category(update, context, cat_id)
         return
     if act in ("sub", "sub_ref"):
+        sub_id = int(action_obj["subcategory_id"])
+        feat = await _resolve_feature_for_subcategory_id(db, sub_id)
+        if not await check_premium_access_or_prompt(update, context, feat, role=role):
+            return
         await browse_handlers.show_subcategory(
             update,
             context,
-            int(action_obj["subcategory_id"]),
+            sub_id,
             page=int(action_obj.get("page", 0)),
             is_refresh=(act == "sub_ref"),
         )
         return
     if act in ("ev", "ev_ref"):
+        ev_id = str(action_obj["event_id"])
+        feat = await _resolve_feature_for_event_id(db, ev_id)
+        if not await check_premium_access_or_prompt(update, context, feat, role=role):
+            return
         await browse_handlers.show_event_detail(
             update,
             context,
-            str(action_obj["event_id"]),
+            ev_id,
             is_refresh=(act == "ev_ref"),
         )
         return
     if act == "ev_official":
-        await browse_handlers.show_event_official_link(
-            update, context, str(action_obj["event_id"])
-        )
+        ev_id = str(action_obj["event_id"])
+        feat = await _resolve_feature_for_event_id(db, ev_id)
+        if not await check_premium_access_or_prompt(update, context, feat, role=role):
+            return
+        await browse_handlers.show_event_official_link(update, context, ev_id)
         return
     if act == "ev_guide":
-        await browse_handlers.show_event_join_guide(
-            update, context, str(action_obj["event_id"])
-        )
+        ev_id = str(action_obj["event_id"])
+        feat = await _resolve_feature_for_event_id(db, ev_id)
+        if not await check_premium_access_or_prompt(update, context, feat, role=role):
+            return
+        await browse_handlers.show_event_join_guide(update, context, ev_id)
         return
     if act == "calc_home":
+        if not await check_premium_access_or_prompt(update, context, "calculators", role=role):
+            return
         await browse_handlers.show_spot_calculator_home_list(
             update, context, page=int(action_obj.get("page", 0))
         )
         return
     if act == "ev_calc":
+        if not await check_premium_access_or_prompt(update, context, "calculators", role=role):
+            return
         await browse_handlers.start_spot_reward_calculator(
             update,
             context,
@@ -559,11 +684,15 @@ async def _execute_mapped_action(
         )
         return
     if act == "alpha_calc":
+        if not await check_premium_access_or_prompt(update, context, "calculators", role=role):
+            return
         await browse_handlers.start_alpha_volume_calculator(
             update, context, str(action_obj["event_id"])
         )
         return
     if act == "alpha_calc_day":
+        if not await check_premium_access_or_prompt(update, context, "calculators", role=role):
+            return
         await browse_handlers.handle_alpha_volume_day_pick(
             update,
             context,
@@ -573,6 +702,8 @@ async def _execute_mapped_action(
         )
         return
     if act == "alpha_calc_rising":
+        if not await check_premium_access_or_prompt(update, context, "calculators", role=role):
+            return
         await browse_handlers.handle_alpha_volume_rising_pick(
             update,
             context,
@@ -581,6 +712,8 @@ async def _execute_mapped_action(
         )
         return
     if act == "ev_leaderboard":
+        if not await check_premium_access_or_prompt(update, context, "live_data", role=role):
+            return
         await browse_handlers.show_event_leaderboard(
             update, context, str(action_obj["event_id"])
         )

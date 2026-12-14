@@ -1,7 +1,7 @@
 -- ============================================================================
 -- Binance Events Telegram Bot — ONE Complete Database SQL File (db/schema.sql)
 -- ============================================================================
--- Schema Version : 1.23.1
+-- Schema Version : 2.0.0
 -- Last Updated   : 2026-12-14 (baseline 2026-12-13)
 --
 -- WHAT THIS FILE IS (Simple Guide):
@@ -573,3 +573,104 @@ WHERE s_pre.key = 'pre_tge'
   AND e.status != 'deleted'
   AND lower(d_en.title) ~ 'pre[- ]?tge'
   AND lower(d_en.title) NOT LIKE '%booster%';
+
+-- ============================================================================
+-- SECTION 5: BME PREMIUM SUBSCRIPTION SYSTEM (v2.0.0 — Idempotent)
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS public.subscriptions (
+    user_id                 BIGINT PRIMARY KEY REFERENCES public.users(user_id) ON DELETE CASCADE,
+    plan                    TEXT NOT NULL DEFAULT 'monthly',
+    starts_at               TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at              TIMESTAMPTZ,
+    unlimited               BOOLEAN NOT NULL DEFAULT false,
+    source                  TEXT NOT NULL DEFAULT 'payment'
+                            CHECK (source IN ('payment', 'admin', 'owner', 'channel')),
+    status                  TEXT NOT NULL DEFAULT 'active'
+                            CHECK (status IN ('active', 'expired', 'cancelled')),
+    renew_reminder_sent_for TIMESTAMPTZ,
+    expiry_notified_for     TIMESTAMPTZ,
+    granted_by              BIGINT,
+    note                    TEXT,
+    updated_at              TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS public.payments (
+    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    tx_hash         TEXT NOT NULL UNIQUE,
+    user_id         BIGINT NOT NULL REFERENCES public.users(user_id) ON DELETE CASCADE,
+    plan_months     INTEGER NOT NULL DEFAULT 1,
+    days_granted    INTEGER NOT NULL DEFAULT 30,
+    required_amount NUMERIC(20, 6) NOT NULL,
+    amount          NUMERIC(20, 6) NOT NULL,
+    sender          TEXT NOT NULL,
+    recipient       TEXT NOT NULL,
+    token_contract  TEXT NOT NULL,
+    block_number    BIGINT,
+    tx_timestamp    TIMESTAMPTZ,
+    status          TEXT NOT NULL DEFAULT 'verified'
+                    CHECK (status IN ('verified', 'overpaid')),
+    verified_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS public.channel_admin_applications (
+    id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id      BIGINT NOT NULL REFERENCES public.users(user_id) ON DELETE CASCADE,
+    username     TEXT NOT NULL,
+    channel_link TEXT NOT NULL,
+    subs         INTEGER NOT NULL DEFAULT 0 CHECK (subs >= 0),
+    status       TEXT NOT NULL DEFAULT 'pending'
+                 CHECK (status IN ('pending', 'approved', 'rejected')),
+    review_note  TEXT,
+    reviewed_by  BIGINT,
+    reviewed_at  TIMESTAMPTZ,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS public.premium_settings (
+    key         TEXT PRIMARY KEY,
+    value_json  JSONB NOT NULL DEFAULT '{}'::jsonb,
+    updated_by  BIGINT,
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS public.feature_flags (
+    feature     TEXT PRIMARY KEY,
+    is_free     BOOLEAN NOT NULL DEFAULT false,
+    updated_by  BIGINT,
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_subscriptions_status_expires
+    ON public.subscriptions (status, expires_at)
+    WHERE unlimited = false;
+
+CREATE INDEX IF NOT EXISTS idx_payments_user_verified
+    ON public.payments (user_id, verified_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_channel_apps_status_created
+    ON public.channel_admin_applications (status, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_channel_apps_user_created
+    ON public.channel_admin_applications (user_id, created_at DESC);
+
+-- Idempotent default premium settings (never overwrites owner-configured values)
+INSERT INTO public.premium_settings (key, value_json) VALUES
+    ('monthly_fee_usdt', '{"value": "5"}'::jsonb),
+    ('payment_wallet',   '{"value": ""}'::jsonb),
+    ('support_usernames','{"value": []}'::jsonb),
+    ('min_months',       '{"value": 1}'::jsonb),
+    ('max_months',       '{"value": 12}'::jsonb),
+    ('min_channel_subs', '{"value": 5000}'::jsonb)
+ON CONFLICT (key) DO NOTHING;
+
+-- Idempotent default feature flags (owner alone can flip free vs premium anytime)
+INSERT INTO public.feature_flags (feature, is_free) VALUES
+    ('binance_internal',     false),
+    ('binance_web3',         false),
+    ('binance_alpha',        false),
+    ('calculators',          false),
+    ('notifications',        false),
+    ('live_data',            false),
+    ('equal_share_priority', false)
+ON CONFLICT (feature) DO NOTHING;
