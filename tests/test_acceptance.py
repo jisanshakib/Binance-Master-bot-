@@ -1050,8 +1050,8 @@ async def test_all_remaining_templates_and_7day_ended_rule() -> None:
         source="binance_web3_defi",
         source_event_id="defi-old-ended",
         event_type="defi",
-        start_at=NOW_REF - timedelta(days=20),
-        end_at=NOW_REF - timedelta(days=10),
+        start_at=NOW_REF - timedelta(days=35),
+        end_at=NOW_REF - timedelta(days=21),
         prize_pool_text="50,000 USDC",
         official_url="https://web3.binance.com/en/earn/old",
         detail_en={

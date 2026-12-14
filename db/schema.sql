@@ -1,7 +1,7 @@
 -- ============================================================================
 -- Binance Events Telegram Bot — ONE Complete Database SQL File (db/schema.sql)
 -- ============================================================================
--- Schema Version : 1.18.0
+-- Schema Version : 1.20.0
 -- Last Updated   : 2026-12-14 (baseline 2026-12-13)
 --
 -- WHAT THIS FILE IS (Simple Guide):
@@ -252,6 +252,18 @@ CREATE TABLE IF NOT EXISTS public.event_retention_tombstones (
     event_type text,
     ended_at timestamptz,
     deleted_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (source, source_event_id)
+);
+
+-- 17. Lightweight Ended-First-Seen Markers (blocks repeated re-parse/Gemini calls on already-ended sources;
+--     NOT a permanent retention tombstone — cleared automatically if the source later extends end_at into the future)
+CREATE TABLE IF NOT EXISTS public.ended_first_seen_markers (
+    source text NOT NULL,
+    source_event_id text NOT NULL,
+    official_url text,
+    seen_end_at timestamptz NOT NULL,
+    first_seen_at timestamptz NOT NULL DEFAULT now(),
+    last_seen_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (source, source_event_id)
 );
 
@@ -511,6 +523,10 @@ CREATE INDEX IF NOT EXISTS idx_event_retention_tombstones_url_rtrim
 
 CREATE INDEX IF NOT EXISTS idx_event_retention_tombstones_deleted_at
     ON public.event_retention_tombstones (deleted_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_ended_first_seen_markers_url_rtrim
+    ON public.ended_first_seen_markers (lower(rtrim(official_url, '/')))
+    WHERE official_url IS NOT NULL;
 
 -- ============================================================================
 -- SECTION 4: EXACT 3-CATEGORY / 5-SUBCATEGORY TREE (Idempotent Upsert)

@@ -115,6 +115,7 @@ class InMemoryStore:
         self.user_sessions: dict[int, dict[str, Any]] = {}
         self.rate_penalties: dict[int, dict[str, Any]] = {}
         self.event_retention_tombstones: dict[tuple[str, str], dict[str, Any]] = {}
+        self.ended_first_seen_markers: dict[tuple[str, str], dict[str, Any]] = {}
 
 
 class InMemoryDatabase:
@@ -397,8 +398,10 @@ class InMemoryDatabase:
     async def list_visible_events_for_subcategory(
         self, subcategory_id: int, language: str, now_utc: datetime | None = None
     ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+        from bot.config import EVENT_RETENTION_DAYS
+
         now_dt = now_utc or datetime.now(timezone.utc)
-        cutoff = now_dt - timedelta(days=7)
+        cutoff = now_dt - timedelta(days=EVENT_RETENTION_DAYS)
         sub = await self.get_subcategory(subcategory_id)
         if sub is not None and not sub.get("category_is_visible", True):
             return []
@@ -676,8 +679,8 @@ class InMemoryDatabase:
         row = {
             **copy.deepcopy(event_data),
             "id": ev_id,
-            "created_at": now,
-            "updated_at": now,
+            "created_at": event_data.get("created_at") or now,
+            "updated_at": event_data.get("updated_at") or now,
         }
         self.store.events[ev_id] = row
         for lang, det in (("en", detail_en), ("bn", detail_bn)):
@@ -1282,6 +1285,135 @@ class InMemoryDatabase:
                 if (row.get("official_url") or "").strip().rstrip("/").lower() == norm_url:
                     return True
         return False
+
+    async def list_ended_booster_events_for_claim_alerts(
+        self,
+        lookback_days: int = 20,
+        now_utc: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        now_dt = now_utc or datetime.now(timezone.utc)
+        cutoff = now_dt - timedelta(days=max(1, int(lookback_days)))
+        res = []
+        for e in self.store.events.values():
+            if (
+                e.get("event_type") == "booster"
+                and e.get("status") == "ended"
+                and not e.get("is_hidden")
+                and not e.get("needs_review")
+                and isinstance(e.get("end_at"), datetime)
+                and e["end_at"] >= cutoff
+            ):
+                res.append(copy.deepcopy(e))
+        res.sort(key=lambda x: x["end_at"], reverse=True)
+        return res
+
+    async def record_ended_first_seen(
+        self,
+        source: str,
+        source_event_id: str,
+        end_at: datetime,
+        *,
+        official_url: str | None = None,
+        now_utc: datetime | None = None,
+    ) -> bool:
+        ts = now_utc or datetime.now(timezone.utc)
+        key = (str(source), str(source_event_id))
+        prev = self.store.ended_first_seen_markers.get(key)
+        norm_url = (official_url or "").strip().rstrip("/") or (prev or {}).get("official_url")
+        self.store.ended_first_seen_markers[key] = {
+            "source": str(source),
+            "source_event_id": str(source_event_id),
+            "official_url": norm_url,
+            "seen_end_at": end_at,
+            "first_seen_at": (prev or {}).get("first_seen_at") or ts,
+            "last_seen_at": ts,
+        }
+        return True
+
+    async def get_ended_first_seen(
+        self,
+        source: str,
+        source_event_id: str,
+        *,
+        official_url: str | None = None,
+    ) -> dict[str, Any] | None:
+        key = (str(source), str(source_event_id))
+        if key in self.store.ended_first_seen_markers:
+            return copy.deepcopy(self.store.ended_first_seen_markers[key])
+        norm_url = (official_url or "").strip().rstrip("/").lower() or None
+        if norm_url:
+            for row in self.store.ended_first_seen_markers.values():
+                u = (row.get("official_url") or "").strip().rstrip("/").lower()
+                if u and u == norm_url:
+                    return copy.deepcopy(row)
+        return None
+
+    async def clear_ended_first_seen(self, source: str, source_event_id: str) -> bool:
+        return self.store.ended_first_seen_markers.pop((str(source), str(source_event_id)), None) is not None
+
+    async def cleanup_created_after_end_events(
+        self, *, now_utc: datetime | None = None
+    ) -> dict[str, Any]:
+        now_dt = now_utc or datetime.now(timezone.utc)
+        removed_ids: list[str] = []
+        manual_or_locked: list[dict[str, Any]] = []
+        kept_running_when_added = 0
+        checked = 0
+
+        for ev in list(self.store.events.values()):
+            end_at = ev.get("end_at")
+            created_at = ev.get("created_at")
+            if not isinstance(end_at, datetime) or not isinstance(created_at, datetime):
+                continue
+            checked += 1
+            c_u = created_at.astimezone(timezone.utc) if created_at.tzinfo else created_at.replace(tzinfo=timezone.utc)
+            e_u = end_at.astimezone(timezone.utc) if end_at.tzinfo else end_at.replace(tzinfo=timezone.utc)
+            if c_u <= e_u:
+                kept_running_when_added += 1
+                continue
+            locked = list(ev.get("locked_fields") or [])
+            if bool(ev.get("is_manual")) or len(locked) > 0:
+                det_en = self.store.event_details.get((str(ev["id"]), "en")) or {}
+                manual_or_locked.append(
+                    {
+                        "id": str(ev["id"]),
+                        "source": str(ev["source"]),
+                        "source_event_id": str(ev["source_event_id"]),
+                        "title": str(det_en.get("title") or ev["source_event_id"]),
+                        "reason": "manual" if ev.get("is_manual") else "locked_fields",
+                    }
+                )
+                continue
+            eid = str(ev["id"])
+            removed_ids.append(eid)
+            await self.record_ended_first_seen(
+                ev["source"],
+                ev["source_event_id"],
+                end_at,
+                official_url=ev.get("official_url"),
+                now_utc=now_dt,
+            )
+            self.store.events.pop(eid, None)
+            self.store.defi_vaults.pop(eid, None)
+            for k in [k for k in self.store.event_details if k[0] == eid]:
+                self.store.event_details.pop(k, None)
+            for k in [k for k in self.store.defi_mints if k[0] == eid]:
+                self.store.defi_mints.pop(k, None)
+            self.store.notifications_log = [
+                n for n in self.store.notifications_log if str(n.get("event_id") or "") != eid
+            ]
+            self.store.leaderboard_snapshots = [
+                s for s in self.store.leaderboard_snapshots if str(s.get("event_id") or "") != eid
+            ]
+
+        return {
+            "checked": checked,
+            "removed": len(removed_ids),
+            "removed_ids": sorted(removed_ids),
+            "kept_running_when_added": kept_running_when_added,
+            "kept_manual_or_locked": len(manual_or_locked),
+            "manual_or_locked_rows": manual_or_locked,
+        }
 
     async def prune_expired_events(
         self,
