@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -15,6 +16,7 @@ from bot.checkers.leaderboard import extract_proportional_tier
 from bot.formatting import (
     _parse_alpha_rounds,
     _parse_iso_or_utc_dt,
+    build_event_countdown_lines,
     escape,
     format_official_hyperlink,
     format_utc_dhaka,
@@ -35,7 +37,12 @@ from bot.formatting import (
 )
 from bot.handlers.start import build_main_menu_layout
 from bot.i18n import normalize_lang, t
-from bot.ui import build_reply_keyboard, load_user_session
+from bot.services.events import format_review_reason
+from bot.ui import (
+    build_reply_keyboard,
+    load_user_session,
+    mark_protected_notification_message,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -197,13 +204,14 @@ class NotificationService:
             logger.warning("Bot instance not attached; skipping send to user_id=%s", user_id)
             return False
         try:
-            await self.bot.send_message(
+            sent_msg = await self.bot.send_message(
                 chat_id=user_id,
                 text=text,
                 parse_mode=ParseMode.HTML,
                 reply_markup=reply_markup,
                 disable_web_page_preview=True,
             )
+            mark_protected_notification_message(user_id, sent_msg)
             return True
         except RetryAfter as exc:
             if counters is not None:
@@ -221,13 +229,14 @@ class NotificationService:
             )
             await asyncio.sleep(delay)
             try:
-                await self.bot.send_message(
+                sent_msg = await self.bot.send_message(
                     chat_id=user_id,
                     text=text,
                     parse_mode=ParseMode.HTML,
                     reply_markup=reply_markup,
                     disable_web_page_preview=True,
                 )
+                mark_protected_notification_message(user_id, sent_msg)
                 return True
             except Forbidden:
                 if counters is not None:
@@ -277,26 +286,28 @@ class NotificationService:
                         )
                 plain_text = strip_html_to_plain_text(text)
                 try:
-                    await self.bot.send_message(
+                    sent_msg = await self.bot.send_message(
                         chat_id=user_id,
                         text=plain_text,
                         parse_mode=None,
                         reply_markup=reply_markup,
                         disable_web_page_preview=True,
                     )
+                    mark_protected_notification_message(user_id, sent_msg)
                     return True
                 except RetryAfter as ra_fb:
                     if counters is not None:
                         counters["retried_429"] += 1
                     await asyncio.sleep(float(ra_fb.retry_after) + 0.5)
                     try:
-                        await self.bot.send_message(
+                        sent_msg = await self.bot.send_message(
                             chat_id=user_id,
                             text=plain_text,
                             parse_mode=None,
                             reply_markup=reply_markup,
                             disable_web_page_preview=True,
                         )
+                        mark_protected_notification_message(user_id, sent_msg)
                         return True
                     except TelegramError:
                         if counters is not None:
@@ -516,16 +527,16 @@ class NotificationService:
                 if self.price_service is not None:
                     tok = ((detail or {}).get("extra_json") or {}).get("token") or event.get("prize_token")
                     if tok:
-                        price_quote = self.price_service.get_cached_quote(str(tok))
+                        price_quote = self.price_service.get_cached_quote(str(tok), now_utc=now_utc)
                 return render_alpha_trading_notification_short(
-                    event, detail, lang, kind="new_event", price_quote=price_quote
+                    event, detail, lang, kind="new_event", price_quote=price_quote, now_utc=now_utc
                 )
             if event.get("event_type") == "alpha_points":
                 price_quote = None
                 if self.price_service is not None:
                     tok = ((detail or {}).get("extra_json") or {}).get("token") or event.get("prize_token")
                     if tok:
-                        price_quote = self.price_service.get_cached_quote(str(tok))
+                        price_quote = self.price_service.get_cached_quote(str(tok), now_utc=now_utc)
                 return render_alpha_points_details_alert(
                     event, detail, lang, price_quote=price_quote, now_utc=now_utc
                 )
@@ -537,13 +548,34 @@ class NotificationService:
                 if subcat
                 else event["event_type"]
             )
+            extra = (detail or {}).get("extra_json") or {}
+            dates_unknown = bool(extra.get("dates_missing"))
+            target_start = None if dates_unknown else event.get("start_at")
+            target_end = (
+                None
+                if dates_unknown
+                else (_parse_iso_or_utc_dt(extra.get("deposit_close_at")) or event.get("end_at"))
+            )
+            cd_lines = build_event_countdown_lines(
+                str(event.get("status") or "running"),
+                target_start,
+                target_end,
+                lang,
+                now_utc=now_utc,
+                omit_when_unknown=True,
+            )
+            end_block = (
+                "\n".join(cd_lines)
+                if cd_lines
+                else f"⏰ {t(lang, 'ends_label')}: {escape(format_utc_dhaka(event.get('end_at'), lang))}"
+            )
             return t(
                 lang,
                 "notif_new_event",
                 title=escape(title),
                 category=escape(cat_label),
                 prize_pool=escape(event.get("prize_pool_text") or t(lang, "not_published")),
-                end_time=escape(format_utc_dhaka(event.get("end_at"), lang)),
+                end_time=end_block,
                 official_url=format_official_hyperlink(raw_official_url, lang, with_icon=False),
             )
 
@@ -625,6 +657,133 @@ class NotificationService:
             await self.db.log_notification(event_id, "new_event", dedupe_key, 1, 0)
         return ok
 
+    async def notify_admins_pending_review(
+        self,
+        event: dict[str, Any],
+        *,
+        review_reason: str | None = None,
+    ) -> tuple[int, int]:
+        """Notify owner + appointed admins immediately when an event enters needs_review.
+
+        - Admin-only (public users never see it; public subscriptions & category visibility do not affect it).
+        - Deduplicated per (event_id, reason_hash): unchanged re-checks never re-notify;
+          a material change in review_reason allows one new notification.
+        - Attaches a Reply Keyboard button opening that event's review card without hijacking
+          active wizard/edit/confirm screens, and marks the sent message ID as protected.
+        """
+        if self.bot is None:
+            return 0, 0
+        if not event.get("needs_review") or event.get("status") == "deleted" or event.get("is_hidden"):
+            return 0, 0
+
+        event_id = str(event["id"])
+        raw_reason = str(review_reason if review_reason is not None else (event.get("review_reason") or "")).strip()
+        norm_reason = " ".join(raw_reason.lower().split())
+        reason_hash = hashlib.sha256(norm_reason.encode("utf-8")).hexdigest()[:16]
+        dedupe_key = f"pending_review:{reason_hash}"
+
+        inflight_key = (event_id, "pending_review", dedupe_key)
+        async with self._broadcast_lock:
+            if inflight_key in self._in_flight_dedupes:
+                return 0, 0
+            if await self.db.has_notification_been_sent(event_id, "pending_review", dedupe_key):
+                return 0, 0
+            self._in_flight_dedupes.add(inflight_key)
+
+        try:
+            # Collect owner + all appointed admins (NEVER public users)
+            admin_ids: list[int] = []
+            seen_aids: set[int] = set()
+            try:
+                for adm in await self.db.list_admins():
+                    aid = int(adm["user_id"])
+                    if aid not in seen_aids:
+                        seen_aids.add(aid)
+                        admin_ids.append(aid)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Could not load admins for pending-review notify: %s", type(exc).__name__)
+            if self.owner_telegram_id and int(self.owner_telegram_id) not in seen_aids:
+                admin_ids.insert(0, int(self.owner_telegram_id))
+
+            if not admin_ids:
+                return 0, 0
+
+            subcat = await self.db.get_subcategory(int(event["subcategory_id"]))
+            cat_key = str((subcat or {}).get("category_key") or "binance_internal")
+            det_en = await self.db.get_event_detail(event_id, "en")
+            det_bn = await self.db.get_event_detail(event_id, "bn")
+
+            busy_prefixes = ("wiz_", "adm_edit_", "adm_evid_", "adm_del_", "adm_add_admin", "adm_after1000")
+            sent = 0
+            failed = 0
+
+            for aid in admin_ids:
+                u_row = await self.db.get_user(aid)
+                lang = normalize_lang(u_row.get("language") if u_row else "en")
+                det = (det_bn or det_en) if lang == "bn" else (det_en or det_bn)
+                title = (det or {}).get("title") or event.get("source_event_id") or "Pending Event"
+                short_title = ((det or {}).get("short_title") or title)[:26].strip()
+                cat_label = (
+                    (subcat or {}).get("category_name_bn" if lang == "bn" else "category_name_en")
+                    or cat_key
+                )
+                reason_disp = format_review_reason(raw_reason, lang)
+                text = t(
+                    lang,
+                    "admin_notif_pending_review",
+                    title=escape(title),
+                    category=escape(cat_label),
+                    reason=escape(reason_disp),
+                )
+
+                session = await load_user_session(self.db, aid, cache=self.cache)
+                active_screen = str((session or {}).get("screen") or "")
+                is_busy = any(active_screen.startswith(p) for p in busy_prefixes)
+
+                pending_save: tuple[str, dict[str, Any], list[list[str]]] | None = None
+                if is_busy and session and session.get("keyboard_rows"):
+                    kb = build_reply_keyboard(session["keyboard_rows"])
+                else:
+                    open_btn = t(lang, "btn_admin_open_review_card", short_title=short_title)
+                    existing_rows = list((session or {}).get("keyboard_rows") or [])
+                    existing_map = dict((session or {}).get("button_map") or {})
+                    if not existing_rows:
+                        panel_lbl = t(lang, "btn_admin_panel")
+                        existing_rows = [[panel_lbl]]
+                        existing_map[panel_lbl] = {"action": "adm_menu"}
+                    new_rows = [[open_btn]] + [r for r in existing_rows if open_btn not in r]
+                    existing_map[open_btn] = {
+                        "action": "adm_rev_card",
+                        "event_id": event_id,
+                        "category_key": cat_key,
+                    }
+                    pending_save = (active_screen or "admin_menu", existing_map, new_rows)
+                    kb = build_reply_keyboard(new_rows)
+
+                ok = await self._send_one(aid, text, kb)
+                if ok:
+                    sent += 1
+                    if pending_save is not None:
+                        scr, emap, nrows = pending_save
+                        saved = await self.db.save_user_session(
+                            aid,
+                            screen=scr,
+                            language=lang,
+                            button_map=emap,
+                            keyboard_rows=nrows,
+                            state_json=dict((session or {}).get("state_json") or {}),
+                        )
+                        if self.cache is not None:
+                            self.cache.set_session(aid, saved)
+                else:
+                    failed += 1
+
+            await self.db.log_notification(event_id, "pending_review", dedupe_key, sent, failed)
+            return sent, failed
+        finally:
+            async with self._broadcast_lock:
+                self._in_flight_dedupes.discard(inflight_key)
+
     async def notify_leaderboard_update(
         self,
         event: dict[str, Any],
@@ -632,10 +791,12 @@ class NotificationService:
         top_10: list[dict[str, Any]],
         *,
         binance_updated_at: datetime | None = None,
+        received_at: datetime | None = None,
         after_1000_count: int | None = None,
         after_1000_total_volume: Any | None = None,
         ranked_total: int | None = None,
         is_final: bool = False,
+        now_utc: datetime | None = None,
     ) -> tuple[int, int]:
         """Broadcast locked Style A leaderboard update card (regular or Final post-end update)."""
         event_id = str(event["id"])
@@ -663,12 +824,14 @@ class NotificationService:
                 lang,
                 snapshot=snap,
                 binance_updated_at=binance_updated_at,
+                received_at=received_at,
                 after_1000_count=after_1000_count,
                 after_1000_total_volume=after_1000_total_volume,
                 ranked_total=ranked_total,
                 price_quote=price_quote,
                 is_final=is_final,
                 detail_en=detail_en,
+                now_utc=now_utc,
             )
 
         kind = "final_leaderboard" if is_final else "leaderboard"
@@ -718,6 +881,8 @@ class NotificationService:
         self,
         event: dict[str, Any],
         round_info: dict[str, Any],
+        *,
+        now_utc: datetime | None = None,
     ) -> tuple[int, int]:
         event_id = str(event["id"])
         r_num = int(round_info.get("round_number") or 1)
@@ -732,7 +897,7 @@ class NotificationService:
                 if tok:
                     price_quote = self.price_service.get_cached_quote(str(tok))
             return render_alpha_round_start_alert(
-                event, detail, lang, round_info, price_quote=price_quote
+                event, detail, lang, round_info, price_quote=price_quote, now_utc=now_utc
             )
 
         return await self.broadcast(event, "alpha_round_start", f"round_{r_num}_start", _build)
@@ -765,6 +930,8 @@ class NotificationService:
         event: dict[str, Any],
         round_info: dict[str, Any],
         hours_left: int,
+        *,
+        now_utc: datetime | None = None,
     ) -> tuple[int, int]:
         event_id = str(event["id"])
         r_num = int(round_info.get("round_number") or 1)
@@ -779,7 +946,13 @@ class NotificationService:
                 if tok:
                     price_quote = self.price_service.get_cached_quote(str(tok))
             return render_alpha_round_end_alert(
-                event, detail, lang, round_info, hours_left, price_quote=price_quote
+                event,
+                detail,
+                lang,
+                round_info,
+                hours_left,
+                price_quote=price_quote,
+                now_utc=now_utc,
             )
 
         return await self.broadcast(
@@ -903,7 +1076,9 @@ class NotificationService:
             event, "alpha_claim_ending", f"alpha_claim_end_{int(hours_left)}h", _build
         )
 
-    async def notify_ending_soon(self, event: dict[str, Any]) -> tuple[int, int]:
+    async def notify_ending_soon(
+        self, event: dict[str, Any], *, now_utc: datetime | None = None
+    ) -> tuple[int, int]:
         event_id = str(event["id"])
         raw_official_url = event.get("official_url") or ""
 
@@ -918,15 +1093,36 @@ class NotificationService:
                     if tok:
                         price_quote = self.price_service.get_cached_quote(str(tok))
                 return render_alpha_trading_notification_short(
-                    event, detail, lang, kind="ending_soon", price_quote=price_quote
+                    event, detail, lang, kind="ending_soon", price_quote=price_quote, now_utc=now_utc
                 )
             title = (detail or {}).get("title") or "Binance Event"
+            extra = (detail or {}).get("extra_json") or {}
+            dates_unknown = bool(extra.get("dates_missing"))
+            target_start = None if dates_unknown else event.get("start_at")
+            target_end = (
+                None
+                if dates_unknown
+                else (_parse_iso_or_utc_dt(extra.get("deposit_close_at")) or event.get("end_at"))
+            )
+            cd_lines = build_event_countdown_lines(
+                str(event.get("status") or "running"),
+                target_start,
+                target_end,
+                lang,
+                now_utc=now_utc,
+                omit_when_unknown=True,
+            )
+            end_block = (
+                "\n".join(cd_lines)
+                if cd_lines
+                else f"⏰ {t(lang, 'ends_label')}: {escape(format_utc_dhaka(event.get('end_at'), lang))}"
+            )
             return t(
                 lang,
                 "notif_ending_soon",
                 title=escape(title),
                 prize_pool=escape(event.get("prize_pool_text") or t(lang, "not_published")),
-                end_time=escape(format_utc_dhaka(event.get("end_at"), lang)),
+                end_time=end_block,
                 official_url=format_official_hyperlink(raw_official_url, lang, with_icon=False),
             )
 
@@ -1007,7 +1203,7 @@ class NotificationService:
             if r_start <= now_dt < r_end:
                 # 1. Round start notification (within first 12h of round start, deduped once per round)
                 if (now_dt - r_start) <= timedelta(hours=12):
-                    await self.notify_alpha_round_start(event, r)
+                    await self.notify_alpha_round_start(event, r, now_utc=now_dt)
 
                 # 2. Multiplier step-down warning (within 6h before step-down, deduped per drop)
                 for idx in range(len(segs) - 1):
@@ -1029,9 +1225,9 @@ class NotificationService:
                 # 3. Round end warnings at 24h and 1h before round end
                 until_end = r_end - now_dt
                 if timedelta(hours=1) < until_end <= timedelta(hours=24):
-                    await self.notify_alpha_round_end(event, r, 24)
+                    await self.notify_alpha_round_end(event, r, 24, now_utc=now_dt)
                 elif timedelta(0) < until_end <= timedelta(hours=1):
-                    await self.notify_alpha_round_end(event, r, 1)
+                    await self.notify_alpha_round_end(event, r, 1, now_utc=now_dt)
         return True
 
     async def _process_alpha_points_claim_alerts(
@@ -1066,7 +1262,7 @@ class NotificationService:
                 await self.notify_alpha_points_ending(event, hours_left=1, now_utc=now_dt)
             elif (end_at - start_at) > timedelta(hours=25) and rem <= timedelta(hours=24):
                 # Multi-day Alpha Points events still get a 24h warning; 24h claims skip duplicate 24h spam on launch
-                await self.notify_ending_soon(event)
+                await self.notify_ending_soon(event, now_utc=now_dt)
 
     async def process_lifecycle_notifications(self, now_utc: datetime | None = None) -> None:
         now_dt = now_utc or datetime.now(timezone.utc)
@@ -1123,7 +1319,7 @@ class NotificationService:
                             and rem <= timedelta(hours=24)
                             and (ev_id, "ending_soon", "ending_soon_24h") not in sent_keys
                         ):
-                            await self.notify_ending_soon(event)
+                            await self.notify_ending_soon(event, now_utc=now_dt)
                     elif etype == "alpha_points":
                         await self._process_alpha_points_claim_alerts(
                             event, start_at, end_at, now_dt
@@ -1133,7 +1329,7 @@ class NotificationService:
                             rem <= timedelta(hours=24)
                             and (ev_id, "ending_soon", "ending_soon_24h") not in sent_keys
                         ):
-                            await self.notify_ending_soon(event)
+                            await self.notify_ending_soon(event, now_utc=now_dt)
                         # Internal Ending Countdown alerts at 2:00, 1:30, 1:00, 0:30 remaining
                         if timedelta(minutes=90) < rem <= timedelta(minutes=120):
                             if (ev_id, "countdown", "spot_countdown_120m") not in sent_keys:
@@ -1152,7 +1348,7 @@ class NotificationService:
                             rem <= timedelta(hours=24)
                             and (ev_id, "ending_soon", "ending_soon_24h") not in sent_keys
                         ):
-                            await self.notify_ending_soon(event)
+                            await self.notify_ending_soon(event, now_utc=now_dt)
             except Exception as exc:  # noqa: BLE001
                 logger.exception(
                     "Lifecycle check failed for event_id=%s: %s", event.get("id"), exc

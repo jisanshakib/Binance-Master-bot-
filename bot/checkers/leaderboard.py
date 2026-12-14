@@ -764,34 +764,51 @@ def get_cached_after_1000_stats(
     ):
         ranked_total = snapshot.get("total_participants")
     tier_cutoffs = {} if use_persisted_override else ((snapshot or {}).get("tier_cutoffs") or {})
-    lb_ts = (
-        None
-        if use_persisted_override
-        else ((snapshot or {}).get("binance_updated_at") or (snapshot or {}).get("fetched_at"))
-    )
+    snap_fetched_ts = None if use_persisted_override else (snapshot or {}).get("fetched_at")
+    lb_ts: Any = None if use_persisted_override else (snapshot or {}).get("binance_updated_at")
+    recv_ts: Any = None if use_persisted_override else (snapshot or {}).get("received_at")
     source = str((snapshot or {}).get("source") or "binance_api")
 
-    if not use_persisted_override and ranked_entries is None and (raw_count is None or raw_vol is None) and snap_hash:
-        stored = _AFTER_1000_RAW_BY_HASH.get(snap_hash)
-        if stored:
+    stored = _AFTER_1000_RAW_BY_HASH.get(snap_hash) if (not use_persisted_override and snap_hash) else None
+    if stored:
+        if lb_ts is None:
+            lb_ts = stored.get("binance_updated_at")
+        if recv_ts is None:
+            recv_ts = stored.get("received_at")
+        if ranked_entries is None and (raw_count is None or raw_vol is None):
             raw_count = stored.get("after_1000_count")
             raw_vol = stored.get("after_1000_total_volume")
             ranked_total = stored.get("ranked_total", ranked_total)
             tier_cutoffs = stored.get("tier_cutoffs") or tier_cutoffs
-            lb_ts = stored.get("binance_updated_at") or lb_ts
             source = str(stored.get("source") or source)
 
     # Durable DB fallback (survives worker restarts & serves admin_manual entries!)
-    if ranked_entries is None and (raw_count is None or raw_vol is None) and persisted:
+    if persisted:
         p_hash = str(persisted.get("snapshot_hash") or "").strip()
         p_source = str(persisted.get("source") or "binance_api")
-        if use_persisted_override or p_source == "admin_manual" or not snap_hash or not p_hash or p_hash == snap_hash:
-            raw_count = persisted.get("after_1000_count")
-            raw_vol = persisted.get("after_1000_total_volume")
-            ranked_total = persisted.get("ranked_total", ranked_total)
-            tier_cutoffs = persisted.get("tier_cutoffs") or tier_cutoffs
-            lb_ts = _parse_iso_dt(persisted.get("binance_updated_at")) or lb_ts
-            source = p_source
+        persisted_matches = (
+            use_persisted_override
+            or p_source == "admin_manual"
+            or not snap_hash
+            or not p_hash
+            or p_hash == snap_hash
+        )
+        if persisted_matches:
+            if lb_ts is None:
+                lb_ts = _parse_iso_dt(persisted.get("binance_updated_at"))
+            if recv_ts is None:
+                recv_ts = _parse_iso_dt(persisted.get("received_at"))
+            if ranked_entries is None and (raw_count is None or raw_vol is None):
+                raw_count = persisted.get("after_1000_count")
+                raw_vol = persisted.get("after_1000_total_volume")
+                ranked_total = persisted.get("ranked_total", ranked_total)
+                tier_cutoffs = persisted.get("tier_cutoffs") or tier_cutoffs
+                source = p_source
+
+    if recv_ts is None and snap_fetched_ts is not None:
+        recv_ts = snap_fetched_ts
+    if lb_ts is None and snap_fetched_ts is not None:
+        lb_ts = snap_fetched_ts
 
     if isinstance(ranked_entries, list) and ranked_entries:
         agg = compute_leaderboard_aggregates(ranked_entries, pool_amt, token, cap)
@@ -857,7 +874,10 @@ def get_cached_after_1000_stats(
             result = None
 
     if result is not None:
-        result["leaderboard_updated_at"] = _parse_iso_dt(lb_ts)
+        parsed_lb = _parse_iso_dt(lb_ts)
+        parsed_recv = _parse_iso_dt(recv_ts) or parsed_lb
+        result["leaderboard_updated_at"] = parsed_lb
+        result["received_at"] = parsed_recv
 
     if cache_id:
         if len(_AFTER_1000_COMPUTE_CACHE) >= _MAX_AFTER_1000_CACHE:
@@ -2008,6 +2028,7 @@ class LeaderboardChecker:
         after_1000_total_volume: Decimal | None = None,
         tier_cutoffs: dict[str, str] | None = None,
         binance_updated_at: datetime | None = None,
+        received_at: datetime | None = None,
         resource_id: int | None = None,
         source: str = "binance_api",
         eligible_user_count: int | None = None,
@@ -2048,6 +2069,7 @@ class LeaderboardChecker:
             return False  # Unchanged -> NO DB write, NO notification (§6.3)
 
         is_final_update = str(event.get("status") or "").lower() == "ended"
+        recv_dt = _parse_iso_dt(received_at) or datetime.now(timezone.utc)
         if after_1000_count is not None and after_1000_total_volume is not None:
             raw_agg = {
                 "snapshot_hash": snap_hash,
@@ -2060,6 +2082,7 @@ class LeaderboardChecker:
                 "binance_updated_at": binance_updated_at.astimezone(timezone.utc).isoformat()
                 if isinstance(binance_updated_at, datetime)
                 else None,
+                "received_at": recv_dt.astimezone(timezone.utc).isoformat(),
                 "eligible_user_count": int(eligible_user_count) if eligible_user_count is not None else ranked_total,
                 "list_total": int(list_total) if list_total is not None else ranked_total,
                 "source": source,
@@ -2073,19 +2096,30 @@ class LeaderboardChecker:
                     **raw_agg,
                     "after_1000_total_volume": after_1000_total_volume,
                     "binance_updated_at": binance_updated_at,
+                    "received_at": recv_dt,
                 },
             )
             await self._persist_after_1000_to_db(
                 str(event["id"]), raw_agg, resource_id=resource_id
             )
 
-        await self.db.insert_leaderboard_snapshot(
-            event_id=event["id"],
-            snapshot_hash=snap_hash,
-            top_10=top_10[:10],
-            total_participants=total_participants,
-            total_volume=total_volume,
-        )
+        try:
+            await self.db.insert_leaderboard_snapshot(
+                event_id=event["id"],
+                snapshot_hash=snap_hash,
+                top_10=top_10[:10],
+                total_participants=total_participants,
+                total_volume=total_volume,
+                fetched_at=recv_dt,
+            )
+        except TypeError:
+            await self.db.insert_leaderboard_snapshot(
+                event_id=event["id"],
+                snapshot_hash=snap_hash,
+                top_10=top_10[:10],
+                total_participants=total_participants,
+                total_volume=total_volume,
+            )
         if self.cache is not None:
             self.cache.invalidate_event(str(event["id"]), event.get("subcategory_id"))
         logger.info(
@@ -2104,13 +2138,26 @@ class LeaderboardChecker:
                         snap_hash,
                         top_10[:10],
                         binance_updated_at=binance_updated_at,
+                        received_at=recv_dt,
                         after_1000_count=after_1000_count,
                         after_1000_total_volume=after_1000_total_volume,
                         ranked_total=ranked_total,
                         is_final=is_final_update,
                     )
                 except TypeError:
-                    await self.notifier.notify_leaderboard_update(event, snap_hash, top_10[:10])
+                    try:
+                        await self.notifier.notify_leaderboard_update(
+                            event,
+                            snap_hash,
+                            top_10[:10],
+                            binance_updated_at=binance_updated_at,
+                            after_1000_count=after_1000_count,
+                            after_1000_total_volume=after_1000_total_volume,
+                            ranked_total=ranked_total,
+                            is_final=is_final_update,
+                        )
+                    except TypeError:
+                        await self.notifier.notify_leaderboard_update(event, snap_hash, top_10[:10])
                 self._last_notify_at[str(event["id"])] = datetime.now(timezone.utc)
             except Exception as notify_exc:  # noqa: BLE001
                 logger.exception(
@@ -2252,7 +2299,13 @@ class LeaderboardChecker:
                     return found
         return None
 
-    async def check_event(self, event: dict[str, Any], *, raise_on_error: bool = False) -> bool:
+    async def check_event(
+        self,
+        event: dict[str, Any],
+        *,
+        raise_on_error: bool = False,
+        detected_at: datetime | None = None,
+    ) -> bool:
         if event.get("event_type") != "spot_tournament":
             return False
         if (
@@ -2282,6 +2335,7 @@ class LeaderboardChecker:
                     after_1000_total_volume=fetched.after_1000_total_volume,
                     tier_cutoffs=fetched.tier_cutoffs,
                     binance_updated_at=fetched.binance_updated_at,
+                    received_at=detected_at,
                     resource_id=fetched.resource_id,
                     source=fetched.source,
                     eligible_user_count=fetched.eligible_user_count,
@@ -2707,16 +2761,23 @@ class LeaderboardChecker:
                     a_vol = _parse_volume_decimal(after_meta.get("after_1000_total_volume"))
                     r_tot = after_meta.get("ranked_total") or stored_snap.get("total_participants")
                     b_upd = _parse_iso_dt(after_meta.get("binance_updated_at")) or signal.updated_at
+                    recv_at = (
+                        _parse_iso_dt(after_meta.get("received_at"))
+                        or _parse_iso_dt(stored_snap.get("fetched_at"))
+                        or detected_time
+                    )
                     try:
                         await self.notifier.notify_leaderboard_update(
                             event,
                             snap_hash,
                             stored_snap.get("top_10_json") or [],
                             binance_updated_at=b_upd,
+                            received_at=recv_at,
                             after_1000_count=int(a_cnt) if a_cnt is not None else None,
                             after_1000_total_volume=a_vol,
                             ranked_total=int(r_tot) if r_tot is not None else None,
                             is_final=is_final_u,
+                            now_utc=now_dt,
                         )
                         notify_time = datetime.now(timezone.utc) if now_utc is None else now_dt
                         catchup_notified = True
@@ -2773,7 +2834,9 @@ class LeaderboardChecker:
         }
         try:
             self._last_notify_at.pop(ev_id, None)
-            changed = await self.check_event(event, raise_on_error=True)
+            changed = await self.check_event(
+                event, raise_on_error=True, detected_at=detected_time
+            )
             self._last_probe_signal[ev_id] = signal.canonical_tuple()
             # Persist probe total_volume alongside leaderboard_after_1000 so restarts remember it
             if signal.total_volume is not None and hasattr(self.db, "get_event_detail") and hasattr(self.db, "upsert_event_detail"):

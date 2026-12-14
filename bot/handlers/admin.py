@@ -26,6 +26,7 @@ from bot.formatting import (
     escape,
     format_decimal,
     format_dhaka_time_short,
+    format_official_hyperlink,
     format_per_1000_reward_text,
     format_reward_estimate,
     format_short_date,
@@ -47,6 +48,7 @@ from bot.services.error_log import (
 from bot.services.events import (
     EventCandidate,
     compute_status_from_dates,
+    format_review_reason,
     is_official_binance_url,
     parse_money_amount_and_token,
     sum_rank_table_rewards,
@@ -115,6 +117,7 @@ EDIT_FIELDS_BY_TYPE: dict[str, list[tuple[str, str]]] = {
         ("start_at", "Start Date (UTC)"),
         ("end_at", "End Date (UTC)"),
         ("prize_pool", "Prize Pool"),
+        ("rounds", "Rounds"),
         ("pool_per_round", "Pool per Round"),
         ("per_winner", "Per Winner"),
         ("how_to_join", "How to Join"),
@@ -139,6 +142,7 @@ EDIT_FIELDS_BY_TYPE: dict[str, list[tuple[str, str]]] = {
         ("start_at", "Start Date (UTC)"),
         ("end_at", "End Date (UTC)"),
         ("prize_pool", "Reward Pool"),
+        ("deposit_token", "Deposit Token"),
         ("apy", "APY"),
         ("min_deposit", "Minimum Deposit"),
         ("lock_period", "Hold / Lock Period"),
@@ -347,7 +351,7 @@ async def show_admin_menu(
         bmap: dict[str, dict[str, Any]] = {
             evid_lbl: {"action": "adm_evid_list", "page": 0},
             all_ev_lbl: {"action": "adm_events"},
-            rev_lbl: {"action": "adm_list", "filter": "review", "page": 0},
+            rev_lbl: {"action": "adm_rev_cats"},
             add_lbl: {"action": "wiz_start"},
             err_lbl: {"action": "adm_err_home"},
             cat_vis_lbl: {"action": "adm_cat_vis"},
@@ -495,6 +499,51 @@ async def _dispatch_admin_action(
         )
     elif act == "adm_events":
         await _show_admin_events_filter(update, context)
+    elif act == "adm_rev_cats":
+        await _show_pending_review_categories(update, context)
+    elif act == "adm_rev_cat":
+        await _show_pending_review_category_events(
+            update,
+            context,
+            category_key=str(action_obj.get("category_key") or "binance_internal"),
+            page=int(action_obj.get("page", 0)),
+        )
+    elif act == "adm_rev_card":
+        await _show_pending_review_card(
+            update,
+            context,
+            event_id=str(action_obj["event_id"]),
+            category_key=action_obj.get("category_key"),
+        )
+    elif act == "adm_rev_complete":
+        await _show_review_complete_screen(
+            update,
+            context,
+            event_id=str(action_obj["event_id"]),
+            category_key=action_obj.get("category_key"),
+        )
+    elif act == "adm_rev_publish":
+        await _admin_publish_from_review(
+            update,
+            context,
+            event_id=str(action_obj["event_id"]),
+            category_key=action_obj.get("category_key"),
+        )
+    elif act == "adm_rev_hide":
+        await _admin_hide_from_review(
+            update,
+            context,
+            event_id=str(action_obj["event_id"]),
+            category_key=action_obj.get("category_key"),
+        )
+    elif act == "adm_rev_del_ask":
+        await _admin_delete_ask(
+            update,
+            context,
+            str(action_obj["event_id"]),
+            return_to="rev_cat",
+            category_key=action_obj.get("category_key"),
+        )
     elif act == "adm_list":
         await _show_admin_events_list(
             update,
@@ -579,10 +628,21 @@ async def _dispatch_admin_action(
         await _remove_admin(update, context, int(action_obj["target_user_id"]))
     # Edit Event Details
     elif act == "adm_edit_start":
-        await _edit_pick_field_screen(update, context, str(action_obj["event_id"]))
+        await _edit_pick_field_screen(
+            update,
+            context,
+            str(action_obj["event_id"]),
+            return_to=str(action_obj.get("return_to") or "ev"),
+            category_key=action_obj.get("category_key"),
+        )
     elif act == "adm_edit_field":
         await _edit_after_field_picked(
-            update, context, str(action_obj["event_id"]), str(action_obj["field"])
+            update,
+            context,
+            str(action_obj["event_id"]),
+            str(action_obj["field"]),
+            return_to=str(action_obj.get("return_to") or "ev"),
+            category_key=action_obj.get("category_key"),
         )
     elif act == "adm_edit_lang":
         await _edit_prompt_value(
@@ -591,6 +651,8 @@ async def _dispatch_admin_action(
             str(action_obj["event_id"]),
             str(action_obj["field"]),
             str(action_obj["lang"]),
+            return_to=str(action_obj.get("return_to") or "ev"),
+            category_key=action_obj.get("category_key"),
         )
     # Error Logs
     elif act == "adm_err_home":
@@ -1561,7 +1623,12 @@ async def _admin_toggle_hide(
     db = context.bot_data["db"]
     user_id = update.effective_user.id
     lang = await _get_admin_lang(db, user_id)
-    ev_upd = await db.update_event_fields(event_id, {"is_hidden": hide})
+    fields: dict[str, Any] = {"is_hidden": hide}
+    if hide:
+        # Hiding a pending-review event removes it from the review queue
+        fields["needs_review"] = False
+        fields["review_reason"] = None
+    ev_upd = await db.update_event_fields(event_id, fields)
     _invalidate_event_cache(context, event_id, ev_upd.get("subcategory_id"))
     await db.log_audit(
         user_id,
@@ -1574,13 +1641,23 @@ async def _admin_toggle_hide(
 
 
 async def _admin_delete_ask(
-    update: Update, context: ContextTypes.DEFAULT_TYPE, event_id: str
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    event_id: str,
+    *,
+    return_to: str = "ev",
+    category_key: str | None = None,
 ) -> None:
     db = context.bot_data["db"]
     lang = await _get_admin_lang(db, update.effective_user.id)
     token = uuid.uuid4().hex[:12]
     yes_lbl = t(lang, "btn_yes_delete")
     no_lbl = t(lang, "btn_no")
+    no_action: dict[str, Any] = (
+        {"action": "adm_rev_card", "event_id": event_id, "category_key": category_key}
+        if return_to == "rev_cat"
+        else {"action": "adm_ev", "event_id": event_id}
+    )
     await show_screen(
         update,
         context,
@@ -1588,11 +1665,23 @@ async def _admin_delete_ask(
         text=t(lang, "admin_confirm_delete"),
         rows=[[yes_lbl, no_lbl]],
         button_map={
-            yes_lbl: {"action": "adm_del_confirm", "event_id": event_id, "token": token},
-            no_lbl: {"action": "adm_ev", "event_id": event_id},
+            yes_lbl: {
+                "action": "adm_del_confirm",
+                "event_id": event_id,
+                "token": token,
+                "return_to": return_to,
+                "category_key": category_key,
+            },
+            no_lbl: no_action,
         },
         lang=lang,
-        state_json={"pending": "delete_event", "event_id": event_id, "token": token},
+        state_json={
+            "pending": "delete_event",
+            "event_id": event_id,
+            "token": token,
+            "return_to": return_to,
+            "category_key": category_key,
+        },
         ttl_seconds=600,
     )
 
@@ -1617,9 +1706,34 @@ async def _admin_delete_confirm(
     user_id = update.effective_user.id
     lang = await _get_admin_lang(db, user_id)
     event_id = str(action_obj["event_id"])
-    ev_upd = await db.update_event_fields(event_id, {"status": "deleted"})
+    ev_upd = await db.update_event_fields(
+        event_id, {"status": "deleted", "needs_review": False, "review_reason": None}
+    )
+    # Record tombstone so deleted events (including deleted pending-review events) never re-detect
+    if hasattr(db, "record_event_tombstone"):
+        try:
+            await db.record_event_tombstone(
+                str(ev_upd.get("source") or ""),
+                str(ev_upd.get("source_event_id") or ""),
+                official_url=ev_upd.get("official_url"),
+                event_type=ev_upd.get("event_type"),
+                ended_at=ev_upd.get("end_at"),
+            )
+        except Exception as tb_exc:  # noqa: BLE001
+            logger.warning("Failed recording tombstone on admin delete: %s", type(tb_exc).__name__)
     _invalidate_event_cache(context, event_id, ev_upd.get("subcategory_id"))
     await db.log_audit(user_id, "delete_event", event_id, {"status": "deleted"})
+    ret = state.get("return_to") or action_obj.get("return_to")
+    cat_key = state.get("category_key") or action_obj.get("category_key")
+    if ret == "rev_cat" and cat_key:
+        await _show_pending_review_category_events(
+            update,
+            context,
+            category_key=str(cat_key),
+            page=0,
+            prefix_note=t(lang, "rev_deleted_ok"),
+        )
+        return
     await show_admin_menu(update, context, prefix_note=t(lang, "admin_deleted_ok"))
 
 
@@ -1644,11 +1758,26 @@ async def _admin_approve_event(
     update: Update, context: ContextTypes.DEFAULT_TYPE, event_id: str
 ) -> None:
     db = context.bot_data["db"]
+    event_service = context.bot_data.get("event_service")
     user_id = update.effective_user.id
     lang = await _get_admin_lang(db, user_id)
-    updated = await db.update_event_fields(
-        event_id, {"needs_review": False, "review_reason": None}
-    )
+    # Enforce pre-publish checklist before approving any flagged event
+    if event_service is not None and hasattr(event_service, "validate_stored_event"):
+        val, ev_chk, _, _ = await event_service.validate_stored_event(event_id)
+        if not val.ok:
+            reason_str = "; ".join(val.errors)
+            if ev_chk is not None:
+                await db.update_event_fields(event_id, {"review_reason": reason_str})
+            err_lines = "\n".join(f"• {escape(e)}" for e in val.errors)
+            note = t(lang, "rev_checklist_blocked", errors=err_lines)
+            await _show_admin_event_actions(update, context, event_id, prefix_note=note)
+            return
+
+    ev_cur = await db.get_event(event_id)
+    upd_fields: dict[str, Any] = {"needs_review": False, "review_reason": None}
+    if ev_cur and ev_cur.get("start_at") and ev_cur.get("end_at") and ev_cur.get("status") not in ("hidden", "deleted"):
+        upd_fields["status"] = compute_status_from_dates(ev_cur["start_at"], ev_cur["end_at"])
+    updated = await db.update_event_fields(event_id, upd_fields)
     _invalidate_event_cache(context, event_id, updated.get("subcategory_id"))
     await db.log_audit(user_id, "approve_event", event_id, {})
     notifier = context.bot_data.get("notifier")
@@ -1656,6 +1785,503 @@ async def _admin_approve_event(
         await notifier.notify_new_event(updated)
     await _show_admin_event_actions(
         update, context, event_id, prefix_note=t(lang, "admin_approved_ok")
+    )
+
+
+# ------------------------------------------------------------------
+# Categorized Pending Review Queue (Owner + Appointed Admins Only)
+# ------------------------------------------------------------------
+_REVIEW_CATEGORY_SPECS: tuple[tuple[str, str, str, str], ...] = (
+    ("binance_internal", "🏦", "Binance Internal", "বাইন্যান্স ইন্টারনাল"),
+    ("binance_web3", "🌐", "Binance Web3", "বাইন্যান্স ওয়েব৩"),
+    ("binance_alpha", "⭐", "Binance Alpha", "বাইন্যান্স আলফা"),
+)
+
+_EVENT_TYPE_LABELS: dict[str, tuple[str, str]] = {
+    "spot_tournament": ("Spot Trading Tournament", "স্পট ট্রেডিং টুর্নামেন্ট"),
+    "defi": ("DeFi Event", "DeFi ইভেন্ট"),
+    "booster": ("Booster Campaign", "বুস্টার ক্যাম্পেইন"),
+    "alpha_points": ("Alpha Points Events", "আলফা পয়েন্টস ইভেন্ট"),
+    "alpha_trading": ("Alpha Trading Competition", "আলফা ট্রেডিং কম্পিটিশন"),
+}
+
+_REVIEW_SHARED_EXTRA_FIELDS = frozenset(
+    {
+        "pairs",
+        "min_volume",
+        "rank_table",
+        "rounds",
+        "pool_per_round",
+        "per_winner",
+        "threshold",
+        "cost_points",
+        "deposit_token",
+        "min_deposit",
+        "apy",
+        "lock_period",
+        "redemption_rules",
+        "alpha_threshold",
+        "unlock_date",
+        "quests",
+    }
+)
+
+
+def _review_category_display(category_key: str, lang: str) -> tuple[str, str]:
+    for key, icon, name_en, name_bn in _REVIEW_CATEGORY_SPECS:
+        if key == category_key:
+            return icon, (name_bn if lang == "bn" else name_en)
+    return "📂", category_key
+
+
+async def _show_pending_review_categories(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    prefix_note: str | None = None,
+) -> None:
+    db = context.bot_data["db"]
+    user_id = update.effective_user.id
+    lang = await _get_admin_lang(db, user_id)
+    cat_counts = (
+        await db.count_pending_review_by_category()
+        if hasattr(db, "count_pending_review_by_category")
+        else {}
+    )
+    total = sum(int(cat_counts.get(k, 0)) for k, _, _, _ in _REVIEW_CATEGORY_SPECS)
+
+    rows: list[list[str]] = []
+    bmap: dict[str, dict[str, Any]] = {}
+    for key, icon, name_en, name_bn in _REVIEW_CATEGORY_SPECS:
+        cnt = int(cat_counts.get(key, 0))
+        cat_name = name_bn if lang == "bn" else name_en
+        lbl = f"{icon} {cat_name} ({cnt})"
+        rows.append([lbl])
+        bmap[lbl] = {"action": "adm_rev_cat", "category_key": key, "page": 0}
+
+    back_lbl = t(lang, "btn_rev_back")
+    rows.append([back_lbl])
+    bmap[back_lbl] = {"action": "adm_menu"}
+
+    text = t(lang, "rev_cats_title", total=total)
+    if prefix_note:
+        text = f"{prefix_note}\n\n{text}"
+
+    await show_screen(
+        update,
+        context,
+        screen="adm_rev_cats",
+        text=text,
+        rows=rows,
+        button_map=bmap,
+        lang=lang,
+    )
+
+
+async def _show_pending_review_category_events(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    category_key: str,
+    page: int = 0,
+    prefix_note: str | None = None,
+) -> None:
+    db = context.bot_data["db"]
+    user_id = update.effective_user.id
+    lang = await _get_admin_lang(db, user_id)
+    icon, cat_name = _review_category_display(category_key, lang)
+    cat_title = f"{icon} {cat_name}"
+
+    pairs = (
+        await db.list_pending_review_events_by_category(category_key, language=lang)
+        if hasattr(db, "list_pending_review_events_by_category")
+        else []
+    )
+    total = len(pairs)
+    total_pages = max(1, (total + ADMIN_EVENTS_PER_PAGE - 1) // ADMIN_EVENTS_PER_PAGE)
+    page = max(0, min(page, total_pages - 1))
+    slice_pairs = pairs[page * ADMIN_EVENTS_PER_PAGE : (page + 1) * ADMIN_EVENTS_PER_PAGE]
+
+    # Disambiguate pending events sharing the same title by appending end date or source_event_id
+    base_titles = [
+        (det.get("short_title") or det.get("title") or ev.get("source_event_id") or "Untitled").strip()
+        for ev, det in slice_pairs
+    ]
+    title_counts: dict[str, int] = {}
+    for bt in base_titles:
+        title_counts[bt] = title_counts.get(bt, 0) + 1
+
+    raw_items: list[tuple[str, str]] = []
+    for (ev, det), bt in zip(slice_pairs, base_titles):
+        ev_id = str(ev["id"])
+        lbl_base = bt[:38].rstrip()
+        if title_counts.get(bt, 0) > 1:
+            end_at = ev.get("end_at")
+            if isinstance(end_at, datetime) and not (det.get("extra_json") or {}).get("dates_missing"):
+                suffix = end_at.astimezone(timezone.utc).strftime("%Y-%m-%d")
+            else:
+                suffix = str(ev.get("source_event_id") or ev_id[:6])[:12]
+            lbl = f"⚠️ {lbl_base[:28].rstrip()} ({suffix})"
+        else:
+            lbl = f"⚠️ {lbl_base}"
+        raw_items.append((lbl, ev_id))
+
+    unique_items = make_unique_button_labels(raw_items)
+    rows: list[list[str]] = []
+    bmap: dict[str, dict[str, Any]] = {}
+    for lbl, ev_id in unique_items:
+        rows.append([lbl])
+        bmap[lbl] = {"action": "adm_rev_card", "event_id": ev_id, "category_key": category_key}
+
+    nav_row: list[str] = []
+    if page > 0:
+        p_lbl = t(lang, "btn_prev_page")
+        nav_row.append(p_lbl)
+        bmap[p_lbl] = {"action": "adm_rev_cat", "category_key": category_key, "page": page - 1}
+    if page + 1 < total_pages:
+        n_lbl = t(lang, "btn_next_page")
+        nav_row.append(n_lbl)
+        bmap[n_lbl] = {"action": "adm_rev_cat", "category_key": category_key, "page": page + 1}
+    if nav_row:
+        rows.append(nav_row)
+
+    back_lbl = t(lang, "btn_rev_back")
+    panel_lbl = t(lang, "btn_admin_panel")
+    rows.append([back_lbl, panel_lbl])
+    bmap[back_lbl] = {"action": "adm_rev_cats"}
+    bmap[panel_lbl] = {"action": "adm_menu"}
+
+    text = (
+        t(lang, "rev_cat_empty", category=escape(cat_title))
+        if total == 0
+        else t(lang, "rev_cat_list_title", category=escape(cat_title), count=total)
+    )
+    if prefix_note:
+        text = f"{prefix_note}\n\n{text}"
+
+    await show_screen(
+        update,
+        context,
+        screen="adm_rev_list",
+        text=text,
+        rows=rows,
+        button_map=bmap,
+        lang=lang,
+        state_json={"category_key": category_key, "page": page},
+    )
+
+
+async def _show_pending_review_card(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    event_id: str,
+    category_key: str | None = None,
+    prefix_note: str | None = None,
+) -> None:
+    db = context.bot_data["db"]
+    user_id = update.effective_user.id
+    lang = await _get_admin_lang(db, user_id)
+    pair = await db.get_event_with_detail(event_id, lang)
+    if not pair:
+        await _show_pending_review_categories(update, context, prefix_note=t(lang, "event_not_found"))
+        return
+    ev, det = pair
+    eff_cat_key = str(category_key or ev.get("category_key") or "binance_internal")
+    if not category_key and not ev.get("category_key"):
+        sub = await db.get_subcategory(int(ev["subcategory_id"]))
+        if sub and sub.get("category_key"):
+            eff_cat_key = str(sub["category_key"])
+    icon, cat_name = _review_category_display(eff_cat_key, lang)
+    etype = str(ev.get("event_type") or "")
+    et_pair = _EVENT_TYPE_LABELS.get(etype, (etype, etype))
+    etype_disp = et_pair[1] if lang == "bn" else et_pair[0]
+
+    title = (det.get("title") or det.get("short_title") or ev.get("source_event_id") or "Untitled").strip()
+    reason_disp = format_review_reason(ev.get("review_reason"), lang)
+    raw_url = str(ev.get("official_url") or "").strip()
+    if is_official_binance_url(raw_url):
+        link_line = format_official_hyperlink(raw_url, lang, with_icon=True)
+    else:
+        link_line = t(lang, "rev_link_missing")
+
+    text = t(
+        lang,
+        "rev_card_template",
+        title=escape(title),
+        category=escape(f"{icon} {cat_name}"),
+        event_type=escape(etype_disp),
+        reason=escape(reason_disp),
+        official_link=link_line,
+    )
+    if prefix_note:
+        text = f"{prefix_note}\n\n{text}"
+
+    complete_lbl = t(lang, "btn_rev_complete_publish")
+    hide_lbl = t(lang, "btn_rev_hide")
+    del_lbl = t(lang, "btn_rev_delete")
+    back_lbl = t(lang, "btn_rev_back")
+
+    rows = [
+        [complete_lbl],
+        [hide_lbl, del_lbl],
+        [back_lbl],
+    ]
+    bmap = {
+        complete_lbl: {"action": "adm_rev_complete", "event_id": event_id, "category_key": eff_cat_key},
+        hide_lbl: {"action": "adm_rev_hide", "event_id": event_id, "category_key": eff_cat_key},
+        del_lbl: {"action": "adm_rev_del_ask", "event_id": event_id, "category_key": eff_cat_key},
+        back_lbl: {"action": "adm_rev_cat", "category_key": eff_cat_key, "page": 0},
+    }
+    await show_screen(
+        update,
+        context,
+        screen="adm_rev_card",
+        text=text,
+        rows=rows,
+        button_map=bmap,
+        lang=lang,
+        state_json={"event_id": event_id, "category_key": eff_cat_key},
+    )
+
+
+async def _show_review_complete_screen(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    event_id: str,
+    category_key: str | None = None,
+    prefix_note: str | None = None,
+) -> None:
+    """Guided pre-filled Complete info & Publish screen for a pending-review event."""
+    db = context.bot_data["db"]
+    event_service = context.bot_data["event_service"]
+    user_id = update.effective_user.id
+    lang = await _get_admin_lang(db, user_id)
+
+    val, ev, det_en, det_bn = await event_service.validate_stored_event(event_id)
+    if ev is None:
+        await _show_pending_review_categories(update, context, prefix_note=t(lang, "event_not_found"))
+        return
+    det = (det_bn or det_en or {}) if lang == "bn" else (det_en or det_bn or {})
+    extra_en = (det_en or {}).get("extra_json") or {}
+
+    eff_cat_key = str(category_key or "binance_internal")
+    if not category_key:
+        sub = await db.get_subcategory(int(ev["subcategory_id"]))
+        if sub and sub.get("category_key"):
+            eff_cat_key = str(sub["category_key"])
+
+    title = (det.get("title") or ev.get("source_event_id") or "Untitled").strip()
+    start_disp = (
+        "<i>missing</i>"
+        if extra_en.get("dates_missing") or not ev.get("start_at")
+        else escape(format_utc_dhaka(ev.get("start_at"), lang))
+    )
+    end_disp = (
+        "<i>missing</i>"
+        if extra_en.get("dates_missing") or not ev.get("end_at")
+        else escape(format_utc_dhaka(ev.get("end_at"), lang))
+    )
+    pool_disp = escape(str(ev.get("prize_pool_text") or "—"))
+    raw_url = str(ev.get("official_url") or "").strip()
+    link_disp = (
+        format_official_hyperlink(raw_url, lang, with_icon=False)
+        if is_official_binance_url(raw_url)
+        else "<i>invalid/missing</i>"
+    )
+
+    summary_lines = [
+        f"• Start: {start_disp}",
+        f"• End: {end_disp}",
+        f"• Pool: <b>{pool_disp}</b>",
+        f"• Link: {link_disp}",
+    ]
+    etype = str(ev.get("event_type") or "")
+    if etype == "spot_tournament":
+        pairs_v = ", ".join(extra_en.get("pairs") or []) or "missing"
+        min_v = str(extra_en.get("min_volume") or "missing")
+        rt_cnt = len((det_en or {}).get("rank_table_json") or [])
+        summary_lines.append(f"• Pairs: <code>{escape(pairs_v)}</code> | Min Vol: <code>{escape(min_v)}</code> | Ranks: {rt_cnt}")
+    elif etype == "alpha_trading":
+        summary_lines.append(
+            f"• Rounds: <code>{escape(str(extra_en.get('rounds') or extra_en.get('rounds_schedule') or 'missing'))}</code>"
+            f" | Pool/Round: <code>{escape(str(extra_en.get('pool_per_round') or 'missing'))}</code>"
+            f" | Per Winner: <code>{escape(str(extra_en.get('per_winner') or 'missing'))}</code>"
+        )
+    elif etype == "alpha_points":
+        summary_lines.append(
+            f"• Threshold: <code>{escape(str(extra_en.get('threshold') if extra_en.get('threshold') is not None else 'missing'))}</code>"
+            f" | Cost: <code>{escape(str(extra_en.get('cost_points') if extra_en.get('cost_points') is not None else 'missing'))}</code>"
+        )
+    elif etype == "defi":
+        summary_lines.append(
+            f"• Token: <code>{escape(str(extra_en.get('deposit_token') or 'missing'))}</code>"
+            f" | Min: <code>{escape(str(extra_en.get('min_deposit') or 'missing'))}</code>"
+            f" | Lock: <code>{escape(str(extra_en.get('lock_period') or extra_en.get('redemption_rules') or 'missing'))}</code>"
+        )
+    elif etype == "booster":
+        q_cnt = len(extra_en.get("quests") or [])
+        summary_lines.append(f"• Quests: <b>{q_cnt}</b>")
+
+    if val.ok:
+        checklist_block = t(lang, "rev_checklist_ready")
+    else:
+        err_lines = "\n".join(f"• {escape(e)}" for e in val.errors)
+        checklist_block = t(lang, "rev_checklist_blocked", errors=err_lines)
+
+    text = t(
+        lang,
+        "rev_complete_header",
+        title=escape(title),
+        fields_summary="\n".join(summary_lines),
+        checklist_block=checklist_block,
+    )
+    if prefix_note:
+        text = f"{prefix_note}\n\n{text}"
+
+    fields = EDIT_FIELDS_BY_TYPE.get(etype, EDIT_FIELDS_BY_TYPE["spot_tournament"])
+    rows: list[list[str]] = []
+    bmap: dict[str, dict[str, Any]] = {}
+
+    pub_lbl = t(lang, "btn_rev_publish_now")
+    rows.append([pub_lbl])
+    bmap[pub_lbl] = {"action": "adm_rev_publish", "event_id": event_id, "category_key": eff_cat_key}
+
+    pair_row: list[str] = []
+    for fkey, flabel in fields:
+        if fkey in ("leaderboard_resource_id", "join_guide"):
+            continue
+        btn_lbl = f"✏️ {flabel}"
+        pair_row.append(btn_lbl)
+        bmap[btn_lbl] = {
+            "action": "adm_edit_field",
+            "event_id": event_id,
+            "field": fkey,
+            "return_to": "rev_complete",
+            "category_key": eff_cat_key,
+        }
+        if len(pair_row) == 2:
+            rows.append(pair_row)
+            pair_row = []
+    if pair_row:
+        rows.append(pair_row)
+
+    back_lbl = t(lang, "btn_rev_back")
+    rows.append([back_lbl])
+    bmap[back_lbl] = {"action": "adm_rev_card", "event_id": event_id, "category_key": eff_cat_key}
+
+    await show_screen(
+        update,
+        context,
+        screen="adm_rev_complete",
+        text=text,
+        rows=rows,
+        button_map=bmap,
+        lang=lang,
+        state_json={"event_id": event_id, "category_key": eff_cat_key},
+    )
+
+
+async def _admin_publish_from_review(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    event_id: str,
+    category_key: str | None = None,
+) -> None:
+    """Publish a pending-review event ONLY after the full pre-publish checklist passes."""
+    db = context.bot_data["db"]
+    event_service = context.bot_data["event_service"]
+    user_id = update.effective_user.id
+    lang = await _get_admin_lang(db, user_id)
+
+    val, ev, _, _ = await event_service.validate_stored_event(event_id)
+    if ev is None:
+        await _show_pending_review_categories(update, context, prefix_note=t(lang, "event_not_found"))
+        return
+
+    eff_cat_key = str(category_key or "binance_internal")
+    if not category_key:
+        sub = await db.get_subcategory(int(ev["subcategory_id"]))
+        if sub and sub.get("category_key"):
+            eff_cat_key = str(sub["category_key"])
+
+    if not val.ok:
+        reason_str = "; ".join(val.errors)
+        await db.update_event_fields(event_id, {"review_reason": reason_str})
+        err_lines = "\n".join(f"• {escape(e)}" for e in val.errors)
+        await _show_review_complete_screen(
+            update,
+            context,
+            event_id,
+            category_key=eff_cat_key,
+            prefix_note=t(lang, "rev_checklist_blocked", errors=err_lines),
+        )
+        return
+
+    new_status = compute_status_from_dates(ev["start_at"], ev["end_at"])
+    updated = await db.update_event_fields(
+        event_id,
+        {
+            "needs_review": False,
+            "review_reason": None,
+            "status": new_status,
+            "is_hidden": False,
+        },
+    )
+    _invalidate_event_cache(context, event_id, updated.get("subcategory_id"))
+    await db.log_audit(user_id, "approve_event", event_id, {"from_review_queue": True, "status": new_status})
+
+    notifier = context.bot_data.get("notifier")
+    if notifier is not None and updated.get("status") in ("running", "upcoming"):
+        # NotificationService automatically respects hidden categories (logs suppressed=True, sends 0 to public)
+        await notifier.notify_new_event(updated)
+
+    exp_svc = context.bot_data.get("explanation_service")
+    if exp_svc is not None and updated.get("status") in ("running", "upcoming"):
+        try:
+            await exp_svc.mark_pending(event_id, reason="published_from_review")
+            exp_svc.enqueue_event(event_id)
+        except Exception:  # noqa: BLE001
+            pass
+    tr_svc = context.bot_data.get("translation_service")
+    if tr_svc is not None and updated.get("status") in ("running", "upcoming"):
+        try:
+            await tr_svc.mark_pending(event_id, reason="published_from_review")
+            tr_svc.enqueue_event(event_id)
+        except Exception:  # noqa: BLE001
+            pass
+
+    await _show_pending_review_category_events(
+        update,
+        context,
+        category_key=eff_cat_key,
+        page=0,
+        prefix_note=t(lang, "rev_published_ok"),
+    )
+
+
+async def _admin_hide_from_review(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    event_id: str,
+    category_key: str | None = None,
+) -> None:
+    db = context.bot_data["db"]
+    user_id = update.effective_user.id
+    lang = await _get_admin_lang(db, user_id)
+    ev_upd = await db.update_event_fields(
+        event_id, {"is_hidden": True, "needs_review": False, "review_reason": None}
+    )
+    _invalidate_event_cache(context, event_id, ev_upd.get("subcategory_id"))
+    await db.log_audit(user_id, "hide_event", event_id, {"is_hidden": True, "from_review_queue": True})
+    eff_cat_key = str(category_key or "binance_internal")
+    if not category_key:
+        sub = await db.get_subcategory(int(ev_upd["subcategory_id"]))
+        if sub and sub.get("category_key"):
+            eff_cat_key = str(sub["category_key"])
+    await _show_pending_review_category_events(
+        update,
+        context,
+        category_key=eff_cat_key,
+        page=0,
+        prefix_note=t(lang, "rev_hidden_ok"),
     )
 
 
@@ -3250,7 +3876,12 @@ async def _add_admin_confirm(
 # Edit Details + Field Locking (§0.3, §11.5)
 # ------------------------------------------------------------------
 async def _edit_pick_field_screen(
-    update: Update, context: ContextTypes.DEFAULT_TYPE, event_id: str
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    event_id: str,
+    *,
+    return_to: str = "ev",
+    category_key: str | None = None,
 ) -> None:
     db = context.bot_data["db"]
     lang = await _get_admin_lang(db, update.effective_user.id)
@@ -3274,7 +3905,13 @@ async def _edit_pick_field_screen(
         )
         lbl = f"{flabel} 🔒" if is_locked else flabel
         pair_row.append(lbl)
-        bmap[lbl] = {"action": "adm_edit_field", "event_id": event_id, "field": fkey}
+        bmap[lbl] = {
+            "action": "adm_edit_field",
+            "event_id": event_id,
+            "field": fkey,
+            "return_to": return_to,
+            "category_key": category_key,
+        }
         if len(pair_row) == 2:
             rows.append(pair_row)
             pair_row = []
@@ -3284,8 +3921,13 @@ async def _edit_pick_field_screen(
     back_lbl = t(lang, "btn_back")
     cancel_lbl = t(lang, "btn_cancel")
     rows.append([back_lbl, cancel_lbl])
-    bmap[back_lbl] = {"action": "adm_ev", "event_id": event_id}
-    bmap[cancel_lbl] = {"action": "adm_ev", "event_id": event_id}
+    ret_act = (
+        {"action": "adm_rev_complete", "event_id": event_id, "category_key": category_key}
+        if return_to == "rev_complete"
+        else {"action": "adm_ev", "event_id": event_id}
+    )
+    bmap[back_lbl] = ret_act
+    bmap[cancel_lbl] = ret_act
 
     await show_screen(
         update,
@@ -3295,7 +3937,7 @@ async def _edit_pick_field_screen(
         rows=rows,
         button_map=bmap,
         lang=lang,
-        state_json={"event_id": event_id},
+        state_json={"event_id": event_id, "return_to": return_to, "category_key": category_key},
     )
 
 
@@ -3304,6 +3946,9 @@ async def _edit_after_field_picked(
     context: ContextTypes.DEFAULT_TYPE,
     event_id: str,
     fkey: str,
+    *,
+    return_to: str = "ev",
+    category_key: str | None = None,
 ) -> None:
     db = context.bot_data["db"]
     lang = await _get_admin_lang(db, update.effective_user.id)
@@ -3312,14 +3957,27 @@ async def _edit_after_field_picked(
             update, context, event_id, return_to="event_actions"
         )
         return
-    if fkey in SHARED_EDIT_FIELDS:
-        await _edit_prompt_value(update, context, event_id, fkey, None)
+    if fkey in SHARED_EDIT_FIELDS or (return_to == "rev_complete" and fkey in _REVIEW_SHARED_EXTRA_FIELDS):
+        await _edit_prompt_value(
+            update,
+            context,
+            event_id,
+            fkey,
+            None,
+            return_to=return_to,
+            category_key=category_key,
+        )
         return
 
     bn_lbl = "বাংলা (BN)"
     en_lbl = "English (EN)"
     back_lbl = t(lang, "btn_back")
     cancel_lbl = t(lang, "btn_cancel")
+    cancel_act = (
+        {"action": "adm_rev_complete", "event_id": event_id, "category_key": category_key}
+        if return_to == "rev_complete"
+        else {"action": "adm_ev", "event_id": event_id}
+    )
     await show_screen(
         update,
         context,
@@ -3327,13 +3985,37 @@ async def _edit_after_field_picked(
         text=t(lang, "admin_edit_pick_lang", field=fkey),
         rows=[[bn_lbl, en_lbl], [back_lbl, cancel_lbl]],
         button_map={
-            bn_lbl: {"action": "adm_edit_lang", "event_id": event_id, "field": fkey, "lang": "bn"},
-            en_lbl: {"action": "adm_edit_lang", "event_id": event_id, "field": fkey, "lang": "en"},
-            back_lbl: {"action": "adm_edit_start", "event_id": event_id},
-            cancel_lbl: {"action": "adm_ev", "event_id": event_id},
+            bn_lbl: {
+                "action": "adm_edit_lang",
+                "event_id": event_id,
+                "field": fkey,
+                "lang": "bn",
+                "return_to": return_to,
+                "category_key": category_key,
+            },
+            en_lbl: {
+                "action": "adm_edit_lang",
+                "event_id": event_id,
+                "field": fkey,
+                "lang": "en",
+                "return_to": return_to,
+                "category_key": category_key,
+            },
+            back_lbl: {
+                "action": "adm_rev_complete" if return_to == "rev_complete" else "adm_edit_start",
+                "event_id": event_id,
+                "return_to": return_to,
+                "category_key": category_key,
+            },
+            cancel_lbl: cancel_act,
         },
         lang=lang,
-        state_json={"event_id": event_id, "field": fkey},
+        state_json={
+            "event_id": event_id,
+            "field": fkey,
+            "return_to": return_to,
+            "category_key": category_key,
+        },
     )
 
 
@@ -3343,6 +4025,9 @@ async def _edit_prompt_value(
     event_id: str,
     fkey: str,
     target_lang: str | None,
+    *,
+    return_to: str = "ev",
+    category_key: str | None = None,
 ) -> None:
     db = context.bot_data["db"]
     lang = await _get_admin_lang(db, update.effective_user.id)
@@ -3365,6 +4050,16 @@ async def _edit_prompt_value(
     lang_label = "All" if target_lang is None else ("বাংলা" if target_lang == "bn" else "English")
     back_lbl = t(lang, "btn_back")
     cancel_lbl = t(lang, "btn_cancel")
+    back_act = (
+        {"action": "adm_rev_complete", "event_id": event_id, "category_key": category_key}
+        if return_to == "rev_complete"
+        else {"action": "adm_edit_start", "event_id": event_id}
+    )
+    cancel_act = (
+        {"action": "adm_rev_complete", "event_id": event_id, "category_key": category_key}
+        if return_to == "rev_complete"
+        else {"action": "adm_ev", "event_id": event_id}
+    )
     await show_screen(
         update,
         context,
@@ -3374,11 +4069,17 @@ async def _edit_prompt_value(
         ),
         rows=[[back_lbl, cancel_lbl]],
         button_map={
-            back_lbl: {"action": "adm_edit_start", "event_id": event_id},
-            cancel_lbl: {"action": "adm_ev", "event_id": event_id},
+            back_lbl: back_act,
+            cancel_lbl: cancel_act,
         },
         lang=lang,
-        state_json={"event_id": event_id, "field": fkey, "target_lang": target_lang},
+        state_json={
+            "event_id": event_id,
+            "field": fkey,
+            "target_lang": target_lang,
+            "return_to": return_to,
+            "category_key": category_key,
+        },
     )
 
 
@@ -3485,6 +4186,15 @@ async def _edit_receive_value(
 
     lang_label = "All" if target_lang is None else ("বাংলা" if target_lang == "bn" else "English")
     note = t(lang, "admin_edit_saved", field=fkey, lang_label=lang_label)
+    if state.get("return_to") == "rev_complete":
+        await _show_review_complete_screen(
+            update,
+            context,
+            event_id,
+            category_key=state.get("category_key"),
+            prefix_note=note,
+        )
+        return
     await _show_admin_event_actions(update, context, event_id, prefix_note=note)
 
 
@@ -4182,6 +4892,7 @@ async def _wiz_receive_start_at(
             button_map=nav_map,
             lang=lang,
             state_json={"wiz": _serialize_wiz(wiz)},
+            delete_user_message=False,
         )
         return
     wiz["start_at"] = dt
@@ -4216,6 +4927,7 @@ async def _wiz_receive_end_at(
             button_map=map_back6,
             lang=lang,
             state_json={"wiz": _serialize_wiz(wiz)},
+            delete_user_message=False,
         )
         return
     if dt <= wiz["start_at"]:
@@ -4228,6 +4940,7 @@ async def _wiz_receive_end_at(
             button_map=map_back6,
             lang=lang,
             state_json={"wiz": _serialize_wiz(wiz)},
+            delete_user_message=False,
         )
         return
     wiz["end_at"] = dt
@@ -4263,6 +4976,7 @@ async def _wiz_receive_prize_pool(
             button_map=nav_map,
             lang=lang,
             state_json={"wiz": _serialize_wiz(wiz)},
+            delete_user_message=False,
         )
         return
 
@@ -4576,6 +5290,7 @@ async def _wiz_receive_official_url(
             button_map=nav_map,
             lang=lang,
             state_json={"wiz": _serialize_wiz(wiz)},
+            delete_user_message=False,
         )
         return
     wiz["official_url"] = url

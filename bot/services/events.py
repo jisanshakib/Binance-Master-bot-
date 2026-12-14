@@ -33,6 +33,17 @@ EVENT_TYPE_TO_SUBCATEGORY_KEY = {
     "alpha_trading": "alpha_trading_competition",
 }
 
+LEGACY_REVIEW_REASON_EN = "flagged before reason tracking — check details"
+LEGACY_REVIEW_REASON_BN = "কারণ ট্র্যাকিংয়ের আগে ফ্ল্যাগ করা হয়েছে — বিস্তারিত যাচাই করুন"
+
+
+def format_review_reason(raw_reason: str | None, lang: str = "en") -> str:
+    """Return human-readable review_reason, using BN/EN backfill text when empty or legacy."""
+    cleaned = str(raw_reason or "").strip()
+    if not cleaned or cleaned.lower() == LEGACY_REVIEW_REASON_EN.lower():
+        return LEGACY_REVIEW_REASON_BN if str(lang).lower() == "bn" else LEGACY_REVIEW_REASON_EN
+    return cleaned
+
 
 def is_official_binance_url(url: str | None) -> bool:
     """Only https:// official Binance domains (binance.com, web3.binance.com, *.binance.com)."""
@@ -338,8 +349,9 @@ def validate_event_candidate(
         errors.append("Bengali title is required (or English title marked translation pending)")
 
     # 3. Dates: start < end, UTC valid
-    if candidate.start_at is None or candidate.end_at is None:
-        errors.append("Start and end timestamps are required")
+    extra_en_pre = candidate.detail_en.get("extra_json") or {}
+    if candidate.start_at is None or candidate.end_at is None or extra_en_pre.get("dates_missing"):
+        errors.append("Start and end timestamps are required (dates not found in announcement)")
     else:
         s_utc = (
             candidate.start_at.astimezone(timezone.utc)
@@ -422,6 +434,10 @@ def validate_event_candidate(
             errors.append(
                 "Alpha Trading announcement did not confirm standard participation rules "
                 "(join-first, Alpha/Wallet, purchases-only)"
+            )
+        if extra_en.get("early_bird_unparsable"):
+            errors.append(
+                "Alpha Trading Early Bird multiplier schedule could not be parsed cleanly — verify raw text"
             )
     elif etype == "alpha_points":
         if extra_en.get("threshold") is None or str(extra_en.get("threshold")).strip() == "":
@@ -677,6 +693,20 @@ class EventService:
                     bot_action="kept last good version" if existing else "flagged needs_review (not published)",
                 )
             if existing is not None:
+                if existing.get("needs_review"):
+                    old_reason = str(existing.get("review_reason") or "").strip()
+                    if old_reason != reason.strip():
+                        updated_rev = await self.db.update_event_fields(
+                            existing["id"], {"review_reason": reason}
+                        )
+                        self._invalidate_event_cache(existing["id"], existing.get("subcategory_id"))
+                        if self.notifier is not None and hasattr(self.notifier, "notify_admins_pending_review"):
+                            try:
+                                await self.notifier.notify_admins_pending_review(updated_rev)
+                            except Exception as n_exc:  # noqa: BLE001
+                                logger.warning("Admin pending-review re-notify failed: %s", type(n_exc).__name__)
+                        return updated_rev, "needs_review"
+                    return existing, "rejected_keep_old"
                 # Keep the last good version live; do NOT overwrite it with broken data!
                 logger.warning(
                     "Keeping existing live event_id=%s unchanged after parse/validation error",
@@ -722,6 +752,11 @@ class EventService:
                 candidate_with_bn.detail_en,
                 detail_bn,
             )
+            if self.notifier is not None and hasattr(self.notifier, "notify_admins_pending_review"):
+                try:
+                    await self.notifier.notify_admins_pending_review(event_row)
+                except Exception as n_exc:  # noqa: BLE001
+                    logger.warning("Admin pending-review notify failed: %s", type(n_exc).__name__)
             return event_row, "needs_review"
 
         # Dedup check (§0.5)
@@ -930,7 +965,7 @@ class EventService:
                 candidate.prize_pool_text or "",
                 candidate.prize_token or "",
             )
-            return await self.db.insert_event_with_details(
+            created_draft = await self.db.insert_event_with_details(
                 {
                     "source": candidate.source,
                     "source_event_id": candidate.source_event_id,
@@ -955,6 +990,12 @@ class EventService:
                 candidate.detail_en,
                 detail_bn,
             )
+            if self.notifier is not None and hasattr(self.notifier, "notify_admins_pending_review"):
+                try:
+                    await self.notifier.notify_admins_pending_review(created_draft)
+                except Exception as n_exc:  # noqa: BLE001
+                    logger.warning("Admin pending-review notify failed for AI draft: %s", type(n_exc).__name__)
+            return created_draft
 
     _NON_TRANSLATABLE_EXTRA_KEYS = frozenset(
         {
@@ -978,6 +1019,8 @@ class EventService:
             "per_winner_mismatch",
             "rounds_schedule",
             "early_bird_multipliers",
+            "early_bird_raw_text",
+            "early_bird_unparsable",
             "rising_trader_multiplier",
             "rising_trader_cap",
             "proportional_pool_amount",
@@ -1129,6 +1172,15 @@ class EventService:
                     eff_start = nv_utc if field_name == "start_at" else other_utc
                     eff_end = nv_utc if field_name == "end_at" else other_utc
                     updates["status"] = compute_status_from_dates(eff_start, eff_end)
+                # Once admin explicitly edits dates, clear dates_missing flag in both details
+                for dlang in ("en", "bn"):
+                    det_d = await self.db.get_event_detail(event_id, dlang)
+                    if det_d and (det_d.get("extra_json") or {}).get("dates_missing"):
+                        upd_d = dict(det_d)
+                        ex_d = dict(det_d.get("extra_json") or {})
+                        ex_d["dates_missing"] = False
+                        upd_d["extra_json"] = ex_d
+                        await self.db.upsert_event_detail(event_id, dlang, upd_d)
 
             if field_name not in locked:
                 locked.append(field_name)
@@ -1143,8 +1195,9 @@ class EventService:
             )
             return True, "OK"
 
-        # Language-specific fields (§11.5: saves to THAT language only!)
-        lang = "bn" if language == "bn" else "en"
+        # Language-specific fields (§11.5: saves to THAT language only, or both EN+BN when language is None on non-translatable extra fields)
+        target_langs = ("en", "bn") if language is None else (("bn",) if language == "bn" else ("en",))
+        lang = target_langs[0]
         detail = await self.db.get_event_detail(event_id, lang)
         if not detail:
             return False, f"Detail row for language '{lang}' not found."
@@ -1193,7 +1246,7 @@ class EventService:
             old_val = detail.get("rank_table_json")
             updated_detail["rank_table_json"] = rows
         else:
-            # Extra field (e.g. pairs, min_volume, threshold, apy, quests, lock_period)
+            # Extra field (e.g. pairs, min_volume, threshold, cost_points, deposit_token, min_deposit, lock_period, rounds, quests)
             extra = dict(detail.get("extra_json") or {})
             old_val = extra.get(field_name)
             extra[field_name] = new_value
@@ -1201,6 +1254,17 @@ class EventService:
             lock_key = f"{lang}.extra.{field_name}"
 
         await self.db.upsert_event_detail(event_id, lang, updated_detail)
+        if len(target_langs) == 2:
+            other_det = await self.db.get_event_detail(event_id, "bn")
+            if other_det:
+                other_upd = dict(other_det)
+                if field_name == "rank_table":
+                    other_upd["rank_table_json"] = updated_detail["rank_table_json"]
+                elif field_name not in ("title", "short_title", "how_to_join", "reward_text", "join_guide"):
+                    ex_bn = dict(other_det.get("extra_json") or {})
+                    ex_bn[field_name] = new_value
+                    other_upd["extra_json"] = ex_bn
+                await self.db.upsert_event_detail(event_id, "bn", other_upd)
         if lock_key not in locked:
             locked.append(lock_key)
             await self.db.update_event_fields(event_id, {"locked_fields": locked})
@@ -1343,6 +1407,7 @@ class EventService:
             "after_1000_total_volume": vol_plain,
             "tier_cutoffs": existing_cutoffs,
             "binance_updated_at": ts.astimezone(timezone.utc).isoformat(),
+            "received_at": ts.astimezone(timezone.utc).isoformat(),
             "source": "admin_manual",
             "entered_by": int(admin_id),
         }
@@ -1397,6 +1462,37 @@ class EventService:
                 "source": "admin_manual",
             },
         )
+
+    async def validate_stored_event(
+        self,
+        event_id: str,
+        *,
+        now_utc: datetime | None = None,
+        allow_ended: bool = False,
+    ) -> tuple[ValidationResult, dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
+        """Re-run the full pre-publish checklist against a stored DB event before publishing from review."""
+        ev = await self.db.get_event(event_id)
+        if not ev:
+            return ValidationResult(ok=False, errors=["Event not found"]), None, None, None
+        det_en = await self.db.get_event_detail(event_id, "en") or {}
+        det_bn = await self.db.get_event_detail(event_id, "bn") or dict(det_en)
+        cand = EventCandidate(
+            source=str(ev.get("source") or ""),
+            source_event_id=str(ev.get("source_event_id") or ""),
+            event_type=str(ev.get("event_type") or ""),
+            start_at=ev.get("start_at"),
+            end_at=ev.get("end_at"),
+            prize_pool_text=str(ev.get("prize_pool_text") or ""),
+            prize_pool_amount=ev.get("prize_pool_amount"),
+            prize_token=ev.get("prize_token"),
+            official_url=str(ev.get("official_url") or ""),
+            detail_en=det_en,
+            detail_bn=det_bn,
+            is_manual=bool(ev.get("is_manual")),
+            leaderboard_url=ev.get("leaderboard_url"),
+        )
+        res = validate_event_candidate(cand, now_utc=now_utc, allow_ended=allow_ended)
+        return res, ev, det_en, det_bn
 
     async def run_retention_cleanup(
         self,

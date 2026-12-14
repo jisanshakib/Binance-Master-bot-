@@ -18,8 +18,10 @@ from bot.formatting import (
     ensure_utc,
     escape,
     extract_short_event_label,
+    format_alpha_multiplier_schedule_lines,
     format_official_hyperlink,
     format_usd_amount,
+    get_alpha_active_day_number,
     render_event_button_label,
     render_event_detail,
     render_event_join_guide_view,
@@ -311,6 +313,27 @@ def _build_detail_rows_and_map(
     return rows, bmap
 
 
+def _resolve_cached_price_quote(
+    price_service: Any | None,
+    event: dict[str, Any],
+    detail: dict[str, Any],
+) -> Any | None:
+    """Pure in-memory price quote lookup — user taps NEVER trigger HTTP price fetches."""
+    if price_service is None:
+        return None
+    etype = event.get("event_type")
+    if etype == "spot_tournament":
+        _, prop_tok, _ = extract_proportional_tier(detail, event)
+        tok = prop_tok or event.get("prize_token")
+        if tok:
+            return price_service.get_cached_quote(tok)
+    elif etype in ("alpha_trading", "alpha_points"):
+        tok = (detail.get("extra_json") or {}).get("token") or event.get("prize_token")
+        if tok:
+            return price_service.get_cached_quote(str(tok))
+    return None
+
+
 async def show_event_detail(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -318,6 +341,7 @@ async def show_event_detail(
     *,
     is_refresh: bool = False,
     prefix_note: str | None = None,
+    now_utc: datetime | None = None,
 ) -> None:
     lang = await _get_user_lang_or_prompt(update, context)
     if not lang:
@@ -325,6 +349,7 @@ async def show_event_detail(
 
     db = context.bot_data["db"]
     cache = context.bot_data.get("cache")
+    price_service = context.bot_data.get("price_service")
 
     if not is_refresh and cache is not None:
         hit, cached_payload = cache.get_rendered_detail(event_id, lang)
@@ -335,7 +360,23 @@ async def show_event_detail(
                 cached_payload["subcategory_id"],
                 event_type=str(cached_payload.get("event_type") or ""),
             )
-            body = cached_payload["text"]
+            # Re-render fresh from cached raw data so live countdown is NEVER frozen by cache (0 DB reads!)
+            if "event" in cached_payload and "detail" in cached_payload:
+                cached_ev = cached_payload["event"]
+                cached_det = cached_payload["detail"]
+                price_quote = _resolve_cached_price_quote(price_service, cached_ev, cached_det)
+                body = render_event_detail(
+                    event=cached_ev,
+                    detail=cached_det,
+                    lang=lang,
+                    snapshot=cached_payload.get("snapshot"),
+                    vault=cached_payload.get("vault"),
+                    onchain_stats=cached_payload.get("onchain_stats"),
+                    price_quote=price_quote,
+                    now_utc=now_utc,
+                )
+            else:
+                body = cached_payload["text"]
             if prefix_note:
                 body = f"{prefix_note}\n\n{body}"
             await show_screen(
@@ -409,18 +450,7 @@ async def show_event_detail(
                 if cache is not None:
                     cache.set_onchain_stats(event_id, onchain_stats)
 
-    price_quote = None
-    price_service = context.bot_data.get("price_service")
-    if price_service is not None and event.get("event_type") == "spot_tournament":
-        _, prop_tok, _ = extract_proportional_tier(detail, event)
-        tok = prop_tok or event.get("prize_token")
-        if tok:
-            # Pure in-memory cache read — user taps NEVER trigger price fetches!
-            price_quote = price_service.get_cached_quote(tok)
-    elif price_service is not None and event.get("event_type") in ("alpha_trading", "alpha_points"):
-        tok = (detail.get("extra_json") or {}).get("token") or event.get("prize_token")
-        if tok:
-            price_quote = price_service.get_cached_quote(str(tok))
+    price_quote = _resolve_cached_price_quote(price_service, event, detail)
 
     text = render_event_detail(
         event=event,
@@ -430,6 +460,7 @@ async def show_event_detail(
         vault=vault,
         onchain_stats=onchain_stats,
         price_quote=price_quote,
+        now_utc=now_utc,
     )
 
     if cache is not None:
@@ -437,7 +468,11 @@ async def show_event_detail(
             event_id,
             lang,
             {
-                "text": text,
+                "event": event,
+                "detail": detail,
+                "snapshot": snapshot,
+                "vault": vault,
+                "onchain_stats": onchain_stats,
                 "official_url": event["official_url"],
                 "subcategory_id": int(event["subcategory_id"]),
                 "event_type": str(event.get("event_type") or ""),
@@ -529,7 +564,11 @@ async def show_event_official_link(
 
 
 async def show_event_join_guide(
-    update: Update, context: ContextTypes.DEFAULT_TYPE, event_id: str
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    event_id: str,
+    *,
+    now_utc: datetime | None = None,
 ) -> None:
     """Display compact user-friendly BN/EN 'How to Join & Earn' view (keeps Spot card short!)."""
     lang = await _get_user_lang_or_prompt(update, context)
@@ -570,7 +609,7 @@ async def show_event_join_guide(
                 price_quote = price_service.get_cached_quote(tok)
 
     text = render_event_join_guide_view(
-        ev, det, lang, snapshot=snapshot, price_quote=price_quote
+        ev, det, lang, snapshot=snapshot, price_quote=price_quote, now_utc=now_utc
     )
     rows, bmap = _build_detail_rows_and_map(
         lang,
@@ -839,6 +878,7 @@ async def start_spot_reward_calculator(
     origin: str = "detail",
     prefix_note: str | None = None,
     now_utc: datetime | None = None,
+    delete_user_message: bool = True,
 ) -> None:
     """Open the Reward Calculator volume prompt (strictly Binance Internal Spot ONLY)."""
     lang = await _get_user_lang_or_prompt(update, context)
@@ -961,6 +1001,7 @@ async def start_spot_reward_calculator(
             "origin": eff_origin,
             "calc_expires_at": calc_expires,
         },
+        delete_user_message=delete_user_message,
     )
 
 
@@ -1062,6 +1103,7 @@ async def handle_spot_calculator_input(
             origin=eff_origin,
             prefix_note=t(lang, err_key),
             now_utc=now_dt,
+            delete_user_message=False,
         )
         return
 
@@ -1140,19 +1182,36 @@ async def handle_spot_calculator_input(
 
 
 def _format_alpha_day_button_label(
-    start_day: int, end_day: int, mult_label: str, lang: str
+    start_day: int,
+    end_day: int | None,
+    mult_label: str,
+    lang: str,
+    *,
+    kind: str = "days",
+    is_active: bool = False,
 ) -> str:
+    prefix = "👉 " if is_active else "📅 "
     if normalize_lang(lang) == "bn":
         from bot.i18n import to_bn_digits
 
-        span = (
-            f"দিন {to_bn_digits(start_day)}"
-            if start_day == end_day
-            else f"দিন {to_bn_digits(start_day)}–{to_bn_digits(end_day)}"
-        )
-        return f"📅 {span} ({mult_label})"
-    span = f"Day {start_day}" if start_day == end_day else f"Days {start_day}–{end_day}"
-    return f"📅 {span} ({mult_label})"
+        if kind == "thereafter":
+            span = "তারপর"
+        elif kind == "day_plus":
+            span = f"দিন {to_bn_digits(start_day)}+"
+        elif end_day is None or start_day == end_day:
+            span = f"দিন {to_bn_digits(start_day)}"
+        else:
+            span = f"দিন {to_bn_digits(start_day)}–{to_bn_digits(end_day)}"
+        return f"{prefix}{span} ({mult_label})"
+    if kind == "thereafter":
+        span = "Thereafter"
+    elif kind == "day_plus":
+        span = f"Day {start_day}+"
+    elif end_day is None or start_day == end_day:
+        span = f"Day {start_day}"
+    else:
+        span = f"Days {start_day}–{end_day}"
+    return f"{prefix}{span} ({mult_label})"
 
 
 async def start_alpha_volume_calculator(
@@ -1161,6 +1220,7 @@ async def start_alpha_volume_calculator(
     event_id: str,
     *,
     prefix_note: str | None = None,
+    delete_user_message: bool = True,
 ) -> None:
     """Step 1 of Alpha Trading Effective Volume Calculator: ask actual purchase volume in USD."""
     lang = await _get_user_lang_or_prompt(update, context)
@@ -1212,6 +1272,7 @@ async def start_alpha_volume_calculator(
         },
         lang=lang,
         state_json={"event_id": event_id, "calc_expires_at": calc_expires},
+        delete_user_message=delete_user_message,
     )
 
 
@@ -1281,7 +1342,11 @@ async def handle_alpha_volume_input(
     if vol_dec is None:
         err_key = "calc_too_large" if err_code == "too_large" else "calc_invalid_input"
         await start_alpha_volume_calculator(
-            update, context, event_id, prefix_note=t(lang, err_key)
+            update,
+            context,
+            event_id,
+            prefix_note=t(lang, err_key),
+            delete_user_message=False,
         )
         return
 
@@ -1290,27 +1355,41 @@ async def handle_alpha_volume_input(
         await show_event_detail(update, context, event_id)
         return
 
+    extra = det.get("extra_json") or {}
+    active_day = get_alpha_active_day_number(ev, extra, now_utc=now_dt)
     rows: list[list[str]] = []
     bmap: dict[str, dict[str, Any]] = {}
     if calc_ctx.day_spans:
         for span in calc_ctx.day_spans:
+            is_act = active_day is not None and (
+                (span.start_day <= active_day <= span.end_day)
+                if span.end_day is not None
+                else (active_day >= span.start_day)
+            )
             lbl = _format_alpha_day_button_label(
-                span.start_day, span.end_day, span.multiplier_label, lang
+                span.start_day,
+                span.end_day,
+                span.multiplier_label,
+                lang,
+                kind=span.kind,
+                is_active=is_act,
             )
             rows.append([lbl])
             bmap[lbl] = {
                 "action": "alpha_calc_day",
                 "day_number": span.start_day,
-                "day_label": lbl.lstrip("📅 ").strip(),
+                "day_label": lbl.lstrip("📅👉 ").strip(),
             }
     else:
         for d in range(1, 8):
-            lbl = _format_alpha_day_button_label(d, d, "1x", lang)
+            lbl = _format_alpha_day_button_label(
+                d, d, "1.0x", lang, is_active=(active_day == d)
+            )
             rows.append([lbl])
             bmap[lbl] = {
                 "action": "alpha_calc_day",
                 "day_number": d,
-                "day_label": lbl.lstrip("📅 ").strip(),
+                "day_label": lbl.lstrip("📅👉 ").strip(),
             }
 
     back_ev_lbl = t(lang, "btn_back_to_event")
@@ -1319,16 +1398,23 @@ async def handle_alpha_volume_input(
     bmap[back_ev_lbl] = {"action": "ev", "event_id": event_id}
     bmap[cancel_lbl] = {"action": "ev", "event_id": event_id}
 
+    day_prompt = t(
+        lang,
+        "alpha_calc_day_prompt",
+        event_label=escape(calc_ctx.token),
+        vol=escape(format_usd_amount(vol_dec)),
+    )
+    sched_lines = format_alpha_multiplier_schedule_lines(
+        ev, extra, lang, now_utc=now_dt
+    )
+    if sched_lines:
+        day_prompt = f"{day_prompt}\n\n" + "\n".join(sched_lines)
+
     await show_screen(
         update,
         context,
         screen="alpha_calc_day",
-        text=t(
-            lang,
-            "alpha_calc_day_prompt",
-            event_label=escape(calc_ctx.token),
-            vol=escape(format_usd_amount(vol_dec)),
-        ),
+        text=day_prompt,
         rows=rows,
         button_map=bmap,
         lang=lang,

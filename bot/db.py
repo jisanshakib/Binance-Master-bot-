@@ -958,7 +958,7 @@ class Database:
             "ended": "e.status = 'ended' AND e.is_hidden = false",
             "hidden": "(e.is_hidden = true OR e.status = 'hidden') AND e.status != 'deleted'",
             "deleted": "e.status = 'deleted'",
-            "review": "e.needs_review = true AND e.status != 'deleted'",
+            "review": "e.needs_review = true AND e.status != 'deleted' AND e.is_hidden = false",
         }.get(status_filter, "e.status != 'deleted'")
 
         async with self._tx() as conn:
@@ -1003,11 +1003,82 @@ class Database:
                 """
                 SELECT
                     COUNT(*) FILTER (WHERE status = 'running' AND is_hidden = false AND needs_review = false)::int AS running_events,
-                    COUNT(*) FILTER (WHERE needs_review = true AND status != 'deleted')::int AS review_events
+                    COUNT(*) FILTER (WHERE needs_review = true AND status != 'deleted' AND is_hidden = false)::int AS review_events
                 FROM events
                 """
             )
             return dict(await cur.fetchone())
+
+    async def count_pending_review_by_category(self) -> dict[str, int]:
+        """Return live count of pending-review events per category key (includes 0-count & hidden categories)."""
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                """
+                SELECT c.key AS category_key,
+                       COUNT(e.id)::int AS cnt
+                FROM categories c
+                LEFT JOIN subcategories s ON s.category_id = c.id
+                LEFT JOIN events e
+                    ON e.subcategory_id = s.id
+                   AND e.needs_review = true
+                   AND e.status != 'deleted'
+                   AND e.is_hidden = false
+                GROUP BY c.key, c.sort_order
+                ORDER BY c.sort_order ASC
+                """
+            )
+            return {str(r["category_key"]): int(r["cnt"] or 0) for r in await cur.fetchall()}
+
+    async def list_pending_review_events_by_category(
+        self,
+        category_key: str,
+        language: str = "en",
+    ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+        """List pending-review events for a category, newest first (ignores category public visibility)."""
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                """
+                SELECT e.*,
+                       c.key AS category_key,
+                       c.name_bn AS category_name_bn,
+                       c.name_en AS category_name_en,
+                       COALESCE(d_req.title, d_en.title) AS d_title,
+                       COALESCE(d_req.short_title, d_en.short_title) AS d_short_title,
+                       COALESCE(d_req.how_to_join, d_en.how_to_join) AS d_how_to_join,
+                       COALESCE(d_req.reward_text, d_en.reward_text) AS d_reward_text,
+                       COALESCE(d_req.rank_table_json, d_en.rank_table_json) AS d_rank_table_json,
+                       COALESCE(d_req.extra_json, d_en.extra_json) AS d_extra_json
+                FROM events e
+                JOIN subcategories s ON s.id = e.subcategory_id
+                JOIN categories c ON c.id = s.category_id
+                LEFT JOIN event_details d_req
+                    ON d_req.event_id = e.id AND d_req.language = %s
+                LEFT JOIN event_details d_en
+                    ON d_en.event_id = e.id AND d_en.language = 'en'
+                WHERE c.key = %s
+                  AND e.needs_review = true
+                  AND e.status != 'deleted'
+                  AND e.is_hidden = false
+                ORDER BY e.created_at DESC, e.id DESC
+                LIMIT 100
+                """,
+                (language, str(category_key)),
+            )
+            results: list[tuple[dict[str, Any], dict[str, Any]]] = []
+            for raw_row in await cur.fetchall():
+                row = dict(raw_row)
+                detail = {
+                    "event_id": row["id"],
+                    "language": language,
+                    "title": row.pop("d_title") or "",
+                    "short_title": row.pop("d_short_title") or "",
+                    "how_to_join": row.pop("d_how_to_join") or "",
+                    "reward_text": row.pop("d_reward_text") or "",
+                    "rank_table_json": row.pop("d_rank_table_json") or [],
+                    "extra_json": row.pop("d_extra_json") or {},
+                }
+                results.append((row, detail))
+            return results
 
     async def list_active_events_by_type(self, event_type: str) -> list[dict[str, Any]]:
         async with self._tx() as conn:
@@ -1442,25 +1513,55 @@ class Database:
         top_10: list[dict[str, Any]],
         total_participants: int | None,
         total_volume: Decimal | None,
+        fetched_at: datetime | None = None,
     ) -> dict[str, Any]:
-        async with self._tx() as conn:
-            cur = await conn.execute(
-                """
-                INSERT INTO leaderboard_snapshots (
-                    event_id, snapshot_hash, top_10_json,
-                    total_participants, total_volume, fetched_at
-                )
-                VALUES (%s::uuid, %s, %s, %s, %s, now())
-                RETURNING *
-                """,
-                (
-                    _to_uuid_str(event_id),
-                    snapshot_hash,
-                    Jsonb(top_10),
-                    total_participants,
-                    total_volume,
-                ),
+        eff_fetched = (
+            fetched_at.astimezone(timezone.utc)
+            if isinstance(fetched_at, datetime) and fetched_at.tzinfo is not None
+            else (
+                fetched_at.replace(tzinfo=timezone.utc)
+                if isinstance(fetched_at, datetime)
+                else None
             )
+        )
+        async with self._tx() as conn:
+            if eff_fetched is not None:
+                cur = await conn.execute(
+                    """
+                    INSERT INTO leaderboard_snapshots (
+                        event_id, snapshot_hash, top_10_json,
+                        total_participants, total_volume, fetched_at
+                    )
+                    VALUES (%s::uuid, %s, %s, %s, %s, %s)
+                    RETURNING *
+                    """,
+                    (
+                        _to_uuid_str(event_id),
+                        snapshot_hash,
+                        Jsonb(top_10),
+                        total_participants,
+                        total_volume,
+                        eff_fetched,
+                    ),
+                )
+            else:
+                cur = await conn.execute(
+                    """
+                    INSERT INTO leaderboard_snapshots (
+                        event_id, snapshot_hash, top_10_json,
+                        total_participants, total_volume, fetched_at
+                    )
+                    VALUES (%s::uuid, %s, %s, %s, %s, now())
+                    RETURNING *
+                    """,
+                    (
+                        _to_uuid_str(event_id),
+                        snapshot_hash,
+                        Jsonb(top_10),
+                        total_participants,
+                        total_volume,
+                    ),
+                )
             row = await cur.fetchone()
             await conn.execute(
                 "UPDATE events SET updated_at = now() WHERE id = %s::uuid",
@@ -1700,6 +1801,12 @@ class Database:
                 if self._is_undefined_column_error(exc):
                     self._record_missing_column("notifications_log", "suppressed")
                     self._record_missing_column("notifications_log", "suppressed_reason")
+                elif "notifications_log_kind_check" in str(exc).lower():
+                    logger.warning(
+                        "notifications_log_kind_check missing kind=%s; re-run db/schema.sql",
+                        kind,
+                    )
+                    return
                 else:
                     raise
 

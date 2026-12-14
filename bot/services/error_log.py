@@ -597,13 +597,16 @@ class ErrorLogService:
                         kb = build_reply_keyboard(session["keyboard_rows"])
                 except Exception:  # noqa: BLE001
                     kb = None
-            await self.bot.send_message(
+            sent_alert = await self.bot.send_message(
                 chat_id=self.owner_telegram_id,
                 text=text,
                 parse_mode=ParseMode.HTML,
                 reply_markup=kb,
                 disable_web_page_preview=True,
             )
+            from bot.ui import mark_protected_notification_message
+
+            mark_protected_notification_message(self.owner_telegram_id, sent_alert)
         except Exception as exc:  # noqa: BLE001
             logger.error(
                 "Failed sending CRITICAL alert to owner: %s",

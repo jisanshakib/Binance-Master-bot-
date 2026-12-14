@@ -287,7 +287,7 @@ STRINGS: dict[str, dict[str, str]] = {
             "<b>{title}</b>\n"
             "📂 Category: {category}\n"
             "🎁 Prize Pool: {prize_pool}\n"
-            "⏰ Ends: {end_time}\n"
+            "{end_time}\n"
             "📢 {official_url}\n\n"
             "Open this category from your menu to view full details."
         ),
@@ -301,7 +301,7 @@ STRINGS: dict[str, dict[str, str]] = {
             "⏳ <b>Event Ending in ~24 Hours!</b>\n\n"
             "<b>{title}</b>\n"
             "🎁 Prize Pool: {prize_pool}\n"
-            "⏰ Ends: {end_time}\n"
+            "{end_time}\n"
             "📢 {official_url}\n\n"
             "Open this event from your menu for full details."
         ),
@@ -320,7 +320,39 @@ STRINGS: dict[str, dict[str, str]] = {
         "btn_panel_lang": "🌐 Language: বাংলা / English",
         "admin_text_fallback_note": "Use the panel buttons below:",
         "btn_admin_all_events": "📋 All Events",
-        "btn_admin_needs_review": "⚠️ Needs Review ({count})",
+        "btn_admin_needs_review": "⏳ Pending Review ({count})",
+        "rev_cats_title": "⏳ <b>Pending Review ({total})</b>\nSelect a category to review flagged events:",
+        "rev_cat_list_title": "⏳ <b>{category} — Pending Review ({count})</b>\nSelect an event to inspect, complete, or manage:",
+        "rev_cat_empty": "⏳ <b>{category} — Pending Review (0)</b>\nNo pending events in this category.",
+        "rev_card_template": (
+            "⚠️ <b>{title}</b>\n"
+            "Category: <b>{category}</b> · Type: <b>{event_type}</b>\n"
+            "<b>Reason:</b> {reason}\n"
+            "{official_link}"
+        ),
+        "rev_link_missing": "🔗 Official Link: <i>Missing or invalid official Binance link</i>",
+        "btn_rev_complete_publish": "✏️ Complete info & Publish",
+        "btn_rev_publish_now": "✅ Publish Now",
+        "btn_rev_hide": "👁️ Hide",
+        "btn_rev_delete": "🗑️ Delete",
+        "btn_rev_back": "⬅️ Back",
+        "rev_complete_header": (
+            "✏️ <b>Complete info &amp; Publish</b>\n"
+            "<b>{title}</b>\n\n"
+            "{fields_summary}\n\n"
+            "{checklist_block}"
+        ),
+        "rev_checklist_blocked": "❌ <b>Cannot publish yet — fix remaining issue(s):</b>\n{errors}",
+        "rev_checklist_ready": "✅ <b>Pre-publish checklist passed!</b> Tap <b>Publish Now</b> to publish.",
+        "rev_published_ok": "✅ Event published and removed from Pending Review!",
+        "rev_hidden_ok": "👁️ Event hidden and removed from Pending Review.",
+        "rev_deleted_ok": "🗑️ Event deleted and removed from Pending Review.",
+        "admin_notif_pending_review": (
+            "⏳ <b>New event pending review</b>\n"
+            "<b>{title}</b> · {category}\n"
+            "<b>Reason:</b> {reason}"
+        ),
+        "btn_admin_open_review_card": "🔍 Review: {short_title}",
         "btn_admin_manual_add": "➕ Add Event Manually",
         "btn_admin_manage_admins": "👥 Manage Admins",
         "btn_admin_stats": "📊 Stats",
@@ -1026,7 +1058,7 @@ STRINGS: dict[str, dict[str, str]] = {
             "<b>{title}</b>\n"
             "📂 ক্যাটাগরি: {category}\n"
             "🎁 প্রাইজ পুল: {prize_pool}\n"
-            "⏰ শেষ: {end_time}\n"
+            "{end_time}\n"
             "📢 {official_url}\n\n"
             "বিস্তারিত দেখতে আপনার মেনু থেকে এই ক্যাটাগরি খুলুন।"
         ),
@@ -1040,7 +1072,7 @@ STRINGS: dict[str, dict[str, str]] = {
             "⏳ <b>ইভেন্ট প্রায় ২৪ ঘণ্টায় শেষ হচ্ছে!</b>\n\n"
             "<b>{title}</b>\n"
             "🎁 প্রাইজ পুল: {prize_pool}\n"
-            "⏰ শেষ: {end_time}\n"
+            "{end_time}\n"
             "📢 {official_url}\n\n"
             "বিস্তারিত দেখতে আপনার মেনু থেকে ইভেন্টটি খুলুন।"
         ),
@@ -1059,7 +1091,39 @@ STRINGS: dict[str, dict[str, str]] = {
         "btn_panel_lang": "🌐 ভাষা: বাংলা / English",
         "admin_text_fallback_note": "নিচের প্যানেল বাটনগুলো ব্যবহার করুন:",
         "btn_admin_all_events": "📋 সব ইভেন্ট",
-        "btn_admin_needs_review": "⚠️ রিভিউ প্রয়োজন ({count})",
+        "btn_admin_needs_review": "⏳ রিভিউ বাকি ({count})",
+        "rev_cats_title": "⏳ <b>রিভিউ বাকি ({total})</b>\nফ্ল্যাগ করা ইভেন্টগুলো দেখতে একটি ক্যাটাগরি বেছে নিন:",
+        "rev_cat_list_title": "⏳ <b>{category} — রিভিউ বাকি ({count})</b>\nযাচাই, তথ্য সম্পূর্ণ বা পরিচালনা করতে একটি ইভেন্ট বেছে নিন:",
+        "rev_cat_empty": "⏳ <b>{category} — রিভিউ বাকি (0)</b>\nএই ক্যাটাগরিতে কোনো ইভেন্ট রিভিউয়ের জন্য বাকি নেই।",
+        "rev_card_template": (
+            "⚠️ <b>{title}</b>\n"
+            "ক্যাটাগরি: <b>{category}</b> · ধরন: <b>{event_type}</b>\n"
+            "<b>কারণ:</b> {reason}\n"
+            "{official_link}"
+        ),
+        "rev_link_missing": "🔗 অফিসিয়াল লিংক: <i>সঠিক অফিসিয়াল বাইন্যান্স লিংক পাওয়া যায়নি</i>",
+        "btn_rev_complete_publish": "✏️ তথ্য সম্পূর্ণ ও পাবলিশ",
+        "btn_rev_publish_now": "✅ এখনই পাবলিশ করুন",
+        "btn_rev_hide": "👁️ লুকান",
+        "btn_rev_delete": "🗑️ ডিলিট",
+        "btn_rev_back": "⬅️ পিছনে",
+        "rev_complete_header": (
+            "✏️ <b>তথ্য সম্পূর্ণ ও পাবলিশ</b>\n"
+            "<b>{title}</b>\n\n"
+            "{fields_summary}\n\n"
+            "{checklist_block}"
+        ),
+        "rev_checklist_blocked": "❌ <b>এখনও পাবলিশ করা যাবে না — বাকি সমস্যাগুলো ঠিক করুন:</b>\n{errors}",
+        "rev_checklist_ready": "✅ <b>সব প্রি-পাবলিশ চেক সম্পন্ন হয়েছে!</b> পাবলিশ করতে <b>এখনই পাবলিশ করুন</b> ট্যাপ করুন।",
+        "rev_published_ok": "✅ ইভেন্টটি পাবলিশ হয়েছে এবং রিভিউ তালিকা থেকে সরানো হয়েছে!",
+        "rev_hidden_ok": "👁️ ইভেন্টটি লুকানো হয়েছে এবং রিভিউ তালিকা থেকে সরানো হয়েছে।",
+        "rev_deleted_ok": "🗑️ ইভেন্টটি ডিলিট করে রিভিউ তালিকা থেকে সরানো হয়েছে।",
+        "admin_notif_pending_review": (
+            "⏳ <b>রিভিউয়ের জন্য নতুন ইভেন্ট</b>\n"
+            "<b>{title}</b> · {category}\n"
+            "<b>কারণ:</b> {reason}"
+        ),
+        "btn_admin_open_review_card": "🔍 রিভিউ: {short_title}",
         "btn_admin_manual_add": "➕ ম্যানুয়ালি ইভেন্ট যোগ করুন",
         "btn_admin_manage_admins": "👥 অ্যাডমিন পরিচালনা",
         "btn_admin_stats": "📊 পরিসংখ্যান",

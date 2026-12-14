@@ -496,11 +496,65 @@ def _parse_spot_rank_table(body: str, prize_token: str) -> tuple[list[dict[str, 
     return rank_rows, sprint_rounds
 
 
-def _parse_early_bird_table(body: str) -> list[dict[str, str]]:
-    """Parse Early Bird Boost multipliers directly from THIS announcement (§4B).
+_EARLY_BIRD_DAY_CELL_RE = re.compile(
+    r"^("
+    r"Days?\s+\d+(?:\s*[-–—]\s*(?:Days?\s+)?\d+|\s*\+|\s+(?:onwards|and\s+after))?"
+    r"|After\s+Days?\s+\d+"
+    r"|Thereafter"
+    r"|Remaining\s+days?"
+    r"|Rest\s+of\s+(?:the\s+)?(?:round|campaign|event|period)"
+    r")$",
+    re.IGNORECASE,
+)
+_EARLY_BIRD_INLINE_RE = re.compile(
+    r"("
+    r"Days?\s+\d+(?:\s*[-–—]\s*(?:Days?\s+)?\d+|\s*\+|\s+(?:onwards|and\s+after))?"
+    r"|After\s+Days?\s+\d+"
+    r"|Thereafter"
+    r"|Remaining\s+days?"
+    r"|Rest\s+of\s+(?:the\s+)?(?:round|campaign|event|period)"
+    r")\s*[:|\-–—]\s*([0-9]+(?:\.[0-9]+)?x)\b",
+    re.IGNORECASE,
+)
+_EARLY_BIRD_SECTION_HINT_RE = re.compile(
+    r"(?:early[\s-]*bird(?:\s+boost)?(?:\s+multiplier)?|volume\s+(?:count\s+)?multiplier|trading\s+volume\s+multiplier|multiplier\s+schedule)",
+    re.IGNORECASE,
+)
 
-    Supports both inline ('Day 1-2: 2.0x', 'Days 1-2: 2x') and 3-column live CMS tables
-    ('Day 1 | 1st STRN ... | 2.0x |').
+
+def _extract_early_bird_raw_section(body: str) -> str | None:
+    """Extract raw Early Bird / volume multiplier section text when announcement mentions a schedule."""
+    lines = [ln.strip() for ln in body.splitlines()]
+    for idx, ln in enumerate(lines):
+        if not ln:
+            continue
+        if _EARLY_BIRD_SECTION_HINT_RE.search(ln):
+            # Collect heading line plus up to 5 subsequent non-empty relevant lines (max 320 chars)
+            snippet: list[str] = [ln]
+            for nxt in lines[idx + 1 : idx + 7]:
+                if not nxt:
+                    if len(snippet) >= 2:
+                        break
+                    continue
+                if re.match(r"^(?:notes?|terms\s*&?\s*conditions|how\s+to|reward\s+distribution|disclaimer)\b", nxt, re.IGNORECASE):
+                    break
+                snippet.append(nxt)
+                if sum(len(s) for s in snippet) >= 280:
+                    break
+            raw = "\n".join(snippet).strip()
+            if len(raw) > 320:
+                raw = raw[:317].rstrip() + "..."
+            return raw
+    return None
+
+
+def _parse_early_bird_table(body: str) -> list[dict[str, str]]:
+    """Parse ALL Early Bird Boost multiplier steps directly from THIS announcement (§4B).
+
+    Supports:
+      - Pipe-delimited CMS tables ('Day 1 | ... | 2.0x |', 'Thereafter | ... | 1.0x |')
+      - Inline spans ('Day 1-2: 2.0x', 'Day 3-4: 1.75x', 'Day 7: 1.25x', 'Thereafter: 1.0x', 'Day 8+: 1.0x')
+    Never invents or interpolates missing steps.
     """
     rows: list[dict[str, str]] = []
     seen_days: set[str] = set()
@@ -512,11 +566,7 @@ def _parse_early_bird_table(body: str) -> list[dict[str, str]]:
         if "|" in line:
             cells = [c.strip() for c in line.split("|") if c.strip()]
             if len(cells) >= 2:
-                dm = re.match(
-                    r"^(Days?\s+\d+(?:\s*[-–—]\s*(?:Days?\s+)?\d+)?)$",
-                    cells[0],
-                    re.IGNORECASE,
-                )
+                dm = _EARLY_BIRD_DAY_CELL_RE.match(cells[0])
                 if dm:
                     mult_m = re.search(r"([0-9]+(?:\.[0-9]+)?x)\b", cells[-1], re.IGNORECASE)
                     if mult_m:
@@ -528,12 +578,8 @@ def _parse_early_bird_table(body: str) -> list[dict[str, str]]:
                         continue
     if rows:
         return rows
-    # 2. Inline pattern: "Day 1: 2.0x", "Day 1-2: 2.0x", "Days 1–2: 2x", "Day 3–4 | 1.8x"
-    for m in re.finditer(
-        r"(Days?\s+\d+(?:\s*[-–—]\s*(?:Days?\s+)?\d+)?)\s*[:|\-–—]\s*([0-9]+(?:\.[0-9]+)?x)",
-        body,
-        re.IGNORECASE,
-    ):
+    # 2. Inline pattern: "Day 1: 2.0x", "Day 1-2: 2.0x", "Day 3-4: 1.75x", "Thereafter: 1.0x", "Day 8+: 1.0x"
+    for m in _EARLY_BIRD_INLINE_RE.finditer(body):
         day_label = re.sub(r"\s+", " ", m.group(1).strip())
         mult = m.group(2).lower()
         if day_label.lower() not in seen_days:
@@ -1303,6 +1349,8 @@ def parse_announcement_to_candidate(
             per_winner = f"{_fmt_plain_decimal(stated_per_winner_dec)} {tok}"
 
         early_bird = _parse_early_bird_table(body)
+        early_bird_raw = _extract_early_bird_raw_section(body)
+        early_bird_unparsable = bool(early_bird_raw and not early_bird)
         rising_m = (
             re.search(r"Eligible\s+Rising\s+Traders[^\n]{0,260}", body, re.IGNORECASE)
             or re.search(r"rising\s+trader[^\n]{0,220}(?:\d+(?:\.\d+)?x|cap)[^\n]{0,120}", body, re.IGNORECASE)
@@ -1367,6 +1415,8 @@ def parse_announcement_to_candidate(
             ),
             "what_counts": " ".join(what_counts_parts) if what_counts_parts else None,
             "early_bird_multipliers": early_bird,
+            "early_bird_raw_text": early_bird_raw if early_bird_unparsable else None,
+            "early_bird_unparsable": early_bird_unparsable,
             "rising_trader_boost": rising_text,
             "rising_trader_multiplier": rising_mult,
             "rising_trader_cap": rising_cap,

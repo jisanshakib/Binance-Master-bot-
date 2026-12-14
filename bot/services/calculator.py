@@ -23,6 +23,7 @@ from bot.formatting import (
     format_reward_estimate,
     format_usd_amount,
     format_usd_value,
+    parse_alpha_multiplier_steps,
 )
 from bot.i18n import normalize_lang
 from bot.services.prices import TokenPriceQuote, is_stablecoin_token
@@ -361,9 +362,10 @@ class AlphaDaySpan:
     """Single Early Bird day span parsed from announcement schedule."""
 
     start_day: int
-    end_day: int
+    end_day: int | None
     multiplier: Decimal
     multiplier_label: str
+    kind: str = "days"  # "days" | "day_plus" | "thereafter"
 
 
 @dataclass(frozen=True)
@@ -405,9 +407,22 @@ def _fmt_mult_clean(dec: Decimal) -> str:
 def parse_alpha_early_bird_spans(
     rows: list[Any] | None,
 ) -> list[AlphaDaySpan]:
-    """Parse & merge contiguous Early Bird multiplier rows into ordered AlphaDaySpan list."""
+    """Parse & merge contiguous Early Bird multiplier rows using the shared full schedule parser."""
     if not rows:
         return []
+    steps, ok = parse_alpha_multiplier_steps(rows)
+    if ok and steps:
+        return [
+            AlphaDaySpan(
+                start_day=int(s["start_day"]),
+                end_day=int(s["end_day"]) if s["end_day"] is not None else None,
+                multiplier=s["multiplier"],
+                multiplier_label=s["multiplier_str"],
+                kind=str(s["kind"]),
+            )
+            for s in steps
+        ]
+    # Fallback: skip unparsable rows individually only if partial valid rows exist
     raw_spans: list[tuple[int, int, Decimal, str]] = []
     for item in rows:
         if isinstance(item, dict):
@@ -438,7 +453,7 @@ def parse_alpha_early_bird_spans(
     raw_spans.sort(key=lambda x: (x[0], x[1]))
     merged: list[AlphaDaySpan] = []
     for d1, d2, m_dec, m_lbl in raw_spans:
-        if merged and merged[-1].multiplier == m_dec and d1 == merged[-1].end_day + 1:
+        if merged and merged[-1].multiplier == m_dec and merged[-1].end_day is not None and d1 == merged[-1].end_day + 1:
             prev = merged[-1]
             merged[-1] = AlphaDaySpan(
                 start_day=prev.start_day,
@@ -531,10 +546,18 @@ def calculate_alpha_effective_volume_single(
     if actual_volume_usd < 0 or not actual_volume_usd.is_finite():
         raise ValueError("actual_volume_usd must be non-negative")
     eb_mult = Decimal("1")
+    eb_lbl: str | None = None
     for span in ctx.day_spans:
-        if span.start_day <= int(day_number) <= span.end_day:
+        if span.end_day is not None:
+            if span.start_day <= int(day_number) <= span.end_day:
+                eb_mult = span.multiplier
+                eb_lbl = span.multiplier_label
+                break
+        elif int(day_number) >= span.start_day:
             eb_mult = span.multiplier
+            eb_lbl = span.multiplier_label
             break
+    eff_eb_lbl = eb_lbl or _fmt_mult_clean(eb_mult)
 
     base_eff = actual_volume_usd * eb_mult
     if not is_rising_trader or ctx.rising_boost_rate is None:
@@ -542,7 +565,7 @@ def calculate_alpha_effective_volume_single(
             actual_volume_usd=actual_volume_usd,
             day_number=int(day_number),
             early_bird_multiplier=eb_mult,
-            early_bird_label=_fmt_mult_clean(eb_mult),
+            early_bird_label=eff_eb_lbl,
             is_rising_trader=False,
             base_effective_usd=base_eff,
             boost_component_usd=Decimal("0"),
@@ -561,7 +584,7 @@ def calculate_alpha_effective_volume_single(
             actual_volume_usd=actual_volume_usd,
             day_number=int(day_number),
             early_bird_multiplier=eb_mult,
-            early_bird_label=_fmt_mult_clean(eb_mult),
+            early_bird_label=eff_eb_lbl,
             is_rising_trader=True,
             base_effective_usd=base_eff,
             boost_component_usd=boost_comp,
@@ -579,7 +602,7 @@ def calculate_alpha_effective_volume_single(
         actual_volume_usd=actual_volume_usd,
         day_number=int(day_number),
         early_bird_multiplier=eb_mult,
-        early_bird_label=_fmt_mult_clean(eb_mult),
+        early_bird_label=eff_eb_lbl,
         is_rising_trader=True,
         base_effective_usd=base_eff,
         boost_component_usd=max_boost,

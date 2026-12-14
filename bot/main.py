@@ -1078,12 +1078,15 @@ async def run_application_resilient(
                     f"Polling is now live and healthy."
                 )
                 try:
-                    await bot_obj.send_message(
+                    sent_rec = await bot_obj.send_message(
                         chat_id=int(owner_id),
                         text=alert_text,
                         parse_mode="HTML",
                         disable_web_page_preview=True,
                     )
+                    from bot.ui import mark_protected_notification_message
+
+                    mark_protected_notification_message(int(owner_id), sent_rec)
                     stats["owner_alert_sent"] = True
                 except Exception as alert_exc:  # noqa: BLE001
                     logger.warning(

@@ -1,7 +1,7 @@
 -- ============================================================================
 -- Binance Events Telegram Bot — ONE Complete Database SQL File (db/schema.sql)
 -- ============================================================================
--- Schema Version : 1.11.2
+-- Schema Version : 1.14.0
 -- Last Updated   : 2026-12-14 (baseline 2026-12-13)
 --
 -- WHAT THIS FILE IS (Simple Guide):
@@ -159,7 +159,7 @@ CREATE TABLE IF NOT EXISTS public.notifications_log (
     kind text NOT NULL CHECK (
         kind IN (
             'new_event', 'leaderboard', 'ending_soon', 'ended',
-            'countdown', 'final_leaderboard',
+            'countdown', 'final_leaderboard', 'pending_review',
             'alpha_round_start', 'alpha_mult_drop', 'alpha_round_end', 'alpha_claim_deadline',
             'alpha_claim_live', 'alpha_claim_phase', 'alpha_claim_ending'
         )
@@ -373,11 +373,17 @@ ALTER TABLE public.notifications_log
     ADD CONSTRAINT notifications_log_kind_check CHECK (
         kind IN (
             'new_event', 'leaderboard', 'ending_soon', 'ended',
-            'countdown', 'final_leaderboard',
+            'countdown', 'final_leaderboard', 'pending_review',
             'alpha_round_start', 'alpha_mult_drop', 'alpha_round_end', 'alpha_claim_deadline',
             'alpha_claim_live', 'alpha_claim_phase', 'alpha_claim_ending'
         )
     );
+
+-- Safe idempotent backfill for legacy needs_review events flagged before review_reason tracking
+UPDATE public.events
+SET review_reason = 'flagged before reason tracking — check details'
+WHERE needs_review = true
+  AND (review_reason IS NULL OR btrim(review_reason) = '');
 
 ALTER TABLE public.error_logs
     DROP CONSTRAINT IF EXISTS error_logs_severity_check;
@@ -490,6 +496,10 @@ CREATE INDEX IF NOT EXISTS idx_audit_log_created_at
 
 CREATE INDEX IF NOT EXISTS idx_events_end_at
     ON public.events (end_at);
+
+CREATE INDEX IF NOT EXISTS idx_events_needs_review_subcat_created
+    ON public.events (subcategory_id, created_at DESC, id DESC)
+    WHERE needs_review = true AND status != 'deleted' AND is_hidden = false;
 
 CREATE INDEX IF NOT EXISTS idx_event_retention_tombstones_url_rtrim
     ON public.event_retention_tombstones (lower(rtrim(official_url, '/')))

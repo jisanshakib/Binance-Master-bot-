@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import weakref
+from collections import OrderedDict
 from datetime import datetime, timezone
 from typing import Any
 
@@ -25,6 +26,60 @@ _SIMPLE_TAG_RE = re.compile(r"<(/?)(b|i|u|s|code|pre|a)\b[^>]*>", re.IGNORECASE)
 # Per-user screen transition locks (reclaimed automatically when idle) so rapid taps
 # serialize cleanly and never leave orphan bot screen messages.
 _USER_SCREEN_LOCKS: "weakref.WeakValueDictionary[int, asyncio.Lock]" = weakref.WeakValueDictionary()
+
+# Bounded registry of protected notification message IDs (new-event, leaderboard,
+# ending-soon, ended, alpha alerts, admin pending-review alerts, owner alerts).
+# Screen-replace and user-message cleanup MUST NEVER delete any protected message ID.
+_PROTECTED_NOTIF_MAX_USERS = 10_000
+_PROTECTED_NOTIF_MAX_PER_USER = 500
+_PROTECTED_NOTIFICATION_MSG_IDS: "OrderedDict[int, OrderedDict[int, None]]" = OrderedDict()
+
+
+def mark_protected_notification_message(chat_id: int, sent_msg_or_id: Any) -> int | None:
+    """Register a sent notification message ID so single-screen cleanup NEVER deletes it."""
+    if sent_msg_or_id is None:
+        return None
+    if isinstance(sent_msg_or_id, int) and not isinstance(sent_msg_or_id, bool):
+        mid: int | None = int(sent_msg_or_id)
+    else:
+        mid = _extract_sent_message_id(sent_msg_or_id)
+    if mid is None:
+        return None
+    cid = int(chat_id)
+    bucket = _PROTECTED_NOTIFICATION_MSG_IDS.get(cid)
+    if bucket is None:
+        while len(_PROTECTED_NOTIFICATION_MSG_IDS) >= _PROTECTED_NOTIF_MAX_USERS:
+            _PROTECTED_NOTIFICATION_MSG_IDS.popitem(last=False)
+        bucket = OrderedDict()
+        _PROTECTED_NOTIFICATION_MSG_IDS[cid] = bucket
+    else:
+        _PROTECTED_NOTIFICATION_MSG_IDS.move_to_end(cid)
+    bucket[mid] = None
+    bucket.move_to_end(mid)
+    while len(bucket) > _PROTECTED_NOTIF_MAX_PER_USER:
+        bucket.popitem(last=False)
+    return mid
+
+
+def is_protected_notification_message(
+    chat_id: int,
+    message_id: int | None,
+    *,
+    session: dict[str, Any] | None = None,
+) -> bool:
+    """Return True if message_id belongs to a protected notification that must never be deleted."""
+    if message_id is None:
+        return False
+    cid = int(chat_id)
+    mid = int(message_id)
+    bucket = _PROTECTED_NOTIFICATION_MSG_IDS.get(cid)
+    if bucket is not None and mid in bucket:
+        return True
+    if session and isinstance(session.get("state_json"), dict):
+        saved_ids = session["state_json"].get("_protected_notif_msg_ids") or []
+        if mid in saved_ids:
+            return True
+    return False
 
 
 def _get_user_screen_lock(user_id: int) -> asyncio.Lock:
@@ -117,29 +172,95 @@ async def _load_raw_user_session(
         return None
 
 
-async def _safe_delete_screen_message(bot: Any, chat_id: int, message_id: int) -> bool:
-    """Delete an older bot screen message silently; ignore already-deleted/48h/Telegram errors."""
+async def _safe_delete_screen_message(
+    bot: Any,
+    chat_id: int,
+    message_id: int,
+    *,
+    session: dict[str, Any] | None = None,
+    kind: str = "screen",
+) -> bool:
+    """Delete an older bot screen or user nav message silently; skip protected notifications; log failures at INFO."""
     if bot is None or not hasattr(bot, "delete_message"):
+        return False
+    if is_protected_notification_message(chat_id, message_id, session=session):
+        logger.info(
+            "Skipped deleting protected notification message (chat_id=%s msg_id=%s)",
+            chat_id,
+            message_id,
+        )
         return False
     try:
         await bot.delete_message(chat_id=chat_id, message_id=int(message_id))
         return True
     except (BadRequest, Forbidden, TelegramError) as exc:
-        logger.debug(
-            "Ignored screen delete failure (chat_id=%s msg_id=%s): %s",
+        logger.info(
+            "Skipped %s delete (chat_id=%s msg_id=%s): %s",
+            kind,
             chat_id,
             message_id,
             exc,
         )
         return False
     except Exception as exc:  # noqa: BLE001
-        logger.debug(
-            "Ignored unexpected screen delete error (chat_id=%s msg_id=%s): %s",
+        logger.info(
+            "Skipped %s delete after unexpected error (chat_id=%s msg_id=%s): %s",
+            kind,
             chat_id,
             message_id,
             type(exc).__name__,
         )
         return False
+
+
+def _is_private_chat(update: Any) -> bool:
+    chat = getattr(update, "effective_chat", None)
+    if chat is None:
+        return True
+    ctype = getattr(chat, "type", None)
+    if ctype is None:
+        return True
+    return str(ctype).lower() == "private"
+
+
+async def _safe_delete_user_trigger_message(
+    update: Any,
+    bot: Any,
+    chat_id: int,
+    *,
+    keep_message_id: int | None,
+    now_utc: datetime,
+    session: dict[str, Any] | None = None,
+) -> bool:
+    """Delete the user's own navigation/consumed-input message in private chat (<48h, never protected)."""
+    if not _is_private_chat(update):
+        return False
+    msg = getattr(update, "effective_message", None)
+    if msg is None or getattr(msg, "_bot_deleted_trigger", False):
+        return False
+    user_mid = _extract_sent_message_id(msg)
+    if user_mid is None or user_mid == keep_message_id:
+        return False
+    msg_date = _ensure_utc(getattr(msg, "date", None))
+    if not _is_within_delete_window(msg_date, now_utc):
+        logger.info(
+            "Skipped deleting user message msg_id=%s in chat_id=%s (>=48h Telegram limit)",
+            user_mid,
+            chat_id,
+        )
+        return False
+    ok = await _safe_delete_screen_message(
+        bot,
+        chat_id,
+        user_mid,
+        session=session,
+        kind="user_nav",
+    )
+    try:
+        setattr(msg, "_bot_deleted_trigger", True)
+    except Exception:  # noqa: BLE001
+        pass
+    return ok
 
 
 def _resolve_chat_id(update: Any, user_id: int) -> int:
@@ -245,20 +366,28 @@ async def _delete_previous_screen_messages(
     candidates: list[tuple[int, datetime | None]],
     keep_message_id: int | None,
     now_utc: datetime,
+    session: dict[str, Any] | None = None,
 ) -> None:
     seen: set[int] = set()
     for mid, sent_at in candidates:
         if mid is None or mid == keep_message_id or mid in seen:
             continue
         seen.add(mid)
-        if not _is_within_delete_window(sent_at, now_utc):
-            logger.debug(
-                "Skipping delete of screen msg_id=%s in chat_id=%s (>=48h Telegram limit)",
+        if is_protected_notification_message(chat_id, mid, session=session):
+            logger.info(
+                "Skipped deleting protected notification msg_id=%s in chat_id=%s",
                 mid,
                 chat_id,
             )
             continue
-        await _safe_delete_screen_message(bot, chat_id, mid)
+        if not _is_within_delete_window(sent_at, now_utc):
+            logger.info(
+                "Skipped deleting screen msg_id=%s in chat_id=%s (>=48h Telegram limit)",
+                mid,
+                chat_id,
+            )
+            continue
+        await _safe_delete_screen_message(bot, chat_id, mid, session=session, kind="screen")
 
 
 def _close_open_html_tags(snippet: str) -> str:
@@ -519,6 +648,7 @@ async def show_screen(
     one_time: bool = False,
     parse_mode: str | None = ParseMode.HTML,
     prefer_edit: bool = False,
+    delete_user_message: bool = True,
     now_utc: datetime | None = None,
 ) -> Any:
     """Single-screen navigation (switchable via SINGLE_SCREEN_ENABLED env kill-switch).
@@ -614,6 +744,15 @@ async def show_screen(
                     session.pop("_prev_extra_screen_msgs", None)
                     if cache is not None:
                         cache.set_session(user_id, session)
+                    if delete_user_message:
+                        await _safe_delete_user_trigger_message(
+                            update,
+                            bot,
+                            chat_id,
+                            keep_message_id=prev_mid,
+                            now_utc=now_dt,
+                            session=session,
+                        )
                     return edited_msg
 
         # Capture any cached previous screen ID as fallback for minimal mock DBs (0 DB reads)
@@ -688,6 +827,17 @@ async def show_screen(
                 candidates=to_delete,
                 keep_message_id=new_mid,
                 now_utc=now_dt,
+                session=session,
+            )
+
+        if delete_user_message:
+            await _safe_delete_user_trigger_message(
+                update,
+                bot,
+                chat_id,
+                keep_message_id=new_mid,
+                now_utc=now_dt,
+                session=session,
             )
 
         return sent_msg
@@ -699,6 +849,7 @@ async def send_transient_screen(
     text: str,
     *,
     parse_mode: str | None = ParseMode.HTML,
+    delete_user_message: bool = False,
     now_utc: datetime | None = None,
 ) -> Any:
     """Replace current bot screen with a transient progress or validation prompt WITHOUT changing session screen/button_map."""
@@ -749,6 +900,16 @@ async def send_transient_screen(
                 candidates=to_delete,
                 keep_message_id=new_mid,
                 now_utc=now_dt,
+                session=prev_session,
+            )
+        if delete_user_message:
+            await _safe_delete_user_trigger_message(
+                update,
+                bot,
+                chat_id,
+                keep_message_id=new_mid,
+                now_utc=now_dt,
+                session=prev_session,
             )
 
         if db is not None and new_mid is not None and hasattr(db, "update_user_session_screen_message"):

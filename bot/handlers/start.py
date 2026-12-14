@@ -23,7 +23,12 @@ from bot.security import (
     get_configured_owner_id,
     resolve_user_role,
 )
-from bot.ui import load_user_session, show_screen, track_extra_screen_message
+from bot.ui import (
+    load_user_session,
+    mark_protected_notification_message,
+    show_screen,
+    track_extra_screen_message,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -200,12 +205,13 @@ async def enforce_rate_limit(
                 violations=decision.violation_count,
             )
             try:
-                await bot.send_message(
+                sent_owner_alert = await bot.send_message(
                     chat_id=owner_id,
                     text=alert_text,
                     parse_mode=ParseMode.HTML,
                     disable_web_page_preview=True,
                 )
+                mark_protected_notification_message(owner_id, sent_owner_alert)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Failed sending 24h rate-limit owner alert: %s", type(exc).__name__)
 
