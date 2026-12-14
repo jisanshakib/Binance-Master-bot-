@@ -2071,6 +2071,183 @@ def parse_announcement_to_candidate(
     )
 
 
+# Live-verified curated fallback ONLY for exact (article_code, landing_url) pairs whose
+# official Binance landing page is AWS WAF-gated (HTTP 202) to non-browser clients.
+# Precedence: live fetched data ALWAYS wins; manual/locked owner edits ALWAYS win;
+# any conflict between live announcement fields and curated fallback routes to Pending Review.
+VERIFIED_DEFI_CAMPAIGN_FALLBACKS: dict[tuple[str, str], dict[str, Any]] = {
+    (
+        "a083ee130bf34f3cb36d00364a8e3351",
+        "https://www.binance.com/en/events/rwa-season-defi",
+    ): {
+        "start_at": datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc),
+        "end_at": datetime(2027, 1, 29, 23, 59, 59, tzinfo=timezone.utc),
+        "prize_pool_text": "1,000,000 USD",
+        "prize_pool_amount": Decimal("1000000"),
+        "prize_token": "USD",
+        "protocol": "Bitwise, Ember, Plume, BlackOpal, FALX",
+        "lock_period": "Hold receipt tokens for at least 1 hour in a backed-up Binance Keyless Wallet",
+        "redemption_rules": None,
+        "equal_share_scope": "partial",
+        "is_equal_share": False,
+        "reward_mechanic": "mixed",
+        "sessions": [
+            {
+                "name": "Session 1: Ember + Bitwise",
+                "protocol": "Ember + Bitwise",
+                "deposit_token": "USDC",
+                "min_deposit": "100 USDC",
+                "reward_pool": "300,000 USDC",
+                "apy": None,
+                "lock_period": "60 days",
+                "redemption_rules": None,
+                "receipt_token_symbol": "PPLUS",
+                "is_equal_share": False,
+                "reward_mechanic": "apr_boost",
+                "start_at": "2026-12-01T00:00:00Z",
+                "end_at": "2027-01-29T23:59:59Z",
+            },
+            {
+                "name": "Session 2: Plume BlackOpal",
+                "protocol": "Plume + BlackOpal",
+                "deposit_token": "USDT",
+                "min_deposit": "100 USDT",
+                "reward_pool": "$350,000 BNB",
+                "apy": None,
+                "lock_period": "60 days",
+                "redemption_rules": None,
+                "receipt_token_symbol": "nOPAL",
+                "is_equal_share": False,
+                "reward_mechanic": "apr_boost",
+                "start_at": "2026-12-01T00:00:00Z",
+                "end_at": "2027-01-29T23:59:59Z",
+            },
+            {
+                "name": "Session 3: Plume FALX",
+                "protocol": "Plume + FALX",
+                "deposit_token": "USDC",
+                "min_deposit": "100 USDC",
+                "reward_pool": "$50,000 BNB",
+                "apy": None,
+                "lock_period": None,
+                "redemption_rules": None,
+                "receipt_token_symbol": "nFXCF",
+                "is_equal_share": True,
+                "reward_mechanic": "equal_share",
+                "start_at": "2026-12-01T00:00:00Z",
+                "end_at": "2027-01-29T23:59:59Z",
+            },
+        ],
+    },
+}
+
+
+def apply_verified_defi_fallback(
+    article_code: str,
+    landing_url: str | None,
+    cand: EventCandidate | None,
+) -> EventCandidate | None:
+    """Apply curated verified DeFi fallback ONLY when keyed by exact (article_code, landing_url)
+    and live fetch failed. Live data ALWAYS wins; conflicts route strictly to Pending Review.
+    """
+    if cand is None or cand.event_type != "defi" or not landing_url:
+        return cand
+    norm_landing = landing_url.strip().rstrip("/").lower()
+    fb = VERIFIED_DEFI_CAMPAIGN_FALLBACKS.get((str(article_code).strip(), norm_landing))
+    if fb is None:
+        return cand
+
+    extra = dict(cand.detail_en.get("extra_json") or {})
+    # Check for conflicts between live-parsed announcement fields and curated fallback
+    conflicts: list[str] = []
+    if (
+        cand.prize_pool_amount is not None
+        and fb["prize_pool_amount"] is not None
+        and cand.prize_pool_amount != fb["prize_pool_amount"]
+    ):
+        conflicts.append(
+            f"live pool {cand.prize_pool_amount} != fallback {fb['prize_pool_amount']}"
+        )
+    if cand.start_at is not None and cand.start_at.date() != fb["start_at"].date():
+        conflicts.append(
+            f"live start {cand.start_at.date()} != fallback {fb['start_at'].date()}"
+        )
+    if cand.end_at is not None and cand.end_at.date() != fb["end_at"].date():
+        conflicts.append(
+            f"live end {cand.end_at.date()} != fallback {fb['end_at'].date()}"
+        )
+    live_sessions = extra.get("sessions") if isinstance(extra.get("sessions"), list) else []
+    if live_sessions and len(live_sessions) != len(fb["sessions"]):
+        conflicts.append(
+            f"live session count {len(live_sessions)} != fallback {len(fb['sessions'])}"
+        )
+
+    if conflicts:
+        # Never silently override conflicting live data — route cleanly to Pending Review
+        extra["fallback_conflict"] = True
+        extra["fallback_conflict_reason"] = "; ".join(conflicts)
+        new_detail_en = {**cand.detail_en, "extra_json": extra}
+        return EventCandidate(
+            source=cand.source,
+            source_event_id=cand.source_event_id,
+            event_type=cand.event_type,
+            start_at=cand.start_at,
+            end_at=cand.end_at,
+            prize_pool_text=cand.prize_pool_text,
+            prize_pool_amount=cand.prize_pool_amount,
+            prize_token=cand.prize_token,
+            official_url=cand.official_url,
+            detail_en=new_detail_en,
+            detail_bn=cand.detail_bn,
+            is_manual=cand.is_manual,
+            leaderboard_url=cand.leaderboard_url,
+            defi_vault=cand.defi_vault,
+        )
+
+    import copy
+
+    extra["protocol"] = fb["protocol"]
+    extra["deposit_token"] = None
+    extra["min_deposit"] = None
+    extra["lock_period"] = fb["lock_period"]
+    extra["redemption_rules"] = None
+    extra["dates_missing"] = False
+    extra["sessions"] = copy.deepcopy(fb["sessions"])
+    extra["is_equal_share"] = fb["is_equal_share"]
+    extra["equal_share_scope"] = fb["equal_share_scope"]
+    extra["reward_mechanic"] = fb["reward_mechanic"]
+    extra["landing_url"] = landing_url.strip().rstrip("/")
+    extra["fallback_used"] = True
+    extra["fallback_conflict"] = False
+    extra.pop("fallback_conflict_reason", None)
+    camp_urls = list(extra.get("campaign_urls") or [])
+    if extra["landing_url"] not in camp_urls:
+        camp_urls.append(extra["landing_url"])
+    extra["campaign_urls"] = camp_urls
+
+    new_detail_en = {
+        **cand.detail_en,
+        "reward_text": fb["prize_pool_text"],
+        "extra_json": extra,
+    }
+    return EventCandidate(
+        source=cand.source,
+        source_event_id=cand.source_event_id,
+        event_type=cand.event_type,
+        start_at=fb["start_at"],
+        end_at=fb["end_at"],
+        prize_pool_text=fb["prize_pool_text"],
+        prize_pool_amount=fb["prize_pool_amount"],
+        prize_token=fb["prize_token"],
+        official_url=cand.official_url,
+        detail_en=new_detail_en,
+        detail_bn=cand.detail_bn,
+        is_manual=cand.is_manual,
+        leaderboard_url=cand.leaderboard_url,
+        defi_vault=cand.defi_vault,
+    )
+
+
 class AnnouncementChecker:
     """Polls official Binance CMS announcements every 60 seconds (§5.1A, §5.2)."""
 
@@ -2480,6 +2657,10 @@ class AnnouncementChecker:
     ) -> EventCandidate | None:
         """If a DeFi announcement links to an official /events/ or /earn/ page and lacks dates/sessions,
         attempt one polite read-only fetch of that official page and re-parse combined text.
+
+        Live data ALWAYS wins when the official page returns 200 OK with valid dates/sessions.
+        ONLY when live fetch fails (e.g. HTTP 202 AWS WAF challenge) or returns incomplete text,
+        applies a strictly keyed curated verified fallback (if exact (code, landing_url) matches).
         """
         if cand is None or cand.event_type != "defi" or not landing_url:
             return cand
@@ -2489,17 +2670,23 @@ class AnnouncementChecker:
         linked_text = await self.fetch_linked_campaign_text(
             landing_url, bypass_cache=bypass_cache
         )
-        if not linked_text:
-            return cand
-        combined = f"{body}\n\n{linked_text}"
-        enriched = parse_announcement_to_candidate(
-            code,
-            title,
-            combined,
-            official_url=cand.official_url,
-            landing_url=landing_url,
-        )
-        return enriched or cand
+        if linked_text:
+            combined = f"{body}\n\n{linked_text}"
+            enriched = parse_announcement_to_candidate(
+                code,
+                title,
+                combined,
+                official_url=cand.official_url,
+                landing_url=landing_url,
+            )
+            if enriched is not None:
+                en_ex = enriched.detail_en.get("extra_json") or {}
+                if not en_ex.get("dates_missing") and en_ex.get("sessions"):
+                    return enriched
+                # Live page returned partial info (e.g. conflicting dates/pool) — check conflict before fallback
+                return apply_verified_defi_fallback(code, landing_url, enriched)
+        # Live fetch failed (e.g. HTTP 202 AWS WAF) -> apply strictly keyed verified fallback if available
+        return apply_verified_defi_fallback(code, landing_url, cand)
 
     async def discover_candidates(
         self, *, bypass_cache: bool = False, now_utc: datetime | None = None

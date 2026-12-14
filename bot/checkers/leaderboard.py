@@ -36,7 +36,11 @@ GROWTH_PAAS_MAX_PAGE_SIZE = 100
 LIGHT_PROBE_PAGE_SIZE = 10
 LIGHT_PROBE_FALLBACK_PAGE_SIZE = 100
 PROBE_STAGGER_MAX_SECONDS = 60
-PROBE_BLOCK_PAUSE_SECONDS = 1800.0  # 30 minutes pause per event after block/error
+PROBE_BLOCK_PAUSE_SECONDS = 900.0  # 15m polite pause on explicit 429/403/418/202 block
+MAX_PROBE_PAUSE_SECONDS = 1800.0  # Hard 30m cap even when Retry-After is larger
+TRANSIENT_PROBE_BACKOFF_STEPS = (60.0, 180.0, 300.0)  # 1m -> 3m -> 5m cap on transient errors
+CLIENT_BACKOFF_MAX_PAUSE_SECONDS = 300.0  # Never turn short client backoff into a long stall
+PROBE_REWARN_CONSECUTIVE_INTERVAL = 6  # Re-log persistent failures every 6 failures
 LEADERBOARD_PAGE_CONCURRENCY = 2
 LEADERBOARD_PAGE_DELAY_RANGE = (0.15, 0.35)
 LEADERBOARD_MAX_PAGES = 100
@@ -1687,6 +1691,8 @@ class LeaderboardChecker:
         self._probe_paused_until_utc: dict[str, datetime] = {}
         self._probe_pause_reason: dict[str, str] = {}
         self._probe_incident_logged: dict[str, bool] = {}
+        self._probe_consecutive_failures: dict[str, int] = {}
+        self._probe_last_error: str | None = None
         self._last_probe_offsets: dict[str, int] = {}
         self._timing_metrics: dict[str, dict[str, Any]] = {}
         self._last_delay_metrics: dict[str, Any] = {}
@@ -1697,6 +1703,9 @@ class LeaderboardChecker:
         self._last_cycle_started_utc: datetime | None = None
         self._last_cycle_summary: dict[str, Any] = {
             "last_cycle_at": None,
+            "last_result": "never",
+            "last_error": None,
+            "latest_binance_updated_at": None,
             "probed": 0,
             "signals": 0,
             "updated": 0,
@@ -1733,6 +1742,7 @@ class LeaderboardChecker:
             self._probe_paused_until_utc,
             self._probe_pause_reason,
             self._probe_incident_logged,
+            self._probe_consecutive_failures,
             self._last_probe_offsets,
             self._timing_metrics,
             self._last_notify_at,
@@ -1762,6 +1772,109 @@ class LeaderboardChecker:
 
     def get_last_cycle_summary(self) -> dict[str, Any]:
         return dict(self._last_cycle_summary)
+
+    def get_probe_telemetry(self, *, now_utc: datetime | None = None) -> dict[str, Any]:
+        """In-memory Admin Stats telemetry for last leaderboard probe time, result, and data age."""
+        now_dt = now_utc or datetime.now(timezone.utc)
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=timezone.utc)
+        else:
+            now_dt = now_dt.astimezone(timezone.utc)
+        now_m = time.monotonic()
+
+        summary = self._last_cycle_summary
+        last_at_dt = _parse_iso_dt(summary.get("last_cycle_at"))
+        latest_meta_dt: datetime | None = None
+        latest_meta_status: str | None = None
+        latest_meta_err: str | None = None
+        latest_binance_dt = _parse_iso_dt(summary.get("latest_binance_updated_at"))
+        active_paused = 0
+        for ev_id, meta in self._probe_meta.items():
+            m_dt = _parse_iso_dt(meta.get("last_probe_at"))
+            if m_dt is not None and (latest_meta_dt is None or m_dt > latest_meta_dt):
+                latest_meta_dt = m_dt
+                latest_meta_status = str(meta.get("status") or "")
+                latest_meta_err = meta.get("pause_reason") or meta.get("last_error")
+            b_dt = _parse_iso_dt(meta.get("binance_updated_at"))
+            if b_dt is not None and (latest_binance_dt is None or b_dt > latest_binance_dt):
+                latest_binance_dt = b_dt
+            if self._probe_paused_until_mono.get(ev_id, 0.0) > now_m:
+                active_paused += 1
+
+        use_meta = latest_meta_dt is not None and (last_at_dt is None or latest_meta_dt > last_at_dt)
+        eff_probe_dt = latest_meta_dt if use_meta else last_at_dt
+        probed = int(summary.get("probed") or 0)
+        updated = int(summary.get("updated") or 0)
+        errors = int(summary.get("errors") or 0)
+        paused = max(int(summary.get("paused") or 0), active_paused)
+        missing_id_count = int(summary.get("missing_id_count") or 0)
+        last_result = str(summary.get("last_result") or "never")
+        last_error = summary.get("last_error") or self._probe_last_error
+
+        if use_meta and latest_meta_status:
+            if latest_meta_status in ("signal_updated", "catchup_notified"):
+                last_result = "updated"
+                probed = max(probed, 1)
+                updated = max(updated, 1)
+                last_error = None
+            elif latest_meta_status in ("unchanged", "signal_same_hash"):
+                last_result = "unchanged"
+                probed = max(probed, 1)
+                last_error = None
+            elif latest_meta_status == "paused_blocked":
+                last_result = "error"
+                errors = max(errors, 1)
+                last_error = latest_meta_err or last_error
+
+        consec_max = max(self._probe_consecutive_failures.values(), default=0)
+        data_stale = bool(
+            latest_binance_dt is not None and (now_dt - latest_binance_dt) > timedelta(hours=2)
+        )
+        return {
+            "last_probe_at": eff_probe_dt.astimezone(timezone.utc).isoformat() if eff_probe_dt else None,
+            "last_result": last_result,
+            "probed": probed,
+            "updated": updated,
+            "errors": errors,
+            "paused": paused,
+            "missing_id_count": missing_id_count,
+            "last_error": str(last_error)[:80] if last_error else None,
+            "consecutive_failures": consec_max,
+            "latest_binance_updated_at": (
+                latest_binance_dt.astimezone(timezone.utc).isoformat() if latest_binance_dt else None
+            ),
+            "data_stale_over_2h": data_stale,
+        }
+
+    def _compute_error_pause(self, ev_id: str, exc: Exception) -> tuple[float, str, bool]:
+        """Compute bounded pause duration without silently stalling for hours on transient errors.
+
+        - Explicit blocks (HTTP 429/403/418/202): polite block pause (capped at MAX_PROBE_PAUSE_SECONDS).
+        - Internal HTTP client backoff: wait only the remaining backoff (capped at 5 min).
+        - Transient errors (timeout, 5xx, network, partial page): short progressive backoff
+          (1m -> 3m -> 5m cap <= probe_interval_seconds) so the next cycle always retries.
+        """
+        reason = self._extract_pause_reason(exc)
+        status_code = getattr(exc, "status_code", None)
+        retry_after = getattr(exc, "retry_after", None)
+        ra = float(retry_after) if isinstance(retry_after, (int, float)) and retry_after > 0 else 0.0
+        low = str(exc).lower()
+
+        if "in polite rate-limit backoff" in low:
+            pause_s = min(max(ra, 30.0), CLIENT_BACKOFF_MAX_PAUSE_SECONDS)
+            return pause_s, reason, False
+
+        if isinstance(status_code, int) and status_code in (202, 403, 418, 429):
+            cap = max(self.probe_block_pause_seconds, MAX_PROBE_PAUSE_SECONDS)
+            pause_s = min(max(self.probe_block_pause_seconds, ra), cap)
+            return pause_s, reason, True
+
+        consec = max(1, int(self._probe_consecutive_failures.get(ev_id, 1)))
+        step = TRANSIENT_PROBE_BACKOFF_STEPS[
+            min(consec - 1, len(TRANSIENT_PROBE_BACKOFF_STEPS) - 1)
+        ]
+        pause_s = min(max(step, min(ra, float(self.probe_interval_seconds))), float(self.probe_interval_seconds))
+        return pause_s, reason, False
 
     def get_last_delay_metrics(self, event_id: str | None = None) -> dict[str, Any]:
         """Return recorded probe_time, binance_stamp, detected_time, notify_time & delay_seconds."""
@@ -1876,6 +1989,29 @@ class LeaderboardChecker:
             or pmeta.get("last_signal_restored", False)
         )
 
+        # Latest Binance data stamp + when the bot received that snapshot (for per-event Admin Stats)
+        extra = (detail.get("extra_json") or {}) if detail else {}
+        persisted = extra.get("leaderboard_after_1000")
+        p_dict = persisted if isinstance(persisted, dict) else {}
+        binance_data_dt = (
+            _parse_iso_dt(pmeta.get("binance_updated_at"))
+            or _parse_iso_dt(fmeta.get("binance_updated_at"))
+            or _parse_iso_dt(p_dict.get("binance_updated_at"))
+            or _parse_iso_dt(snapshot.get("binance_updated_at") if snapshot else None)
+        )
+        received_dt = (
+            _parse_iso_dt(fmeta.get("received_at"))
+            or _parse_iso_dt(p_dict.get("received_at"))
+            or _parse_iso_dt(snapshot.get("received_at") if snapshot else None)
+            or _parse_iso_dt(snapshot.get("fetched_at") if snapshot else None)
+            or stored_fetch_dt
+        )
+        data_stale_over_2h = bool(
+            binance_data_dt is not None
+            and str((event or {}).get("status") or "").lower() != "ended"
+            and (now_dt - binance_data_dt) > timedelta(hours=2)
+        )
+
         paused_until = self._probe_paused_until_mono.get(ev_id, 0.0)
         paused_rem_s = max(0.0, paused_until - now_m) if paused_until > now_m else 0.0
         is_paused = paused_rem_s > 0
@@ -1947,6 +2083,15 @@ class LeaderboardChecker:
             "last_fetch_at": last_fetch_at,
             "last_fetch_status": last_fetch_status,
             "last_fetch_restored": last_fetch_restored,
+            "binance_data_at": (
+                binance_data_dt.astimezone(timezone.utc).isoformat() if binance_data_dt else None
+            ),
+            "received_at": (
+                received_dt.astimezone(timezone.utc).isoformat() if received_dt else None
+            ),
+            "data_stale_over_2h": data_stale_over_2h,
+            "consecutive_failures": int(self._probe_consecutive_failures.get(ev_id, 0)),
+            "last_error": pmeta.get("pause_reason") or pmeta.get("last_error"),
             "paused": is_paused,
             "pause_reason": pause_reason,
             "paused_until_at": paused_until_at,
@@ -2366,6 +2511,13 @@ class LeaderboardChecker:
                     f"ranked={fetched.ranked_total}, after_1000={fetched.after_1000_count}, "
                     f"pages={fetched.pages_fetched}, {fetched.duration_seconds:.2f}s",
                 )
+                if fetched.binance_updated_at is not None:
+                    self._fetch_meta[ev_id]["binance_updated_at"] = (
+                        fetched.binance_updated_at.astimezone(timezone.utc).isoformat()
+                    )
+                if changed:
+                    eff_recv = _parse_iso_dt(detected_at) or datetime.now(timezone.utc)
+                    self._fetch_meta[ev_id]["received_at"] = eff_recv.astimezone(timezone.utc).isoformat()
                 return changed
             except Exception as exc:  # noqa: BLE001
                     status_code = getattr(exc, "status_code", None)
@@ -2658,12 +2810,10 @@ class LeaderboardChecker:
         try:
             signal = await fetch_light_probe_signal(self.http, rid)
         except Exception as exc:  # noqa: BLE001
-            retry_after = getattr(exc, "retry_after", None)
-            pause_s = max(
-                self.probe_block_pause_seconds,
-                float(retry_after) if isinstance(retry_after, (int, float)) else 0.0,
-            )
-            reason = self._extract_pause_reason(exc)
+            consec = self._probe_consecutive_failures.get(ev_id, 0) + 1
+            self._probe_consecutive_failures[ev_id] = consec
+            pause_s, reason, _is_explicit = self._compute_error_pause(ev_id, exc)
+            self._probe_last_error = reason
             self._probe_paused_until_mono[ev_id] = now_m + pause_s
             self._probe_paused_until_utc[ev_id] = now_dt + timedelta(seconds=pause_s)
             self._probe_pause_reason[ev_id] = reason
@@ -2673,21 +2823,31 @@ class LeaderboardChecker:
                 "last_probe_mono": now_m,
                 "status": "paused_blocked",
                 "pause_reason": reason,
+                "pause_seconds": int(math.ceil(pause_s)),
+                "consecutive_failures": consec,
                 "last_error": str(exc)[:200],
             }
+            pause_min = max(1, int(math.ceil(pause_s / 60.0)))
             logger.info(
-                "leaderboard_probe event=%s rid=%d stamp_utc=none stamp_dhaka=none count=none changed=n action=paused_%dm",
+                "leaderboard_probe event=%s rid=%d stamp_utc=none stamp_dhaka=none count=none changed=n action=paused_%dm consec=%d reason=%s",
                 ev_label,
                 rid,
-                int(math.ceil(pause_s / 60.0)),
+                pause_min,
+                consec,
+                reason,
             )
-            if not self._probe_incident_logged.get(ev_id):
+            should_log_incident = (
+                not self._probe_incident_logged.get(ev_id)
+                or (consec % PROBE_REWARN_CONSECUTIVE_INTERVAL == 0)
+            )
+            if should_log_incident:
                 self._probe_incident_logged[ev_id] = True
                 logger.warning(
-                    "Light probe failed for event_id=%s (rid=%d); pausing probes for %dm: %s",
+                    "Light probe failed for event_id=%s (rid=%d, consec=%d); retrying in %dm: %s",
                     ev_id,
                     rid,
-                    int(math.ceil(pause_s / 60.0)),
+                    consec,
+                    pause_min,
                     exc,
                 )
                 if self.error_log is not None:
@@ -2695,18 +2855,21 @@ class LeaderboardChecker:
                         severity="WARNING",
                         component="leaderboard",
                         error_type=type(exc).__name__,
-                        message=f"Light probe failed for resourceId={rid}; paused {int(math.ceil(pause_s / 60.0))}m: {exc}",
+                        message=f"Light probe failed for resourceId={rid} (consec={consec}); retry in {pause_min}m: {exc}",
                         exc=exc,
                         event_id=ev_id or None,
-                        bot_action=f"kept last good snapshot and paused probes for {int(math.ceil(pause_s / 60.0))} min",
+                        bot_action=f"kept last good snapshot and scheduled retry in {pause_min} min",
                     )
             return "blocked_paused"
 
-        # Probe succeeded -> clear incident flag and pause
+        # Probe succeeded -> clear incident flag, consecutive failures, and pause
         self._probe_incident_logged.pop(ev_id, None)
+        self._probe_consecutive_failures.pop(ev_id, None)
         self._probe_paused_until_mono.pop(ev_id, None)
         self._probe_paused_until_utc.pop(ev_id, None)
         self._probe_pause_reason.pop(ev_id, None)
+        if not self._probe_consecutive_failures:
+            self._probe_last_error = None
 
         stamp_utc_s, stamp_dhaka_s = self._format_stamp_utc_dhaka(signal.updated_at)
         sig_count = (
@@ -2801,7 +2964,15 @@ class LeaderboardChecker:
                 "last_probe_at": now_dt.isoformat(),
                 "last_probe_mono": now_m,
                 "status": "catchup_notified" if catchup_notified else "unchanged",
+                "binance_updated_at": (
+                    signal.updated_at.astimezone(timezone.utc).isoformat()
+                    if isinstance(signal.updated_at, datetime)
+                    else prev_meta.get("binance_updated_at")
+                ),
+                "consecutive_failures": 0,
             }
+            meta_update.pop("pause_reason", None)
+            meta_update.pop("last_error", None)
             if not meta_update.get("last_signal_at") and s_sig_dt is not None:
                 meta_update["last_signal_at"] = s_sig_dt.astimezone(timezone.utc).isoformat()
                 meta_update["last_signal_restored"] = True
@@ -2830,8 +3001,16 @@ class LeaderboardChecker:
             "last_probe_mono": now_m,
             "last_signal_at": detected_time.isoformat(),
             "last_signal_restored": False,
+            "binance_updated_at": (
+                signal.updated_at.astimezone(timezone.utc).isoformat()
+                if isinstance(signal.updated_at, datetime)
+                else prev_meta.get("binance_updated_at")
+            ),
+            "consecutive_failures": 0,
             "status": "signal_triggered",
         }
+        self._probe_meta[ev_id].pop("pause_reason", None)
+        self._probe_meta[ev_id].pop("last_error", None)
         try:
             self._last_notify_at.pop(ev_id, None)
             changed = await self.check_event(
@@ -2890,27 +3069,31 @@ class LeaderboardChecker:
             await self._record_post_end_probe_outcome(ev_id, event, outcome)
             return outcome
         except Exception as exc:  # noqa: BLE001
-            retry_after = getattr(exc, "retry_after", None)
-            pause_s = max(
-                self.probe_block_pause_seconds,
-                float(retry_after) if isinstance(retry_after, (int, float)) else 0.0,
-            )
-            reason = self._extract_pause_reason(exc)
+            consec = self._probe_consecutive_failures.get(ev_id, 0) + 1
+            self._probe_consecutive_failures[ev_id] = consec
+            pause_s, reason, _is_explicit = self._compute_error_pause(ev_id, exc)
+            self._probe_last_error = reason
             self._probe_paused_until_mono[ev_id] = now_m + pause_s
             self._probe_paused_until_utc[ev_id] = now_dt + timedelta(seconds=pause_s)
             self._probe_pause_reason[ev_id] = reason
             self._probe_meta[ev_id]["status"] = "paused_blocked"
             self._probe_meta[ev_id]["pause_reason"] = reason
+            self._probe_meta[ev_id]["pause_seconds"] = int(math.ceil(pause_s))
+            self._probe_meta[ev_id]["consecutive_failures"] = consec
+            self._probe_meta[ev_id]["last_error"] = str(exc)[:200]
             self._probe_incident_logged[ev_id] = True
+            pause_min = max(1, int(math.ceil(pause_s / 60.0)))
             logger.info(
-                "leaderboard_probe event=%s rid=%d stamp_utc=%s stamp_dhaka=%s count=%s total_vol=%s changed=y action=fetch_failed_paused_%dm",
+                "leaderboard_probe event=%s rid=%d stamp_utc=%s stamp_dhaka=%s count=%s total_vol=%s changed=y action=fetch_failed_paused_%dm consec=%d reason=%s",
                 ev_label,
                 rid,
                 stamp_utc_s,
                 stamp_dhaka_s,
                 sig_count,
                 sig_vol_s,
-                int(math.ceil(pause_s / 60.0)),
+                pause_min,
+                consec,
+                reason,
             )
             return "blocked_paused"
 
@@ -3068,6 +3251,9 @@ class LeaderboardChecker:
         self._last_cycle_started_utc = cycle_now
         summary: dict[str, Any] = {
             "last_cycle_at": cycle_now.isoformat(),
+            "last_result": "no_events",
+            "last_error": None,
+            "latest_binance_updated_at": None,
             "probed": 0,
             "signals": 0,
             "updated": 0,
@@ -3202,6 +3388,32 @@ class LeaderboardChecker:
                 elif res == "blocked_paused":
                     summary["errors"] += 1
 
+            if summary["errors"] > 0 and summary["probed"] == 0:
+                summary["last_result"] = "error"
+                summary["last_error"] = self._probe_last_error
+            elif summary["updated"] > 0:
+                summary["last_result"] = "updated"
+                summary["last_error"] = self._probe_last_error if summary["errors"] > 0 else None
+            elif summary["probed"] > 0:
+                summary["last_result"] = "unchanged"
+                summary["last_error"] = self._probe_last_error if summary["errors"] > 0 else None
+            elif summary["paused"] > 0:
+                summary["last_result"] = "paused"
+                summary["last_error"] = (
+                    next(iter(self._probe_pause_reason.values()), None) or self._probe_last_error
+                )
+            else:
+                summary["last_result"] = "no_events"
+
+            freshest_b_dt: datetime | None = None
+            for ev, _ in probeable:
+                b_iso = (self._probe_meta.get(str(ev["id"])) or {}).get("binance_updated_at")
+                b_dt = _parse_iso_dt(b_iso)
+                if b_dt is not None and (freshest_b_dt is None or b_dt > freshest_b_dt):
+                    freshest_b_dt = b_dt
+            if freshest_b_dt is not None:
+                summary["latest_binance_updated_at"] = freshest_b_dt.astimezone(timezone.utc).isoformat()
+
             attempted = summary["probed"] + summary["errors"]
             if attempted > 0 and summary["errors"] == attempted:
                 await self.db.record_checker_run(
@@ -3212,6 +3424,8 @@ class LeaderboardChecker:
             self._prune_event_state(active_ids=seen_ids)
         except Exception as exc:  # noqa: BLE001
             summary["errors"] += 1
+            summary["last_result"] = "error"
+            summary["last_error"] = self._extract_pause_reason(exc)
             logger.exception("Leaderboard light probe cycle failed: %s", exc)
             await self.db.record_checker_run("leaderboard", False, str(exc))
             if self.error_log is not None:

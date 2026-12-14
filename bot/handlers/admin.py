@@ -1005,6 +1005,166 @@ async def _show_admin_stats(
         text += f"\n⏱️ লিডারবোর্ড প্রোব ইন্টারভাল: <b>{eff_probe_s}s</b> ({eff_probe_s // 60} মি.)"
     else:
         text += f"\n⏱️ Leaderboard probe interval: <b>{eff_probe_s}s</b> ({eff_probe_s // 60}m)"
+    if lb_chk is not None and (
+        hasattr(lb_chk, "get_probe_telemetry") or hasattr(lb_chk, "get_last_cycle_summary")
+    ):
+        ptel = (
+            lb_chk.get_probe_telemetry()
+            if hasattr(lb_chk, "get_probe_telemetry")
+            else lb_chk.get_last_cycle_summary()
+        )
+        p_at_raw = ptel.get("last_probe_at") or ptel.get("last_cycle_at")
+        p_at_dt: datetime | None = None
+        if isinstance(p_at_raw, datetime):
+            p_at_dt = p_at_raw
+        elif isinstance(p_at_raw, str) and p_at_raw.strip():
+            try:
+                p_at_dt = datetime.fromisoformat(p_at_raw.replace("Z", "+00:00"))
+            except ValueError:
+                p_at_dt = None
+        if p_at_dt is not None:
+            p_time_str = escape(format_dhaka_time_short(p_at_dt, lang))
+            p_res = str(ptel.get("last_result") or "ok")
+            p_probed = int(ptel.get("probed") or 0)
+            p_upd = int(ptel.get("updated") or 0)
+            p_err = int(ptel.get("errors") or 0)
+            p_paused = int(ptel.get("paused") or 0)
+            p_err_reason = str(ptel.get("last_error") or "").strip()
+            err_tail = f": {escape(p_err_reason)}" if p_err_reason else ""
+            if lang == "bn":
+                if p_res == "updated":
+                    res_txt = f"আপডেট হয়েছে ({p_upd}/{max(p_probed, p_upd)})"
+                elif p_res == "unchanged":
+                    res_txt = f"সফল, পরিবর্তন নেই ({p_probed}টি)"
+                elif p_res == "error":
+                    res_txt = f"ত্রুটি ({max(p_err, 1)}টি{err_tail})"
+                elif p_res == "paused":
+                    res_txt = f"বিরতিতে ({max(p_paused, 1)}টি{err_tail})"
+                elif p_res == "no_events":
+                    res_txt = "প্রোবযোগ্য ইভেন্ট নেই"
+                else:
+                    res_txt = escape(p_res)
+                if ptel.get("data_stale_over_2h"):
+                    res_txt += " · ⚠️ Binance ডেটা &gt;২ ঘণ্টা পুরনো"
+                text += f"\n🔎 শেষ লিডারবোর্ড প্রোব: <b>{p_time_str}</b> · {res_txt}"
+            else:
+                if p_res == "updated":
+                    res_txt = f"updated ({p_upd}/{max(p_probed, p_upd)})"
+                elif p_res == "unchanged":
+                    res_txt = f"ok, unchanged ({p_probed})"
+                elif p_res == "error":
+                    res_txt = f"error ({max(p_err, 1)}{err_tail})"
+                elif p_res == "paused":
+                    res_txt = f"paused ({max(p_paused, 1)}{err_tail})"
+                elif p_res == "no_events":
+                    res_txt = "no probeable events"
+                else:
+                    res_txt = escape(p_res)
+                if ptel.get("data_stale_over_2h"):
+                    res_txt += " · ⚠️ Binance data &gt;2h stale"
+                text += f"\n🔎 Last leaderboard probe: <b>{p_time_str}</b> · {res_txt}"
+        else:
+            if lang == "bn":
+                text += "\n🔎 শেষ লিডারবোর্ড প্রোব: <i>এখনো চলেনি</i>"
+            else:
+                text += "\n🔎 Last leaderboard probe: <i>not run yet</i>"
+
+        # Per running Spot event probe telemetry (zero extra DB reads; uses already-loaded Spot list)
+        running_spot_items: list[tuple[dict[str, Any], dict[str, Any], int | None]] = [
+            (ev_s, det_s, rid_s)
+            for ev_s, det_s, rid_s in configured_evid
+            if str(ev_s.get("status") or "").lower() == "running"
+        ] + [
+            (ev_s, det_s, None)
+            for ev_s, det_s in missing_evid
+            if str(ev_s.get("status") or "").lower() == "running"
+        ]
+        if running_spot_items and hasattr(lb_chk, "get_probe_status"):
+            def _fmt_iso_dhaka(raw_val: Any) -> str:
+                if raw_val is None:
+                    return "—"
+                if isinstance(raw_val, datetime):
+                    return format_dhaka_time_short(raw_val, lang)
+                try:
+                    dt_p = datetime.fromisoformat(str(raw_val).replace("Z", "+00:00"))
+                    return format_dhaka_time_short(dt_p, lang)
+                except ValueError:
+                    return str(raw_val)[:16]
+
+            if lang == "bn":
+                text += "\n📡 <b>চলমান স্পট প্রোব (ইভেন্ট অনুযায়ী):</b>"
+            else:
+                text += "\n📡 <b>Running Spot probes:</b>"
+            for ev_s, det_s, rid_s in running_spot_items[:8]:
+                ev_title = escape(
+                    str(det_s.get("short_title") or det_s.get("title") or ev_s.get("id") or "Spot")[:32]
+                )
+                pst = lb_chk.get_probe_status(str(ev_s["id"]), event=ev_s, detail=det_s)
+                lp_str = (
+                    escape(_fmt_iso_dhaka(pst.get("last_probe_at")))
+                    if pst.get("last_probe_at")
+                    else ("এখনো চলেনি" if lang == "bn" else "not run yet")
+                )
+                raw_st = str(pst.get("last_probe_status") or "pending")
+                if rid_s is None:
+                    res_part = "ইভেন্ট আইডি বাকি" if lang == "bn" else "missing Event ID"
+                elif pst.get("paused"):
+                    p_reason = escape(str(pst.get("pause_reason") or "error"))
+                    p_rem = int(pst.get("paused_remaining_minutes") or 1)
+                    p_until = escape(_fmt_iso_dhaka(pst.get("paused_until_at")))
+                    if lang == "bn":
+                        res_part = f"বিরতিতে ({p_reason}, শুরু {p_until} / ~{p_rem} মি.)"
+                    else:
+                        res_part = f"paused ({p_reason}, resumes {p_until} / ~{p_rem}m)"
+                else:
+                    if lang == "bn":
+                        res_part = {
+                            "unchanged": "পরিবর্তন নেই",
+                            "signal_updated": "আপডেট হয়েছে",
+                            "catchup_notified": "আপডেট হয়েছে",
+                            "signal_same_hash": "একই হ্যাশ",
+                            "signal_triggered": "ফেচ চলছে",
+                            "paused_blocked": "ত্রুটি",
+                            "missing_event_id": "ইভেন্ট আইডি বাকি",
+                            "pending": "অপেক্ষমাণ",
+                        }.get(raw_st, escape(raw_st))
+                    else:
+                        res_part = {
+                            "unchanged": "ok, unchanged",
+                            "signal_updated": "updated",
+                            "catchup_notified": "updated",
+                            "signal_same_hash": "ok, same hash",
+                            "signal_triggered": "fetching",
+                            "paused_blocked": "error",
+                            "missing_event_id": "missing Event ID",
+                            "pending": "pending",
+                        }.get(raw_st, escape(raw_st))
+
+                data_str = (
+                    escape(_fmt_iso_dhaka(pst.get("binance_data_at")))
+                    if pst.get("binance_data_at")
+                    else ("নেই" if lang == "bn" else "none")
+                )
+                recv_str = (
+                    escape(_fmt_iso_dhaka(pst.get("received_at")))
+                    if pst.get("received_at")
+                    else ("নেই" if lang == "bn" else "none")
+                )
+                stale_tag = (
+                    " · ⚠️ &gt;২ ঘণ্টা পুরনো"
+                    if (pst.get("data_stale_over_2h") and lang == "bn")
+                    else (" · ⚠️ &gt;2h stale" if pst.get("data_stale_over_2h") else "")
+                )
+                if lang == "bn":
+                    text += (
+                        f"\n  • <b>{ev_title}</b>: প্রোব {lp_str} ({res_part}) · "
+                        f"ডেটা {data_str} · পেয়েছি {recv_str}{stale_tag}"
+                    )
+                else:
+                    text += (
+                        f"\n  • <b>{ev_title}</b>: probe {lp_str} ({res_part}) · "
+                        f"data {data_str} · recv {recv_str}{stale_tag}"
+                    )
     if lb_chk is not None and hasattr(lb_chk, "get_last_delay_metrics"):
         dm = lb_chk.get_last_delay_metrics()
         if dm:

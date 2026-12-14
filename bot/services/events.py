@@ -464,6 +464,11 @@ def validate_event_candidate(
     elif etype == "defi":
         from bot.checkers.announcements import _is_garbage_redemption_or_lock
 
+        if extra_en.get("fallback_conflict"):
+            conflict_detail = str(extra_en.get("fallback_conflict_reason") or "data mismatch")
+            errors.append(
+                f"Conflict between live announcement and curated fallback ({conflict_detail}) — manual review required"
+            )
         has_ts_err = any("start and end timestamps" in e.lower() for e in errors)
         if extra_en.get("dates_missing"):
             if not has_ts_err:
@@ -940,18 +945,36 @@ class EventService:
             )
             prev_has_eq = bool(prev_extra.get("is_equal_share")) or prev_extra.get("equal_share_scope") in ("all", "partial")
             new_has_eq = bool(new_extra.get("is_equal_share")) or new_extra.get("equal_share_scope") in ("all", "partial")
+            locked_cur = list(existing.get("locked_fields") or [])
+
+            # Precedence guards for curated verified fallback:
+            # 1. Manual owner-added rows are NEVER overwritten by a curated fallback.
+            # 2. Existing live-fetched valid data ALWAYS wins over a curated fallback.
+            if bool(new_extra.get("fallback_used")):
+                if bool(existing.get("is_manual")):
+                    return existing, "unchanged"
+                if (
+                    not was_needs_review
+                    and not was_broken_ended_defi
+                    and not bool(prev_extra.get("fallback_used"))
+                    and prev_sessions_n >= 2
+                ):
+                    return existing, "unchanged"
+
             material_defi_enrichment = bool(
                 candidate_with_bn.event_type == "defi"
                 and (
-                    new_sessions_n > prev_sessions_n
+                    (new_sessions_n > prev_sessions_n and not self._is_locked(locked_cur, "extra.sessions", "en"))
                     or (new_has_eq and not prev_has_eq)
                     or (
                         candidate_with_bn.prize_pool_amount is not None
+                        and not self._is_locked(locked_cur, "prize_pool")
                         and existing.get("prize_pool_amount") != candidate_with_bn.prize_pool_amount
                     )
                     or (
                         c_end_u is not None
                         and ex_end_u is not None
+                        and not self._is_locked(locked_cur, "end_at")
                         and abs((c_end_u - ex_end_u).total_seconds()) >= 86400
                     )
                 )
@@ -1295,6 +1318,9 @@ class EventService:
             "leaderboard_resource_id_verified",
             "leaderboard_after_1000",
             "landing_url",
+            "fallback_used",
+            "fallback_conflict",
+            "fallback_conflict_reason",
             "rule_join_first",
             "rule_alpha_wallet_only",
             "rule_purchases_only",

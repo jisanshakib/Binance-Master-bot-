@@ -124,6 +124,7 @@ def compute_error_dedupe_hash(
 ) -> str:
     """Dedupe key for identical repeating errors: component + error_type + normalized message."""
     norm_msg = re.sub(r"\bduration=\d+ms\b", "duration=<ms>", redacted_message.strip())
+    norm_msg = re.sub(r"\bafter \d+ms\b", "after <ms>", norm_msg)
     norm_msg = re.sub(r"\s+", " ", norm_msg)[:300]
     raw = f"{component}|{error_type.strip()}|{norm_msg}".encode("utf-8")
     return hashlib.sha256(raw).hexdigest()

@@ -21,6 +21,7 @@ from bot.services.prices import TokenPriceQuote, is_stablecoin_token
 DHAKA_TZ = ZoneInfo("Asia/Dhaka")
 TELEGRAM_MAX_LEN = 4096
 LEADERBOARD_DELAY_NOTE_THRESHOLD_MINUTES = 15
+LEADERBOARD_STALE_THRESHOLD_HOURS = 2
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _SEASON_EXTRACT_RE = re.compile(r"\bSeason\s+(\d+)\b", re.IGNORECASE)
 _SEASON_SHORT_RE = re.compile(r"\bS(\d+)\b")
@@ -197,6 +198,8 @@ def format_leaderboard_time_clarity(
     now_utc: datetime | None = None,
     manual_suffix: str = "",
     is_manual: bool = False,
+    is_ended: bool = False,
+    check_age_against_now: bool = True,
 ) -> list[str]:
     """Render owner-locked leaderboard time-clarity lines (BN + EN).
 
@@ -209,6 +212,8 @@ def format_leaderboard_time_clarity(
 
     Date is included when a timestamp's Asia/Dhaka calendar date is not today.
     The ℹ️ explanation line is omitted when delay < 15 minutes (or admin manual entry).
+    When Binance data is > 2 hours old (and not manual/ended), displays a clear
+    stale badge (BN + EN) instead of the ~1h note.
     """
     norm = normalize_lang(lang)
     d_dt = _parse_iso_or_utc_dt(data_at)
@@ -233,7 +238,18 @@ def format_leaderboard_time_clarity(
     else:
         lines = [f"🕐 Binance data: {data_str}{msuf} · Received {recv_str}"]
 
-    if not is_manual and (r_dt - d_dt) >= timedelta(
+    data_age = (now_dt - d_dt) if check_age_against_now else (r_dt - d_dt)
+    if (
+        not is_manual
+        and not is_ended
+        and data_age > timedelta(hours=LEADERBOARD_STALE_THRESHOLD_HOURS)
+    ):
+        age_str = escape(format_countdown_duration(data_age, norm))
+        if norm == "bn":
+            lines.append(f"⚠️ পুরনো ডেটা (&gt;২ ঘণ্টা: {age_str} আগে)")
+        else:
+            lines.append(f"⚠️ Stale data (&gt;2h old: {age_str} ago)")
+    elif not is_manual and (r_dt - d_dt) >= timedelta(
         minutes=LEADERBOARD_DELAY_NOTE_THRESHOLD_MINUTES
     ):
         if norm == "bn":
@@ -756,6 +772,8 @@ def render_leaderboard_notification_short(
         eff_received,
         norm,
         now_utc=now_utc,
+        is_ended=bool(is_final or str(event.get("status") or "").lower() == "ended"),
+        check_age_against_now=False,
     )
     if not time_lines:
         time_lines = [f"🕐 {escape(t(norm, 'not_published'))}"]
@@ -1495,7 +1513,6 @@ def render_spot_tournament(
     lb_recv_ts: datetime | None = None
     is_manual = False
     manual_suffix = ""
-    showed_fresh_non_stable_price = False
 
     after_stats = get_cached_after_1000_stats(snapshot, detail, event)
     if after_stats is not None:
@@ -1540,8 +1557,6 @@ def render_spot_tournament(
                         price_quote=price_quote,
                     )
                 )
-                if _is_fresh_non_stable_price_quote(price_quote, tok_str):
-                    showed_fresh_non_stable_price = True
                 if norm == "bn":
                     group3.append(f"🎁 প্রতি 1,000 volume-এ: <b>{per_val}</b>")
                 else:
@@ -1561,7 +1576,7 @@ def render_spot_tournament(
         else:
             group3.append("👥 After Top 1,000: not published yet")
 
-    # Group 4: Leaderboard time clarity + optional Price time + Official link
+    # Group 4: Leaderboard time clarity (with stale badge if >2h old) + Official link
     group4: list[str] = []
     if lb_ts is not None or lb_recv_ts is not None:
         group4.extend(
@@ -1572,14 +1587,9 @@ def render_spot_tournament(
                 now_utc=now_dt,
                 manual_suffix=manual_suffix,
                 is_manual=is_manual,
+                is_ended=(str(event.get("status") or "").lower() == "ended"),
             )
         )
-    if showed_fresh_non_stable_price and price_quote is not None:
-        price_clock = escape(format_dhaka_clock_only(price_quote.fetched_at, norm))
-        if norm == "bn":
-            group4.append(f"💱 দাম: {price_clock}")
-        else:
-            group4.append(f"💱 Price: {price_clock} Dhaka")
 
     group4.append(format_official_hyperlink(event.get("official_url"), norm, with_icon=True))
 
