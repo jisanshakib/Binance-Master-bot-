@@ -986,8 +986,8 @@ async def test_delay_metrics_timezone_fixture_structured_info_log_and_admin_stat
 ) -> None:
     """Verify 22:59 Dhaka (16:59 UTC) -> 23:02 Dhaka (17:02 UTC) = 180s delay, structured INFO log
     (UTC + Dhaka, zero secrets), legacy LEADERBOARD_POLL_SECONDS warning, and missing columns warning."""
-    assert BOT_VERSION == "1.20.0"
-    assert HealthState().build_payload()["version"] == "1.20.0"
+    assert BOT_VERSION == "1.21.1"
+    assert HealthState().build_payload()["version"] == "1.21.1"
     assert "leaderboard_poll_seconds" not in Settings.model_fields
 
     # Verify load_settings ignores legacy LEADERBOARD_POLL_SECONDS=3600 and records warning value
@@ -1830,8 +1830,8 @@ def _make_spot_event_and_details(
 @pytest.mark.asyncio
 async def test_locked_style_a_usdt_value_bn_en_regular_final_countdown_and_ended_with_bn_translation() -> None:
     """Verify BN & EN fixtures for leaderboard update, final update, countdown, and ended summary — including translated BN rank table!"""
-    assert BOT_VERSION == "1.20.0"
-    assert HealthState().build_payload()["version"] == "1.20.0"
+    assert BOT_VERSION == "1.21.1"
+    assert HealthState().build_payload()["version"] == "1.21.1"
 
     db = InMemoryDatabase()
     cache = BotCache()
@@ -2605,8 +2605,8 @@ async def _5__noop_sleep(_s: float) -> None:
 
 def test_legacy_leaderboard_poll_seconds_3600_cannot_hijack_5min_light_probe_and_version_146() -> None:
     """Legacy LEADERBOARD_POLL_SECONDS=3600 must NOT turn the 5-min light probe into a 60-min probe."""
-    assert BOT_VERSION == "1.20.0"
-    assert HealthState().build_payload()["version"] == "1.20.0"
+    assert BOT_VERSION == "1.21.1"
+    assert HealthState().build_payload()["version"] == "1.21.1"
 
     keys = (
         "BOT_TOKEN",
@@ -3744,3 +3744,217 @@ async def test_edit_details_leaderboard_resource_id_uses_same_guided_flow_and_ap
     r_guided = await tap_button(ADMIN_ID, "Leaderboard Resource ID", ctx)
     assert "Set Event ID (Main Leaderboard Resource ID)" in r_guided["text"]
     assert "📖 How to collect Event ID" in extract_button_texts(r_guided["reply_markup"])
+
+
+# ---------------------------------------------------------------------------
+# Section 7 (v1.21.1): Anti-Stall Probe Recovery + Admin Stats Probe Telemetry
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_v1220_transient_errors_never_stall_30min_and_client_backoff_not_escalated() -> None:
+    """v1.21.1: Transient errors (timeout/503/network) use short 1m->3m->5m backoff (never 30m/hours),
+    internal HTTP client backoff is NOT escalated into a 15-30m pause, and recovery clears failure state."""
+    clear_after_1000_cache()
+    db = InMemoryDatabase()
+    err_svc = ErrorLogService(db=db, bot=FakeBot(), owner_telegram_id=_2_OWNER_ID, secrets=())
+    svc = EventService(db=db, error_log=err_svc)
+    ev, _ = await svc.ingest_candidate(_spot_cand("spot-s16-transient", 16, 100048970), now_utc=NOW, notify=False)
+
+    mode = {"kind": "timeout"}
+    t_ms = int((NOW + timedelta(minutes=10)).timestamp() * 1000)
+
+    async def _handler(_url: str, body: dict[str, Any]) -> dict[str, Any]:
+        if mode["kind"] == "timeout":
+            raise FetchError("Timeout fetching www.binance.com:/bapi/growth/...")
+        if mode["kind"] == "503":
+            raise FetchError("HTTP 503 from www.binance.com:/bapi/growth/...", status_code=503)
+        if mode["kind"] == "client_backoff":
+            raise FetchError(
+                "Endpoint www.binance.com:/bapi/growth/... in polite rate-limit backoff",
+                retry_after=12.0,
+            )
+        rid = int(body["resourceId"])
+        return {
+            "success": True,
+            "data": {
+                "eligibleUserCount": 1120,
+                "updatedTime": t_ms,
+                "resourceSummaryList": {
+                    "total": 1120,
+                    "data": _rows_for_page(rid, 1120, int(body["pageIndex"]), int(body["pageSize"])),
+                },
+            },
+        }
+
+    http = ProbeStubHttp(_handler)
+    lb = LeaderboardChecker(
+        http,
+        db,
+        notifier=None,
+        error_log=err_svc,
+        probe_interval_seconds=300,
+        sleep_fn=_noop_sleep,
+        page_delay_range=(0.0, 0.0),
+    )
+
+    # 1st transient timeout -> pauses only 60s (1m), NEVER 15-30m!
+    assert await lb.probe_event(ev, now_mono=1000.0, now_utc=NOW) == "blocked_paused"
+    st1 = lb.get_probe_status(ev["id"], event=ev, now_mono=1005.0, now_utc=NOW + timedelta(seconds=5))
+    assert st1["paused"] is True and st1["paused_remaining_minutes"] == 1
+
+    # 2nd transient (503) at +5m -> pauses only 180s (3m), so next 5m cycle ALWAYS retries!
+    mode["kind"] = "503"
+    assert await lb.probe_event(ev, now_mono=1300.0, now_utc=NOW + timedelta(minutes=5)) == "blocked_paused"
+    st2 = lb.get_probe_status(ev["id"], event=ev, now_mono=1305.0, now_utc=NOW + timedelta(minutes=5, seconds=5))
+    assert st2["paused"] is True and st2["paused_remaining_minutes"] == 3
+
+    # 3rd failure: internal client backoff (retry_after=12s) -> short pause (30s, <= 1m), NOT 15-30m!
+    mode["kind"] = "client_backoff"
+    assert await lb.probe_event(ev, now_mono=1600.0, now_utc=NOW + timedelta(minutes=10)) == "blocked_paused"
+    st3 = lb.get_probe_status(ev["id"], event=ev, now_mono=1605.0, now_utc=NOW + timedelta(minutes=10, seconds=5))
+    assert st3["paused"] is True and st3["paused_remaining_minutes"] == 1
+
+    # 4th failure: oversized Retry-After (e.g. 24h) on HTTP 429 -> strictly capped at MAX_PROBE_PAUSE_SECONDS (30m)!
+    async def _huge_retry_handler(_url: str, _body: dict[str, Any]) -> dict[str, Any]:
+        raise FetchError("HTTP 429", status_code=429, retry_after=86400.0)
+
+    lb.http = ProbeStubHttp(_huge_retry_handler)
+    assert await lb.probe_event(ev, now_mono=1700.0, now_utc=NOW + timedelta(minutes=12)) == "blocked_paused"
+    st_cap = lb.get_probe_status(ev["id"], event=ev, now_mono=1701.0, now_utc=NOW + timedelta(minutes=12, seconds=1))
+    assert st_cap["paused"] is True and st_cap["paused_remaining_minutes"] <= 30
+
+    # Recovery after pause expires -> fetches fresh snapshot, triggers 1 notification, dedupes identical hash!
+    lb.http = http
+    mode["kind"] = "ok"
+    notified: list[str] = []
+
+    class _CountingNotifier:
+        async def notify_leaderboard_update(self, event: dict[str, Any], snap_hash: str, top_10: Any, **kwargs: Any) -> None:
+            notified.append(snap_hash)
+
+    lb.notifier = _CountingNotifier()
+    assert await lb.probe_event(ev, now_mono=3600.0, now_utc=NOW + timedelta(minutes=45)) == "updated"
+    assert len(notified) == 1
+    # Identical next probe -> unchanged, ZERO duplicate notifications
+    assert await lb.probe_event(ev, now_mono=3900.0, now_utc=NOW + timedelta(minutes=50)) == "unchanged"
+    assert len(notified) == 1
+    st4 = lb.get_probe_status(ev["id"], event=ev, now_mono=3905.0, now_utc=NOW + timedelta(minutes=50, seconds=5))
+    assert st4["paused"] is False
+    tel = lb.get_probe_telemetry(now_utc=NOW + timedelta(minutes=50))
+    assert tel["last_result"] == "unchanged"
+    assert tel["consecutive_failures"] == 0
+    assert tel["last_error"] is None
+
+
+@pytest.mark.asyncio
+async def test_v1220_admin_stats_shows_last_probe_time_and_result_bn_and_en() -> None:
+    """v1.21.1: Admin Stats shows last leaderboard probe time & result in BN + EN (ok, stale, error)."""
+    clear_after_1000_cache()
+    db = InMemoryDatabase()
+    await db.ensure_owner(_5_OWNER_ID)
+    await db.upsert_user(_5_OWNER_ID, "owner")
+    svc = EventService(db=db)
+    ev, _ = await svc.ingest_candidate(_5__spot_cand("spot-s16-stats", 100048970), now_utc=_5_NOW, notify=False)
+
+    # Stale Binance stamp: 4h 18m older than cycle time (14:59 Dhaka vs 19:17 Dhaka)
+    cycle_now = datetime(2026, 12, 14, 13, 17, tzinfo=timezone.utc)
+    stale_stamp = datetime(2026, 12, 14, 8, 59, tzinfo=timezone.utc)
+    stale_ms = int(stale_stamp.timestamp() * 1000)
+
+    mode = {"fail": False}
+
+    async def _handler(_url: str, body: dict[str, Any]) -> dict[str, Any]:
+        if mode["fail"]:
+            raise FetchError("Timeout fetching growth-paas")
+        rid = int(body["resourceId"])
+        return {
+            "success": True,
+            "data": {
+                "eligibleUserCount": 1050,
+                "updatedTime": stale_ms,
+                "resourceSummaryList": {
+                    "total": 1050,
+                    "data": _rows_for_page(rid, 1050, int(body["pageIndex"]), int(body["pageSize"])),
+                },
+            },
+        }
+
+    lb = LeaderboardChecker(
+        _StubLbHttp(_handler),
+        db,
+        notifier=None,
+        probe_interval_seconds=300,
+        sleep_fn=_5__noop_sleep,
+        page_delay_range=(0.0, 0.0),
+    )
+    cache = BotCache()
+    ctx = FakeContext(
+        FakeBot(),
+        {
+            "db": db,
+            "cache": cache,
+            "settings": _6__settings(),
+            "checkers": {"leaderboard": lb},
+        },
+    )
+
+    # 1. Before any probe has run -> honest "not run yet" / "এখনো চলেনি"
+    await db.set_user_language(_5_OWNER_ID, "en")
+    cache.invalidate_user(_5_OWNER_ID)
+    u_en0 = FakeUpdate(_5_OWNER_ID)
+    await admin_handlers._show_admin_stats(u_en0, ctx)
+    assert "Last leaderboard probe: <i>not run yet</i>" in u_en0.effective_message.replies[-1]["text"]
+
+    await db.set_user_language(_5_OWNER_ID, "bn")
+    cache.invalidate_user(_5_OWNER_ID)
+    u_bn0 = FakeUpdate(_5_OWNER_ID)
+    await admin_handlers._show_admin_stats(u_bn0, ctx)
+    assert "শেষ লিডারবোর্ড প্রোব: <i>এখনো চলেনি</i>" in u_bn0.effective_message.replies[-1]["text"]
+
+    # 2. After probe cycle with stale Binance data -> shows global + per running Spot event details (EN + BN)
+    await lb.run_probe_cycle(stagger=False, now_utc=cycle_now)
+    await db.set_user_language(_5_OWNER_ID, "en")
+    cache.invalidate_user(_5_OWNER_ID)
+    u_en1 = FakeUpdate(_5_OWNER_ID)
+    await admin_handlers._show_admin_stats(u_en1, ctx)
+    txt_en1 = u_en1.effective_message.replies[-1]["text"]
+    assert "🔎 Last leaderboard probe:" in txt_en1
+    assert "updated (1/1)" in txt_en1
+    assert "Binance data &gt;2h stale" in txt_en1
+    assert "📡 <b>Running Spot probes:</b>" in txt_en1
+    assert "Spot Season 16" in txt_en1
+    assert "probe 19:17 Dhaka (updated)" in txt_en1
+    assert "data 14:59 Dhaka · recv 19:17 Dhaka" in txt_en1
+
+    await db.set_user_language(_5_OWNER_ID, "bn")
+    cache.invalidate_user(_5_OWNER_ID)
+    u_bn1 = FakeUpdate(_5_OWNER_ID)
+    await admin_handlers._show_admin_stats(u_bn1, ctx)
+    txt_bn1 = u_bn1.effective_message.replies[-1]["text"]
+    assert "🔎 শেষ লিডারবোর্ড প্রোব:" in txt_bn1
+    assert "আপডেট হয়েছে (1/1)" in txt_bn1
+    assert "Binance ডেটা &gt;২ ঘণ্টা পুরনো" in txt_bn1
+    assert "📡 <b>চলমান স্পট প্রোব (ইভেন্ট অনুযায়ী):</b>" in txt_bn1
+    assert "Spot Season 16" in txt_bn1
+    assert "ডেটা দুপুর ২:৫৯" in txt_bn1
+    assert "পেয়েছি সন্ধ্যা ৭:১৭" in txt_bn1
+
+    # 3. After failing probe cycle -> shows error & per-event pause/backoff state in EN + BN
+    mode["fail"] = True
+    await lb.run_probe_cycle(stagger=False, now_utc=cycle_now + timedelta(minutes=5))
+    await db.set_user_language(_5_OWNER_ID, "en")
+    cache.invalidate_user(_5_OWNER_ID)
+    u_en2 = FakeUpdate(_5_OWNER_ID)
+    await admin_handlers._show_admin_stats(u_en2, ctx)
+    txt_en2 = u_en2.effective_message.replies[-1]["text"]
+    assert "error (1: timeout)" in txt_en2
+    assert "paused (timeout, resumes" in txt_en2
+
+    await db.set_user_language(_5_OWNER_ID, "bn")
+    cache.invalidate_user(_5_OWNER_ID)
+    u_bn2 = FakeUpdate(_5_OWNER_ID)
+    await admin_handlers._show_admin_stats(u_bn2, ctx)
+    txt_bn2 = u_bn2.effective_message.replies[-1]["text"]
+    assert "ত্রুটি (1টি: timeout)" in txt_bn2
+    assert "বিরতিতে (timeout, শুরু" in txt_bn2

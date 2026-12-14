@@ -286,7 +286,6 @@ async def test_bn_en_detail_card_notification_explanation_admin_and_zero_http_on
             "🔒 Cap: 0.1 BNB ≈ $9.03",
             "",
             "🕐 Binance data: 06:59 Dhaka · Received 06:59",
-            "💱 Price: 06:59 Dhaka",
             "📢 Official Binance Link",
         ]
         assert bn_lines == [
@@ -304,7 +303,6 @@ async def test_bn_en_detail_card_notification_explanation_admin_and_zero_http_on
             "🔒 Cap: 0.1 BNB ≈ $9.03",
             "",
             "🕐 Binance data: 06:59 Dhaka · Update পেয়েছি 06:59-এ",
-            "💱 দাম: সকাল ৬:৫৯",
             "📢 অফিসিয়াল Binance লিংক",
         ]
         # Accuracy disclaimer MUST NOT be repeated on the Spot detail card
@@ -577,9 +575,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 @pytest.mark.asyncio
 async def test_gemini_default_model_35_flash_lite_request_shape_and_model_not_found_cooldown() -> None:
     """Default model is gemini-3.5-flash-lite; model_not_found triggers 1h cooldown and stops backfill loops."""
-    assert BOT_VERSION == "1.20.0"
+    assert BOT_VERSION == "1.21.1"
     assert DEFAULT_GEMINI_MODEL == "gemini-3.5-flash-lite"
-    assert HealthState().build_payload()["version"] == "1.20.0"
+    assert HealthState().build_payload()["version"] == "1.21.1"
 
     cfg = Settings(
         bot_token="123456789:ABCDEF1234567890ABCDEF1234567890",
@@ -962,8 +960,8 @@ from tests.test_acceptance import OWNER_ID
 @pytest.mark.asyncio
 async def test_three_source_price_order_60min_418_rest_and_coingecko_fallback() -> None:
     """Verify exact order api-gcp -> fapi -> CoinGecko, 60-min rest after 418, CoinGecko 10-min TTL, unknown hides $."""
-    assert BOT_VERSION == "1.20.0"
-    assert HealthState().build_payload()["version"] == "1.20.0"
+    assert BOT_VERSION == "1.21.1"
+    assert HealthState().build_payload()["version"] == "1.21.1"
     assert token_to_coingecko_id("BNB") == "binancecoin"
     assert token_to_coingecko_id("SENT") == "sentient"
     assert token_to_coingecko_id("USDT") is None
@@ -1223,8 +1221,8 @@ FAKE_CG_KEY = "CG-DemoSecretKey987654321XYZ"
 
 def test_exchange_ticker_parser_fixtures_and_symbol_mapping() -> None:
     """Verify exact live JSON shapes & unlisted-token handling for OKX, Bybit, Kraken, Coinbase."""
-    assert BOT_VERSION == "1.20.0"
-    assert HealthState().build_payload()["version"] == "1.20.0"
+    assert BOT_VERSION == "1.21.1"
+    assert HealthState().build_payload()["version"] == "1.21.1"
 
     # OKX fixture (BNB + SENT + unlisted)
     assert parse_okx_ticker(
@@ -1549,7 +1547,7 @@ async def test_gemini_missing_key_shows_not_configured_bn_en_and_logs_without_cr
     health.set_bot_polling(True)
     health.set_gemini(gemini)
     payload = health.build_payload()
-    assert payload["version"] == BOT_VERSION == "1.20.0"
+    assert payload["version"] == BOT_VERSION == "1.21.1"
     assert payload["gemini"]["configured"] is False
     assert payload["gemini"]["model"] == "gemini-2.5-flash"
 
@@ -2076,8 +2074,8 @@ def _fake_bn_translate_payload(fields: dict[str, str]) -> dict[str, str]:
 
 def test_validation_preserves_numbers_dates_pairs_tokens_urls_and_rejects_alterations() -> None:
     """Strict field validator catches altered numbers, dates, pairs, tokens, URLs, truncation & promises."""
-    assert BOT_VERSION == "1.20.0"
-    assert HealthState().build_payload()["version"] == "1.20.0"
+    assert BOT_VERSION == "1.21.1"
+    assert HealthState().build_payload()["version"] == "1.21.1"
 
     en = (
         "Trade 500 USD on ETH/USDC by 2026-12-17 10:00 for 400 BNB (15% bonus). "

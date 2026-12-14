@@ -781,7 +781,7 @@ async def test_repair_existing_broken_1day_ended_rwa_earn_row_in_place_no_duplic
 
     sub = await db.get_subcategory_by_key("defi_event")
     assert sub is not None
-    # Seed the exact broken 1-day ended RWA Earn row that existed before v1.15.0/v1.20.0
+    # Seed the exact broken 1-day ended RWA Earn row that existed before v1.15.0/v1.21.0
     broken_row = await db.insert_event_with_details(
         {
             "source": "binance_announcement",
@@ -869,15 +869,15 @@ async def test_repair_existing_broken_1day_ended_rwa_earn_row_in_place_no_duplic
 
 
 # ---------------------------------------------------------------------------
-# 7. Version Bump (v1.20.0) & Single Idempotent db/schema.sql
+# 7. Version Bump (v1.21.0) & Single Idempotent db/schema.sql
 # ---------------------------------------------------------------------------
 
 
 def test_version_bump_v1160_and_single_schema_sql_defi_kind() -> None:
-    assert BOT_VERSION == "1.20.0"
-    assert HealthState().build_payload()["version"] == "1.20.0"
+    assert BOT_VERSION == "1.21.1"
+    assert HealthState().build_payload()["version"] == "1.21.1"
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 1.20.0" in raw_sql[:400]
+    assert "Schema Version : 1.21.1" in raw_sql[:400]
     assert raw_sql.count("'defi_equal_share_update'") == 2
 
 
@@ -1462,13 +1462,136 @@ async def test_d_in_place_repair_existing_pending_rwa_row_auto_publishes_cleanly
 
 @pytest.mark.asyncio
 async def test_d2_pending_rwa_scrubs_garbage_and_dedupes_reason_even_if_waf_blocked() -> None:
-    """When linked campaign page is WAF 202, repair STILL scrubs garbage text and deduplicates review_reason with 0 spam."""
+    """When an unkeyed DeFi campaign page is WAF 202, no fallback is invented, garbage is scrubbed, and review_reason is deduplicated with 0 spam."""
     db = InMemoryDatabase()
     bot = FakeBot()
     notifier = NotificationService(db=db, bot=bot)
     sub = await db.get_subcategory_by_key("defi_event")
     assert sub is not None
 
+    unkeyed_code = "unkeyed-defi-waf-001"
+    unkeyed_detail = {
+        "code": unkeyed_code,
+        "title": "Introducing New DeFi Hub in Binance Wallet",
+        "body": json.dumps(
+            {
+                "node": "root",
+                "child": [
+                    {
+                        "node": "element",
+                        "tag": "p",
+                        "child": [
+                            {
+                                "node": "text",
+                                "text": (
+                                    "Binance Wallet DeFi Hub with $500,000 worth of rewards. "
+                                    "Users can review fees, redemption rules, and risk disclosures. See "
+                                ),
+                            },
+                            {
+                                "node": "element",
+                                "tag": "a",
+                                "attr": {"href": "https://www.binance.com/en/events/other-defi-season"},
+                                "child": [{"node": "text", "text": "campaign page"}],
+                            },
+                        ],
+                    }
+                ],
+            }
+        ),
+    }
+
+    stuck_row = await db.insert_event_with_details(
+        {
+            "source": "binance_announcement",
+            "source_event_id": unkeyed_code,
+            "subcategory_id": sub["id"],
+            "event_type": "defi",
+            "status": "upcoming",
+            "is_hidden": False,
+            "is_manual": False,
+            "start_at": NOW_AUDIT,
+            "end_at": NOW_AUDIT,
+            "prize_pool_text": "500,000 USD",
+            "prize_pool_amount": Decimal("500000"),
+            "prize_token": "USD",
+            "official_url": f"https://www.binance.com/en/support/announcement/detail/{unkeyed_code}",
+            "source_hash": "stuck-waf-hash",
+            "locked_fields": [],
+            "needs_review": True,
+            "review_reason": (
+                "Start and end timestamps are required (dates not found in announcement); "
+                "Start and end timestamps are required"
+            ),
+            "notify_on_change": False,
+            "leaderboard_url": None,
+        },
+        {
+            "title": "Introducing New DeFi Hub in Binance Wallet",
+            "short_title": "New DeFi Hub",
+            "how_to_join": "Open Binance Wallet",
+            "reward_text": "500,000 USD",
+            "rank_table_json": [],
+            "extra_json": {
+                "dates_missing": True,
+                "redemption_rules": "redemption rules, and risk disclosures.",
+            },
+        },
+        {
+            "title": "Introducing New DeFi Hub in Binance Wallet",
+            "short_title": "New DeFi Hub",
+            "how_to_join": "Open Binance Wallet",
+            "reward_text": "500,000 USD",
+            "rank_table_json": [],
+            "extra_json": {
+                "dates_missing": True,
+                "redemption_rules": "redemption rules, and risk disclosures.",
+            },
+        },
+    )
+
+    class _FakeHttpWaf:
+        async def get_json(self, url: str, params: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
+            return {"data": unkeyed_detail}
+
+        async def get_text_with_status(self, url: str, **kwargs: Any) -> tuple[int, str]:
+            raise FetchError("HTTP 202 AWS WAF", status_code=202)
+
+    svc = EventService(db=db, notifier=notifier)
+    ann = AnnouncementChecker(http_client=_FakeHttpWaf(), event_service=svc, db=db)
+
+    await svc.repair_broken_defi_events(ann_checker=ann, now_utc=NOW_AUDIT)
+    ev_after = await db.get_event(stuck_row["id"])
+    assert ev_after is not None and ev_after["needs_review"] is True
+    reasons = [r.strip() for r in (ev_after["review_reason"] or "").split(";") if r.strip()]
+    assert len(reasons) == len(set(reasons)), f"Duplicate reasons: {reasons}"
+    assert sum("start and end timestamps" in r.lower() for r in reasons) == 1
+
+    det_en = await db.get_event_detail(stuck_row["id"], "en")
+    det_bn = await db.get_event_detail(stuck_row["id"], "bn")
+    assert det_en is not None and det_bn is not None
+    assert det_en["extra_json"].get("redemption_rules") is None
+    assert det_bn["extra_json"].get("redemption_rules") is None
+    assert len(bot.sent_messages) == 0
+
+
+@pytest.mark.asyncio
+async def test_v1210_rwa_waf_202_applies_curated_fallback_repairs_in_place_and_restart_safe() -> None:
+    """When /en/events/rwa-season-defi returns HTTP 202 WAF, curated verified fallback rescues RWA Earn,
+    repairs existing pending row in place, auto-publishes cleanly, reports failed != 0 honestly,
+    and is 100% restart-safe with zero re-reject loops or repeated error spam.
+    """
+    db = InMemoryDatabase()
+    bot = FakeBot()
+    err_log = ErrorLogService(db=db)
+    notifier = NotificationService(db=db, bot=bot)
+    await db.ensure_owner(OWNER_ID)
+    await db.upsert_user(91210, "user_bn")
+    await db.set_user_language(91210, "bn")
+    sub = await db.get_subcategory_by_key("defi_event")
+    assert sub is not None
+
+    # Seed the exact stuck live RWA Earn row from Render (v1.21.0 report)
     stuck_row = await db.insert_event_with_details(
         {
             "source": "binance_announcement",
@@ -1479,18 +1602,15 @@ async def test_d2_pending_rwa_scrubs_garbage_and_dedupes_reason_even_if_waf_bloc
             "is_hidden": False,
             "is_manual": False,
             "start_at": NOW_AUDIT,
-            "end_at": NOW_AUDIT,
+            "end_at": NOW_AUDIT + timedelta(days=1),
             "prize_pool_text": "1,000,000 USD",
             "prize_pool_amount": Decimal("1000000"),
             "prize_token": "USD",
             "official_url": f"https://www.binance.com/en/support/announcement/detail/{REAL_RWA_CMS_CODE}",
-            "source_hash": "stuck-waf-hash",
+            "source_hash": "old-stuck-hash",
             "locked_fields": [],
             "needs_review": True,
-            "review_reason": (
-                "Start and end timestamps are required (dates not found in announcement); "
-                "Start and end timestamps are required"
-            ),
+            "review_reason": "Start and end timestamps are required (dates not found in announcement); DeFi event requires deposit_token",
             "notify_on_change": False,
             "leaderboard_url": None,
         },
@@ -1517,44 +1637,159 @@ async def test_d2_pending_rwa_scrubs_garbage_and_dedupes_reason_even_if_waf_bloc
             },
         },
     )
+    orig_id = stuck_row["id"]
 
-    class _FakeHttpWaf:
+    class _RenderWaf202Http:
         async def get_json(self, url: str, params: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
-            return {"data": REAL_RWA_CMS_DETAIL}
+            if "article/list/query" in url:
+                if params and params.get("catalogId") == 49 and params.get("pageNo") == 1:
+                    return {
+                        "data": {
+                            "catalogs": [
+                                {"articles": [{"code": REAL_RWA_CMS_CODE, "title": REAL_RWA_CMS_TITLE}]}
+                            ]
+                        }
+                    }
+                return {"data": {"catalogs": [{"articles": []}]}}
+            if "article/detail/query" in url:
+                return {"data": REAL_RWA_CMS_DETAIL}
+            return {"data": {}}
 
         async def get_text_with_status(self, url: str, **kwargs: Any) -> tuple[int, str]:
-            raise FetchError("HTTP 202 AWS WAF", status_code=202)
+            assert url == REAL_RWA_CAMPAIGN_URL
+            raise FetchError("HTTP 202 from www.binance.com:/en/events/rwa-season-defi", status_code=202)
 
-    svc = EventService(db=db, notifier=notifier)
-    ann = AnnouncementChecker(http_client=_FakeHttpWaf(), event_service=svc, db=db)
+    svc = EventService(db=db, notifier=notifier, error_log=err_log)
+    ann = AnnouncementChecker(http_client=_RenderWaf202Http(), event_service=svc, db=db, error_log=err_log)
 
-    await svc.repair_broken_defi_events(ann_checker=ann, now_utc=NOW_AUDIT)
-    ev_after = await db.get_event(stuck_row["id"])
-    assert ev_after is not None and ev_after["needs_review"] is True
-    reasons = [r.strip() for r in (ev_after["review_reason"] or "").split(";") if r.strip()]
-    assert len(reasons) == len(set(reasons)), f"Duplicate reasons: {reasons}"
-    assert sum("start and end timestamps" in r.lower() for r in reasons) == 1
+    # 1. Startup in-place repair rescues RWA Earn via curated fallback when landing returns HTTP 202 WAF!
+    rep1 = await svc.repair_broken_defi_events(ann_checker=ann, now_utc=NOW_AUDIT)
+    assert rep1["checked"] == 1 and rep1["repaired"] == 1 and rep1["failed"] == 0
+    assert len(db.store.events) == 1
+    assert len(bot.sent_messages) == 0  # zero notification spam on startup repair!
 
-    det_en = await db.get_event_detail(stuck_row["id"], "en")
-    det_bn = await db.get_event_detail(stuck_row["id"], "bn")
+    repaired = await db.get_event(orig_id)
+    assert repaired is not None
+    assert repaired["needs_review"] is False
+    assert repaired["review_reason"] is None
+    assert repaired["status"] == "running"
+    assert repaired["start_at"] == datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc)
+    assert repaired["end_at"] == datetime(2027, 1, 29, 23, 59, 59, tzinfo=timezone.utc)
+    assert repaired["prize_pool_amount"] == Decimal("1000000")
+
+    det_en = await db.get_event_detail(orig_id, "en")
+    det_bn = await db.get_event_detail(orig_id, "bn")
     assert det_en is not None and det_bn is not None
-    assert det_en["extra_json"].get("redemption_rules") is None
+    ex = det_en["extra_json"]
+    assert ex["fallback_used"] is True
+    assert ex["equal_share_scope"] == "partial"
+    assert ex["is_equal_share"] is False
+    assert ex["redemption_rules"] is None
     assert det_bn["extra_json"].get("redemption_rules") is None
+    sessions = ex["sessions"]
+    assert len(sessions) == 3
+    assert sessions[0]["deposit_token"] == "USDC" and sessions[0]["min_deposit"] == "100 USDC" and sessions[0]["reward_pool"] == "300,000 USDC" and sessions[0]["reward_mechanic"] == "apr_boost" and sessions[0]["is_equal_share"] is False
+    assert sessions[1]["deposit_token"] == "USDT" and sessions[1]["min_deposit"] == "100 USDT" and sessions[1]["reward_pool"] == "$350,000 BNB" and sessions[1]["reward_mechanic"] == "apr_boost" and sessions[1]["is_equal_share"] is False
+    assert sessions[2]["deposit_token"] == "USDC" and sessions[2]["min_deposit"] == "100 USDC" and sessions[2]["reward_pool"] == "$50,000 BNB" and sessions[2]["reward_mechanic"] == "equal_share" and sessions[2]["is_equal_share"] is True
+
+    # Honest WAF source failure STILL recorded (failed != 0)!
+    waf_st = ann.last_source_status.get("official_campaign_page:/en/events/rwa-season-defi")
+    assert waf_st is not None and waf_st["ok"] is False and waf_st["http_status"] == 202
+
+    # 2. Restart-safe & zero re-reject loop: repeated 60s polls + simulated restart produce 0 duplicates, 0 errors, 0 spam!
+    await ann.run_once(now_utc=NOW_AUDIT)
+    await ann.run_once(now_utc=NOW_AUDIT)
+    rep2 = await svc.repair_broken_defi_events(ann_checker=ann, now_utc=NOW_AUDIT)
+    assert rep2["checked"] == 0 and rep2["repaired"] == 0
+    assert len(db.store.events) == 1
     assert len(bot.sent_messages) == 0
+    assert len(db.store.error_logs) == 0
+
+    # BN + EN cards have ⭐ ONLY on Plume FALX, Boosted APR on Ember & BlackOpal, zero garbage
+    card_bn = render_event_detail(repaired, det_bn, "bn", now_utc=NOW_AUDIT)
+    card_en = render_event_detail(repaired, det_en, "en", now_utc=NOW_AUDIT)
+    assert card_bn.count("⭐") == 1 and "Session 3: Plume FALX — সবার জন্য সমান ভাগ!" in card_bn
+    assert card_en.count("⭐") == 1 and "Session 3: Plume FALX — Equal Share for Everyone!" in card_en
+
+
+@pytest.mark.asyncio
+async def test_v1210_fallback_precedence_live_wins_manual_locked_wins_and_conflict_routes_to_review() -> None:
+    """Live data ALWAYS wins; manual/locked owner edits ALWAYS win; live-vs-fallback conflicts route to Pending Review."""
+    from bot.checkers.announcements import apply_verified_defi_fallback
+
+    db = InMemoryDatabase()
+    svc = EventService(db=db)
+
+    # 1. Exact keying: wrong article_code or wrong landing_url NEVER applies fallback
+    body = _extract_body_text(REAL_RWA_CMS_DETAIL)
+    wrong_code_cand = parse_announcement_to_candidate("wrong-code", REAL_RWA_CMS_TITLE, body, landing_url=REAL_RWA_CAMPAIGN_URL)
+    after_wrong_code = apply_verified_defi_fallback("wrong-code", REAL_RWA_CAMPAIGN_URL, wrong_code_cand)
+    assert after_wrong_code is not None and after_wrong_code.start_at is None
+    wrong_url_cand = parse_announcement_to_candidate(REAL_RWA_CMS_CODE, REAL_RWA_CMS_TITLE, body, landing_url="https://www.binance.com/en/events/other")
+    after_wrong_url = apply_verified_defi_fallback(REAL_RWA_CMS_CODE, "https://www.binance.com/en/events/other", wrong_url_cand)
+    assert after_wrong_url is not None and after_wrong_url.start_at is None
+
+    # 2. Live data ALWAYS wins over fallback (200 OK live HTML -> fallback_used not set; subsequent WAF 202 does NOT overwrite live row!)
+    class _Live200Http:
+        async def get_text_with_status(self, url: str, **kwargs: Any) -> tuple[int, str]:
+            return 200, REAL_RWA_SEASON_CAMPAIGN_HTML
+
+    ann_live = AnnouncementChecker(http_client=_Live200Http(), event_service=svc, db=db)
+    hub_cand = parse_announcement_to_candidate(REAL_RWA_CMS_CODE, REAL_RWA_CMS_TITLE, body, landing_url=REAL_RWA_CAMPAIGN_URL)
+    live_cand = await ann_live._enrich_defi_candidate_from_landing(
+        REAL_RWA_CMS_CODE, REAL_RWA_CMS_TITLE, body, REAL_RWA_CAMPAIGN_URL, hub_cand
+    )
+    assert live_cand is not None
+    assert not live_cand.detail_en["extra_json"].get("fallback_used")
+    ev_live, act_live = await svc.ingest_candidate(live_cand, now_utc=NOW_AUDIT, notify=False)
+    assert act_live == "created" and ev_live is not None
+    live_sess0_name = (await db.get_event_detail(ev_live["id"], "en"))["extra_json"]["sessions"][0]["name"]
+    assert "Promotion A" in live_sess0_name
+
+    # Subsequent fallback candidate under WAF 202 MUST NOT overwrite existing live-fetched row!
+    fb_cand = apply_verified_defi_fallback(REAL_RWA_CMS_CODE, REAL_RWA_CAMPAIGN_URL, hub_cand)
+    assert fb_cand is not None and fb_cand.detail_en["extra_json"]["fallback_used"] is True
+    _, act_fb = await svc.ingest_candidate(fb_cand, now_utc=NOW_AUDIT, notify=False)
+    assert act_fb == "unchanged"
+    assert (await db.get_event_detail(ev_live["id"], "en"))["extra_json"]["sessions"][0]["name"] == live_sess0_name
+
+    # 3. Manual / locked owner edits ALWAYS win over fallback
+    db2 = InMemoryDatabase()
+    svc2 = EventService(db=db2)
+    ev_init, _ = await svc2.ingest_candidate(fb_cand, now_utc=NOW_AUDIT, notify=False)
+    assert ev_init is not None
+    custom_end = datetime(2027, 3, 15, 23, 59, tzinfo=timezone.utc)
+    await db2.update_event_fields(ev_init["id"], {"end_at": custom_end, "locked_fields": ["end_at"]})
+    _, act_locked = await svc2.ingest_candidate(fb_cand, now_utc=NOW_AUDIT, notify=False)
+    assert act_locked == "unchanged"
+    assert (await db2.get_event(ev_init["id"]))["end_at"] == custom_end
+
+    # 4. Live-vs-Fallback conflict (e.g. live CMS pool changed to $2,000,000) -> Pending Review!
+    conflicting_body = body.replace("$1,000,000", "$2,000,000")
+    conflict_hub = parse_announcement_to_candidate(REAL_RWA_CMS_CODE, REAL_RWA_CMS_TITLE, conflicting_body, landing_url=REAL_RWA_CAMPAIGN_URL)
+    conflict_res = apply_verified_defi_fallback(REAL_RWA_CMS_CODE, REAL_RWA_CAMPAIGN_URL, conflict_hub)
+    assert conflict_res is not None
+    assert conflict_res.detail_en["extra_json"].get("fallback_conflict") is True
+    val_conf = validate_event_candidate(
+        EventCandidate(**{**conflict_res.__dict__, "detail_bn": conflict_res.detail_en}),
+        now_utc=NOW_AUDIT,
+    )
+    assert val_conf.ok is False
+    assert any("Conflict between live announcement and curated fallback" in e for e in val_conf.errors)
 
 
 # ---------------------------------------------------------------------------
-# E. Version Bump (v1.20.0) & Single Idempotent db/schema.sql
+# E. Version Bump (v1.21.0) & Single Idempotent db/schema.sql
 # ---------------------------------------------------------------------------
 
 
 def test_e_version_bump_1180_and_single_schema_sql() -> None:
-    assert BOT_VERSION == "1.20.0"
-    assert HealthState().build_payload()["version"] == "1.20.0"
+    assert BOT_VERSION == "1.21.1"
+    assert HealthState().build_payload()["version"] == "1.21.1"
     sql_files = list((REPO_ROOT / "db").glob("*.sql"))
     assert len(sql_files) == 1 and sql_files[0].name == "schema.sql"
     raw_sql = sql_files[0].read_text(encoding="utf-8")
-    assert "Schema Version : 1.20.0" in raw_sql[:400]
+    assert "Schema Version : 1.21.1" in raw_sql[:400]
 
 
 # ===========================================================================
@@ -1991,15 +2226,15 @@ async def test_web3_booster_pre_tge_separation_migration_and_pending_review() ->
 
 
 # ---------------------------------------------------------------------------
-# 4. Version Bump (v1.20.0) & Single Idempotent db/schema.sql
+# 4. Version Bump (v1.21.0) & Single Idempotent db/schema.sql
 # ---------------------------------------------------------------------------
 
 
 def test_version_bump_v1170_and_single_schema_sql_booster_and_pre_tge() -> None:
-    assert BOT_VERSION == "1.20.0"
-    assert HealthState().build_payload()["version"] == "1.20.0"
+    assert BOT_VERSION == "1.21.1"
+    assert HealthState().build_payload()["version"] == "1.21.1"
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 1.20.0" in raw_sql[:400]
+    assert "Schema Version : 1.21.1" in raw_sql[:400]
     assert raw_sql.count("'pre_tge'") >= 3
     assert raw_sql.count("'booster_slots_low'") == 2
     assert raw_sql.count("'booster_slots_full'") == 2

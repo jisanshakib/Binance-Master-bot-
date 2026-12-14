@@ -800,9 +800,9 @@ async def test_html_escaping_and_entity_error_plain_fallback_without_raw_url() -
 
 def test_version_bumped_and_dhaka_compact_time_formatting() -> None:
     """Verify BOT_VERSION bumped to 1.4.5 for deploy verification and exact BN/EN Dhaka formatting."""
-    assert BOT_VERSION == "1.20.0"
+    assert BOT_VERSION == "1.21.1"
     hs = HealthState()
-    assert hs.build_payload()["version"] == "1.20.0"
+    assert hs.build_payload()["version"] == "1.21.1"
 
     dt_afternoon = datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc)
     dt_morning = datetime(2026, 12, 13, 0, 59, tzinfo=timezone.utc)
@@ -983,8 +983,8 @@ def _non_spot_candidates() -> list[EventCandidate]:
 
 def test_parse_volume_bengali_digits_commas_invalid_and_version_148() -> None:
     """Volume parser accepts Bengali digits, commas, $, USD and rejects invalid/negative/zero/huge inputs."""
-    assert BOT_VERSION == "1.20.0"
-    assert HealthState().build_payload()["version"] == "1.20.0"
+    assert BOT_VERSION == "1.21.1"
+    assert HealthState().build_payload()["version"] == "1.21.1"
 
     assert parse_calculator_volume_usd("5000") == (Decimal("5000"), None)
     assert parse_calculator_volume_usd("5,000") == (Decimal("5000"), None)
@@ -1595,7 +1595,6 @@ def test_exact_locked_spot_card_style1_bn_and_en() -> None:
         "🔒 Cap: 2,000 SENT ≈ $53.06\n"
         "\n"
         "🕐 Binance data: 09:59 Dhaka · Update পেয়েছি 09:59-এ\n"
-        "💱 দাম: সকাল ১১:৩৮\n"
         f'📢 <a href="{S15_URL}">অফিসিয়াল Binance লিংক</a>'
     )
     assert bn_html == expected_bn
@@ -1618,7 +1617,6 @@ def test_exact_locked_spot_card_style1_bn_and_en() -> None:
         "🔒 Cap: 2,000 SENT ≈ $53.06\n"
         "\n"
         "🕐 Binance data: 09:59 Dhaka · Received 09:59\n"
-        "💱 Price: 11:38 Dhaka\n"
         f'📢 <a href="{S15_URL}">Official Binance Link</a>'
     )
     assert en_html == expected_en
@@ -1894,8 +1892,8 @@ async def test_escaping_fallback_and_admin_preview_matches_user_view_with_price(
 
 def test_other_four_event_templates_share_consistent_visual_language_and_version_145() -> None:
     """Alpha Trading, Alpha Points, DeFi, and Booster templates use consistent emoji + bold values + grouping."""
-    assert BOT_VERSION == "1.20.0"
-    assert HealthState().build_payload()["version"] == "1.20.0"
+    assert BOT_VERSION == "1.21.1"
+    assert HealthState().build_payload()["version"] == "1.21.1"
 
     now = datetime(2026, 12, 13, 6, 0, tzinfo=timezone.utc)
     base = {
@@ -2540,13 +2538,85 @@ async def test_countdown_across_all_categories_and_notifications_and_unknown_omi
 
 
 # ---------------------------------------------------------------------------
-# 5. Version Bump Verification (v1.20.0)
+# 5. Spot Card v1.21.1 Fixes: No Price-Time Line + >2h Stale Badge (BN + EN)
+# ---------------------------------------------------------------------------
+
+
+def test_v1220_spot_card_no_price_time_line_keeps_usdt_and_shows_stale_badge_over_2h() -> None:
+    """v1.21.1:
+    1. Spot card BN + EN removes '💱 দাম: ...' / '💱 Price: ...' entirely while keeping per-1,000 & cap ≈ $...
+    2. Running Spot card shows clear stale badge when Binance data is > 2 hours old (e.g. 14:59 vs 19:17 = 4h 18m),
+       omits contradictory ~1h note when stale, and omits stale badge when <= 2h old or ended.
+    """
+    clear_after_1000_cache()
+    ev, det_en, det_bn = _season15_fixture()
+    quote = _sent_price_quote(is_stale=False)
+
+    # Case A: Fresh (1h 02m old <= 2h) -> no 💱 line, per-1,000 & cap ≈ $ kept, normal ~1h note, NO stale badge
+    data_fresh = datetime(2026, 12, 14, 4, 59, tzinfo=timezone.utc)  # 10:59 Dhaka
+    recv_fresh = datetime(2026, 12, 14, 6, 1, tzinfo=timezone.utc)   # 12:01 Dhaka
+    now_fresh = datetime(2026, 12, 14, 6, 5, tzinfo=timezone.utc)    # 12:05 Dhaka (1h 06m old)
+    snap_fresh = _season15_snapshot()
+    snap_fresh["binance_updated_at"] = data_fresh
+    snap_fresh["received_at"] = recv_fresh
+    snap_fresh["fetched_at"] = recv_fresh
+
+    bn_fresh = render_event_detail(ev, det_bn, "bn", snapshot=snap_fresh, price_quote=quote, now_utc=now_fresh)
+    en_fresh = render_event_detail(ev, det_en, "en", snapshot=snap_fresh, price_quote=quote, now_utc=now_fresh)
+    for html_out in (bn_fresh, en_fresh):
+        assert "💱" not in html_out
+        assert "≈ $133.71" in html_out
+        assert "≈ $53.06" in html_out
+        assert "⚠️" not in html_out
+    assert "ℹ️ Binance leaderboard প্রায় ১ ঘণ্টা দেরিতে প্রকাশ করে" in bn_fresh
+    assert "ℹ️ Binance publishes leaderboard data about 1 hour late" in en_fresh
+
+    # Case B: Exact owner report scenario (Binance data 14:59 Dhaka, Received 19:17 Dhaka = 4h 18m old > 2h)
+    clear_after_1000_cache()
+    data_stale = datetime(2026, 12, 14, 8, 59, tzinfo=timezone.utc)   # 14:59 Dhaka
+    recv_stale = datetime(2026, 12, 14, 13, 17, tzinfo=timezone.utc)  # 19:17 Dhaka
+    now_stale = datetime(2026, 12, 14, 13, 17, tzinfo=timezone.utc)   # 19:17 Dhaka (4h 18m old)
+    snap_stale = _season15_snapshot()
+    snap_stale["snapshot_hash"] = "stale-hash-v1220"
+    snap_stale["binance_updated_at"] = data_stale
+    snap_stale["received_at"] = recv_stale
+    snap_stale["fetched_at"] = recv_stale
+
+    bn_stale = render_event_detail(ev, det_bn, "bn", snapshot=snap_stale, price_quote=quote, now_utc=now_stale)
+    en_stale = render_event_detail(ev, det_en, "en", snapshot=snap_stale, price_quote=quote, now_utc=now_stale)
+    for html_out in (bn_stale, en_stale):
+        assert "💱" not in html_out
+        assert "≈ $133.71" in html_out
+        assert "≈ $53.06" in html_out
+    assert "🕐 Binance data: 14:59 Dhaka · Update পেয়েছি 19:17-এ" in bn_stale
+    assert "⚠️ পুরনো ডেটা (&gt;২ ঘণ্টা: ৪ ঘণ্টা ১৮ মিনিট আগে)" in bn_stale
+    assert "প্রায় ১ ঘণ্টা দেরিতে" not in bn_stale
+    assert "🕐 Binance data: 14:59 Dhaka · Received 19:17" in en_stale
+    assert "⚠️ Stale data (&gt;2h old: 4h 18m ago)" in en_stale
+    assert "about 1 hour late" not in en_stale
+
+    # Boundary: exactly 2h 00m 00s -> NOT stale; 2h 00m 01s -> stale
+    at_2h = format_leaderboard_time_clarity(data_stale, recv_stale, "en", now_utc=data_stale + timedelta(hours=2))
+    assert not any("Stale data" in line for line in at_2h)
+    over_2h = format_leaderboard_time_clarity(
+        data_stale, recv_stale, "en", now_utc=data_stale + timedelta(hours=2, seconds=1)
+    )
+    assert any("Stale data" in line for line in over_2h)
+
+    # Ended Spot event -> finalized snapshot MUST NOT show misleading stale badge
+    ev_ended = {**ev, "status": "ended"}
+    en_ended = render_event_detail(ev_ended, det_en, "en", snapshot=snap_stale, price_quote=quote, now_utc=now_stale)
+    assert "Stale data" not in en_ended
+
+
+# ---------------------------------------------------------------------------
+# 6. Version Bump Verification (v1.21.1)
 # ---------------------------------------------------------------------------
 
 
 def test_version_bump_v1130_and_single_schema_sql() -> None:
-    """Confirm BOT_VERSION, HealthState payload, and db/schema.sql are all bumped to 1.20.0."""
-    assert BOT_VERSION == "1.20.0"
-    assert HealthState().build_payload()["version"] == "1.20.0"
+    """Confirm BOT_VERSION, HealthState payload, and db/schema.sql are all bumped to 1.21.1."""
+    assert BOT_VERSION == "1.21.1"
+    assert HealthState().build_payload()["version"] == "1.21.1"
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 1.20.0" in raw_sql[:400]
+    assert "Schema Version : 1.21.1" in raw_sql[:400]
