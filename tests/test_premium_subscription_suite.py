@@ -252,30 +252,42 @@ async def test_v200_bsc_usdt_payment_verify_all_fixtures_and_atomic_uniqueness()
     assert res_un.short_by == Decimal("1.50")
     assert "1.5 USDT" in res_un.message_en and "1.5 USDT" in res_un.message_bn
 
-    # D. Old transaction (>2.5 min) -> rejected!
-    v_old = PaymentVerifyService(
+    # D. Tolerance boundary: -0.021 USDT (4.979 vs 5) -> REJECTED with exact 0.021 USDT difference!
+    v_tol_fail = PaymentVerifyService(
         db,
         sub_svc,
-        rpc_call=_make_mock_rpc(tx_timestamp=NOW_REF - timedelta(minutes=5)),
+        rpc_call=_make_mock_rpc(amount_usdt="4.979"),
+        receipt_retry_delays=(),
     )
-    res_old = await v_old.verify_and_activate(
+    res_tf = await v_tol_fail.verify_and_activate(
         user_id=USER_A, sender_wallet=SENDER_WALLET, tx_hash=tx_base, months=1, now_utc=NOW_REF
     )
-    assert res_old.ok is False and res_old.code == "tx_too_old"
+    assert res_tf.ok is False and res_tf.code == "underpaid"
+    assert res_tf.short_by == Decimal("0.021000")
+    assert "0.021 USDT" in res_tf.message_en and "0.021 USDT" in res_tf.message_bn
 
     # E. Failed on-chain tx (status 0x0) -> rejected!
-    v_rev = PaymentVerifyService(db, sub_svc, rpc_call=_make_mock_rpc(tx_status="0x0"))
+    v_rev = PaymentVerifyService(
+        db, sub_svc, rpc_call=_make_mock_rpc(tx_status="0x0"), receipt_retry_delays=()
+    )
     res_rev = await v_rev.verify_and_activate(
         user_id=USER_A, sender_wallet=SENDER_WALLET, tx_hash=tx_base, months=1, now_utc=NOW_REF
     )
     assert res_rev.ok is False and res_rev.code == "tx_failed_onchain"
 
-    # F. Valid exact payment -> activates 30 days instantly & messages user!
-    v_ok = PaymentVerifyService(db, sub_svc, rpc_call=_make_mock_rpc(amount_usdt="5"), rate_limit_max=20)
+    # F. Valid old payment (30 days old! No 2-minute window) with -0.02 USDT tolerance (4.98 vs 5) -> APPROVED!
+    v_ok = PaymentVerifyService(
+        db,
+        sub_svc,
+        rpc_call=_make_mock_rpc(amount_usdt="4.98", tx_timestamp=NOW_REF - timedelta(days=30)),
+        rate_limit_max=20,
+        receipt_retry_delays=(),
+    )
     res_ok = await v_ok.verify_and_activate(
         user_id=USER_A, sender_wallet=SENDER_WALLET, tx_hash=tx_base, months=1, now_utc=NOW_REF
     )
     assert res_ok.ok is True and res_ok.code == "activated" and res_ok.days_granted == 30
+    assert res_ok.payment["status"] == "verified"
     assert await sub_svc.is_user_premium(USER_A, now_utc=NOW_REF) is True
     assert any(m["chat_id"] == USER_A and "30 দিন" in m["text"] for m in bot.sent_messages)
 
@@ -287,7 +299,9 @@ async def test_v200_bsc_usdt_payment_verify_all_fixtures_and_atomic_uniqueness()
 
     # H. Overpayment (7.5 USDT for 5 USDT) -> accepted, adds +30 days (early renew = 60 days!), notes extra!
     tx_over = "0x" + "b" * 64
-    v_over = PaymentVerifyService(db, sub_svc, rpc_call=_make_mock_rpc(amount_usdt="7.5"), rate_limit_max=20)
+    v_over = PaymentVerifyService(
+        db, sub_svc, rpc_call=_make_mock_rpc(amount_usdt="7.5"), rate_limit_max=20, receipt_retry_delays=()
+    )
     res_over = await v_over.verify_and_activate(
         user_id=USER_A, sender_wallet=SENDER_WALLET, tx_hash=tx_over, months=1, now_utc=NOW_REF
     )
@@ -298,7 +312,9 @@ async def test_v200_bsc_usdt_payment_verify_all_fixtures_and_atomic_uniqueness()
     assert compute_days_left(sub_after, now_utc=NOW_REF) == 60
 
     # I. Rate-limit verify attempts
-    v_rl = PaymentVerifyService(db, sub_svc, rpc_call=_make_mock_rpc(missing_receipt=True), rate_limit_max=2)
+    v_rl = PaymentVerifyService(
+        db, sub_svc, rpc_call=_make_mock_rpc(missing_receipt=True), rate_limit_max=2, receipt_retry_delays=()
+    )
     tx_rl = "0x" + "c" * 64
     r1 = await v_rl.verify_and_activate(user_id=USER_B, sender_wallet=SENDER_WALLET, tx_hash=tx_rl, months=1, now_utc=NOW_REF)
     r2 = await v_rl.verify_and_activate(user_id=USER_B, sender_wallet=SENDER_WALLET, tx_hash=tx_rl, months=1, now_utc=NOW_REF)
@@ -746,3 +762,183 @@ def test_v201_schema_sql_fk_column_integrity_existing_and_fresh_db_and_db_py_joi
     assert "u.user_id" not in db_py
     assert "INSERT INTO users (user_id" not in db_py
     assert "ON CONFLICT (user_id)" not in db_py.split("INSERT INTO users")[1].split("RETURNING")[0] if "INSERT INTO users" in db_py else True
+
+
+@pytest.mark.asyncio
+async def test_v201_pending_tx_retry_mempool_distinction_and_overlay_markup() -> None:
+    """Verify pending receipt retry succeeds, mempool pending != tx_not_found & never burns tx,
+    RPC outage != tx_not_found, 2-min limit removed everywhere, and full-screen overlay animation exists."""
+    db = InMemoryDatabase()
+    await db.ensure_owner(OWNER_ID)
+    await db.upsert_user(USER_A, "retry_user")
+    sub_svc = SubscriptionService(db=db, premium_enabled=True, owner_telegram_id=OWNER_ID)
+    await sub_svc.update_settings(
+        {"monthly_fee_usdt": "10", "payment_wallet": OWNER_WALLET},
+        actor_id=OWNER_ID,
+        actor_role="owner",
+    )
+
+    # 1. Pending receipt: attempt 1 returns None, attempt 2 returns mined receipt -> APPROVED!
+    valid_rpc = _make_mock_rpc(amount_usdt="9.98", tx_timestamp=NOW_REF - timedelta(days=14))
+    receipt_calls = {"n": 0}
+
+    async def _flaky_pending_rpc(method: str, params: list[Any]) -> Any:
+        if method == "eth_getTransactionReceipt":
+            receipt_calls["n"] += 1
+            if receipt_calls["n"] == 1:
+                return None
+        return await valid_rpc(method, params)
+
+    tx_retry = "0x" + "d" * 64
+    v_retry = PaymentVerifyService(
+        db,
+        sub_svc,
+        rpc_call=_flaky_pending_rpc,
+        receipt_retry_attempts=3,
+        receipt_retry_delays=(),
+    )
+    res_retry = await v_retry.verify_and_activate(
+        user_id=USER_A, sender_wallet=SENDER_WALLET, tx_hash=tx_retry, months=1, now_utc=NOW_REF
+    )
+    assert res_retry.ok is True and res_retry.code == "activated"
+    assert receipt_calls["n"] == 2
+
+    # 2. Still in mempool after retries -> returns tx_pending (NOT tx_not_found) and does NOT burn tx!
+    tx_mempool = "0x" + "e" * 64
+
+    async def _mempool_rpc(method: str, params: list[Any]) -> Any:
+        if method == "eth_getTransactionReceipt":
+            return None
+        if method == "eth_getTransactionByHash":
+            return {"hash": tx_mempool, "blockNumber": None}
+        return None
+
+    v_mempool = PaymentVerifyService(
+        db,
+        sub_svc,
+        rpc_call=_mempool_rpc,
+        receipt_retry_attempts=2,
+        receipt_retry_delays=(),
+        rate_limit_max=10,
+    )
+    res_pend = await v_mempool.verify_and_activate(
+        user_id=USER_A, sender_wallet=SENDER_WALLET, tx_hash=tx_mempool, months=1, now_utc=NOW_REF
+    )
+    assert res_pend.ok is False and res_pend.code == "tx_pending"
+    assert await db.get_payment_by_tx_hash(tx_mempool) is None
+
+    # 3. RPC outage -> returns rpc_error (NOT tx_not_found)
+    async def _down_rpc(method: str, params: list[Any]) -> Any:
+        raise RuntimeError("rpc_timeout")
+
+    v_down = PaymentVerifyService(
+        db, sub_svc, rpc_call=_down_rpc, receipt_retry_attempts=2, receipt_retry_delays=(), rate_limit_max=10
+    )
+    res_down = await v_down.verify_and_activate(
+        user_id=USER_A, sender_wallet=SENDER_WALLET, tx_hash=tx_mempool, months=1, now_utc=NOW_REF
+    )
+    assert res_down.ok is False and res_down.code == "rpc_error"
+
+    # 4. Static proof: 2-minute rule removed & full-screen verifying/success/fail animation overlay present (BN + EN)
+    sub_src = (REPO_ROOT / "bot" / "services" / "subscription.py").read_text(encoding="utf-8")
+    html_src = (REPO_ROOT / "bot" / "webapp_static" / "index.html").read_text(encoding="utf-8")
+    for forbidden_2m in ("DEFAULT_MAX_TX_AGE_SECONDS", "tx_too_old", "2-minute", "~2 minutes", "২ মিনিট"):
+        assert forbidden_2m not in sub_src
+        assert forbidden_2m not in html_src
+    for required_ui in (
+        'id="pv-overlay"',
+        "@keyframes pvSpin",
+        "@keyframes pvShake",
+        "prefers-reduced-motion",
+        "Verifying your payment",
+        "Confirming on BSC network",
+        "This usually takes a few seconds",
+        "Payment verified",
+        "Your premium is now active",
+        "Payment not verified",
+        "Please check details or contact support",
+        "পেমেন্ট যাচাই হচ্ছে",
+        "BSC নেটওয়ার্কে নিশ্চিত করা হচ্ছে",
+        "কয়েক সেকেন্ড লাগতে পারে",
+        "পেমেন্ট যাচাই হয়েছে",
+        "প্রিমিয়াম চালু হয়েছে",
+        "পেমেন্ট যাচাই হয়নি",
+        "তথ্য দেখুন বা সাপোর্টে যোগাযোগ করুন",
+    ):
+        assert required_ui in html_src, f"Missing required payment overlay asset: {required_ui!r}"
+
+
+@pytest.mark.asyncio
+async def test_v201_telegram_only_restriction_screen_cache_no_store_and_zero_leak() -> None:
+    """Locked Telegram-only restriction screen:
+    - Browser without initData, tampered, and expired initData all get 401 + no-store + zero data leak.
+    - Valid owner / admin / public initData get 200 with exact server-side roles.
+    - Shipped HTML keeps #app-shell & #bottom-nav hidden by default and renders locked restriction screen."""
+    db = InMemoryDatabase()
+    await db.ensure_owner(OWNER_ID)
+    await db.add_admin(OWNER_ID, ADMIN_ID, "admin_bme")
+    await db.upsert_user(USER_A, "public_user")
+
+    sub_svc = SubscriptionService(db=db, premium_enabled=True, owner_telegram_id=OWNER_ID)
+    verifier = PaymentVerifyService(db=db, subscription_service=sub_svc, receipt_retry_delays=())
+    router = WebAppRouter(
+        db=db,
+        bot_token=TEST_BOT_TOKEN,
+        owner_telegram_id=OWNER_ID,
+        subscription_service=sub_svc,
+        payment_verifier=verifier,
+    )
+
+    server = HealthServer(HealthState(db=db), host="127.0.0.1", port=0, webapp_router=router)
+    port = await server.start()
+    try:
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=5.0) as client:
+            r_page = await client.get("/webapp")
+            assert r_page.status_code == 200
+            cc = r_page.headers.get("cache-control", "").lower()
+            assert "no-store" in cc and "no-cache" in cc
+            html = r_page.text
+
+            # App shell & nav MUST start hidden so unauthenticated browsers see ONLY restriction screen
+            assert '<div id="app-shell" class="app-shell hidden">' in html
+            assert '<nav id="bottom-nav" class="bottom-nav hidden"' in html
+            for req in (
+                'id="tg-restriction"',
+                "https://t.me/BinanceMasterEventbot",
+                "Open from the Telegram bot",
+                "টেলিগ্রাম বট থেকে খুলুন",
+                "For security, this page opens only with your Telegram account",
+                "নিরাপত্তার জন্য এই পেজ শুধু টেলিগ্রাম আইডি দিয়ে খোলে",
+                "Open Bot",
+                "বট খুলুন",
+                "showRestrictionScreen(",
+                "showAuthenticatedApp(",
+            ):
+                assert req in html, f"Missing required restriction screen element: {req!r}"
+
+            # Direct API calls without header, with tampered hash, or expired auth_date -> 401 + no-store + zero data
+            for hdrs, expected_reason in (
+                ({}, "no_init_data"),
+                ({"X-Telegram-Init-Data": _make_init_data(OWNER_ID, tamper_hash=True)}, "bad_hash"),
+                ({"X-Telegram-Init-Data": _make_init_data(OWNER_ID, auth_date=int(time.time()) - 90_000)}, "expired_auth_date"),
+            ):
+                r_auth = await client.post("/api/webapp/auth", headers=hdrs, json={})
+                assert r_auth.status_code == 401
+                assert "no-store" in r_auth.headers.get("cache-control", "").lower()
+                body = r_auth.json()
+                assert body["ok"] is False and body["reason"] == expected_reason
+                assert "public_config" not in body and "plans" not in body and "user" not in body
+
+                r_adm = await client.get("/api/webapp/admin/overview", headers=hdrs)
+                assert r_adm.status_code == 401
+
+            # Valid signed initData -> 200 with exact server-side roles
+            for uid_val, expected_role in ((OWNER_ID, "owner"), (ADMIN_ID, "admin"), (USER_A, "public")):
+                r_ok = await client.post(
+                    "/api/webapp/auth",
+                    headers={"X-Telegram-Init-Data": _make_init_data(uid_val)},
+                    json={},
+                )
+                assert r_ok.status_code == 200 and r_ok.json()["user"]["role"] == expected_role
+    finally:
+        await server.stop()

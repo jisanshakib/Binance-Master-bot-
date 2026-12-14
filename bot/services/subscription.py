@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 import re
@@ -27,6 +28,14 @@ BSC_USDT_CONTRACT = "0x55d398326f99059ff775485246999027b3197955"
 BSC_USDT_DECIMALS = 18
 ERC20_TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
 DEFAULT_BSC_PUBLIC_RPC = "https://bsc-dataseed.binance.org"
+DEFAULT_BSC_PUBLIC_RPCS: tuple[str, ...] = (
+    "https://bsc-dataseed.binance.org",
+    "https://bsc-dataseed1.binance.org",
+    "https://bsc-dataseed2.binance.org",
+    "https://bsc-dataseed1.defibit.io",
+    "https://bsc-dataseed1.ninicoin.io",
+    "https://bsc-rpc.publicnode.com",
+)
 
 MIN_SUB_MONTHS = 1
 MAX_SUB_MONTHS = 12
@@ -35,8 +44,10 @@ MAX_SUB_DAYS = 365
 DAYS_PER_MONTH = 30
 MIN_CHANNEL_ADMIN_SUBS = 5000
 
-# Payment verification window (~2 minutes + small block-time tolerance) & per-user rate limit
-DEFAULT_MAX_TX_AGE_SECONDS = 150  # 2.5 min window; old txs strictly rejected, retries within window allowed
+# Exact Decimal amount tolerance (up to 0.02 USDT short is accepted; no tx age limit)
+PAYMENT_AMOUNT_TOLERANCE_USDT = Decimal("0.02")
+DEFAULT_RECEIPT_RETRY_ATTEMPTS = 3
+DEFAULT_RECEIPT_RETRY_DELAYS: tuple[float, ...] = (1.5, 2.0)
 VERIFY_RATE_LIMIT_MAX = 5
 VERIFY_RATE_LIMIT_WINDOW_SECONDS = 60.0
 CACHE_TTL_SECONDS = 25.0
@@ -99,6 +110,14 @@ def normalize_support_usernames(raw: Any) -> list[str]:
 
 def format_usdt_decimal(val: Decimal) -> str:
     q = val.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    if q == q.to_integral_value():
+        return str(int(q))
+    return format(q.normalize(), "f")
+
+
+def format_usdt_precise(val: Decimal) -> str:
+    """Format exact USDT amount up to 6 decimals without losing sub-cent differences like 0.021."""
+    q = val.quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
     if q == q.to_integral_value():
         return str(int(q))
     return format(q.normalize(), "f")
@@ -791,19 +810,33 @@ class PaymentVerifyService:
         subscription_service: SubscriptionService,
         *,
         bsc_rpc_url: str = "",
-        max_tx_age_seconds: int = DEFAULT_MAX_TX_AGE_SECONDS,
+        bsc_rpc_urls: tuple[str, ...] | list[str] | None = None,
         rpc_call: Callable[[str, list[Any]], Awaitable[Any]] | None = None,
+        receipt_retry_attempts: int = DEFAULT_RECEIPT_RETRY_ATTEMPTS,
+        receipt_retry_delays: tuple[float, ...] | list[float] = DEFAULT_RECEIPT_RETRY_DELAYS,
         rate_limit_max: int = VERIFY_RATE_LIMIT_MAX,
         rate_limit_window_seconds: float = VERIFY_RATE_LIMIT_WINDOW_SECONDS,
     ) -> None:
         self.db = db
         self.subs = subscription_service
-        self.bsc_rpc_url = (bsc_rpc_url or "").strip() or DEFAULT_BSC_PUBLIC_RPC
-        self.max_tx_age_seconds = max(30, int(max_tx_age_seconds))
+        urls: list[str] = []
+        primary = (bsc_rpc_url or "").strip()
+        if primary:
+            urls.append(primary)
+        for u in (bsc_rpc_urls if bsc_rpc_urls is not None else DEFAULT_BSC_PUBLIC_RPCS):
+            cu = str(u or "").strip()
+            if cu and cu not in urls:
+                urls.append(cu)
+        self.bsc_rpc_urls: tuple[str, ...] = tuple(urls or [DEFAULT_BSC_PUBLIC_RPC])
+        self.bsc_rpc_url = self.bsc_rpc_urls[0]
         self._custom_rpc = rpc_call
+        self._receipt_retry_attempts = max(1, int(receipt_retry_attempts))
+        self._receipt_retry_delays = tuple(max(0.0, float(d)) for d in receipt_retry_delays)
         self._rate_limit_max = max(1, int(rate_limit_max))
         self._rate_limit_window = max(1.0, float(rate_limit_window_seconds))
         self._attempts_by_user: dict[int, deque[float]] = {}
+        self._in_flight_txs: set[str] = set()
+        self._in_flight_users: set[int] = set()
 
     def _check_rate_limit(self, user_id: int) -> bool:
         now = time.monotonic()
@@ -815,19 +848,86 @@ class PaymentVerifyService:
         dq.append(now)
         return True
 
-    async def _rpc(self, method: str, params: list[Any]) -> Any:
+    async def _rpc_single(self, client: httpx.AsyncClient, url: str, method: str, params: list[Any]) -> Any:
+        resp = await client.post(
+            url,
+            json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        if isinstance(data, dict) and data.get("error"):
+            raise RuntimeError(str(data["error"]))
+        if not isinstance(data, dict) or "result" not in data:
+            raise RuntimeError("malformed_jsonrpc_response")
+        return data.get("result")
+
+    async def _rpc(self, method: str, params: list[Any], *, prefer_non_null: bool = False) -> Any:
+        """Query BSC JSON-RPC with automatic fallback across healthy public/configured endpoints.
+
+        Distinguishes real RPC failures (all endpoints errored -> raises RuntimeError)
+        from a confirmed null response (at least one healthy endpoint returned null -> returns None).
+        When prefer_non_null=True, tries remaining fallback RPCs if an earlier node returns null
+        (guards against lagging BSC dataseed replicas returning null for freshly mined txs).
+        """
         if self._custom_rpc is not None:
             return await self._custom_rpc(method, params)
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            resp = await client.post(
-                self.bsc_rpc_url,
-                json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            if isinstance(data, dict) and data.get("error"):
-                raise RuntimeError(str(data["error"]))
-            return data.get("result") if isinstance(data, dict) else None
+
+        last_exc: Exception | None = None
+        any_healthy_null = False
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            for url in self.bsc_rpc_urls:
+                try:
+                    res = await self._rpc_single(client, url, method, params)
+                    if res is not None:
+                        return res
+                    any_healthy_null = True
+                    if not prefer_non_null:
+                        return None
+                except Exception as exc:  # noqa: BLE001
+                    last_exc = exc
+                    logger.debug("BSC RPC %s failed for %s: %s", url, method, type(exc).__name__)
+                    continue
+
+        if any_healthy_null:
+            return None
+        raise RuntimeError(f"all_bsc_rpcs_failed: {type(last_exc).__name__ if last_exc else 'unknown'}")
+
+    async def _fetch_receipt_with_retries(self, norm_tx: str) -> tuple[dict[str, Any] | None, bool, str | None]:
+        """Fetch tx receipt with retries & fallback RPCs.
+
+        Returns (receipt_dict_or_none, tx_is_pending_onchain, rpc_error_reason_or_none).
+        Never confuses an RPC outage with tx_not_found, and retries freshly submitted txs.
+        """
+        last_err: str | None = None
+        for attempt in range(self._receipt_retry_attempts):
+            try:
+                receipt = await self._rpc("eth_getTransactionReceipt", [norm_tx], prefer_non_null=True)
+                if isinstance(receipt, dict):
+                    return receipt, False, None
+                last_err = None
+            except Exception as exc:  # noqa: BLE001
+                last_err = str(exc)
+
+            if attempt < self._receipt_retry_attempts - 1:
+                delay = (
+                    self._receipt_retry_delays[attempt]
+                    if attempt < len(self._receipt_retry_delays)
+                    else (self._receipt_retry_delays[-1] if self._receipt_retry_delays else 0.0)
+                )
+                if delay > 0:
+                    await asyncio.sleep(delay)
+
+        if last_err is not None:
+            return None, False, last_err
+
+        # Receipt was null across retries: check eth_getTransactionByHash to distinguish pending vs not found!
+        try:
+            tx_obj = await self._rpc("eth_getTransactionByHash", [norm_tx], prefer_non_null=True)
+            if isinstance(tx_obj, dict):
+                return None, True, None
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("BSC eth_getTransactionByHash check failed for tx=%s: %s", norm_tx[:14], exc)
+        return None, False, None
 
     @staticmethod
     def _decode_topic_address(topic_hex: str) -> str | None:
@@ -848,8 +948,47 @@ class PaymentVerifyService:
         days: int | None = None,
         now_utc: datetime | None = None,
     ) -> PaymentVerifyOutcome:
-        """Verify USDT (BSC) transfer on-chain in exact Section 4 order and activate atomically."""
+        """Verify USDT (BSC) transfer on-chain (no tx age limit, 0.02 USDT tolerance) and activate atomically."""
         uid = int(user_id)
+        norm_tx_pre = normalize_tx_hash(tx_hash)
+
+        # Guard against concurrent double-submit races for the same user or tx_hash
+        if uid in self._in_flight_users or (norm_tx_pre and norm_tx_pre in self._in_flight_txs):
+            return PaymentVerifyOutcome(
+                ok=False,
+                code="verification_in_progress",
+                message_en="Verification is already in progress. Please wait a moment.",
+                message_bn="পেমেন্ট যাচাই ইতিমধ্যেই চলছে। অনুগ্রহ করে একটু অপেক্ষা করুন।",
+                tx_hash=norm_tx_pre,
+            )
+
+        self._in_flight_users.add(uid)
+        if norm_tx_pre:
+            self._in_flight_txs.add(norm_tx_pre)
+        try:
+            return await self._verify_and_activate_inner(
+                uid=uid,
+                sender_wallet=sender_wallet,
+                tx_hash=tx_hash,
+                months=months,
+                days=days,
+                now_utc=now_utc,
+            )
+        finally:
+            self._in_flight_users.discard(uid)
+            if norm_tx_pre:
+                self._in_flight_txs.discard(norm_tx_pre)
+
+    async def _verify_and_activate_inner(
+        self,
+        *,
+        uid: int,
+        sender_wallet: str,
+        tx_hash: str,
+        months: int | None = None,
+        days: int | None = None,
+        now_utc: datetime | None = None,
+    ) -> PaymentVerifyOutcome:
         if not self._check_rate_limit(uid):
             return PaymentVerifyOutcome(
                 ok=False,
@@ -864,7 +1003,7 @@ class PaymentVerifyService:
                 ok=False,
                 code="invalid_sender",
                 message_en="Invalid sender wallet address. Enter a valid 0x... BSC wallet address (never enter a private key or seed phrase).",
-                message_bn="সঠিক Sender ওয়ালেট অ্যাড্রেস দিন (0x... ফরম্যাট)। কখনোই প্রাইভেট কী বা সিড ফ্রেজ দেবেন না।",
+                message_bn="সঠিক Sender ওয়ালেট অ্যাড্রেস দিন (0x... ফরম্যাট)। কখনোই প্রাইভেট কী বা সিড ফ্রেজ দেবেন না।",
             )
 
         norm_tx = normalize_tx_hash(tx_hash)
@@ -901,7 +1040,7 @@ class PaymentVerifyService:
                 ok=False,
                 code="wallet_not_configured",
                 message_en="Payment receiving wallet is not configured yet. Please contact Support.",
-                message_bn="পেমেন্ট রিসিভিং ওয়ালেট এখনো সেট করা হয়নি। অনুগ্রহ করে সাপোর্টে যোগাযোগ করুন।",
+                message_bn="পেমেন্ট রিসিভিং ওয়ালেট এখনো সেট করা হয়নি। অনুগ্রহ করে সাপোর্টে যোগাযোগ করুন।",
             )
 
         # Check tx uniqueness BEFORE hitting RPC
@@ -914,25 +1053,32 @@ class PaymentVerifyService:
                 tx_hash=norm_tx,
             )
 
-        # 1. Fetch receipt read-only from BSC RPC
-        try:
-            receipt = await self._rpc("eth_getTransactionReceipt", [norm_tx])
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("BSC RPC receipt fetch failed for tx=%s: %s", norm_tx[:14], exc)
+        # 1. Fetch receipt read-only from BSC RPC with fallback & pending retries (never burns tx)
+        receipt, is_pending, rpc_err = await self._fetch_receipt_with_retries(norm_tx)
+        if rpc_err is not None:
+            logger.warning("BSC RPC receipt fetch failed for tx=%s: %s", norm_tx[:14], rpc_err)
             return PaymentVerifyOutcome(
                 ok=False,
                 code="rpc_error",
-                message_en="Could not reach BSC network right now. Please retry within the 2-minute window.",
-                message_bn="এই মুহূর্তে BSC নেটওয়ার্কে সংযোগ করা যায়নি। ২ মিনিটের মধ্যে আবার চেষ্টা করুন।",
+                message_en="Could not reach BSC network right now. Please wait a few seconds and try again.",
+                message_bn="এই মুহূর্তে BSC নেটওয়ার্কে সংযোগ করা যায়নি। কয়েক সেকেন্ড পর আবার চেষ্টা করুন।",
                 tx_hash=norm_tx,
             )
 
         if not isinstance(receipt, dict):
+            if is_pending:
+                return PaymentVerifyOutcome(
+                    ok=False,
+                    code="tx_pending",
+                    message_en="Transaction is still confirming on BSC. Wait a few seconds and tap Verify again.",
+                    message_bn="Transaction-টি এখনো BSC নেটওয়ার্কে কনফার্ম হচ্ছে। কয়েক সেকেন্ড পর আবার যাচাই করুন।",
+                    tx_hash=norm_tx,
+                )
             return PaymentVerifyOutcome(
                 ok=False,
                 code="tx_not_found",
-                message_en="Transaction not found or still pending on BSC. Wait a few seconds and retry.",
-                message_bn="BSC নেটওয়ার্কে Transaction পাওয়া যায়নি বা এখনো Pending আছে। কয়েক সেকেন্ড পর আবার চেষ্টা করুন।",
+                message_en="Transaction not found on BSC yet. Double-check the TxID, wait a few seconds, and try again.",
+                message_bn="BSC নেটওয়ার্কে Transaction এখনো পাওয়া যায়নি। TxID যাচাই করে কয়েক সেকেন্ড পর আবার চেষ্টা করুন।",
                 tx_hash=norm_tx,
             )
 
@@ -996,7 +1142,7 @@ class PaymentVerifyService:
                 ok=False,
                 code="wrong_recipient",
                 message_en="USDT was not sent to the official BME receiving wallet address.",
-                message_bn="USDT অফিসিয়াল BME রিসিভিং ওয়ালেট অ্যাড্রেসে পাঠানো হয়নি।",
+                message_bn="USDT অফিসিয়াল BME রিসিভিং ওয়ালেট অ্যাড্রেসে পাঠানো হয়নি।",
                 tx_hash=norm_tx,
             )
 
@@ -1006,18 +1152,19 @@ class PaymentVerifyService:
                 ok=False,
                 code="wrong_sender",
                 message_en="Sender wallet address does not match the on-chain USDT transfer sender.",
-                message_bn="আপনার দেওয়া Sender ওয়ালেট অ্যাড্রেস ব্লকচেইনের ট্রান্সফারের সাথে মেলেনি।",
+                message_bn="আপনার দেওয়া Sender ওয়ালেট অ্যাড্রেস ব্লকচেইনের ট্রান্সফারের সাথে মেলেনি।",
                 tx_hash=norm_tx,
             )
 
         received_amount = sum((amt for _, _, amt in matching_logs), Decimal("0"))
 
-        # 4. Amount check (underpay rejected with exact difference; overpay accepted with support note)
-        if received_amount < required_amount:
-            short_by = (required_amount - received_amount).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-            req_s = format_usdt_decimal(required_amount)
-            rec_s = format_usdt_decimal(received_amount)
-            sh_s = format_usdt_decimal(short_by)
+        # 4. Exact Decimal amount check with 0.02 USDT tolerance (received >= required - 0.02)
+        min_acceptable = required_amount - PAYMENT_AMOUNT_TOLERANCE_USDT
+        if received_amount < min_acceptable:
+            short_by = (required_amount - received_amount).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
+            req_s = format_usdt_precise(required_amount)
+            rec_s = format_usdt_precise(received_amount)
+            sh_s = format_usdt_precise(short_by)
             return PaymentVerifyOutcome(
                 ok=False,
                 code="underpaid",
@@ -1029,46 +1176,24 @@ class PaymentVerifyService:
                 tx_hash=norm_tx,
             )
 
-        # 5. Block timestamp check (within ~2 minutes)
+        # 5. Best-effort block number & timestamp metadata (NO age limit — any unused valid tx is approved!)
         block_num_hex = receipt.get("blockNumber")
         block_num: int | None = None
         tx_timestamp: datetime | None = None
         if block_num_hex:
             try:
                 block_num = int(str(block_num_hex), 16)
+            except ValueError:
+                block_num = None
+            try:
                 block = await self._rpc("eth_getBlockByNumber", [str(block_num_hex), False])
                 if isinstance(block, dict) and block.get("timestamp"):
                     ts_int = int(str(block["timestamp"]), 16)
                     tx_timestamp = datetime.fromtimestamp(ts_int, tz=timezone.utc)
             except Exception as exc:  # noqa: BLE001
-                logger.warning("BSC block timestamp fetch failed for tx=%s: %s", norm_tx[:14], exc)
-                return PaymentVerifyOutcome(
-                    ok=False,
-                    code="rpc_block_error",
-                    message_en="Could not verify transaction timestamp on BSC. Please retry shortly.",
-                    message_bn="BSC ব্লকের সময় যাচাই করা যায়নি। একটু পরে আবার চেষ্টা করুন।",
-                    tx_hash=norm_tx,
-                )
-
-        if tx_timestamp is None:
-            return PaymentVerifyOutcome(
-                ok=False,
-                code="missing_timestamp",
-                message_en="Transaction block timestamp unavailable. Please retry in a few seconds.",
-                message_bn="Transaction-এর সময় এখনো নিশ্চিত হয়নি। কয়েক সেকেন্ড পর আবার চেষ্টা করুন।",
-                tx_hash=norm_tx,
-            )
+                logger.debug("Optional BSC block timestamp metadata unavailable for tx=%s: %s", norm_tx[:14], exc)
 
         now_dt = ensure_utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
-        age_seconds = abs((now_dt - tx_timestamp).total_seconds())
-        if age_seconds > self.max_tx_age_seconds:
-            return PaymentVerifyOutcome(
-                ok=False,
-                code="tx_too_old",
-                message_en="Transaction is older than the 2-minute verification window. Contact Support if you already paid.",
-                message_bn="Transaction-টি ২ মিনিটের সময়সীমার চেয়ে পুরোনো। পেমেন্ট করে থাকলে সাপোর্টে যোগাযোগ করুন।",
-                tx_hash=norm_tx,
-            )
 
         # 6. Atomic DB insert (unique tx_hash) + subscription activation/renewal
         overpaid_by = (

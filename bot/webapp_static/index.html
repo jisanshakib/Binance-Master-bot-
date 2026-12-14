@@ -457,6 +457,269 @@
   .nav-item.active::before {
     content: ""; position: absolute; top: -8px; width: 22px; height: 2.5px; border-radius: 2px; background: var(--yellow);
   }
+
+  /* Full-Screen Payment Verification Overlay (Owner-Locked Verifying / Success / Fail) */
+  #pv-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 9500;
+    background: #0B0D12;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 28px 24px calc(32px + env(safe-area-inset-bottom, 0px));
+    text-align: center;
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transition: opacity 0.2s ease, visibility 0.2s ease;
+  }
+  #pv-overlay.open {
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+  }
+  .pv-stage {
+    width: 120px;
+    height: 120px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin-bottom: 28px;
+  }
+  .pv-ring-svg { width: 116px; height: 116px; animation: pvSpin 1.05s linear infinite; }
+  .pv-success-svg { width: 116px; height: 116px; animation: pvPopIn 0.32s ease-out both; }
+  .pv-success-tick {
+    stroke-dasharray: 90;
+    stroke-dashoffset: 90;
+    animation: pvDrawStroke 0.42s ease-out 0.14s forwards;
+  }
+  .pv-fail-svg { width: 116px; height: 116px; animation: pvShake 0.48s cubic-bezier(0.36, 0.07, 0.19, 0.97) both; }
+  .pv-title {
+    font-size: 24px;
+    font-weight: 800;
+    color: #FFFFFF;
+    letter-spacing: -0.35px;
+    line-height: 1.24;
+    margin-bottom: 10px;
+  }
+  .pv-sub {
+    font-size: 15px;
+    font-weight: 500;
+    color: #B4BCCB;
+    line-height: 1.45;
+  }
+  .pv-hint {
+    font-size: 13.5px;
+    color: #7C8496;
+    margin-top: 6px;
+    line-height: 1.45;
+  }
+  .pv-detail {
+    width: 100%;
+    max-width: 360px;
+    margin-top: 20px;
+    padding: 13px 15px;
+    border-radius: var(--radius);
+    font-size: 13px;
+    line-height: 1.5;
+    border: 1px solid var(--border);
+    background: var(--bg-card);
+    color: var(--text-soft);
+  }
+  .pv-detail.ok { background: var(--green-dim); border-color: rgba(22, 199, 132, 0.35); color: #A7F3D0; }
+  .pv-detail.err { background: var(--red-dim); border-color: rgba(234, 57, 67, 0.38); color: #FCA5A5; }
+  .pv-actions {
+    width: 100%;
+    max-width: 360px;
+    margin-top: 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .btn-ghost {
+    width: 100%;
+    background: var(--bg-card);
+    color: var(--text-soft);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius);
+    padding: 13px 16px;
+    font-size: 14px;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  @keyframes pvSpin {
+    from { transform: rotate(0deg); }
+    to { transform: rotate(360deg); }
+  }
+  @keyframes pvPopIn {
+    0% { opacity: 0; transform: scale(0.84); }
+    100% { opacity: 1; transform: scale(1); }
+  }
+  @keyframes pvDrawStroke {
+    to { stroke-dashoffset: 0; }
+  }
+  @keyframes pvShake {
+    0%, 100% { transform: translateX(0); }
+    16% { transform: translateX(-9px); }
+    32% { transform: translateX(9px); }
+    48% { transform: translateX(-7px); }
+    64% { transform: translateX(6px); }
+    80% { transform: translateX(-3px); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .pv-ring-svg, .pv-success-svg, .pv-fail-svg, .splash-dots span { animation: none !important; }
+    .pv-success-tick { stroke-dashoffset: 0 !important; animation: none !important; }
+    #pv-overlay, #bme-splash { transition: none !important; }
+  }
+
+  /* Locked Telegram-Only Restriction Screen (Matte Black + Glass Card + Yellow Paper-Plane) */
+  #tg-restriction {
+    position: fixed;
+    inset: 0;
+    z-index: 9000;
+    background:
+      radial-gradient(ellipse 80% 42% at 50% -6%, rgba(243, 195, 54, 0.08) 0%, transparent 68%),
+      #07090D;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 20px 16px calc(22px + env(safe-area-inset-bottom, 0px));
+    overflow-y: auto;
+    overflow-x: hidden;
+  }
+  .res-lang-bar {
+    width: 100%;
+    max-width: 396px;
+    display: flex;
+    justify-content: flex-end;
+    margin-bottom: 10px;
+  }
+  .res-wrap {
+    width: 100%;
+    max-width: 396px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+  }
+  .res-lock-ic {
+    width: 22px;
+    height: 22px;
+    color: #B59746;
+    margin-bottom: 8px;
+  }
+  .res-top-title {
+    font-size: 25px;
+    font-weight: 800;
+    letter-spacing: -0.4px;
+    color: #FFFFFF;
+    line-height: 1.22;
+  }
+  .res-top-sub {
+    font-size: 12.5px;
+    color: #8A93A5;
+    margin-top: 5px;
+    margin-bottom: 20px;
+  }
+  .res-glass-outer {
+    width: 100%;
+    background: rgba(18, 21, 29, 0.78);
+    backdrop-filter: blur(22px);
+    -webkit-backdrop-filter: blur(22px);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 22px;
+    padding: 16px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.58), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  }
+  .res-glass-hero {
+    background: linear-gradient(180deg, rgba(28, 32, 44, 0.74) 0%, rgba(19, 22, 30, 0.82) 100%);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 16px;
+    padding: 26px 18px 24px;
+    margin-bottom: 14px;
+  }
+  .res-plane-ic {
+    width: 54px;
+    height: 54px;
+    margin: 0 auto 18px;
+    display: block;
+    filter: drop-shadow(0 8px 20px rgba(243, 195, 54, 0.22));
+  }
+  .res-hero-title {
+    font-size: 19px;
+    font-weight: 800;
+    color: #FFFFFF;
+    letter-spacing: -0.25px;
+    line-height: 1.3;
+    margin-bottom: 9px;
+  }
+  .res-hero-sub {
+    font-size: 13px;
+    color: #A7B0C0;
+    line-height: 1.55;
+  }
+  .res-info-box {
+    background: rgba(13, 16, 23, 0.72);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    border-radius: 14px;
+    padding: 2px 14px;
+    margin-bottom: 16px;
+    text-align: left;
+  }
+  .res-info-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 13px 0;
+  }
+  .res-info-row + .res-info-row {
+    border-top: 1px solid rgba(255, 255, 255, 0.06);
+  }
+  .res-info-row svg {
+    width: 20px;
+    height: 20px;
+    stroke: #D4AE45;
+    fill: none;
+    stroke-width: 1.85;
+    flex-shrink: 0;
+  }
+  .res-info-txt {
+    font-size: 12.5px;
+    color: #D2D8E4;
+    line-height: 1.42;
+  }
+  .res-cta-btn {
+    width: 100%;
+    border: none;
+    border-radius: 13px;
+    padding: 14px 16px;
+    background: linear-gradient(180deg, #FCD535 0%, #F0B90B 100%);
+    color: #0B0D12;
+    font-size: 15px;
+    font-weight: 800;
+    text-decoration: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 9px;
+    cursor: pointer;
+    box-shadow: 0 8px 24px rgba(240, 185, 11, 0.22);
+  }
+  .res-cta-btn svg {
+    width: 18px;
+    height: 18px;
+    fill: #0B0D12;
+    flex-shrink: 0;
+  }
+  .res-foot {
+    margin-top: 18px;
+    font-size: 11.5px;
+    color: #6E7789;
+    letter-spacing: 0.15px;
+  }
 </style>
 </head>
 <body>
@@ -467,7 +730,53 @@
   <div class="splash-dots"><span></span><span></span><span></span></div>
 </div>
 
-<div class="app-shell">
+<!-- Locked Telegram-Only Restriction Screen (shown whenever opened without valid signed Telegram initData) -->
+<main id="tg-restriction" class="hidden" role="main" aria-labelledby="res-hero-title">
+  <div class="res-lang-bar">
+    <div class="lang-switch">
+      <button id="res-lang-bn" type="button" onclick="setLang('bn')">বাংলা</button>
+      <button id="res-lang-en" type="button" onclick="setLang('en')" class="active">EN</button>
+    </div>
+  </div>
+  <div class="res-wrap">
+    <svg class="res-lock-ic" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <path d="M17 9h-1V7a4 4 0 0 0-8 0v2H7a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-9a2 2 0 0 0-2-2Zm-7-2a2 2 0 1 1 4 0v2h-4V7Z"/>
+    </svg>
+    <div class="res-top-title" id="res-top-title">Restricted Access</div>
+    <div class="res-top-sub" id="res-top-sub">Binance Master Event · Secure Access Required</div>
+
+    <div class="res-glass-outer">
+      <div class="res-glass-hero">
+        <svg class="res-plane-ic" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+          <path d="M56.8 11.4 8.6 30.1c-2.2.9-2.1 4 .2 4.7l12.3 3.8 4.7 14.3c.6 1.8 2.9 2.3 4.2.9l6.7-7.1 12.6 9.3c1.6 1.2 3.9.3 4.3-1.7l7.5-39.4c.4-2.3-1.8-4.2-4.3-3.5Z" fill="#F3C336"/>
+          <path d="M21.1 38.6 50.2 18.7 28.4 41.9l-2.6 10.9-4.7-14.2Z" fill="#D49B08"/>
+        </svg>
+        <h1 class="res-hero-title" id="res-hero-title">Open from the Telegram bot</h1>
+        <p class="res-hero-sub" id="res-hero-sub">For security, this page opens only with your Telegram account</p>
+      </div>
+
+      <div class="res-info-box">
+        <div class="res-info-row">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M12 8v4"/><path d="M12 16h.01"/></svg>
+          <div class="res-info-txt" id="res-row-1">Restricted Access · Telegram Bot Session Required</div>
+        </div>
+        <div class="res-info-row">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+          <div class="res-info-txt" id="res-row-2">Tap the Premium menu button inside the bot to verify identity &amp; unlock access</div>
+        </div>
+      </div>
+
+      <a class="res-cta-btn" id="res-open-bot-btn" href="https://t.me/BinanceMasterEventbot" target="_blank" rel="noopener">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21.6 4.2 2.9 11.4c-.9.3-.8 1.6.1 1.9l4.8 1.5 1.8 5.6c.2.7 1.1.9 1.6.4l2.6-2.8 4.9 3.6c.6.5 1.5.1 1.7-.7l2.9-15.4c.2-.9-.7-1.6-1.7-1.3Z"/></svg>
+        <span id="res-cta-label">Open Bot</span>
+      </a>
+    </div>
+
+    <div class="res-foot" id="res-foot">Secure · Encrypted · Telegram HMAC Verified</div>
+  </div>
+</main>
+
+<div id="app-shell" class="app-shell hidden">
   <!-- Header: Large BME Logo + Name + Subtle Role + BN/EN Toggle -->
   <header class="topbar">
     <div class="brand">
@@ -854,8 +1163,18 @@
   </section>
 </div>
 
+<!-- Full-Screen Payment Verification Animation Overlay (Verifying / Success / Fail) -->
+<div id="pv-overlay" role="dialog" aria-modal="true" aria-live="polite">
+  <div class="pv-stage" id="pv-stage"></div>
+  <div class="pv-title" id="pv-title">Verifying your payment</div>
+  <div class="pv-sub" id="pv-sub">Confirming on BSC network</div>
+  <div class="pv-hint" id="pv-hint">This usually takes a few seconds</div>
+  <div class="pv-detail hidden" id="pv-detail"></div>
+  <div class="pv-actions hidden" id="pv-actions"></div>
+</div>
+
 <!-- Role-Aware Fixed Bottom Navigation Bar (4 items Public/Admin, 5 items Owner — ZERO overflow) -->
-<nav class="bottom-nav" aria-label="Bottom Navigation">
+<nav id="bottom-nav" class="bottom-nav hidden" aria-label="Bottom Navigation">
   <div class="bottom-nav-inner" id="bottom-nav-inner"></div>
 </nav>
 
@@ -1092,14 +1411,14 @@ const I18N = {
 
 const FAQ_DATA = {
   en: [
-    ["How fast is BSC USDT payment verification?", "Payments are auto-verified on-chain in seconds when submitted within ~2 minutes of sending official BSC (BEP-20) USDT."],
-    ["What if I send slightly less or more USDT?", "Underpayments are rejected showing the exact missing USDT difference. Overpayments activate immediately (extra USDT is not auto-refunded — contact Support)."],
+    ["How fast is BSC USDT payment verification?", "Payments are auto-verified on-chain in seconds on BSC (BEP-20) using official USDT. Any unused valid transaction is accepted regardless of age."],
+    ["What if I send slightly less or more USDT?", "Up to 0.02 USDT less than the required amount is accepted automatically. Larger shortages are rejected showing the exact difference. Overpayments activate immediately (extra USDT is not auto-refunded — contact Support)."],
     ["What happens when I renew early?", "Remaining days are preserved and added on top of your new duration (e.g., 2 days left + 30 days = 32 days)."],
     ["How do Channel Admins get Free Unlimited?", "Admins of Telegram channels with 5,000+ subscribers can apply in the Channel tab; once verified by BME Owner/Admin, free unlimited activates instantly."],
   ],
   bn: [
-    ["BSC USDT পেমেন্ট যাচাই হতে কত সময় লাগে?", "অফিসিয়াল BSC (BEP-20) USDT পাঠানোর ~২ মিনিটের মধ্যে সাবমিট করলে কয়েক সেকেন্ডেই অন-চেইন যাচাই হয়ে চালু হয়।"],
-    ["কম বা বেশি USDT পাঠালে কী হয়?", "কম পাঠালে ঠিক কত USDT কম আছে তা দেখানো হয়। বেশি পাঠালে সাথে সাথে চালু হয় (অতিরিক্ত অংশ অটো রিফান্ড হয় না — সাপোর্টে যোগাযোগ করুন)।"],
+    ["BSC USDT পেমেন্ট যাচাই হতে কত সময় লাগে?", "অফিসিয়াল BSC (BEP-20) USDT পেমেন্ট কয়েক সেকেন্ডেই অন-চেইনে যাচাই হয়ে চালু হয়। আগে ব্যবহৃত না হওয়া যেকোনো বৈধ ট্রানজেকশন গ্রহণ করা হয়।"],
+    ["কম বা বেশি USDT পাঠালে কী হয়?", "নির্ধারিত পরিমাণের চেয়ে ০.০২ USDT পর্যন্ত কম হলে স্বয়ংক্রিয়ভাবে গ্রহণ করা হয়। এর বেশি কম হলে সঠিক পার্থক্য দেখানো হয়। বেশি পাঠালে সাথে সাথে চালু হয় (অতিরিক্ত অংশ অটো রিফান্ড হয় না — সাপোর্টে যোগাযোগ করুন)।"],
     ["মেয়াদ শেষের আগেই রিনিউ করলে কী হয়?", "বাকি দিনগুলো নষ্ট হয় না — নতুন মেয়াদের সাথে যোগ হয় (যেমন ২ দিন বাকি + ৩০ দিন = ৩২ দিন)।"],
     ["চ্যানেল অ্যাডমিনরা কীভাবে ফ্রি আনলিমিটেড পাবেন?", "৫,০০০+ সাবস্ক্রাইবারের টেলিগ্রাম চ্যানেল অ্যাডমিনরা চ্যানেল ট্যাব থেকে আবেদন করলে ওনার/অ্যাডমিন যাচাই করে ফ্রি আনলিমিটেড চালু করে দেবেন।"],
   ]
@@ -1200,6 +1519,7 @@ const QREncoder = (function() {
 const STATE = {
   lang: "en",
   role: "public",
+  authenticated: false,
   activeTab: "plans",
   initData: "",
   selectedMonths: 1,
@@ -1211,6 +1531,9 @@ const STATE = {
   adminUsers: [],
   adminApps: [],
   authBannerReason: "",
+  verifyingPayment: false,
+  pvState: "",
+  pvDetailText: "",
   version: "2.0.1",
   buildDate: "2026-12-15",
 };
@@ -1259,31 +1582,85 @@ function switchTab(tab) {
   }
 }
 
+function renderRestrictionScreen() {
+  const bn = STATE.lang === "bn";
+  const rBn = document.getElementById("res-lang-bn");
+  const rEn = document.getElementById("res-lang-en");
+  if (rBn) rBn.classList.toggle("active", bn);
+  if (rEn) rEn.classList.toggle("active", !bn);
+
+  const reason = STATE.authBannerReason || "no_init_data";
+  document.getElementById("res-top-title").textContent = bn ? "সীমাবদ্ধ অ্যাক্সেস" : "Restricted Access";
+  document.getElementById("res-top-sub").textContent = bn
+    ? "Binance Master Event · সুরক্ষিত অ্যাক্সেস প্রয়োজন"
+    : "Binance Master Event · Secure Access Required";
+  document.getElementById("res-hero-title").textContent = bn
+    ? "টেলিগ্রাম বট থেকে খুলুন"
+    : "Open from the Telegram bot";
+  document.getElementById("res-hero-sub").textContent = bn
+    ? "নিরাপত্তার জন্য এই পেজ শুধু টেলিগ্রাম আইডি দিয়ে খোলে"
+    : "For security, this page opens only with your Telegram account";
+
+  let row1 = bn
+    ? "সীমাবদ্ধ অ্যাক্সেস · টেলিগ্রাম বট সেশন প্রয়োজন"
+    : "Restricted Access · Telegram Bot Session Required";
+  if (reason === "expired_auth_date") {
+    row1 = bn
+      ? "সেশনের মেয়াদ শেষ · অনুগ্রহ করে টেলিগ্রাম বট থেকে আবার খুলুন"
+      : "Session Expired · Please reopen from the Telegram bot";
+  } else if (reason === "schema_not_migrated") {
+    row1 = bn
+      ? "ডাটাবেস আপডেট প্রয়োজন · একটু পরে টেলিগ্রাম বট থেকে আবার চেষ্টা করুন"
+      : "Service Setup Pending · Please retry from the Telegram bot shortly";
+  } else if (reason !== "no_init_data") {
+    row1 = bn
+      ? "টেলিগ্রাম যাচাই ব্যর্থ হয়েছে · বট থেকে আবার খুলুন"
+      : "Telegram Verification Failed · Reopen from the Telegram bot";
+  }
+  document.getElementById("res-row-1").textContent = row1;
+  document.getElementById("res-row-2").textContent = bn
+    ? "বটের ভেতরে Premium মেনু বাটনে ট্যাপ করে পরিচয় যাচাই ও আনলক করুন"
+    : "Tap the Premium menu button inside the bot to verify identity & unlock access";
+  document.getElementById("res-cta-label").textContent = bn ? "বট খুলুন" : "Open Bot";
+  document.getElementById("res-foot").textContent = bn
+    ? "সুরক্ষিত · এনক্রিপ্টেড · টেলিগ্রাম HMAC যাচাইকৃত"
+    : "Secure · Encrypted · Telegram HMAC Verified";
+}
+
+function showRestrictionScreen(reason) {
+  STATE.authenticated = false;
+  STATE.bootstrap = null;
+  STATE.adminOverview = null;
+  STATE.adminUsers = [];
+  STATE.adminApps = [];
+  STATE.authBannerReason = reason || "no_init_data";
+  document.getElementById("app-shell").classList.add("hidden");
+  document.getElementById("bottom-nav").classList.add("hidden");
+  renderRestrictionScreen();
+  document.getElementById("tg-restriction").classList.remove("hidden");
+}
+
+function showAuthenticatedApp() {
+  STATE.authenticated = true;
+  STATE.authBannerReason = "";
+  document.getElementById("tg-restriction").classList.add("hidden");
+  document.getElementById("app-shell").classList.remove("hidden");
+  document.getElementById("bottom-nav").classList.remove("hidden");
+}
+
 function renderGlobalBanner() {
   const banner = document.getElementById("global-banner");
   const reason = STATE.authBannerReason;
-  if (!reason) {
+  if (!reason || !STATE.authenticated) {
     banner.classList.add("hidden");
     banner.textContent = "";
     return;
   }
   banner.classList.remove("hidden", "alert-warn", "alert-err");
-  if (reason === "no_init_data") {
-    banner.classList.add("alert-warn");
-    banner.textContent = STATE.lang === "bn"
-      ? "নিরাপদ লগইনের জন্য অনুগ্রহ করে টেলিগ্রাম বটের ভেতর থেকে এই Web App খুলুন।"
-      : "Open this Web App from inside the Telegram bot to authenticate securely.";
-  } else if (reason === "schema_not_migrated") {
-    banner.classList.add("alert-err");
-    banner.textContent = STATE.lang === "bn"
-      ? "ডাটাবেস স্কিমা আপডেট প্রয়োজন: Supabase SQL Editor-এ db/schema.sql পুনরায় রান করুন।"
-      : "Database schema update required: please re-run db/schema.sql in Supabase SQL Editor.";
-  } else {
-    banner.classList.add("alert-err");
-    banner.textContent = STATE.lang === "bn"
-      ? `ভেরিফিকেশন ব্যর্থ হয়েছে (${reason}) — অনুগ্রহ করে টেলিগ্রাম বট থেকে আবার খুলুন অথবা সাপোর্টে যোগাযোগ করুন।`
-      : `Verification failed (${reason}) — please reopen from the Telegram bot or contact support.`;
-  }
+  banner.classList.add("alert-err");
+  banner.textContent = STATE.lang === "bn"
+    ? `ভেরিফিকেশন ব্যর্থ হয়েছে (${reason}) — অনুগ্রহ করে টেলিগ্রাম বট থেকে আবার খুলুন।`
+    : `Verification failed (${reason}) — please reopen from the Telegram bot.`;
 }
 
 function renderBuildMarker() {
@@ -1294,6 +1671,8 @@ function renderBuildMarker() {
 function applyTranslations() {
   document.getElementById("lang-bn").classList.toggle("active", STATE.lang === "bn");
   document.getElementById("lang-en").classList.toggle("active", STATE.lang === "en");
+  renderRestrictionScreen();
+  if (!STATE.authenticated) return;
   document.querySelectorAll("[data-i18n]").forEach(el => {
     const val = tr(el.getAttribute("data-i18n"));
     if (typeof val === "string") el.textContent = val;
@@ -1736,7 +2115,77 @@ async function api(path, method = "GET", body = null) {
   return { status: res.status, data };
 }
 
+const PV_ICONS = {
+  verifying: `<svg class="pv-ring-svg" viewBox="0 0 120 120" fill="none" aria-hidden="true">
+    <circle cx="60" cy="60" r="48" stroke="#F0B90B" stroke-width="5.5" stroke-dasharray="226 80" stroke-linecap="butt" transform="rotate(90 60 60)"/>
+  </svg>`,
+  success: `<svg class="pv-success-svg" viewBox="0 0 120 120" fill="none" aria-hidden="true">
+    <circle cx="60" cy="60" r="50" fill="rgba(22, 199, 132, 0.14)" stroke="#16C784" stroke-width="5.5"/>
+    <path class="pv-success-tick" d="M36 62 L53 78 L85 44" stroke="#16C784" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+  </svg>`,
+  fail: `<svg class="pv-fail-svg" viewBox="0 0 120 120" fill="none" aria-hidden="true">
+    <circle cx="60" cy="60" r="50" fill="rgba(234, 57, 67, 0.14)" stroke="#EA3943" stroke-width="5.5"/>
+    <path d="M42 42 L78 78 M78 42 L42 78" stroke="#EA3943" stroke-width="6.5" stroke-linecap="round"/>
+  </svg>`,
+};
+
+function showVerifyOverlay(mode, detailText = "") {
+  STATE.pvState = mode;
+  STATE.pvDetailText = detailText || "";
+  const ov = document.getElementById("pv-overlay");
+  const stage = document.getElementById("pv-stage");
+  const title = document.getElementById("pv-title");
+  const sub = document.getElementById("pv-sub");
+  const hint = document.getElementById("pv-hint");
+  const detail = document.getElementById("pv-detail");
+  const actions = document.getElementById("pv-actions");
+  const bn = STATE.lang === "bn";
+
+  stage.innerHTML = PV_ICONS[mode] || PV_ICONS.verifying;
+  detail.className = "pv-detail hidden";
+  actions.className = "pv-actions hidden";
+  actions.innerHTML = "";
+
+  if (mode === "verifying") {
+    title.textContent = bn ? "পেমেন্ট যাচাই হচ্ছে" : "Verifying your payment";
+    sub.textContent = bn ? "BSC নেটওয়ার্কে নিশ্চিত করা হচ্ছে" : "Confirming on BSC network";
+    hint.textContent = bn ? "কয়েক সেকেন্ড লাগতে পারে" : "This usually takes a few seconds";
+    hint.classList.remove("hidden");
+  } else if (mode === "success") {
+    title.textContent = bn ? "পেমেন্ট যাচাই হয়েছে" : "Payment verified";
+    sub.textContent = bn ? "প্রিমিয়াম চালু হয়েছে" : "Your premium is now active";
+    hint.classList.add("hidden");
+    if (detailText) {
+      detail.className = "pv-detail ok";
+      detail.textContent = detailText;
+    }
+    actions.className = "pv-actions";
+    actions.innerHTML = `<button class="btn btn-primary" type="button" onclick="closeVerifyOverlay(false)">${bn ? "সম্পন্ন" : "Done"}</button>`;
+  } else {
+    title.textContent = bn ? "পেমেন্ট যাচাই হয়নি" : "Payment not verified";
+    sub.textContent = bn ? "তথ্য দেখুন বা সাপোর্টে যোগাযোগ করুন" : "Please check details or contact support";
+    hint.classList.add("hidden");
+    if (detailText) {
+      detail.className = "pv-detail err";
+      detail.textContent = detailText;
+    }
+    actions.className = "pv-actions";
+    actions.innerHTML = `
+      <button class="btn btn-primary" type="button" onclick="closeVerifyOverlay(false)">${bn ? "আবার চেষ্টা করুন" : "Try Again"}</button>
+      <button class="btn-ghost" type="button" onclick="closeVerifyOverlay(true)">${bn ? "সাপোর্টে যোগাযোগ করুন" : "Contact Support"}</button>`;
+  }
+  ov.classList.add("open");
+}
+
+function closeVerifyOverlay(openSupport) {
+  STATE.pvState = "";
+  STATE.pvDetailText = "";
+  document.getElementById("pv-overlay").classList.remove("open");
+  if (openSupport) switchTab("support");
+}
+
 async function submitPaymentVerify() {
+  if (STATE.verifyingPayment) return;
   if (!STATE.monthlyFee || !/^0x[a-fA-F0-9]{40}$/.test(STATE.paymentWallet || "")) {
     updatePaymentReadiness();
     return;
@@ -1745,24 +2194,57 @@ async function submitPaymentVerify() {
   const tx = document.getElementById("tx-hash").value.trim();
   const box = document.getElementById("verify-result");
   const btn = document.getElementById("btn-verify-tx");
+
+  STATE.verifyingPayment = true;
   btn.disabled = true;
-  box.className = "alert alert-warn";
-  box.textContent = STATE.lang === "bn" ? "BSC ব্লকচেইনে যাচাই করা হচ্ছে…" : "Verifying transaction on BSC…";
+  box.className = "alert hidden";
+  const startedAt = Date.now();
+  showVerifyOverlay("verifying");
+
   try {
-    const { data } = await api("/api/webapp/payment/verify", "POST", {
-      sender_wallet: sender, tx_hash: tx, months: STATE.selectedMonths,
-    });
-    const fallbackErr = STATE.lang === "bn" ? "পেমেন্ট যাচাই ব্যর্থ হয়েছে। আবার চেষ্টা করুন।" : "Payment verification failed. Please try again.";
-    const msg = STATE.lang === "bn" ? (data.message_bn || fallbackErr) : (data.message_en || data.error || fallbackErr);
-    box.className = data.ok ? "alert alert-ok" : "alert alert-err";
+    let data = null;
+    try {
+      const resp = await api("/api/webapp/payment/verify", "POST", {
+        sender_wallet: sender, tx_hash: tx, months: STATE.selectedMonths,
+      });
+      data = resp.data;
+    } catch (_) {
+      data = {
+        ok: false,
+        code: "network_error",
+        message_en: "Network error while contacting server. Please wait a few seconds and try again.",
+        message_bn: "সার্ভারের সাথে সংযোগ বিচ্ছিন্ন হয়েছে। কয়েক সেকেন্ড পর আবার চেষ্টা করুন।",
+      };
+    }
+
+    const elapsed = Date.now() - startedAt;
+    if (elapsed < 800) {
+      await new Promise(r => setTimeout(r, 800 - elapsed));
+    }
+
+    const fallbackErr = STATE.lang === "bn"
+      ? "পেমেন্ট যাচাই ব্যর্থ হয়েছে। তথ্য যাচাই করে আবার চেষ্টা করুন।"
+      : "Payment verification failed. Please check details and try again.";
+    const msg = STATE.lang === "bn"
+      ? ((data && data.message_bn) || fallbackErr)
+      : ((data && (data.message_en || data.error)) || fallbackErr);
+
+    box.className = (data && data.ok) ? "alert alert-ok" : "alert alert-err";
     box.textContent = msg;
-    if (data.ok) {
+
+    if (data && data.ok) {
       const pill = document.getElementById("pay-status-pill");
       pill.dataset.verified = "1";
       pill.textContent = STATE.lang === "bn" ? "✓ ভেরিফায়েড" : "✓ VERIFIED";
+      showVerifyOverlay("success", msg);
       await loadBootstrap(false);
+    } else {
+      showVerifyOverlay("fail", msg);
     }
-  } finally { updatePaymentReadiness(); }
+  } finally {
+    STATE.verifyingPayment = false;
+    updatePaymentReadiness();
+  }
 }
 
 function localizedApiError(code) {
@@ -1860,22 +2342,21 @@ function extractTelegramInitData() {
 
 async function loadBootstrap(autoRouteByRole = true) {
   if (!STATE.initData) {
-    STATE.authBannerReason = "no_init_data";
-    applyTranslations();
-    return;
+    showRestrictionScreen("no_init_data");
+    return false;
   }
   const { status, data } = await api("/api/webapp/auth", "POST", {});
   if (!data || !data.ok) {
-    STATE.authBannerReason = (data && (data.reason || data.error)) || `http_${status}`;
-    applyTranslations();
-    return;
+    const reason = (data && (data.reason || data.error)) || `http_${status}`;
+    showRestrictionScreen(reason);
+    return false;
   }
-  STATE.authBannerReason = "";
   STATE.bootstrap = data;
   STATE.role = (data.user && data.user.role) || "public";
   STATE.lang = (data.user && data.user.language) || "en";
   if (data.version) STATE.version = String(data.version);
   if (data.build_date) STATE.buildDate = String(data.build_date);
+  showAuthenticatedApp();
   applyTranslations();
   if (autoRouteByRole) {
     if (STATE.role === "owner" || STATE.role === "admin") {
@@ -1884,6 +2365,7 @@ async function loadBootstrap(autoRouteByRole = true) {
       switchTab("plans");
     }
   }
+  return true;
 }
 
 async function loadAdminOverview() {
@@ -1907,7 +2389,11 @@ async function loadAdminApps() {
 
 (async function init() {
   const splash = document.getElementById("bme-splash");
-  setTimeout(() => splash.classList.add("fade-out"), 760);
+  const startedAt = Date.now();
+  if ((navigator.language || "").toLowerCase().startsWith("bn")) STATE.lang = "bn";
+
+  // Hard fallback so loading splash NEVER blocks indefinitely even if network stalls
+  const hardSplashTimer = setTimeout(() => splash.classList.add("fade-out"), 1200);
 
   // Wait briefly / retry if Telegram.WebApp script or initData loads slightly late
   for (let attempt = 0; attempt < 7; attempt++) {
@@ -1919,13 +2405,22 @@ async function loadAdminApps() {
   }
 
   if (!STATE.initData) {
-    // Plain browser visit (no initData): never send an empty header as an auth failure
-    STATE.authBannerReason = "no_init_data";
-    applyTranslations();
-    return;
+    // Plain browser visit (no initData): show ONLY the locked Telegram restriction screen
+    showRestrictionScreen("no_init_data");
+  } else {
+    try {
+      await loadBootstrap(true);
+    } catch (_) {
+      showRestrictionScreen("auth_failed");
+    }
   }
 
-  await loadBootstrap(true);
+  const elapsed = Date.now() - startedAt;
+  const remaining = Math.max(0, 680 - elapsed);
+  setTimeout(() => {
+    clearTimeout(hardSplashTimer);
+    splash.classList.add("fade-out");
+  }, remaining);
 })();
 </script>
 </body>

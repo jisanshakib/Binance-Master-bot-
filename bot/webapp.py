@@ -22,6 +22,7 @@ from bot.services.subscription import (
     SubscriptionService,
     compute_days_left,
     format_usdt_decimal,
+    format_usdt_precise,
 )
 
 logger = logging.getLogger(__name__)
@@ -466,8 +467,24 @@ class WebAppRouter:
                 months=m_int,
                 days=d_int,
             )
-            status_code = 200 if outcome.ok else (429 if outcome.code == "rate_limited" else 400)
-            reason = "OK" if outcome.ok else ("Too Many Requests" if status_code == 429 else "Bad Request")
+            status_code = (
+                200
+                if outcome.ok
+                else (
+                    429
+                    if outcome.code == "rate_limited"
+                    else (409 if outcome.code == "verification_in_progress" else 400)
+                )
+            )
+            reason = (
+                "OK"
+                if outcome.ok
+                else (
+                    "Too Many Requests"
+                    if status_code == 429
+                    else ("Conflict" if status_code == 409 else "Bad Request")
+                )
+            )
             return _json_response(
                 status_code,
                 reason,
@@ -476,10 +493,10 @@ class WebAppRouter:
                     "code": outcome.code,
                     "message_en": outcome.message_en,
                     "message_bn": outcome.message_bn,
-                    "required_amount": format_usdt_decimal(outcome.required_amount) if outcome.required_amount is not None else None,
-                    "received_amount": format_usdt_decimal(outcome.received_amount) if outcome.received_amount is not None else None,
-                    "short_by": format_usdt_decimal(outcome.short_by) if outcome.short_by is not None else None,
-                    "overpaid_by": format_usdt_decimal(outcome.overpaid_by) if outcome.overpaid_by else None,
+                    "required_amount": format_usdt_precise(outcome.required_amount) if outcome.required_amount is not None else None,
+                    "received_amount": format_usdt_precise(outcome.received_amount) if outcome.received_amount is not None else None,
+                    "short_by": format_usdt_precise(outcome.short_by) if outcome.short_by is not None else None,
+                    "overpaid_by": format_usdt_precise(outcome.overpaid_by) if outcome.overpaid_by else None,
                     "days_granted": outcome.days_granted,
                     "subscription": self._serialize_subscription(outcome.subscription) if outcome.subscription else None,
                 },
