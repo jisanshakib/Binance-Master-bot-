@@ -38,8 +38,8 @@ FAKE_CG_KEY = "CG-DemoSecretKey987654321XYZ"
 
 def test_exchange_ticker_parser_fixtures_and_symbol_mapping() -> None:
     """Verify exact live JSON shapes & unlisted-token handling for OKX, Bybit, Kraken, Coinbase."""
-    assert BOT_VERSION == "1.14.0"
-    assert HealthState().build_payload()["version"] == "1.14.0"
+    assert BOT_VERSION == "1.17.0"
+    assert HealthState().build_payload()["version"] == "1.17.0"
 
     # OKX fixture (BNB + SENT + unlisted)
     assert parse_okx_ticker(

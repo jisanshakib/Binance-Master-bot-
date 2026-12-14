@@ -119,6 +119,7 @@ def test_short_leaderboard_card_exact_bn_and_en_format_stats_no_raw_url_no_top1(
     en_lines = en_html.splitlines()
     assert en_lines == [
         "🏆 <b>Season 16 Leaderboard Updated</b>",
+        "🟢 Ends in 4d 4h 0m · Ends 17 Dec 12:00",
         "",
         "👥 After Top 1,000: <b>485 users</b>",
         "📈 Total volume: <b>$227,253</b>",
@@ -152,6 +153,7 @@ def test_short_leaderboard_card_exact_bn_and_en_format_stats_no_raw_url_no_top1(
     bn_lines = bn_html.splitlines()
     assert bn_lines == [
         "🏆 <b>Season 16 লিডারবোর্ড আপডেট</b>",
+        "🟢 শেষ হতে বাকি ৪ দিন ৪ ঘণ্টা ০ মিনিট · শেষ ১৭ ডিসেম্বর দুপুর ১২:০০",
         "",
         "👥 Top 1,000-এর পরে: <b>৪৮৫ জন</b>",
         "📈 মোট volume: <b>$227,253</b>",
@@ -179,6 +181,7 @@ def test_short_card_unavailable_after_1000_uses_single_honest_line_and_html_esca
     en_lines = en_html.splitlines()
     assert en_lines == [
         "🏆 <b>&lt;b&gt;Special &amp; Promo&lt;/b&gt; Leaderboard Updated</b>",
+        "🟢 Ends in 3d 15h 45m · Ends 17 Dec 12:00",
         "",
         "👥 After Top 1,000: not published yet",
         "",
@@ -193,6 +196,7 @@ def test_short_card_unavailable_after_1000_uses_single_honest_line_and_html_esca
     bn_lines = bn_html.splitlines()
     assert bn_lines == [
         "🏆 <b>&lt;b&gt;Special &amp; Promo&lt;/b&gt; লিডারবোর্ড আপডেট</b>",
+        "🟢 শেষ হতে বাকি ৩ দিন ১৫ ঘণ্টা ৪৫ মিনিট · শেষ ১৭ ডিসেম্বর দুপুর ১২:০০",
         "",
         "👥 Top 1,000-এর পরে: এখনো প্রকাশিত হয়নি",
         "",
@@ -375,18 +379,19 @@ async def test_auto_probe_and_manual_update_send_identical_short_template_once_p
     assert len(bot.sent_messages) == 2
     manual_msg = bot.sent_messages[1]["text"]
 
-    # Compare structural shape of auto_msg and manual_msg (identical Style A template with time clarity!)
+    # Compare structural shape of auto_msg and manual_msg (identical Style A template with countdown + time clarity!)
     for msg in (auto_msg, manual_msg):
         lines = msg.splitlines()
-        assert len(lines) in (9, 10)
+        assert len(lines) in (10, 11)
         assert lines[0] == "🏆 <b>Season 16 Leaderboard Updated</b>"
-        assert lines[1] == ""
-        assert lines[2].startswith("👥 After Top 1,000: <b>")
-        assert lines[3].startswith("📈 Total volume: <b>$")
-        assert lines[4].startswith("🎁 Per 1,000 volume: <b>~")
-        assert lines[5].startswith("🔒 Cap: ")
-        assert lines[6] == ""
-        assert lines[7].startswith("🕐 Binance data: ") and "Dhaka · Received " in lines[7]
+        assert lines[1].startswith("🟢 Ends in ") and " · Ends " in lines[1]
+        assert lines[2] == ""
+        assert lines[3].startswith("👥 After Top 1,000: <b>")
+        assert lines[4].startswith("📈 Total volume: <b>$")
+        assert lines[5].startswith("🎁 Per 1,000 volume: <b>~")
+        assert lines[6].startswith("🔒 Cap: ")
+        assert lines[7] == ""
+        assert lines[8].startswith("🕐 Binance data: ") and "Dhaka · Received " in lines[8]
         assert lines[-1] == f'📢 <a href="{OFFICIAL_URL}">Official Link</a>'
         assert "topSecretUser_" not in msg
         assert "https://" not in strip_html_to_plain_text(msg)

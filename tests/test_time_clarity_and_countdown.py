@@ -1,4 +1,4 @@
-"""Tests for v1.14.0: Leaderboard Time Clarity + Live Event Countdown Everywhere (BN + EN)."""
+"""Tests for v1.17.0: Leaderboard Time Clarity + Live Event Countdown Everywhere (BN + EN)."""
 
 from __future__ import annotations
 
@@ -537,13 +537,13 @@ async def test_countdown_across_all_categories_and_notifications_and_unknown_omi
 
 
 # ---------------------------------------------------------------------------
-# 5. Version Bump Verification (v1.14.0)
+# 5. Version Bump Verification (v1.17.0)
 # ---------------------------------------------------------------------------
 
 
 def test_version_bump_v1130_and_single_schema_sql() -> None:
-    """Confirm BOT_VERSION, HealthState payload, and db/schema.sql are all bumped to 1.14.0."""
-    assert BOT_VERSION == "1.14.0"
-    assert HealthState().build_payload()["version"] == "1.14.0"
+    """Confirm BOT_VERSION, HealthState payload, and db/schema.sql are all bumped to 1.17.0."""
+    assert BOT_VERSION == "1.17.0"
+    assert HealthState().build_payload()["version"] == "1.17.0"
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 1.14.0" in raw_sql[:400]
+    assert "Schema Version : 1.17.0" in raw_sql[:400]

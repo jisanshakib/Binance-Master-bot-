@@ -79,6 +79,14 @@ class InMemoryStore:
                 "sort_order": 2,
             },
             {
+                "id": 6,
+                "category_id": 2,
+                "key": "pre_tge",
+                "name_bn": "Pre-TGE",
+                "name_en": "Pre-TGE",
+                "sort_order": 3,
+            },
+            {
                 "id": 4,
                 "category_id": 3,
                 "key": "alpha_points_events",

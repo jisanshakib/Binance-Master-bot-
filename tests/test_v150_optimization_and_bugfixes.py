@@ -377,8 +377,8 @@ async def test_home_calculator_rejects_stale_ended_event_during_volume_input() -
 
 def test_schema_sql_includes_v150_performance_indexes_and_version() -> None:
     """Verify v1.5.0 version bump and the 3 new idempotent indexes in db/schema.sql."""
-    assert BOT_VERSION == "1.14.0"
-    assert HealthState().build_payload()["version"] == "1.14.0"
+    assert BOT_VERSION == "1.17.0"
+    assert HealthState().build_payload()["version"] == "1.17.0"
 
     sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
     for idx_name in (

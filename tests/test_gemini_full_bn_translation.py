@@ -199,8 +199,8 @@ def _fake_bn_translate_payload(fields: dict[str, str]) -> dict[str, str]:
 
 def test_validation_preserves_numbers_dates_pairs_tokens_urls_and_rejects_alterations() -> None:
     """Strict field validator catches altered numbers, dates, pairs, tokens, URLs, truncation & promises."""
-    assert BOT_VERSION == "1.14.0"
-    assert HealthState().build_payload()["version"] == "1.14.0"
+    assert BOT_VERSION == "1.17.0"
+    assert HealthState().build_payload()["version"] == "1.17.0"
 
     en = (
         "Trade 500 USD on ETH/USDC by 2026-12-17 10:00 for 400 BNB (15% bonus). "

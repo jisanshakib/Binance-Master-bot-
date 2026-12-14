@@ -734,11 +734,11 @@ async def test_public_typed_label_and_demoted_admin_strictly_blocked() -> None:
 
 def test_schema_sql_category_visibility_idempotent_and_version_bumped() -> None:
     """Verify db/schema.sql has idempotent categories.is_visible + notifications_log.suppressed without resetting visibility on upsert."""
-    assert BOT_VERSION == "1.14.0"
-    assert HealthState().build_payload()["version"] == "1.14.0"
+    assert BOT_VERSION == "1.17.0"
+    assert HealthState().build_payload()["version"] == "1.17.0"
 
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 1.14.0" in raw_sql
+    assert "Schema Version : 1.17.0" in raw_sql
     assert re.search(
         r"ALTER\s+TABLE\s+public\.categories\s+ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+is_visible\s+boolean\s+NOT\s+NULL\s+DEFAULT\s+true",
         raw_sql,

@@ -1,7 +1,7 @@
 -- ============================================================================
 -- Binance Events Telegram Bot — ONE Complete Database SQL File (db/schema.sql)
 -- ============================================================================
--- Schema Version : 1.14.0
+-- Schema Version : 1.17.0
 -- Last Updated   : 2026-12-14 (baseline 2026-12-13)
 --
 -- WHAT THIS FILE IS (Simple Guide):
@@ -78,7 +78,7 @@ CREATE TABLE IF NOT EXISTS public.events (
     source_event_id text NOT NULL,
     subcategory_id int NOT NULL REFERENCES public.subcategories(id),
     event_type text NOT NULL CHECK (
-        event_type IN ('spot_tournament', 'alpha_trading', 'alpha_points', 'defi', 'booster')
+        event_type IN ('spot_tournament', 'alpha_trading', 'alpha_points', 'defi', 'booster', 'pre_tge')
     ),
     status text NOT NULL CHECK (
         status IN ('upcoming', 'running', 'ended', 'hidden', 'deleted')
@@ -161,7 +161,9 @@ CREATE TABLE IF NOT EXISTS public.notifications_log (
             'new_event', 'leaderboard', 'ending_soon', 'ended',
             'countdown', 'final_leaderboard', 'pending_review',
             'alpha_round_start', 'alpha_mult_drop', 'alpha_round_end', 'alpha_claim_deadline',
-            'alpha_claim_live', 'alpha_claim_phase', 'alpha_claim_ending'
+            'alpha_claim_live', 'alpha_claim_phase', 'alpha_claim_ending',
+            'defi_equal_share_update',
+            'booster_slots_low', 'booster_slots_full', 'booster_claim_ending'
         )
     ),
     dedupe_key text,
@@ -199,7 +201,7 @@ CREATE TABLE IF NOT EXISTS public.error_logs (
     severity text NOT NULL CHECK (severity IN ('INFO', 'WARNING', 'ERROR', 'CRITICAL')),
     component text NOT NULL CHECK (
         component IN (
-            'announcements', 'alpha', 'web3', 'leaderboard', 'onchain',
+            'announcements', 'alpha', 'web3', 'booster', 'leaderboard', 'onchain',
             'notify', 'telegram', 'db', 'admin', 'wizard', 'cache',
             'health', 'gemini', 'main'
         )
@@ -352,7 +354,7 @@ ALTER TABLE public.events
     DROP CONSTRAINT IF EXISTS events_event_type_check;
 ALTER TABLE public.events
     ADD CONSTRAINT events_event_type_check CHECK (
-        event_type IN ('spot_tournament', 'alpha_trading', 'alpha_points', 'defi', 'booster')
+        event_type IN ('spot_tournament', 'alpha_trading', 'alpha_points', 'defi', 'booster', 'pre_tge')
     );
 
 ALTER TABLE public.events
@@ -375,7 +377,9 @@ ALTER TABLE public.notifications_log
             'new_event', 'leaderboard', 'ending_soon', 'ended',
             'countdown', 'final_leaderboard', 'pending_review',
             'alpha_round_start', 'alpha_mult_drop', 'alpha_round_end', 'alpha_claim_deadline',
-            'alpha_claim_live', 'alpha_claim_phase', 'alpha_claim_ending'
+            'alpha_claim_live', 'alpha_claim_phase', 'alpha_claim_ending',
+            'defi_equal_share_update',
+            'booster_slots_low', 'booster_slots_full', 'booster_claim_ending'
         )
     );
 
@@ -397,7 +401,7 @@ ALTER TABLE public.error_logs
 ALTER TABLE public.error_logs
     ADD CONSTRAINT error_logs_component_check CHECK (
         component IN (
-            'announcements', 'alpha', 'web3', 'leaderboard', 'onchain',
+            'announcements', 'alpha', 'web3', 'booster', 'leaderboard', 'onchain',
             'notify', 'telegram', 'db', 'admin', 'wizard', 'cache',
             'health', 'gemini', 'main'
         )
@@ -527,6 +531,7 @@ FROM (VALUES
     ('binance_internal', 'spot_trading_tournament',   'স্পট ট্রেডিং টুর্নামেন্ট', 'Spot Trading Tournament',   1),
     ('binance_web3',     'defi_event',                'DeFi ইভেন্ট',             'DeFi Event',                1),
     ('binance_web3',     'booster_campaign',          'বুস্টার ক্যাম্পেইন',       'Booster Campaign',          2),
+    ('binance_web3',     'pre_tge',                   'Pre-TGE',                 'Pre-TGE',                   3),
     ('binance_alpha',    'alpha_points_events',       'আলফা পয়েন্টস ইভেন্ট',     'Alpha Points Events',       1),
     ('binance_alpha',    'alpha_trading_competition', 'আলফা ট্রেডিং কম্পিটিশন',  'Alpha Trading Competition', 2)
 ) AS v(cat_key, key, name_bn, name_en, sort_order)
@@ -536,3 +541,17 @@ SET category_id = EXCLUDED.category_id,
     name_bn = EXCLUDED.name_bn,
     name_en = EXCLUDED.name_en,
     sort_order = EXCLUDED.sort_order;
+
+-- Safe idempotent migration: separate pure Pre-TGE rows out of Booster Campaign into Web3 Pre-TGE (no duplicates)
+UPDATE public.events e
+SET event_type = 'pre_tge',
+    subcategory_id = s_pre.id
+FROM public.subcategories s_pre,
+     public.event_details d_en
+WHERE s_pre.key = 'pre_tge'
+  AND d_en.event_id = e.id
+  AND d_en.language = 'en'
+  AND e.event_type = 'booster'
+  AND e.status != 'deleted'
+  AND lower(d_en.title) ~ 'pre[- ]?tge'
+  AND lower(d_en.title) NOT LIKE '%booster%';

@@ -388,5 +388,6 @@ async def test_other_templates_alpha_defi_booster_unchanged() -> None:
     booster_card = render_event_detail(
         booster_ev, await db.get_event_detail(booster_ev["id"], "en"), "en"
     )
-    assert "Quests & Verification" in booster_card
-    assert "CLAIM MANUALLY" in booster_card
+    assert "Task List" in booster_card
+    assert "Swap $20" in booster_card
+    assert "Personal progress in Binance Wallet only" in booster_card

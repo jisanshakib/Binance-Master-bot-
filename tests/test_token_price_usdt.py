@@ -310,8 +310,9 @@ async def test_bn_en_detail_card_notification_explanation_admin_and_zero_http_on
         bn_notif = next(m["text"] for m in bot.sent_messages if m["chat_id"] == 9502)
         en_n_lines = [strip_html_to_plain_text(x) for x in en_notif.split("\n")]
         bn_n_lines = [strip_html_to_plain_text(x) for x in bn_notif.split("\n")]
-        assert en_n_lines[:7] == [
-            "🏆 Season 16 Leaderboard Updated",
+        assert en_n_lines[0] == "🏆 Season 16 Leaderboard Updated"
+        assert en_n_lines[1].startswith("🟢 Ends in ") and " · Ends 17 Dec 16:00" in en_n_lines[1]
+        assert en_n_lines[2:8] == [
             "",
             "👥 After Top 1,000: 474 users",
             "📈 Total volume: $254,395",
@@ -319,10 +320,11 @@ async def test_bn_en_detail_card_notification_explanation_admin_and_zero_http_on
             "🔒 Cap: 0.1 BNB ≈ $9.03",
             "",
         ]
-        assert en_n_lines[7].startswith("🕐 Binance data: ") and "06:59 Dhaka · Received " in en_n_lines[7]
+        assert en_n_lines[8].startswith("🕐 Binance data: ") and "06:59 Dhaka · Received " in en_n_lines[8]
         assert en_n_lines[-1] == "📢 Official Link"
-        assert bn_n_lines[:7] == [
-            "🏆 Season 16 লিডারবোর্ড আপডেট",
+        assert bn_n_lines[0] == "🏆 Season 16 লিডারবোর্ড আপডেট"
+        assert bn_n_lines[1].startswith("🟢 শেষ হতে বাকি ") and " · শেষ ১৭ ডিসেম্বর বিকাল ৪:০০" in bn_n_lines[1]
+        assert bn_n_lines[2:8] == [
             "",
             "👥 Top 1,000-এর পরে: ৪৭৪ জন",
             "📈 মোট volume: $254,395",
@@ -330,7 +332,7 @@ async def test_bn_en_detail_card_notification_explanation_admin_and_zero_http_on
             "🔒 Cap: 0.1 BNB ≈ $9.03",
             "",
         ]
-        assert bn_n_lines[7].startswith("🕐 Binance data: ") and "06:59 Dhaka · Update পেয়েছি " in bn_n_lines[7]
+        assert bn_n_lines[8].startswith("🕐 Binance data: ") and "06:59 Dhaka · Update পেয়েছি " in bn_n_lines[8]
         assert bn_n_lines[-1] == "📢 অফিসিয়াল লিংক"
         assert "Price:" not in en_notif
         assert "দাম:" not in bn_notif

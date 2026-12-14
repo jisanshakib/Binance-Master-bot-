@@ -1,4 +1,4 @@
-"""Verification suite for v1.14.0:
+"""Verification suite for v1.17.0:
 Pending Review — Categorized Admin Queue + Delete User Navigation/Input Messages & Protected Notifications.
 
 Covers all 12 locked specification test cases:
@@ -788,11 +788,11 @@ async def test_9_10_11_12_user_msg_delete_protected_notifs_48h_failure_calculato
     await start_handlers.menu_command(u_off, ctx_off)
     assert bot.deleted_messages == []
 
-    # Version 1.14.0 & single db/schema.sql check
-    assert BOT_VERSION == "1.14.0"
-    assert HealthState().build_payload()["version"] == "1.14.0"
+    # Version 1.17.0 & single db/schema.sql check
+    assert BOT_VERSION == "1.17.0"
+    assert HealthState().build_payload()["version"] == "1.17.0"
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 1.14.0" in raw_sql[:400]
+    assert "Schema Version : 1.17.0" in raw_sql[:400]
     assert "'pending_review'" in raw_sql
     assert "idx_events_needs_review_subcat_created" in raw_sql
     assert "flagged before reason tracking" in raw_sql

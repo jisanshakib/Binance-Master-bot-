@@ -410,8 +410,8 @@ async def test_delay_metrics_timezone_fixture_structured_info_log_and_admin_stat
 ) -> None:
     """Verify 22:59 Dhaka (16:59 UTC) -> 23:02 Dhaka (17:02 UTC) = 180s delay, structured INFO log
     (UTC + Dhaka, zero secrets), legacy LEADERBOARD_POLL_SECONDS warning, and missing columns warning."""
-    assert BOT_VERSION == "1.14.0"
-    assert HealthState().build_payload()["version"] == "1.14.0"
+    assert BOT_VERSION == "1.17.0"
+    assert HealthState().build_payload()["version"] == "1.17.0"
     assert "leaderboard_poll_seconds" not in Settings.model_fields
 
     # Verify load_settings ignores legacy LEADERBOARD_POLL_SECONDS=3600 and records warning value

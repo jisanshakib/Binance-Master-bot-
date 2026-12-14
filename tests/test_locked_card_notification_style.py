@@ -215,6 +215,7 @@ def test_exact_locked_leaderboard_notification_style_a_bn_and_en() -> None:
     )
     expected_bn = (
         "🏆 <b>Season 15 লিডারবোর্ড আপডেট</b>\n"
+        "🟢 শেষ হতে বাকি ৩ দিন ৪ ঘণ্টা ২২ মিনিট · শেষ ১৬ ডিসেম্বর বিকাল ৪:০০\n"
         "\n"
         "👥 Top 1,000-এর পরে: <b>৫৯৮ জন</b>\n"
         "📈 মোট volume: <b>$317,472</b>\n"
@@ -231,6 +232,7 @@ def test_exact_locked_leaderboard_notification_style_a_bn_and_en() -> None:
     )
     expected_en = (
         "🏆 <b>Season 15 Leaderboard Updated</b>\n"
+        "🟢 Ends in 3d 4h 22m · Ends 16 Dec 16:00\n"
         "\n"
         "👥 After Top 1,000: <b>598 users</b>\n"
         "📈 Total volume: <b>$317,472</b>\n"
@@ -464,8 +466,8 @@ async def test_escaping_fallback_and_admin_preview_matches_user_view_with_price(
 
 def test_other_four_event_templates_share_consistent_visual_language_and_version_145() -> None:
     """Alpha Trading, Alpha Points, DeFi, and Booster templates use consistent emoji + bold values + grouping."""
-    assert BOT_VERSION == "1.14.0"
-    assert HealthState().build_payload()["version"] == "1.14.0"
+    assert BOT_VERSION == "1.17.0"
+    assert HealthState().build_payload()["version"] == "1.17.0"
 
     now = datetime(2026, 12, 13, 6, 0, tzinfo=timezone.utc)
     base = {
@@ -542,10 +544,10 @@ def test_other_four_event_templates_share_consistent_visual_language_and_version
         "en",
     )
     assert "\n\n" in defi_text
-    assert "🏦 Vault: <b>Plume nFXCF</b>" in defi_text
-    assert "📈 APY (estimated, changes): <b>~8.5% APY</b>" in defi_text
+    assert "🏦 <b>Plume nFXCF</b>" in defi_text
+    assert "📈 APY: <b>~8.5% APY</b>" in defi_text
     assert "🔒 Hold / Lock Period: <b>30 days</b>" in defi_text
-    assert "Participant count not available yet" in defi_text
+    assert "⚠️ Principal is NOT protected" in defi_text
 
     # Booster Campaign
     booster_text = render_event_detail(
@@ -565,7 +567,7 @@ def test_other_four_event_templates_share_consistent_visual_language_and_version
         "en",
     )
     assert "\n\n" in booster_text
-    assert "🧩 Project: <b>BoostFi</b>" in booster_text
-    assert "🎯 Alpha Points Threshold: <b>61 points (checked)</b>" in booster_text
-    assert "💰 Prize Pool: <b>1,000,000 BOOST</b>" in booster_text
-    assert "Not announced yet — decided by the project" in booster_text
+    assert "🚀 <b>Booster Campaign — Boost Project Campaign</b>" in booster_text
+    assert "🎯 61 points (checked)" in booster_text
+    assert "🎁 Total reward: <b>1,000,000 BOOST</b>" in booster_text
+    assert "Personal progress in Binance Wallet only" in booster_text

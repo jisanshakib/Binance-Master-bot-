@@ -182,14 +182,14 @@ async def test_acceptance_02_exact_category_tree() -> None:
     assert int_btns == ["📌 Spot Trading Tournament"]
     await tap_button(2002, "🏠 Main Menu", ctx)
 
-    # Web3 -> DeFi Event + Booster Campaign
+    # Web3 -> DeFi Event + Booster Campaign + Pre-TGE (strictly separated)
     r_web3 = await tap_button(2002, "🌐 Binance Web3", ctx)
     web3_btns = [
         b
         for b in extract_button_texts(r_web3["reply_markup"])
         if b not in ("⬅️ Back", "🏠 Main Menu")
     ]
-    assert web3_btns == ["📌 DeFi Event", "📌 Booster Campaign"]
+    assert web3_btns == ["📌 DeFi Event", "📌 Booster Campaign", "📌 Pre-TGE"]
     await tap_button(2002, "🏠 Main Menu", ctx)
 
     # Alpha -> Alpha Points Events + Alpha Trading Competition
@@ -1016,8 +1016,9 @@ async def test_all_remaining_templates_and_7day_ended_rule() -> None:
     b_ev, act = await svc.ingest_candidate(booster_cand, now_utc=NOW_REF, notify=False)
     assert act == "created"
     b_text = render_event_detail(b_ev, await db.get_event_detail(b_ev["id"], "en"), "en")
-    assert "Not announced yet — decided by the project" in b_text
-    assert "CLAIM MANUALLY" in b_text
+    assert "Booster Campaign — Project X Booster Campaign" in b_text
+    assert "Swap $50 on BSC" in b_text
+    assert "Personal progress in Binance Wallet only" in b_text
 
     defi_novault = EventCandidate(
         source="binance_web3_defi",
@@ -1041,7 +1042,9 @@ async def test_all_remaining_templates_and_7day_ended_rule() -> None:
     d_ev, act = await svc.ingest_candidate(defi_novault, now_utc=NOW_REF, notify=False)
     assert act == "created"
     d_text = render_event_detail(d_ev, await db.get_event_detail(d_ev["id"], "en"), "en")
-    assert "Participant count not available yet" in d_text
+    assert "Concrete USDT Vault" in d_text
+    assert "Principal is NOT protected" in d_text
+    assert "Not published" not in d_text
 
     old_ended = EventCandidate(
         source="binance_web3_defi",
