@@ -368,7 +368,7 @@ async def test_other_templates_alpha_defi_booster_unchanged() -> None:
     )
     defi_card = render_event_detail(defi_ev, await db.get_event_detail(defi_ev["id"], "en"), "en")
     assert "Principal is NOT protected" in defi_card
-    assert "How to Subscribe" in defi_card
+    assert "100 USDT+" in defi_card
 
     # 4. Booster Campaign
     booster_ev, _ = await svc.ingest_candidate(
@@ -800,9 +800,9 @@ async def test_html_escaping_and_entity_error_plain_fallback_without_raw_url() -
 
 def test_version_bumped_and_dhaka_compact_time_formatting() -> None:
     """Verify BOT_VERSION bumped to 1.4.5 for deploy verification and exact BN/EN Dhaka formatting."""
-    assert BOT_VERSION == "1.21.1"
+    assert BOT_VERSION == "1.22.0"
     hs = HealthState()
-    assert hs.build_payload()["version"] == "1.21.1"
+    assert hs.build_payload()["version"] == "1.22.0"
 
     dt_afternoon = datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc)
     dt_morning = datetime(2026, 12, 13, 0, 59, tzinfo=timezone.utc)
@@ -983,8 +983,8 @@ def _non_spot_candidates() -> list[EventCandidate]:
 
 def test_parse_volume_bengali_digits_commas_invalid_and_version_148() -> None:
     """Volume parser accepts Bengali digits, commas, $, USD and rejects invalid/negative/zero/huge inputs."""
-    assert BOT_VERSION == "1.21.1"
-    assert HealthState().build_payload()["version"] == "1.21.1"
+    assert BOT_VERSION == "1.22.0"
+    assert HealthState().build_payload()["version"] == "1.22.0"
 
     assert parse_calculator_volume_usd("5000") == (Decimal("5000"), None)
     assert parse_calculator_volume_usd("5,000") == (Decimal("5000"), None)
@@ -1892,8 +1892,8 @@ async def test_escaping_fallback_and_admin_preview_matches_user_view_with_price(
 
 def test_other_four_event_templates_share_consistent_visual_language_and_version_145() -> None:
     """Alpha Trading, Alpha Points, DeFi, and Booster templates use consistent emoji + bold values + grouping."""
-    assert BOT_VERSION == "1.21.1"
-    assert HealthState().build_payload()["version"] == "1.21.1"
+    assert BOT_VERSION == "1.22.0"
+    assert HealthState().build_payload()["version"] == "1.22.0"
 
     now = datetime(2026, 12, 13, 6, 0, tzinfo=timezone.utc)
     base = {
@@ -1969,10 +1969,8 @@ def test_other_four_event_templates_share_consistent_visual_language_and_version
         },
         "en",
     )
-    assert "\n\n" in defi_text
-    assert "🏦 <b>Plume nFXCF</b>" in defi_text
-    assert "📈 APY: <b>~8.5% APY</b>" in defi_text
-    assert "🔒 Hold / Lock Period: <b>30 days</b>" in defi_text
+    assert "🌐 <b>Plume nFXCF Vault</b>" in defi_text
+    assert "1️⃣ Plume nFXCF · 100 USDC+ · APY ~8.5% APY" in defi_text
     assert "⚠️ Principal is NOT protected" in defi_text
 
     # Booster Campaign
@@ -2470,8 +2468,8 @@ async def test_countdown_across_all_categories_and_notifications_and_unknown_omi
     }
     d_bn = render_event_detail(defi_ev, defi_det, "bn", now_utc=now)
     d_en = render_event_detail(defi_ev, defi_det, "en", now_utc=now)
-    assert "🟢 চলছে · শেষ হতে বাকি ৩ দিন ২ ঘণ্টা ১৫ মিনিট" in d_bn
-    assert "🟢 Running · Ends in 3d 2h 15m" in d_en
+    assert "🟢 চলছে · বাকি ৩ দিন" in d_bn
+    assert "🟢 Running · 3d left" in d_en
 
     defi_unknown_det = {
         "title": "Unknown Date Vault",
@@ -2538,12 +2536,12 @@ async def test_countdown_across_all_categories_and_notifications_and_unknown_omi
 
 
 # ---------------------------------------------------------------------------
-# 5. Spot Card v1.21.1 Fixes: No Price-Time Line + >2h Stale Badge (BN + EN)
+# 5. Spot Card v1.22.0 Fixes: No Price-Time Line + >2h Stale Badge (BN + EN)
 # ---------------------------------------------------------------------------
 
 
 def test_v1220_spot_card_no_price_time_line_keeps_usdt_and_shows_stale_badge_over_2h() -> None:
-    """v1.21.1:
+    """v1.22.0:
     1. Spot card BN + EN removes '💱 দাম: ...' / '💱 Price: ...' entirely while keeping per-1,000 & cap ≈ $...
     2. Running Spot card shows clear stale badge when Binance data is > 2 hours old (e.g. 14:59 vs 19:17 = 4h 18m),
        omits contradictory ~1h note when stale, and omits stale badge when <= 2h old or ended.
@@ -2610,13 +2608,13 @@ def test_v1220_spot_card_no_price_time_line_keeps_usdt_and_shows_stale_badge_ove
 
 
 # ---------------------------------------------------------------------------
-# 6. Version Bump Verification (v1.21.1)
+# 6. Version Bump Verification (v1.22.0)
 # ---------------------------------------------------------------------------
 
 
 def test_version_bump_v1130_and_single_schema_sql() -> None:
-    """Confirm BOT_VERSION, HealthState payload, and db/schema.sql are all bumped to 1.21.1."""
-    assert BOT_VERSION == "1.21.1"
-    assert HealthState().build_payload()["version"] == "1.21.1"
+    """Confirm BOT_VERSION, HealthState payload, and db/schema.sql are all bumped to 1.22.0."""
+    assert BOT_VERSION == "1.22.0"
+    assert HealthState().build_payload()["version"] == "1.22.0"
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 1.21.1" in raw_sql[:400]
+    assert "Schema Version : 1.22.0" in raw_sql[:400]

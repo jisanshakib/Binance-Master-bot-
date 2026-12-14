@@ -679,7 +679,7 @@ async def test_public_menu_list_detail_guide_official_leaderboard_and_calculator
     # 6. Web3 & Alpha remain completely accessible to public users while Internal is hidden!
     u_web3 = FakeUpdate(PUBLIC_EN_ID, text="web3")
     await browse_handlers.show_event_detail(u_web3, ctx, ev_defi["id"])
-    assert "Web3 DeFi Vault Campaign 1" in u_web3.effective_message.replies[0]["text"]
+    assert "DeFi Vault 1" in u_web3.effective_message.replies[0]["text"]
 
     # 7. Hide ALL 3 categories -> Main Menu renders gracefully without crash
     await tap_button(OWNER_ID, "🌐 Binance Web3 — 🟢 Showing", ctx)
@@ -1019,11 +1019,11 @@ async def test_public_typed_label_and_demoted_admin_strictly_blocked() -> None:
 
 def test_schema_sql_category_visibility_idempotent_and_version_bumped() -> None:
     """Verify db/schema.sql has idempotent categories.is_visible + notifications_log.suppressed without resetting visibility on upsert."""
-    assert BOT_VERSION == "1.21.1"
-    assert HealthState().build_payload()["version"] == "1.21.1"
+    assert BOT_VERSION == "1.22.0"
+    assert HealthState().build_payload()["version"] == "1.22.0"
 
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 1.21.1" in raw_sql
+    assert "Schema Version : 1.22.0" in raw_sql
     assert re.search(
         r"ALTER\s+TABLE\s+public\.categories\s+ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+is_visible\s+boolean\s+NOT\s+NULL\s+DEFAULT\s+true",
         raw_sql,
@@ -1375,13 +1375,16 @@ async def test_2_3_4_5_categorized_queue_review_card_complete_publish_hide_and_d
 
     r_cats = await tap_button(_2_OWNER_ID, "⏳ Pending Review (3)", ctx, username="owner")
     cat_btns = extract_button_texts(r_cats["reply_markup"])
-    assert "🏦 Binance Internal (1)" in cat_btns
-    assert "🌐 Binance Web3 (2)" in cat_btns
-    assert "⭐ Binance Alpha (0)" in cat_btns
+    assert "🏦 Internal (1)" in cat_btns
+    assert "⭐ Alpha (0)" in cat_btns
+    assert "🌐 Web3 > DeFi (2)" in cat_btns
+    assert "🚀 Web3 > Booster (0)" in cat_btns
+    assert "🌱 Web3 > Pre-TGE (0)" in cat_btns
+    assert "❓ Web3 > Unclassified (0)" in cat_btns
     assert "⬅️ Back" in cat_btns
 
-    # Verify duplicate titles in Web3 are disambiguated
-    r_w3 = await tap_button(_2_OWNER_ID, "🌐 Binance Web3 (2)", ctx, username="owner")
+    # Verify duplicate titles in Web3 > DeFi are disambiguated
+    r_w3 = await tap_button(_2_OWNER_ID, "🌐 Web3 > DeFi (2)", ctx, username="owner")
     w3_btns = extract_button_texts(r_w3["reply_markup"])
     ev_w3_btns = [b for b in w3_btns if b.startswith("⚠️")]
     assert len(ev_w3_btns) == 2 and len(set(ev_w3_btns)) == 2
@@ -1460,8 +1463,8 @@ async def test_2_3_4_5_categorized_queue_review_card_complete_publish_hide_and_d
     assert res_ev is None and res_act == "skipped_tombstoned"
 
     # Test 4: Complete & Publish BLOCKED while checklist fails; SUCCEEDS once fixed, notifies public user, leaves queue!
-    await tap_button(_2_OWNER_ID, "⬅️ Back", ctx, username="owner")  # back to categories
-    await tap_button(_2_OWNER_ID, "🏦 Binance Internal (1)", ctx, username="owner")
+    await tap_button(_2_OWNER_ID, "⬅️ Back", ctx, username="owner")  # back to sectors
+    await tap_button(_2_OWNER_ID, "🏦 Internal (1)", ctx, username="owner")
     sess_int = await db.get_user_session(_2_OWNER_ID)
     assert sess_int is not None
     spot_btn = next(k for k in sess_int["button_map"] if k.startswith("⚠️"))
@@ -1539,8 +1542,16 @@ async def test_6_7_8_admin_notification_dedupe_non_admin_blocked_and_hidden_cate
     owner_msgs = [m for m in bot.sent_messages if m["chat_id"] == _2_OWNER_ID]
     admin_msgs = [m for m in bot.sent_messages if m["chat_id"] == _2_ADMIN_ID]
     pub_msgs = [m for m in bot.sent_messages if m["chat_id"] == PUBLIC_ID]
-    assert len(owner_msgs) == 1 and "New event pending review" in owner_msgs[0]["text"]
-    assert len(admin_msgs) == 1 and "রিভিউয়ের জন্য নতুন ইভেন্ট" in admin_msgs[0]["text"]
+    assert len(owner_msgs) == 1
+    assert "⚠️ <b>Pending Review — Alpha</b>" in owner_msgs[0]["text"]
+    assert "📌 Alpha Missing Cost" in owner_msgs[0]["text"]
+    assert "❌ Issue:" in owner_msgs[0]["text"]
+    assert "🕐 Received:" in owner_msgs[0]["text"]
+    assert len(admin_msgs) == 1
+    assert "⚠️ <b>Pending Review — Alpha</b>" in admin_msgs[0]["text"]
+    assert "📌 " in admin_msgs[0]["text"] and "Alpha Missing Cost" in admin_msgs[0]["text"]
+    assert "❌ সমস্যা:" in admin_msgs[0]["text"]
+    assert "🕐 এসেছে:" in admin_msgs[0]["text"]
     assert pub_msgs == []
     # Admin notification messages are protected from single-screen deletion!
     assert is_protected_notification_message(_2_OWNER_ID, owner_msgs[0]["message_id"]) is True
@@ -1598,7 +1609,7 @@ async def test_6_7_8_admin_notification_dedupe_non_admin_blocked_and_hidden_cate
     u_o = FakeUpdate(_2_OWNER_ID, username="owner", text="/admin")
     await admin_handlers.admin_command(u_o, ctx)
     await tap_button(_2_OWNER_ID, "⏳ Pending Review (1)", ctx, username="owner")
-    r_al = await tap_button(_2_OWNER_ID, "⭐ Binance Alpha (1)", ctx, username="owner")
+    r_al = await tap_button(_2_OWNER_ID, "⭐ Alpha (1)", ctx, username="owner")
     al_btn = next(b for b in extract_button_texts(r_al["reply_markup"]) if b.startswith("⚠️"))
     await tap_button(_2_OWNER_ID, al_btn, ctx, username="owner")
     await tap_button(_2_OWNER_ID, "✏️ Complete info & Publish", ctx, username="owner")
@@ -1819,10 +1830,10 @@ async def test_9_10_11_12_user_msg_delete_protected_notifs_48h_failure_calculato
     assert bot.deleted_messages == []
 
     # Version 1.21.0 & single db/schema.sql check
-    assert BOT_VERSION == "1.21.1"
-    assert HealthState().build_payload()["version"] == "1.21.1"
+    assert BOT_VERSION == "1.22.0"
+    assert HealthState().build_payload()["version"] == "1.22.0"
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 1.21.1" in raw_sql[:400]
+    assert "Schema Version : 1.22.0" in raw_sql[:400]
     assert "'pending_review'" in raw_sql
     assert "idx_events_needs_review_subcat_created" in raw_sql
     assert "flagged before reason tracking" in raw_sql
@@ -2735,10 +2746,10 @@ async def test_restart_persistence_rapid_taps_zero_orphans_and_rate_limit_cleanu
 
 
 def test_version_1110_and_single_schema_sql_retention_and_screen_columns() -> None:
-    assert BOT_VERSION == "1.21.1"
-    assert HealthState().build_payload()["version"] == "1.21.1"
+    assert BOT_VERSION == "1.22.0"
+    assert HealthState().build_payload()["version"] == "1.22.0"
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 1.21.1" in raw_sql[:400]
+    assert "Schema Version : 1.22.0" in raw_sql[:400]
     assert "CREATE TABLE IF NOT EXISTS public.event_retention_tombstones" in raw_sql
     assert "screen_message_id bigint" in raw_sql
     assert "screen_message_sent_at timestamptz" in raw_sql
@@ -3639,12 +3650,12 @@ async def test_v1190_running_to_ended_kept_visible_20_days_then_cleared_and_tomb
 
 
 def test_v1190_version_and_single_schema_sql() -> None:
-    assert BOT_VERSION == "1.21.1"
-    assert HealthState().build_payload()["version"] == "1.21.1"
+    assert BOT_VERSION == "1.22.0"
+    assert HealthState().build_payload()["version"] == "1.22.0"
     sql_files = list((REPO_ROOT / "db").glob("*.sql"))
     assert len(sql_files) == 1 and sql_files[0].name == "schema.sql"
     raw_sql = sql_files[0].read_text(encoding="utf-8")
-    assert "Schema Version : 1.21.1" in raw_sql[:400]
+    assert "Schema Version : 1.22.0" in raw_sql[:400]
 
 
 @pytest.mark.asyncio
@@ -4080,3 +4091,177 @@ async def test_v1200_rule8_manual_wizard_ended_warn_default_cancel_and_explicit_
     assert after_confirm is not None
     assert after_confirm["screen"] == "wiz_prize_pool"
     assert after_confirm["state_json"]["wiz"]["ended_confirmed"] is True
+
+
+# ---------------------------------------------------------------------------
+# Section 8 (v1.22.0): Pending Review 6 Sectors (incl. Web3 > Unclassified)
+# & Tidy Protected Deduplicated Review Notification (BN + EN)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_v1220_pending_review_6_sectors_unclassified_and_tidy_notice_bn_en() -> None:
+    """v1.22.0:
+    1. Pending Review lists Internal, Alpha, Web3 > DeFi, Web3 > Booster, Web3 > Pre-TGE, Web3 > Unclassified
+       with live counts (including 0 and hidden categories) and Reply Keyboard + Back navigation.
+    2. Unknown Web3 subtype routes strictly to Web3 > Unclassified (counted, never dropped or guessed).
+    3. Tidy 4-line Pending Review notification (BN + EN) is protected and deduplicated.
+    """
+    db = InMemoryDatabase()
+    cache = BotCache()
+    bot = FakeBot()
+    await db.ensure_owner(_2_OWNER_ID)
+    await db.add_admin(_2_OWNER_ID, _2_ADMIN_ID, "adm_bn")
+    await db.upsert_user(_2_OWNER_ID, "owner")
+    await db.set_user_language(_2_OWNER_ID, "en")
+    await db.upsert_user(_2_ADMIN_ID, "adm_bn")
+    await db.set_user_language(_2_ADMIN_ID, "bn")
+    # Hide Web3 publicly -> Pending Review MUST still count & show Web3 sectors!
+    w3_cat = await db.get_category_by_key("binance_web3")
+    assert w3_cat is not None
+    await db.set_category_visibility(int(w3_cat["id"]), False)
+
+    notifier = NotificationService(db=db, bot=bot, cache=cache, owner_telegram_id=_2_OWNER_ID)
+    svc = EventService(db=db, notifier=notifier, cache=cache)
+    s_ok = _2_NOW_REF - timedelta(hours=1)
+    e_ok = _2_NOW_REF + timedelta(days=5)
+
+    # 1. Seed DeFi, Booster, Pre-TGE pending events
+    ev_defi, act_d = await svc.ingest_candidate(
+        _cand(
+            "rev-sec-defi",
+            event_type="defi",
+            title="RWA DeFi Missing Dates",
+            start_at=None,
+            end_at=None,
+            prize_pool_text="$1,000,000",
+            official_url="https://www.binance.com/en/events/rwa-test",
+            extra_json={"dates_missing": True},
+        ),
+        now_utc=_2_NOW_REF,
+    )
+    assert ev_defi is not None and act_d == "needs_review"
+
+    ev_boost, _ = await svc.ingest_candidate(
+        _cand(
+            "rev-sec-boost",
+            event_type="booster",
+            title="Booster Missing Prize",
+            start_at=s_ok,
+            end_at=e_ok,
+            prize_pool_text="",
+            official_url="https://web3.binance.com/en/booster/rev-sec-boost",
+            extra_json={},
+        ),
+        now_utc=_2_NOW_REF,
+    )
+    assert ev_boost is not None
+
+    ev_pretge, _ = await svc.ingest_candidate(
+        _cand(
+            "rev-sec-pretge",
+            event_type="pre_tge",
+            title="Pre-TGE Missing Prize",
+            start_at=s_ok,
+            end_at=e_ok,
+            prize_pool_text="",
+            official_url="https://web3.binance.com/en/pretge/rev-sec-pretge",
+            extra_json={},
+        ),
+        now_utc=_2_NOW_REF,
+    )
+    assert ev_pretge is not None
+
+    # 2. Seed an UNKNOWN Web3 subtype event -> MUST land in Web3 > Unclassified (never dropped or guessed!)
+    uncl_ev, _ = await svc.ingest_candidate(
+        _cand(
+            "rev-sec-unclassified",
+            event_type="defi",
+            title="Mystery Web3 Campaign",
+            start_at=s_ok,
+            end_at=e_ok,
+            prize_pool_text="10,000 USDT",
+            official_url="https://web3.binance.com/en/unknown/rev-sec-unclassified",
+            extra_json={"web3_subtype_unknown": True},
+        ),
+        now_utc=_2_NOW_REF,
+    )
+    assert uncl_ev is not None
+    await db.update_event_fields(
+        uncl_ev["id"],
+        {
+            "event_type": "web3_unknown",
+            "needs_review": True,
+            "review_reason": "Unknown Web3 subtype — classify as DeFi, Booster, or Pre-TGE",
+        },
+    )
+    uncl_det_en = await db.get_event_detail(uncl_ev["id"], "en")
+    assert uncl_det_en is not None
+    await db.upsert_event_detail(
+        uncl_ev["id"],
+        "en",
+        {
+            **uncl_det_en,
+            "title": "Mystery Web3 Campaign",
+            "short_title": "Mystery Web3",
+            "extra_json": {"web3_subtype_unknown": True},
+        },
+    )
+
+    counts = await db.count_pending_review_by_sector()
+    assert counts == {
+        "internal": 0,
+        "alpha": 0,
+        "web3_defi": 1,
+        "web3_booster": 1,
+        "web3_pre_tge": 1,
+        "web3_unclassified": 1,
+    }
+
+    ctx = FakeContext(
+        bot,
+        {
+            "db": db,
+            "cache": cache,
+            "event_service": svc,
+            "notifier": notifier,
+            "rate_limiter": RateLimiter(max_actions=100, window_seconds=60.0),
+        },
+    )
+    u_adm = FakeUpdate(_2_OWNER_ID, username="owner", text="/admin")
+    await admin_handlers.admin_command(u_adm, ctx)
+    r_sectors = await tap_button(_2_OWNER_ID, "⏳ Pending Review (4)", ctx, username="owner")
+    sec_btns = extract_button_texts(r_sectors["reply_markup"])
+    assert sec_btns == [
+        "🏦 Internal (0)",
+        "⭐ Alpha (0)",
+        "🌐 Web3 > DeFi (1)",
+        "🚀 Web3 > Booster (1)",
+        "🌱 Web3 > Pre-TGE (1)",
+        "❓ Web3 > Unclassified (1)",
+        "⬅️ Back",
+    ]
+
+    # Navigate into Web3 > Unclassified and back cleanly
+    r_uncl = await tap_button(_2_OWNER_ID, "❓ Web3 > Unclassified (1)", ctx, username="owner")
+    assert "Mystery Web3" in " ".join(extract_button_texts(r_uncl["reply_markup"]))
+    r_back = await tap_button(_2_OWNER_ID, "⬅️ Back", ctx, username="owner")
+    assert "❓ Web3 > Unclassified (1)" in extract_button_texts(r_back["reply_markup"])
+
+    # Verify tidy 4-line BN + EN notification for Web3 > DeFi (protected + deduplicated)
+    defi_en_msg = next(
+        m for m in bot.sent_messages if m["chat_id"] == _2_OWNER_ID and "RWA DeFi Missing Dates" in m["text"]
+    )
+    defi_bn_msg = next(
+        m for m in bot.sent_messages if m["chat_id"] == _2_ADMIN_ID and "RWA DeFi Missing Dates" in m["text"]
+    )
+    assert defi_en_msg["text"].splitlines()[0] == "⚠️ <b>Pending Review — Web3 &gt; DeFi</b>"
+    assert defi_en_msg["text"].splitlines()[1] == "📌 RWA DeFi Missing Dates"
+    assert defi_en_msg["text"].splitlines()[2].startswith("❌ Issue:")
+    assert defi_en_msg["text"].splitlines()[3].startswith("🕐 Received:")
+    assert defi_bn_msg["text"].splitlines()[0] == "⚠️ <b>Pending Review — Web3 &gt; DeFi</b>"
+    assert defi_bn_msg["text"].splitlines()[1].startswith("📌 ") and "RWA DeFi Missing Dates" in defi_bn_msg["text"].splitlines()[1]
+    assert defi_bn_msg["text"].splitlines()[2].startswith("❌ সমস্যা:")
+    assert defi_bn_msg["text"].splitlines()[3].startswith("🕐 এসেছে:")
+    assert is_protected_notification_message(_2_OWNER_ID, defi_en_msg["message_id"]) is True
+    assert is_protected_notification_message(_2_ADMIN_ID, defi_bn_msg["message_id"]) is True

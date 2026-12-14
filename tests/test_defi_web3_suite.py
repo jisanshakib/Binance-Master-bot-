@@ -125,55 +125,54 @@ async def test_rwa_earn_real_fixture_dates_sessions_live_and_clean_card_bn_en() 
     scope, eq_sess = get_defi_equal_share_sessions(ev, det_en)
     assert scope == "partial" and len(eq_sess) == 1 and "FALX" in eq_sess[0]["name"]
 
-    # List button label states 'একটি session-এ সমান ভাগ' / 'Equal share in one session'
+    # List button label highlights equal-share session cleanly (BN + EN)
     lbl_bn = render_event_button_label(ev, det_bn, "bn")
     lbl_en = render_event_button_label(ev, det_en, "en")
-    assert lbl_bn.startswith("⭐ ") and "একটি session-এ সমান ভাগ" in lbl_bn
-    assert lbl_en.startswith("⭐ ") and "Equal share in one session" in lbl_en
+    assert lbl_bn.startswith("⭐⭐ ") and "FALX সমান ভাগ" in lbl_bn
+    assert lbl_en.startswith("⭐⭐ ") and "FALX Equal Share" in lbl_en
 
     card_bn = render_event_detail(ev, det_bn, "bn", now_utc=NOW_RWA)
     card_en = render_event_detail(ev, det_en, "en", now_utc=NOW_RWA)
 
-    # BN card: NO whole-event star; ⭐ appears ONLY on Plume FALX session, ZERO ⭐ on Ember / BlackOpal!
-    assert "🌐 <b>RWA Earn — DeFi Event</b>" in card_bn
-    assert "একটি session-এ সমান ভাগ (Plume FALX)" in card_bn
-    assert "🟢 চলছে · শেষ হতে বাকি ৪৬ দিন" in card_bn
-    assert "শেষ ২৯ জানুয়ারি ২০২৭" in card_bn or "শেষ ৩০ জানুয়ারি ২০২৭" in card_bn
-    assert "💰 মোট reward <b>$1,000,000</b>" in card_bn
-    assert "<b>Session 1: Ember + Bitwise</b>" in card_bn
-    assert "⭐ <b>Session 1" not in card_bn
-    assert "🪙 কমপক্ষে 100 USDC · 🎁 300,000 USDC ভাগ" in card_bn
-    assert "<b>Session 2: Plume BlackOpal</b>" in card_bn
-    assert "⭐ <b>Session 2" not in card_bn
-    assert "🪙 কমপক্ষে 100 USDT" in card_bn
-    assert "⭐ <b>Session 3: Plume FALX — সবার জন্য সমান ভাগ!</b>" in card_bn
-    assert card_bn.count("⭐") == 1
+    # BN minimal card: plain Ember/BlackOpal, unique divider+stars priority block ONLY on FALX!
+    assert "🌐 <b>" in card_bn
+    assert "🟢 চলছে · বাকি ৪৬ দিন" in card_bn
+    assert "শেষ ৩০ জানু ২০২৭" in card_bn or "শেষ ২৯ জানু ২০২৭" in card_bn
+    assert "💰 $1,000,000" in card_bn
+    assert "1️⃣ Ember · 100 USDC+ · 300,000 USDC" in card_bn
+    assert "⭐1️⃣" not in card_bn
+    assert "2️⃣ BlackOpal · 100 USDT+" in card_bn
+    assert "⭐2️⃣" not in card_bn
+    assert "━━━━━━━━━━━━\n⭐⭐ <b>সমান ভাগের সুযোগ</b> ⭐⭐\n⭐3️⃣ FALX · 100 USDC+" in card_bn
+    assert "👉 যোগ্য অংশগ্রহণকারীদের মধ্যে সমান ভাগ" in card_bn
+    assert "সবার জন্য সমান ভাগ" not in card_bn
     assert "⚠️ মূলধন সুরক্ষিত নয়" in card_bn
     assert "অফিসিয়াল লিংক" in card_bn
     assert "Not published" not in card_bn
     assert "প্রকাশিত হয়নি" not in card_bn
 
-    # EN mirror: ⭐ ONLY on Plume FALX section!
-    assert "Equal share in one session (Plume FALX)" in card_en
-    assert "🟢 Running · Ends in 46d" in card_en
-    assert "💰 Total reward <b>$1,000,000</b>" in card_en
-    assert "<b>Session 1: Ember + Bitwise</b>" in card_en
-    assert "⭐ <b>Session 1" not in card_en
-    assert "<b>Session 2: Plume BlackOpal</b>" in card_en
-    assert "⭐ <b>Session 2" not in card_en
-    assert "⭐ <b>Session 3: Plume FALX — Equal Share for Everyone!</b>" in card_en
-    assert card_en.count("⭐") == 1
-    assert "🪙 Min 100 USDC · 🎁 300,000 USDC pool" in card_en
+    # EN minimal mirror: priority block ONLY on FALX, never promises 'everyone'!
+    assert "🟢 Running · 46d left" in card_en
+    assert "💰 $1,000,000" in card_en
+    assert "1️⃣ Ember · 100 USDC+ · 300,000 USDC" in card_en
+    assert "⭐1️⃣" not in card_en
+    assert "2️⃣ BlackOpal · 100 USDT+" in card_en
+    assert "⭐2️⃣" not in card_en
+    assert "━━━━━━━━━━━━\n⭐⭐ <b>Equal-Share Opportunity</b> ⭐⭐\n⭐3️⃣ FALX · 100 USDC+" in card_en
+    assert "👉 Split equally among eligible participants" in card_en
+    assert "Equal Share for Everyone" not in card_en
     assert "⚠️ Principal is NOT protected" in card_en
     assert "Official Link" in card_en
     assert "Not published" not in card_en
 
-    # Priority notification MUST name Plume FALX specifically and NOT star Ember / BlackOpal!
+    # Priority notification uses the exact priority block ONLY for FALX (never Ember / BlackOpal)!
     notif_bn = render_defi_equal_share_notification(ev, det_bn, "bn", now_utc=NOW_RWA)
     notif_en = render_defi_equal_share_notification(ev, det_en, "en", now_utc=NOW_RWA)
-    assert "Plume FALX" in notif_bn and "একটি session-এ সমান ভাগ" in notif_bn
+    assert "⭐⭐ <b>সমান ভাগের সুযোগ</b> ⭐⭐" in notif_bn and "⭐3️⃣ FALX" in notif_bn
+    assert "👉 যোগ্য অংশগ্রহণকারীদের মধ্যে সমান ভাগ" in notif_bn
     assert "Ember" not in notif_bn and "BlackOpal" not in notif_bn
-    assert "Plume FALX" in notif_en and "Equal share in one session" in notif_en
+    assert "⭐⭐ <b>Equal-Share Opportunity</b> ⭐⭐" in notif_en and "⭐3️⃣ FALX" in notif_en
+    assert "👉 Split equally among eligible participants" in notif_en
     assert "Ember" not in notif_en and "BlackOpal" not in notif_en
 
 
@@ -374,7 +373,8 @@ async def test_defi_multi_source_dedupe_enrichment_notify_and_dead_source_report
     assert promoted["needs_review"] is False
     assert promoted["status"] == "running"
     assert len(bot.sent_messages) == 1
-    assert "Equal Share for Everyone!" in bot.sent_messages[0]["text"]
+    assert "Equal-Share Opportunity" in bot.sent_messages[0]["text"]
+    assert "Split equally among eligible participants" in bot.sent_messages[0]["text"]
 
     # Dead source reported honestly in ScanReport (failed != zero)
     assert len(rep.failed_sources) >= 1
@@ -544,13 +544,13 @@ async def test_equal_share_strict_detect_list_pin_card_priority_notify_and_oncha
     u7001_msgs = [m["text"] for m in bot.sent_messages if m["chat_id"] == 7001]
     u7002_msgs = [m["text"] for m in bot.sent_messages if m["chat_id"] == 7002]
     assert len(u7001_msgs) == 2 and len(u7002_msgs) == 2
-    assert "⭐" in u7001_msgs[0] and "সবার জন্য সমান ভাগ!" in u7001_msgs[0]
-    assert "সমান ভাগে রিওয়ার্ড" in u7001_msgs[0]
-    assert "⭐" in u7002_msgs[0] and "Equal Share for Everyone!" in u7002_msgs[0]
-    assert "equal share" in u7002_msgs[0].lower()
+    assert "⭐⭐" in u7001_msgs[0] and "সমান ভাগের সুযোগ" in u7001_msgs[0]
+    assert "যোগ্য অংশগ্রহণকারীদের মধ্যে সমান ভাগ" in u7001_msgs[0]
+    assert "⭐⭐" in u7002_msgs[0] and "Equal-Share Opportunity" in u7002_msgs[0]
+    assert "eligible participants" in u7002_msgs[0].lower()
     # Second message is the normal DeFi event (NO equal-share star claim!)
     assert "Aave Proportional Vault" in u7002_msgs[1]
-    assert "Equal Share for Everyone!" not in u7002_msgs[1]
+    assert "Equal-Share Opportunity" not in u7002_msgs[1]
 
     # C. Browse DeFi list pins equal-share event at TOP with ⭐ (even though normal ends sooner!)
     sub = await db.get_subcategory_by_key("defi_event")
@@ -561,7 +561,7 @@ async def test_equal_share_strict_detect_list_pin_card_priority_notify_and_oncha
     reply = upd.effective_message.replies[-1]
     kb = reply["reply_markup"]
     btn_labels = [btn.text for row in kb.keyboard for btn in row]
-    assert btn_labels[0].startswith("⭐ Venus Equal Share")
+    assert btn_labels[0].startswith("⭐⭐ Venus Equal Share")
     assert btn_labels[1].startswith("🏆 Aave Proportional")
 
     # D. Card highlight + on-chain estimate participants + per-person reward (BN + EN)
@@ -611,10 +611,12 @@ async def test_equal_share_strict_detect_list_pin_card_priority_notify_and_oncha
     eq_det_en = await db.get_event_detail(eq_ev["id"], "en")
     eq_card_bn = render_defi_event(eq_ev, eq_det_bn, vault, stats1, "bn", now_utc=NOW_RWA)
     eq_card_en = render_defi_event(eq_ev, eq_det_en, vault, stats1, "en", now_utc=NOW_RWA)
-    assert "⭐ <b>সবার জন্য সমান ভাগ!</b>" in eq_card_bn
+    assert "⭐⭐ <b>সমান ভাগের সুযোগ</b> ⭐⭐" in eq_card_bn
+    assert "যোগ্য অংশগ্রহণকারীদের মধ্যে সমান ভাগ" in eq_card_bn
     assert "অন-চেইন অনুমান" in eq_card_bn
     assert "$10,000" in eq_card_bn
-    assert "⭐ <b>Equal Share for Everyone!</b>" in eq_card_en
+    assert "⭐⭐ <b>Equal-Share Opportunity</b> ⭐⭐" in eq_card_en
+    assert "Split equally among eligible participants" in eq_card_en
     assert "On-chain estimate" in eq_card_en
     assert "$10,000" in eq_card_en
 
@@ -874,10 +876,10 @@ async def test_repair_existing_broken_1day_ended_rwa_earn_row_in_place_no_duplic
 
 
 def test_version_bump_v1160_and_single_schema_sql_defi_kind() -> None:
-    assert BOT_VERSION == "1.21.1"
-    assert HealthState().build_payload()["version"] == "1.21.1"
+    assert BOT_VERSION == "1.22.0"
+    assert HealthState().build_payload()["version"] == "1.22.0"
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 1.21.1" in raw_sql[:400]
+    assert "Schema Version : 1.22.0" in raw_sql[:400]
     assert raw_sql.count("'defi_equal_share_update'") == 2
 
 
@@ -1434,18 +1436,18 @@ async def test_d_in_place_repair_existing_pending_rwa_row_auto_publishes_cleanly
     # DeFi list button shows single-session equal-share label (BN + EN)
     lbl_bn = render_event_button_label(repaired, det_bn, "bn")
     lbl_en = render_event_button_label(repaired, det_en, "en")
-    assert lbl_bn.startswith("⭐ ") and "একটি session-এ সমান ভাগ" in lbl_bn
-    assert lbl_en.startswith("⭐ ") and "Equal share in one session" in lbl_en
+    assert lbl_bn.startswith("⭐⭐ ") and "FALX সমান ভাগ" in lbl_bn
+    assert lbl_en.startswith("⭐⭐ ") and "FALX Equal Share" in lbl_en
 
-    # E. Card rendering check (BN + EN): ⭐ ONLY on FALX, Boosted APR on Ember & BlackOpal, zero garbage
+    # E. Card rendering check (BN + EN): priority block ONLY on FALX, Boosted APR on Ember & BlackOpal, zero garbage
     card_bn = render_event_detail(repaired, det_bn, "bn", now_utc=NOW_AUDIT)
     card_en = render_event_detail(repaired, det_en, "en", now_utc=NOW_AUDIT)
 
     for card in (card_bn, card_en):
-        assert card.count("⭐") == 1
-        assert "Ember Bitwise" in card
-        assert "Plume BlackOpal" in card
-        assert "Plume FALX" in card
+        assert "━━━━━━━━━━━━" in card
+        assert "1️⃣ Ember" in card and "⭐1️⃣" not in card
+        assert "2️⃣ BlackOpal" in card and "⭐2️⃣" not in card
+        assert "⭐3️⃣ FALX" in card
         assert "300,000 USDC" in card
         assert "$350,000 BNB" in card
         assert "$50,000 BNB" in card
@@ -1454,10 +1456,10 @@ async def test_d_in_place_repair_existing_pending_rwa_row_auto_publishes_cleanly
         assert "Not published" not in card
         assert "প্রকাশিত হয়নি" not in card
 
-    assert "একটি session-এ সমান ভাগ" in card_bn
-    assert "সবার জন্য সমান ভাগ!" in card_bn
-    assert "Equal share in one session" in card_en
-    assert "Equal Share for Everyone!" in card_en
+    assert "⭐⭐ <b>সমান ভাগের সুযোগ</b> ⭐⭐" in card_bn
+    assert "👉 যোগ্য অংশগ্রহণকারীদের মধ্যে সমান ভাগ" in card_bn
+    assert "⭐⭐ <b>Equal-Share Opportunity</b> ⭐⭐" in card_en
+    assert "👉 Split equally among eligible participants" in card_en
 
 
 @pytest.mark.asyncio
@@ -1705,11 +1707,15 @@ async def test_v1210_rwa_waf_202_applies_curated_fallback_repairs_in_place_and_r
     assert len(bot.sent_messages) == 0
     assert len(db.store.error_logs) == 0
 
-    # BN + EN cards have ⭐ ONLY on Plume FALX, Boosted APR on Ember & BlackOpal, zero garbage
+    # BN + EN cards have unique priority block ONLY on FALX, Boosted APR on Ember & BlackOpal, zero garbage
     card_bn = render_event_detail(repaired, det_bn, "bn", now_utc=NOW_AUDIT)
     card_en = render_event_detail(repaired, det_en, "en", now_utc=NOW_AUDIT)
-    assert card_bn.count("⭐") == 1 and "Session 3: Plume FALX — সবার জন্য সমান ভাগ!" in card_bn
-    assert card_en.count("⭐") == 1 and "Session 3: Plume FALX — Equal Share for Everyone!" in card_en
+    assert "⭐⭐ <b>সমান ভাগের সুযোগ</b> ⭐⭐\n⭐3️⃣ FALX" in card_bn
+    assert "👉 যোগ্য অংশগ্রহণকারীদের মধ্যে সমান ভাগ" in card_bn
+    assert "⭐1️⃣" not in card_bn and "⭐2️⃣" not in card_bn
+    assert "⭐⭐ <b>Equal-Share Opportunity</b> ⭐⭐\n⭐3️⃣ FALX" in card_en
+    assert "👉 Split equally among eligible participants" in card_en
+    assert "⭐1️⃣" not in card_en and "⭐2️⃣" not in card_en
 
 
 @pytest.mark.asyncio
@@ -1784,12 +1790,12 @@ async def test_v1210_fallback_precedence_live_wins_manual_locked_wins_and_confli
 
 
 def test_e_version_bump_1180_and_single_schema_sql() -> None:
-    assert BOT_VERSION == "1.21.1"
-    assert HealthState().build_payload()["version"] == "1.21.1"
+    assert BOT_VERSION == "1.22.0"
+    assert HealthState().build_payload()["version"] == "1.22.0"
     sql_files = list((REPO_ROOT / "db").glob("*.sql"))
     assert len(sql_files) == 1 and sql_files[0].name == "schema.sql"
     raw_sql = sql_files[0].read_text(encoding="utf-8")
-    assert "Schema Version : 1.21.1" in raw_sql[:400]
+    assert "Schema Version : 1.22.0" in raw_sql[:400]
 
 
 # ===========================================================================
@@ -2231,10 +2237,10 @@ async def test_web3_booster_pre_tge_separation_migration_and_pending_review() ->
 
 
 def test_version_bump_v1170_and_single_schema_sql_booster_and_pre_tge() -> None:
-    assert BOT_VERSION == "1.21.1"
-    assert HealthState().build_payload()["version"] == "1.21.1"
+    assert BOT_VERSION == "1.22.0"
+    assert HealthState().build_payload()["version"] == "1.22.0"
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 1.21.1" in raw_sql[:400]
+    assert "Schema Version : 1.22.0" in raw_sql[:400]
     assert raw_sql.count("'pre_tge'") >= 3
     assert raw_sql.count("'booster_slots_low'") == 2
     assert raw_sql.count("'booster_slots_full'") == 2
@@ -2631,3 +2637,269 @@ async def test_defi_nfxcf_fixture_parse_dedup_needs_review_and_owner_scan_summar
     assert report2.defi_found == 2
     assert report2.defi_added == 0
     assert report2.defi_skipped == 2
+
+
+# ---------------------------------------------------------------------------
+# Section 5 (v1.22.0): Minimal DeFi Card, Join Guide Stale Purge & Number Guard,
+# Ended-First-Seen Skip on DeFi Detection & Zero Backlog Spam
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_v1220_minimal_defi_card_exact_bn_en_details_guide_and_fresh_countdown() -> None:
+    """v1.22.0: Exact minimal DeFi card BN + EN, per-session priority block ONLY on FALX,
+    Details/Join Guide preserves lock/receipt/min/eligibility/redemption (unknown -> Not published),
+    and countdown/end computed fresh in Dhaka without negative values."""
+    from bot.formatting import render_event_join_guide_view, strip_html_to_plain_text
+
+    db = InMemoryDatabase()
+    svc = EventService(db=db)
+    cand = parse_announcement_to_candidate(
+        REAL_RWA_CMS_CODE,
+        REAL_RWA_CMS_TITLE,
+        _extract_body_text(REAL_RWA_CMS_DETAIL),
+        landing_url=REAL_RWA_CAMPAIGN_URL,
+    )
+    from bot.checkers.announcements import apply_verified_defi_fallback
+
+    cand = apply_verified_defi_fallback(REAL_RWA_CMS_CODE, REAL_RWA_CAMPAIGN_URL, cand)
+    assert cand is not None
+    cand.detail_en["short_title"] = "RWA Earn"
+    cand.detail_bn = {**cand.detail_en, "short_title": "RWA Earn"}
+    now_ref = datetime(2026, 12, 14, 16, 0, tzinfo=timezone.utc)  # 22:00 Dhaka (46d before 30 Jan 2027 Dhaka)
+    ev, act = await svc.ingest_candidate(cand, now_utc=now_ref, notify=False)
+    assert ev is not None and act == "created"
+    det_en = await db.get_event_detail(ev["id"], "en")
+    det_bn = await db.get_event_detail(ev["id"], "bn")
+    assert det_en is not None and det_bn is not None
+
+    bn_plain = strip_html_to_plain_text(render_event_detail(ev, det_bn, "bn", now_utc=now_ref))
+    en_plain = strip_html_to_plain_text(render_event_detail(ev, det_en, "en", now_utc=now_ref))
+
+    assert bn_plain == (
+        "🌐 RWA Earn\n"
+        "🟢 চলছে · বাকি ৪৬ দিন · শেষ ৩০ জানু ২০২৭ · 💰 $1,000,000\n"
+        "1️⃣ Ember · 100 USDC+ · 300,000 USDC · Boosted APR\n"
+        "2️⃣ BlackOpal · 100 USDT+ · $350,000 BNB · Boosted APR\n"
+        "━━━━━━━━━━━━\n"
+        "⭐⭐ সমান ভাগের সুযোগ ⭐⭐\n"
+        "⭐3️⃣ FALX · 100 USDC+ · $50,000 BNB\n"
+        "👉 যোগ্য অংশগ্রহণকারীদের মধ্যে সমান ভাগ\n"
+        "━━━━━━━━━━━━\n"
+        "⚠️ মূলধন সুরক্ষিত নয় · 📢 অফিসিয়াল লিংক"
+    )
+    assert en_plain == (
+        "🌐 RWA Earn\n"
+        "🟢 Running · 46d left · Ends 30 Jan 2027 · 💰 $1,000,000\n"
+        "1️⃣ Ember · 100 USDC+ · 300,000 USDC · Boosted APR\n"
+        "2️⃣ BlackOpal · 100 USDT+ · $350,000 BNB · Boosted APR\n"
+        "━━━━━━━━━━━━\n"
+        "⭐⭐ Equal-Share Opportunity ⭐⭐\n"
+        "⭐3️⃣ FALX · 100 USDC+ · $50,000 BNB\n"
+        "👉 Split equally among eligible participants\n"
+        "━━━━━━━━━━━━\n"
+        "⚠️ Principal is NOT protected · 📢 Official Link"
+    )
+
+    # Fresh countdown after end date NEVER goes negative
+    past_end = datetime(2027, 2, 1, 0, 0, tzinfo=timezone.utc)
+    bn_past = strip_html_to_plain_text(render_event_detail(ev, det_bn, "bn", now_utc=past_end))
+    en_past = strip_html_to_plain_text(render_event_detail(ev, det_en, "en", now_utc=past_end))
+    assert "⚪ শেষ হয়ে গেছে" in bn_past and "-" not in bn_past.splitlines()[1]
+    assert "⚪ Ended" in en_past and "-" not in en_past.splitlines()[1]
+
+    # Join Guide / Details view preserves lock, receipt token, min deposit, eligibility, redemption warning
+    guide_en = render_event_join_guide_view(ev, det_en, "en", now_utc=now_ref)
+    guide_bn = render_event_join_guide_view(ev, det_bn, "bn", now_utc=now_ref)
+    assert "Lock period:" in guide_en and "PPLUS" in guide_en and "nOPAL" in guide_en and "nFXCF" in guide_en
+    assert "Redemption warning: Not published" in guide_en
+    assert "লক সময়কাল:" in guide_bn and "রিডেম্পশন সতর্কতা:" in guide_bn and "প্রকাশ" in guide_bn
+
+
+@pytest.mark.asyncio
+async def test_v1220_stale_join_guide_purged_regenerated_locked_preserved_and_number_mismatch_rejected() -> None:
+    """v1.22.0:
+    1. Unlocked stale auto guide with wrong dates (2026-12-12/13) is deleted on purge/repair and regenerated.
+    2. Admin-locked guide text is NEVER deleted or overwritten even when dates/numbers change.
+    3. Generated guide whose numbers/dates contradict event data is rejected & logged (never saved).
+    """
+    from bot.services.explanation import EventExplanationService
+    from bot.services.gemini import GeminiJoinGuideBundle
+
+    db = InMemoryDatabase()
+    err_log = ErrorLogService(db=db, bot=FakeBot(), owner_telegram_id=TEST_OWNER_ID, secrets=())
+
+    class _StubGemini:
+        enabled = True
+        def __init__(self) -> None:
+            self.mode = "good"
+            self.calls = 0
+
+        async def generate_join_guide_bundle(self, event: Any, detail_en: Any, **kwargs: Any) -> GeminiJoinGuideBundle:
+            self.calls += 1
+            if self.mode == "bad_numbers":
+                return GeminiJoinGuideBundle(
+                    explanation_en="Deposit 999 USDC before 2026-12-13 to earn 777,777 BNB.",
+                    explanation_bn="2026-12-13 এর আগে 999 USDC জমা দিন।",
+                    model="gemini-2.5-flash",
+                    generated_at=NOW_REF_OWNER,
+                    source_hash=str(kwargs.get("source_hash") or ""),
+                )
+            return GeminiJoinGuideBundle(
+                explanation_en="Deposit at least 100 USDC into RWA Earn before 2027-01-29.",
+                explanation_bn="2027-01-29 এর আগে কমপক্ষে 100 USDC ডিপোজিট করুন।",
+                model="gemini-2.5-flash",
+                generated_at=NOW_REF_OWNER,
+                source_hash=str(kwargs.get("source_hash") or ""),
+            )
+
+    gem = _StubGemini()
+    exp_svc = EventExplanationService(db=db, gemini=gem, error_log=err_log)
+    svc = EventService(db=db, explanation_service=exp_svc, error_log=err_log)
+
+    from bot.checkers.announcements import apply_verified_defi_fallback
+
+    cand = apply_verified_defi_fallback(
+        REAL_RWA_CMS_CODE,
+        REAL_RWA_CAMPAIGN_URL,
+        parse_announcement_to_candidate(
+            REAL_RWA_CMS_CODE,
+            REAL_RWA_CMS_TITLE,
+            _extract_body_text(REAL_RWA_CMS_DETAIL),
+            landing_url=REAL_RWA_CAMPAIGN_URL,
+        ),
+    )
+    assert cand is not None
+    ev, _ = await svc.ingest_candidate(cand, now_utc=NOW_REF_OWNER, notify=False)
+    assert ev is not None
+
+    # Seed a stale unlocked EN auto-guide with wrong 2026-12-12/13 dates AND an admin-locked BN guide
+    det_en = await db.get_event_detail(ev["id"], "en")
+    det_bn = await db.get_event_detail(ev["id"], "bn")
+    assert det_en is not None and det_bn is not None
+    await db.upsert_event_detail(
+        ev["id"],
+        "en",
+        {
+            **det_en,
+            "extra_json": {
+                **(det_en.get("extra_json") or {}),
+                "join_guide_text": "Old stale auto guide ending 2026-12-13.",
+                "join_guide_meta": {"status": "ready", "source_hash": "old-hash-12-13"},
+            },
+        },
+    )
+    await db.upsert_event_detail(
+        ev["id"],
+        "bn",
+        {
+            **det_bn,
+            "extra_json": {
+                **(det_bn.get("extra_json") or {}),
+                "join_guide_text": "অ্যাডমিন লকড গাইড — 2026-12-12 (কখনো মুছবেন না)",
+                "join_guide_meta": {"status": "ready", "source_hash": "admin-manual"},
+            },
+        },
+    )
+    await db.update_event_fields(ev["id"], {"locked_fields": ["bn.join_guide"]})
+
+    # 1. Purge stale auto guides -> deletes ONLY unlocked EN stale guide, preserves locked BN guide!
+    purge_res = await exp_svc.purge_stale_auto_guides(now_utc=NOW_REF_OWNER)
+    assert purge_res["purged"] == 1
+    assert purge_res["preserved_locked"] >= 1
+    en_after_purge = await db.get_event_detail(ev["id"], "en")
+    bn_after_purge = await db.get_event_detail(ev["id"], "bn")
+    assert "join_guide_text" not in (en_after_purge["extra_json"] or {})
+    assert bn_after_purge["extra_json"]["join_guide_text"] == "অ্যাডমিন লকড গাইড — 2026-12-12 (কখনো মুছবেন না)"
+
+    # 2. Mismatched generated numbers -> rejected & logged, NOT saved, locked BN still untouched!
+    gem.mode = "bad_numbers"
+    res_bad = await exp_svc.generate_for_event(ev["id"], now_utc=NOW_REF_OWNER)
+    assert res_bad["status"] == "rejected_mismatch"
+    assert any(e["error_type"] == "JoinGuideNumberMismatch" for e in db.store.error_logs)
+    en_after_bad = await db.get_event_detail(ev["id"], "en")
+    assert "join_guide_text" not in (en_after_bad["extra_json"] or {})
+
+    # 3. Valid regenerated guide -> saved to EN; locked BN STILL untouched!
+    gem.mode = "good"
+    res_good = await exp_svc.generate_for_event(ev["id"], force=True, now_utc=NOW_REF_OWNER)
+    assert res_good["status"] == "generated" and res_good["updated_langs"] == ["en"]
+    en_after_good = await db.get_event_detail(ev["id"], "en")
+    bn_after_good = await db.get_event_detail(ev["id"], "bn")
+    assert "2027-01-29" in en_after_good["extra_json"]["join_guide_text"]
+    assert bn_after_good["extra_json"]["join_guide_text"] == "অ্যাডমিন লকড গাইড — 2026-12-12 (কখনো মুছবেন না)"
+
+
+@pytest.mark.asyncio
+async def test_v1220_defi_detection_skips_ended_first_seen_and_no_backlog_spam_on_existing() -> None:
+    """v1.22.0: Newly detected already-ended DeFi events are skipped (never added/notified/reviewed),
+    while re-scanning existing running DeFi events creates zero duplicates and zero backlog spam."""
+    db = InMemoryDatabase()
+    bot = FakeBot()
+    await db.upsert_user(8801, "sub_u")
+    await db.set_user_language(8801, "en")
+    notifier = NotificationService(db=db, bot=bot)
+    svc = EventService(db=db, notifier=notifier)
+
+    running_cand = EventCandidate(
+        source="binance_web3_defi",
+        source_event_id="defi-running-v1220",
+        event_type="defi",
+        start_at=NOW_REF_OWNER - timedelta(days=2),
+        end_at=NOW_REF_OWNER + timedelta(days=10),
+        prize_pool_text="100,000 USDC",
+        prize_pool_amount=Decimal("100000"),
+        prize_token="USDC",
+        official_url="https://web3.binance.com/en/earn/defi-running-v1220",
+        detail_en={
+            "title": "New Running DeFi Vault",
+            "short_title": "Running Vault",
+            "how_to_join": "Deposit 100 USDC.",
+            "reward_text": "100,000 USDC",
+            "extra_json": {"deposit_token": "USDC", "min_deposit": "100 USDC", "lock_period": "7 days"},
+        },
+    )
+    ended_cand = EventCandidate(
+        source="binance_web3_defi",
+        source_event_id="defi-ended-first-seen-v1220",
+        event_type="defi",
+        start_at=NOW_REF_OWNER - timedelta(days=20),
+        end_at=NOW_REF_OWNER - timedelta(days=2),
+        prize_pool_text="50,000 USDC",
+        prize_pool_amount=Decimal("50000"),
+        prize_token="USDC",
+        official_url="https://web3.binance.com/en/earn/defi-ended-v1220",
+        detail_en={
+            "title": "Old Ended DeFi Vault",
+            "short_title": "Ended Vault",
+            "how_to_join": "Deposit 100 USDC.",
+            "reward_text": "50,000 USDC",
+            "extra_json": {"deposit_token": "USDC", "min_deposit": "100 USDC", "lock_period": "7 days"},
+        },
+    )
+
+    class _StubDeFiWeb3:
+        last_source_status: dict[str, Any] = {}
+        async def discover_defi_candidates(self, **kwargs: Any) -> list[EventCandidate]:
+            return [running_cand, ended_cand]
+        async def discover_booster_candidates(self, **kwargs: Any) -> list[EventCandidate]:
+            return []
+
+    scanner = FullScanService(
+        db=db,
+        event_service=svc,
+        checkers={"web3": _StubDeFiWeb3()},
+        cooldown_seconds=0.0,
+    )
+    r1 = await scanner.run_full_scan(owner_id=TEST_OWNER_ID, now_utc=NOW_REF_OWNER)
+    assert r1.defi_added == 1
+    assert await db.get_event_by_source("binance_web3_defi", "defi-running-v1220") is not None
+    assert await db.get_event_by_source("binance_web3_defi", "defi-ended-first-seen-v1220") is None
+    assert len(bot.sent_messages) == 1
+
+    # Second scan: ZERO duplicates, ZERO backlog spam!
+    bot.sent_messages.clear()
+    r2 = await scanner.run_full_scan(owner_id=TEST_OWNER_ID, now_utc=NOW_REF_OWNER)
+    assert r2.defi_added == 0
+    assert len(db.store.events) == 1
+    assert len(bot.sent_messages) == 0

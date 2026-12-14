@@ -1042,7 +1042,7 @@ async def test_all_remaining_templates_and_7day_ended_rule() -> None:
     d_ev, act = await svc.ingest_candidate(defi_novault, now_utc=NOW_REF, notify=False)
     assert act == "created"
     d_text = render_event_detail(d_ev, await db.get_event_detail(d_ev["id"], "en"), "en")
-    assert "Concrete USDT Vault" in d_text
+    assert "Concrete USDT" in d_text
     assert "Principal is NOT protected" in d_text
     assert "Not published" not in d_text
 

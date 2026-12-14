@@ -986,8 +986,8 @@ async def test_delay_metrics_timezone_fixture_structured_info_log_and_admin_stat
 ) -> None:
     """Verify 22:59 Dhaka (16:59 UTC) -> 23:02 Dhaka (17:02 UTC) = 180s delay, structured INFO log
     (UTC + Dhaka, zero secrets), legacy LEADERBOARD_POLL_SECONDS warning, and missing columns warning."""
-    assert BOT_VERSION == "1.21.1"
-    assert HealthState().build_payload()["version"] == "1.21.1"
+    assert BOT_VERSION == "1.22.0"
+    assert HealthState().build_payload()["version"] == "1.22.0"
     assert "leaderboard_poll_seconds" not in Settings.model_fields
 
     # Verify load_settings ignores legacy LEADERBOARD_POLL_SECONDS=3600 and records warning value
@@ -1830,8 +1830,8 @@ def _make_spot_event_and_details(
 @pytest.mark.asyncio
 async def test_locked_style_a_usdt_value_bn_en_regular_final_countdown_and_ended_with_bn_translation() -> None:
     """Verify BN & EN fixtures for leaderboard update, final update, countdown, and ended summary — including translated BN rank table!"""
-    assert BOT_VERSION == "1.21.1"
-    assert HealthState().build_payload()["version"] == "1.21.1"
+    assert BOT_VERSION == "1.22.0"
+    assert HealthState().build_payload()["version"] == "1.22.0"
 
     db = InMemoryDatabase()
     cache = BotCache()
@@ -2605,8 +2605,8 @@ async def _5__noop_sleep(_s: float) -> None:
 
 def test_legacy_leaderboard_poll_seconds_3600_cannot_hijack_5min_light_probe_and_version_146() -> None:
     """Legacy LEADERBOARD_POLL_SECONDS=3600 must NOT turn the 5-min light probe into a 60-min probe."""
-    assert BOT_VERSION == "1.21.1"
-    assert HealthState().build_payload()["version"] == "1.21.1"
+    assert BOT_VERSION == "1.22.0"
+    assert HealthState().build_payload()["version"] == "1.22.0"
 
     keys = (
         "BOT_TOKEN",
@@ -3747,13 +3747,13 @@ async def test_edit_details_leaderboard_resource_id_uses_same_guided_flow_and_ap
 
 
 # ---------------------------------------------------------------------------
-# Section 7 (v1.21.1): Anti-Stall Probe Recovery + Admin Stats Probe Telemetry
+# Section 7 (v1.22.0): Anti-Stall Probe Recovery + Admin Stats Probe Telemetry
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 async def test_v1220_transient_errors_never_stall_30min_and_client_backoff_not_escalated() -> None:
-    """v1.21.1: Transient errors (timeout/503/network) use short 1m->3m->5m backoff (never 30m/hours),
+    """v1.22.0: Transient errors (timeout/503/network) use short 1m->3m->5m backoff (never 30m/hours),
     internal HTTP client backoff is NOT escalated into a 15-30m pause, and recovery clears failure state."""
     clear_after_1000_cache()
     db = InMemoryDatabase()
@@ -3849,7 +3849,7 @@ async def test_v1220_transient_errors_never_stall_30min_and_client_backoff_not_e
 
 @pytest.mark.asyncio
 async def test_v1220_admin_stats_shows_last_probe_time_and_result_bn_and_en() -> None:
-    """v1.21.1: Admin Stats shows last leaderboard probe time & result in BN + EN (ok, stale, error)."""
+    """v1.22.0: Admin Stats shows last leaderboard probe time & result in BN + EN (ok, stale, error)."""
     clear_after_1000_cache()
     db = InMemoryDatabase()
     await db.ensure_owner(_5_OWNER_ID)

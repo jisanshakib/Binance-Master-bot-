@@ -575,9 +575,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 @pytest.mark.asyncio
 async def test_gemini_default_model_35_flash_lite_request_shape_and_model_not_found_cooldown() -> None:
     """Default model is gemini-3.5-flash-lite; model_not_found triggers 1h cooldown and stops backfill loops."""
-    assert BOT_VERSION == "1.21.1"
+    assert BOT_VERSION == "1.22.0"
     assert DEFAULT_GEMINI_MODEL == "gemini-3.5-flash-lite"
-    assert HealthState().build_payload()["version"] == "1.21.1"
+    assert HealthState().build_payload()["version"] == "1.22.0"
 
     cfg = Settings(
         bot_token="123456789:ABCDEF1234567890ABCDEF1234567890",
@@ -960,8 +960,8 @@ from tests.test_acceptance import OWNER_ID
 @pytest.mark.asyncio
 async def test_three_source_price_order_60min_418_rest_and_coingecko_fallback() -> None:
     """Verify exact order api-gcp -> fapi -> CoinGecko, 60-min rest after 418, CoinGecko 10-min TTL, unknown hides $."""
-    assert BOT_VERSION == "1.21.1"
-    assert HealthState().build_payload()["version"] == "1.21.1"
+    assert BOT_VERSION == "1.22.0"
+    assert HealthState().build_payload()["version"] == "1.22.0"
     assert token_to_coingecko_id("BNB") == "binancecoin"
     assert token_to_coingecko_id("SENT") == "sentient"
     assert token_to_coingecko_id("USDT") is None
@@ -1221,8 +1221,8 @@ FAKE_CG_KEY = "CG-DemoSecretKey987654321XYZ"
 
 def test_exchange_ticker_parser_fixtures_and_symbol_mapping() -> None:
     """Verify exact live JSON shapes & unlisted-token handling for OKX, Bybit, Kraken, Coinbase."""
-    assert BOT_VERSION == "1.21.1"
-    assert HealthState().build_payload()["version"] == "1.21.1"
+    assert BOT_VERSION == "1.22.0"
+    assert HealthState().build_payload()["version"] == "1.22.0"
 
     # OKX fixture (BNB + SENT + unlisted)
     assert parse_okx_ticker(
@@ -1547,7 +1547,7 @@ async def test_gemini_missing_key_shows_not_configured_bn_en_and_logs_without_cr
     health.set_bot_polling(True)
     health.set_gemini(gemini)
     payload = health.build_payload()
-    assert payload["version"] == BOT_VERSION == "1.21.1"
+    assert payload["version"] == BOT_VERSION == "1.22.0"
     assert payload["gemini"]["configured"] is False
     assert payload["gemini"]["model"] == "gemini-2.5-flash"
 
@@ -2074,8 +2074,8 @@ def _fake_bn_translate_payload(fields: dict[str, str]) -> dict[str, str]:
 
 def test_validation_preserves_numbers_dates_pairs_tokens_urls_and_rejects_alterations() -> None:
     """Strict field validator catches altered numbers, dates, pairs, tokens, URLs, truncation & promises."""
-    assert BOT_VERSION == "1.21.1"
-    assert HealthState().build_payload()["version"] == "1.21.1"
+    assert BOT_VERSION == "1.22.0"
+    assert HealthState().build_payload()["version"] == "1.22.0"
 
     en = (
         "Trade 500 USD on ETH/USDC by 2026-12-17 10:00 for 400 BNB (15% bonus). "
@@ -2234,17 +2234,22 @@ async def test_new_events_auto_translate_spot_defi_booster_no_admin_tap_and_join
         assert (s_bn["extra_json"].get("join_guide_text") or "").strip()
 
         # 2. DeFi: ALL non-Spot fields translated into Bengali for BN user, EN untouched for EN user
+        # (minimal card shows short title + vault + APY; full lock/redemption/how_to_join live in Join Guide!)
+        from bot.formatting import render_event_join_guide_view
+
         d_en = await db.get_event_detail(ev_defi["id"], "en")
         d_bn = await db.get_event_detail(ev_defi["id"], "bn")
         defi_card_en = render_event_detail(ev_defi, d_en, "en")
         defi_card_bn = render_event_detail(ev_defi, d_bn, "bn")
+        defi_guide_en = render_event_join_guide_view(ev_defi, d_en, "en")
+        defi_guide_bn = render_event_join_guide_view(ev_defi, d_bn, "bn")
         assert "Plume FALX স্ট্রাকচার্ড ক্রেডিট ফ্যাসিলিটি" in defi_card_bn
         assert "~8.5% APY আনুমানিক" in defi_card_bn
-        assert "2027-01-29 পর্যন্ত হোল্ড করুন" in defi_card_bn
-        assert "নিয়মিত মাসিক রিডেম্পশনে 45-90 দিন লাগে; তাৎক্ষণিক ফি 0.15%।" in defi_card_bn
-        assert "nFXCF মিন্ট করতে কমপক্ষে 100 USDC সাবস্ক্রাইব করুন।" in defi_card_bn
-        assert "Regular monthly redemption takes 45-90 days" in defi_card_en
-        assert "Regular monthly redemption" not in defi_card_bn
+        assert "2027-01-29 পর্যন্ত হোল্ড করুন" in defi_guide_bn
+        assert "নিয়মিত মাসিক রিডেম্পশনে 45-90 দিন লাগে; তাৎক্ষণিক ফি 0.15%।" in defi_guide_bn
+        assert "nFXCF মিন্ট করতে কমপক্ষে 100 USDC সাবস্ক্রাইব করুন।" in (d_bn.get("how_to_join") or "")
+        assert "Regular monthly redemption takes 45-90 days" in defi_guide_en
+        assert "Regular monthly redemption" not in defi_guide_bn
 
         # 3. Booster: quests (action + verification), vesting, alpha_threshold, unlock_date all in BN!
         b_en = await db.get_event_detail(ev_boost["id"], "en")

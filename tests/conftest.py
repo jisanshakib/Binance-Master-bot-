@@ -470,6 +470,69 @@ class InMemoryDatabase:
             ),
         }
 
+    async def count_pending_review_by_sector(self) -> dict[str, int]:
+        from bot.services.events import REVIEW_SECTOR_SPECS, classify_review_sector
+
+        counts = {key: 0 for key, _, _, _ in REVIEW_SECTOR_SPECS}
+        sub_by_id = {s["id"]: s for s in self.store.subcategories}
+        cat_by_id = {c["id"]: c for c in self.store.categories}
+        for ev in self.store.events.values():
+            if not ev.get("needs_review") or ev.get("status") == "deleted" or ev.get("is_hidden"):
+                continue
+            sub = sub_by_id.get(ev.get("subcategory_id")) or {}
+            cat = cat_by_id.get(sub.get("category_id")) or {}
+            det_en = await self.get_event_detail(ev["id"], "en")
+            sec = classify_review_sector(
+                ev,
+                category_key=cat.get("key"),
+                subcategory_key=sub.get("key"),
+                detail=det_en,
+            )
+            counts[sec] = counts.get(sec, 0) + 1
+        return counts
+
+    async def list_pending_review_events_by_sector(
+        self, sector_key: str, language: str = "en"
+    ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+        from bot.services.events import classify_review_sector
+
+        if sector_key in ("binance_internal", "binance_alpha", "binance_web3"):
+            return await self.list_pending_review_events_by_category(sector_key, language=language)
+
+        sub_by_id = {s["id"]: s for s in self.store.subcategories}
+        cat_by_id = {c["id"]: c for c in self.store.categories}
+        matched: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        for ev in self.store.events.values():
+            if not ev.get("needs_review") or ev.get("status") == "deleted" or ev.get("is_hidden"):
+                continue
+            sub = sub_by_id.get(ev.get("subcategory_id")) or {}
+            cat = cat_by_id.get(sub.get("category_id")) or {}
+            det_en = await self.get_event_detail(ev["id"], "en")
+            sec = classify_review_sector(
+                ev,
+                category_key=cat.get("key"),
+                subcategory_key=sub.get("key"),
+                detail=det_en,
+            )
+            if sec != sector_key:
+                continue
+            det = await self.get_event_detail(ev["id"], language) or det_en
+            if det:
+                ev_copy = copy.deepcopy(ev)
+                ev_copy["category_key"] = cat.get("key") or ""
+                ev_copy["category_name_bn"] = cat.get("name_bn") or ""
+                ev_copy["category_name_en"] = cat.get("name_en") or ""
+                ev_copy["review_sector"] = sec
+                matched.append((ev_copy, det))
+        matched.sort(
+            key=lambda p: (
+                p[0].get("created_at") or datetime.min.replace(tzinfo=timezone.utc),
+                str(p[0].get("id") or ""),
+            ),
+            reverse=True,
+        )
+        return matched
+
     async def count_pending_review_by_category(self) -> dict[str, int]:
         counts = {c["key"]: 0 for c in sorted(self.store.categories, key=lambda x: x["sort_order"])}
         sub_to_cat = {s["id"]: s["category_id"] for s in self.store.subcategories}
