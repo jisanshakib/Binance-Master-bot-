@@ -1015,6 +1015,106 @@ class Database:
             )
             return dict(await cur.fetchone())
 
+    async def count_pending_review_by_sector(self) -> dict[str, int]:
+        """Return live count of pending-review events across all 6 review sectors (incl. 0 & hidden)."""
+        from bot.services.events import REVIEW_SECTOR_SPECS, classify_review_sector
+
+        counts = {key: 0 for key, _, _, _ in REVIEW_SECTOR_SPECS}
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                """
+                SELECT e.event_type,
+                       e.source,
+                       c.key AS category_key,
+                       s.key AS subcategory_key,
+                       d_en.extra_json AS en_extra
+                FROM events e
+                LEFT JOIN subcategories s ON s.id = e.subcategory_id
+                LEFT JOIN categories c ON c.id = s.category_id
+                LEFT JOIN event_details d_en
+                    ON d_en.event_id = e.id AND d_en.language = 'en'
+                WHERE e.needs_review = true
+                  AND e.status != 'deleted'
+                  AND e.is_hidden = false
+                """
+            )
+            for row in await cur.fetchall():
+                sec = classify_review_sector(
+                    {"event_type": row["event_type"], "source": row["source"]},
+                    category_key=row["category_key"],
+                    subcategory_key=row["subcategory_key"],
+                    detail={"extra_json": row["en_extra"] or {}},
+                )
+                counts[sec] = counts.get(sec, 0) + 1
+        return counts
+
+    async def list_pending_review_events_by_sector(
+        self,
+        sector_key: str,
+        language: str = "en",
+    ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+        """List pending-review events for a sector (or legacy category_key), newest first."""
+        from bot.services.events import classify_review_sector
+
+        if sector_key in ("binance_internal", "binance_alpha", "binance_web3"):
+            return await self.list_pending_review_events_by_category(sector_key, language=language)
+
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                """
+                SELECT e.*,
+                       c.key AS category_key,
+                       c.name_bn AS category_name_bn,
+                       c.name_en AS category_name_en,
+                       s.key AS subcategory_key,
+                       COALESCE(d_req.title, d_en.title) AS d_title,
+                       COALESCE(d_req.short_title, d_en.short_title) AS d_short_title,
+                       COALESCE(d_req.how_to_join, d_en.how_to_join) AS d_how_to_join,
+                       COALESCE(d_req.reward_text, d_en.reward_text) AS d_reward_text,
+                       COALESCE(d_req.rank_table_json, d_en.rank_table_json) AS d_rank_table_json,
+                       COALESCE(d_req.extra_json, d_en.extra_json) AS d_extra_json,
+                       d_en.extra_json AS d_en_extra_json
+                FROM events e
+                LEFT JOIN subcategories s ON s.id = e.subcategory_id
+                LEFT JOIN categories c ON c.id = s.category_id
+                LEFT JOIN event_details d_req
+                    ON d_req.event_id = e.id AND d_req.language = %s
+                LEFT JOIN event_details d_en
+                    ON d_en.event_id = e.id AND d_en.language = 'en'
+                WHERE e.needs_review = true
+                  AND e.status != 'deleted'
+                  AND e.is_hidden = false
+                ORDER BY e.created_at DESC, e.id DESC
+                LIMIT 200
+                """,
+                (language,),
+            )
+            results: list[tuple[dict[str, Any], dict[str, Any]]] = []
+            for raw_row in await cur.fetchall():
+                row = dict(raw_row)
+                en_extra = row.pop("d_en_extra_json") or {}
+                sub_key = row.pop("subcategory_key", None)
+                detail = {
+                    "event_id": row["id"],
+                    "language": language,
+                    "title": row.pop("d_title") or "",
+                    "short_title": row.pop("d_short_title") or "",
+                    "how_to_join": row.pop("d_how_to_join") or "",
+                    "reward_text": row.pop("d_reward_text") or "",
+                    "rank_table_json": row.pop("d_rank_table_json") or [],
+                    "extra_json": row.pop("d_extra_json") or {},
+                }
+                sec = classify_review_sector(
+                    row,
+                    category_key=row.get("category_key"),
+                    subcategory_key=sub_key,
+                    detail={"extra_json": en_extra or detail["extra_json"]},
+                )
+                if sec == sector_key:
+                    row["review_sector"] = sec
+                    results.append((row, detail))
+            return results
+
     async def count_pending_review_by_category(self) -> dict[str, int]:
         """Return live count of pending-review events per category key (includes 0-count & hidden categories)."""
         async with self._tx() as conn:

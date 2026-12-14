@@ -847,9 +847,20 @@ class NotificationService:
                 return 0, 0
 
             subcat = await self.db.get_subcategory(int(event["subcategory_id"]))
-            cat_key = str((subcat or {}).get("category_key") or "binance_internal")
+            cat_key = str((subcat or {}).get("category_key") or "")
+            sub_key = str((subcat or {}).get("key") or "")
             det_en = await self.db.get_event_detail(event_id, "en")
             det_bn = await self.db.get_event_detail(event_id, "bn")
+            from bot.services.events import classify_review_sector, review_sector_display
+            from bot.formatting import format_dhaka_time_short
+
+            sector_key = classify_review_sector(
+                event,
+                category_key=cat_key,
+                subcategory_key=sub_key,
+                detail=det_en,
+            )
+            now_dt = datetime.now(timezone.utc)
 
             busy_prefixes = ("wiz_", "adm_edit_", "adm_evid_", "adm_del_", "adm_add_admin", "adm_after1000")
             sent = 0
@@ -861,17 +872,16 @@ class NotificationService:
                 det = (det_bn or det_en) if lang == "bn" else (det_en or det_bn)
                 title = (det or {}).get("title") or event.get("source_event_id") or "Pending Event"
                 short_title = ((det or {}).get("short_title") or title)[:26].strip()
-                cat_label = (
-                    (subcat or {}).get("category_name_bn" if lang == "bn" else "category_name_en")
-                    or cat_key
-                )
+                _, sector_label = review_sector_display(sector_key, lang)
                 reason_disp = format_review_reason(raw_reason, lang)
+                recv_dhaka = format_dhaka_time_short(now_dt, lang)
                 text = t(
                     lang,
                     "admin_notif_pending_review",
+                    sector=escape(sector_label),
                     title=escape(title),
-                    category=escape(cat_label),
                     reason=escape(reason_disp),
+                    received_time=escape(recv_dhaka),
                 )
 
                 session = await load_user_session(self.db, aid, cache=self.cache)
@@ -893,7 +903,7 @@ class NotificationService:
                     existing_map[open_btn] = {
                         "action": "adm_rev_card",
                         "event_id": event_id,
-                        "category_key": cat_key,
+                        "category_key": sector_key,
                     }
                     pending_save = (active_screen or "admin_menu", existing_map, new_rows)
                     kb = build_reply_keyboard(new_rows)

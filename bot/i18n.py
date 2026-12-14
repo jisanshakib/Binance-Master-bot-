@@ -348,9 +348,10 @@ STRINGS: dict[str, dict[str, str]] = {
         "rev_hidden_ok": "👁️ Event hidden and removed from Pending Review.",
         "rev_deleted_ok": "🗑️ Event deleted and removed from Pending Review.",
         "admin_notif_pending_review": (
-            "⏳ <b>New event pending review</b>\n"
-            "<b>{title}</b> · {category}\n"
-            "<b>Reason:</b> {reason}"
+            "⚠️ <b>Pending Review — {sector}</b>\n"
+            "📌 {title}\n"
+            "❌ Issue: {reason}\n"
+            "🕐 Received: {received_time}"
         ),
         "btn_admin_open_review_card": "🔍 Review: {short_title}",
         "btn_admin_manual_add": "➕ Add Event Manually",
@@ -1127,9 +1128,10 @@ STRINGS: dict[str, dict[str, str]] = {
         "rev_hidden_ok": "👁️ ইভেন্টটি লুকানো হয়েছে এবং রিভিউ তালিকা থেকে সরানো হয়েছে।",
         "rev_deleted_ok": "🗑️ ইভেন্টটি ডিলিট করে রিভিউ তালিকা থেকে সরানো হয়েছে।",
         "admin_notif_pending_review": (
-            "⏳ <b>রিভিউয়ের জন্য নতুন ইভেন্ট</b>\n"
-            "<b>{title}</b> · {category}\n"
-            "<b>কারণ:</b> {reason}"
+            "⚠️ <b>Pending Review — {sector}</b>\n"
+            "📌 {title}\n"
+            "❌ সমস্যা: {reason}\n"
+            "🕐 এসেছে: {received_time}"
         ),
         "btn_admin_open_review_card": "🔍 রিভিউ: {short_title}",
         "btn_admin_manual_add": "➕ ম্যানুয়ালি ইভেন্ট যোগ করুন",

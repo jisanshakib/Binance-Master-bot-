@@ -47,11 +47,14 @@ from bot.services.error_log import (
 )
 from bot.services.events import (
     EventCandidate,
+    REVIEW_SECTOR_SPECS,
+    classify_review_sector,
     compute_status_from_dates,
     format_review_reason,
     is_event_already_ended,
     is_official_binance_url,
     parse_money_amount_and_token,
+    review_sector_display,
     sum_rank_table_rewards,
     validate_event_candidate,
 )
@@ -1993,16 +1996,13 @@ async def _admin_approve_event(
 # ------------------------------------------------------------------
 # Categorized Pending Review Queue (Owner + Appointed Admins Only)
 # ------------------------------------------------------------------
-_REVIEW_CATEGORY_SPECS: tuple[tuple[str, str, str, str], ...] = (
-    ("binance_internal", "🏦", "Binance Internal", "বাইন্যান্স ইন্টারনাল"),
-    ("binance_web3", "🌐", "Binance Web3", "বাইন্যান্স ওয়েব৩"),
-    ("binance_alpha", "⭐", "Binance Alpha", "বাইন্যান্স আলফা"),
-)
+_REVIEW_CATEGORY_SPECS: tuple[tuple[str, str, str, str], ...] = REVIEW_SECTOR_SPECS
 
 _EVENT_TYPE_LABELS: dict[str, tuple[str, str]] = {
     "spot_tournament": ("Spot Trading Tournament", "স্পট ট্রেডিং টুর্নামেন্ট"),
     "defi": ("DeFi Event", "DeFi ইভেন্ট"),
     "booster": ("Booster Campaign", "বুস্টার ক্যাম্পেইন"),
+    "pre_tge": ("Pre-TGE", "Pre-TGE"),
     "alpha_points": ("Alpha Points Events", "আলফা পয়েন্টস ইভেন্ট"),
     "alpha_trading": ("Alpha Trading Competition", "আলফা ট্রেডিং কম্পিটিশন"),
 }
@@ -2030,10 +2030,7 @@ _REVIEW_SHARED_EXTRA_FIELDS = frozenset(
 
 
 def _review_category_display(category_key: str, lang: str) -> tuple[str, str]:
-    for key, icon, name_en, name_bn in _REVIEW_CATEGORY_SPECS:
-        if key == category_key:
-            return icon, (name_bn if lang == "bn" else name_en)
-    return "📂", category_key
+    return review_sector_display(category_key, lang)
 
 
 async def _show_pending_review_categories(
@@ -2044,17 +2041,26 @@ async def _show_pending_review_categories(
     db = context.bot_data["db"]
     user_id = update.effective_user.id
     lang = await _get_admin_lang(db, user_id)
-    cat_counts = (
-        await db.count_pending_review_by_category()
-        if hasattr(db, "count_pending_review_by_category")
-        else {}
-    )
-    total = sum(int(cat_counts.get(k, 0)) for k, _, _, _ in _REVIEW_CATEGORY_SPECS)
+    if hasattr(db, "count_pending_review_by_sector"):
+        sec_counts = await db.count_pending_review_by_sector()
+    elif hasattr(db, "count_pending_review_by_category"):
+        legacy = await db.count_pending_review_by_category()
+        sec_counts = {
+            "internal": int(legacy.get("binance_internal", 0)),
+            "alpha": int(legacy.get("binance_alpha", 0)),
+            "web3_defi": int(legacy.get("binance_web3", 0)),
+            "web3_booster": 0,
+            "web3_pre_tge": 0,
+            "web3_unclassified": 0,
+        }
+    else:
+        sec_counts = {}
+    total = sum(int(sec_counts.get(k, 0)) for k, _, _, _ in _REVIEW_CATEGORY_SPECS)
 
     rows: list[list[str]] = []
     bmap: dict[str, dict[str, Any]] = {}
     for key, icon, name_en, name_bn in _REVIEW_CATEGORY_SPECS:
-        cnt = int(cat_counts.get(key, 0))
+        cnt = int(sec_counts.get(key, 0))
         cat_name = name_bn if lang == "bn" else name_en
         lbl = f"{icon} {cat_name} ({cnt})"
         rows.append([lbl])
@@ -2092,11 +2098,12 @@ async def _show_pending_review_category_events(
     icon, cat_name = _review_category_display(category_key, lang)
     cat_title = f"{icon} {cat_name}"
 
-    pairs = (
-        await db.list_pending_review_events_by_category(category_key, language=lang)
-        if hasattr(db, "list_pending_review_events_by_category")
-        else []
-    )
+    if hasattr(db, "list_pending_review_events_by_sector"):
+        pairs = await db.list_pending_review_events_by_sector(category_key, language=lang)
+    elif hasattr(db, "list_pending_review_events_by_category"):
+        pairs = await db.list_pending_review_events_by_category(category_key, language=lang)
+    else:
+        pairs = []
     total = len(pairs)
     total_pages = max(1, (total + ADMIN_EVENTS_PER_PAGE - 1) // ADMIN_EVENTS_PER_PAGE)
     page = max(0, min(page, total_pages - 1))
@@ -2186,11 +2193,22 @@ async def _show_pending_review_card(
         await _show_pending_review_categories(update, context, prefix_note=t(lang, "event_not_found"))
         return
     ev, det = pair
-    eff_cat_key = str(category_key or ev.get("category_key") or "binance_internal")
-    if not category_key and not ev.get("category_key"):
+    sub_cat_key = str(ev.get("category_key") or "")
+    sub_key = str(ev.get("subcategory_key") or "")
+    if not sub_cat_key and ev.get("subcategory_id") is not None:
         sub = await db.get_subcategory(int(ev["subcategory_id"]))
-        if sub and sub.get("category_key"):
-            eff_cat_key = str(sub["category_key"])
+        if sub:
+            sub_cat_key = str(sub.get("category_key") or "")
+            sub_key = str(sub.get("key") or "")
+    if category_key and category_key in {k for k, _, _, _ in _REVIEW_CATEGORY_SPECS}:
+        eff_cat_key = str(category_key)
+    else:
+        eff_cat_key = classify_review_sector(
+            ev,
+            category_key=sub_cat_key,
+            subcategory_key=sub_key,
+            detail=det,
+        )
     icon, cat_name = _review_category_display(eff_cat_key, lang)
     etype = str(ev.get("event_type") or "")
     et_pair = _EVENT_TYPE_LABELS.get(etype, (etype, etype))

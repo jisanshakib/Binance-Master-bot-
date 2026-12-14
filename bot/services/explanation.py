@@ -11,6 +11,7 @@ from bot.services.events import get_shared_event_detail_lock
 from bot.services.gemini import (
     GeminiAdvisor,
     compute_join_guide_source_hash,
+    validate_join_guide_text_numbers,
 )
 
 logger = logging.getLogger(__name__)
@@ -113,12 +114,29 @@ class EventExplanationService:
                     continue
                 extra = dict(det.get("extra_json") or {})
                 prev_meta = dict(extra.get("join_guide_meta") or {})
+                existing_txt = (extra.get("join_guide_text") or "").strip()
+                nums_ok, bad_reasons = (
+                    validate_join_guide_text_numbers(existing_txt, ev, det_en)
+                    if existing_txt
+                    else (True, [])
+                )
                 if (
                     prev_meta.get("status") == "ready"
                     and prev_meta.get("source_hash") == eff_hash
-                    and (extra.get("join_guide_text") or "").strip()
+                    and existing_txt
+                    and nums_ok
                 ):
                     continue
+                # Delete ONLY stale unlocked auto-generated guide text so wrong dates/numbers are never shown
+                if existing_txt and (prev_meta.get("source_hash") != eff_hash or not nums_ok):
+                    extra.pop("join_guide_text", None)
+                    logger.info(
+                        "Deleted stale auto join guide for event_id=%s lang=%s (reason=%s, mismatch=%s)",
+                        ev_id,
+                        lang,
+                        reason,
+                        bad_reasons[:3],
+                    )
                 extra["join_guide_meta"] = {
                     **prev_meta,
                     "status": "pending",
@@ -129,6 +147,65 @@ class EventExplanationService:
                 upd = dict(det)
                 upd["extra_json"] = extra
                 await self.db.upsert_event_detail(ev_id, lang, upd)
+            if self.cache is not None:
+                self.cache.invalidate_event(ev_id, ev.get("subcategory_id"))
+
+    async def purge_stale_auto_guides(
+        self, *, now_utc: datetime | None = None
+    ) -> dict[str, int]:
+        """Scan active events and delete ONLY stale unlocked auto join guides whose dates/numbers
+        no longer match event data; NEVER deletes or overwrites admin-locked guides."""
+        summary = {"checked": 0, "purged": 0, "preserved_locked": 0}
+        rows = await self._load_active_events_with_details()
+        now_dt = now_utc or datetime.now(timezone.utc)
+        for ev, det_en, det_bn in rows:
+            if not det_en:
+                continue
+            ev_id = str(ev["id"])
+            summary["checked"] += 1
+            locked = list(ev.get("locked_fields") or [])
+            eff_hash = compute_join_guide_source_hash(ev, det_en)
+            purged_any = False
+            for lang, det in (("en", det_en), ("bn", det_bn)):
+                if det is None:
+                    continue
+                if _is_guide_locked(locked, lang):
+                    summary["preserved_locked"] += 1
+                    continue
+                extra = dict(det.get("extra_json") or {})
+                txt = (extra.get("join_guide_text") or "").strip()
+                if not txt:
+                    continue
+                meta = dict(extra.get("join_guide_meta") or {})
+                nums_ok, bad_reasons = validate_join_guide_text_numbers(txt, ev, det_en)
+                if meta.get("source_hash") != eff_hash or not nums_ok:
+                    async with get_shared_event_detail_lock(ev_id):
+                        fresh_ev = await self.db.get_event(ev_id) or ev
+                        if _is_guide_locked(list(fresh_ev.get("locked_fields") or []), lang):
+                            summary["preserved_locked"] += 1
+                            continue
+                        fresh_det = await self.db.get_event_detail(ev_id, lang) or det
+                        f_extra = dict(fresh_det.get("extra_json") or {})
+                        f_extra.pop("join_guide_text", None)
+                        f_extra["join_guide_meta"] = {
+                            **dict(f_extra.get("join_guide_meta") or {}),
+                            "status": "pending",
+                            "source_hash": eff_hash,
+                            "queued_at": now_dt.astimezone(timezone.utc).isoformat(),
+                            "reason": (
+                                f"stale_guide_mismatch:{','.join(bad_reasons[:2])}"
+                                if bad_reasons
+                                else "stale_source_hash"
+                            )[:120],
+                        }
+                        await self.db.upsert_event_detail(ev_id, lang, {**fresh_det, "extra_json": f_extra})
+                    purged_any = True
+                    summary["purged"] += 1
+            if purged_any:
+                if self.cache is not None:
+                    self.cache.invalidate_event(ev_id, ev.get("subcategory_id"))
+                self.enqueue_event(ev_id)
+        return summary
 
     def enqueue_event(self, event_id: str) -> bool:
         """Schedule non-blocking background explanation generation (deduplicated per event_id)."""
@@ -202,10 +279,10 @@ class EventExplanationService:
             if now_dt.tzinfo is None:
                 now_dt = now_dt.replace(tzinfo=timezone.utc)
 
-            # Check source-hash cache for unlocked languages
+            # Check source-hash + number-match cache for unlocked languages
             if not force:
-                en_ready = lock_en or self._is_lang_ready(det_en, source_hash)
-                bn_ready = lock_bn or det_bn is None or self._is_lang_ready(det_bn, source_hash)
+                en_ready = lock_en or self._is_lang_ready(det_en, source_hash, event=ev, detail_en=det_en)
+                bn_ready = lock_bn or det_bn is None or self._is_lang_ready(det_bn, source_hash, event=ev, detail_en=det_en)
                 if en_ready and bn_ready:
                     return {"status": "cached", "source_hash": source_hash}
 
@@ -265,6 +342,45 @@ class EventExplanationService:
                     min_delay_seconds=extra_delay,
                 )
                 return {"status": "pending", "reason": reason, "failure": failure}
+
+            # Strict post-generation number/date verification guard: never persist mismatched numbers!
+            en_ok, en_bad = (
+                (True, [])
+                if lock_en
+                else validate_join_guide_text_numbers(bundle.explanation_en, ev, det_en)
+            )
+            bn_ok, bn_bad = (
+                (True, [])
+                if (lock_bn or det_bn is None)
+                else validate_join_guide_text_numbers(bundle.explanation_bn, ev, det_en)
+            )
+            if not en_ok or not bn_ok:
+                all_bad = [f"en:{r}" for r in en_bad] + [f"bn:{r}" for r in bn_bad]
+                mismatch_reason = f"guide_number_mismatch: {', '.join(all_bad[:5])}"
+                logger.warning(
+                    "Rejected join guide for event_id=%s due to number/date mismatch: %s",
+                    ev_id,
+                    mismatch_reason,
+                )
+                if self.error_log is not None:
+                    await self.error_log.log(
+                        severity="WARNING",
+                        component="gemini",
+                        error_type="JoinGuideNumberMismatch",
+                        message=f"Rejected join guide for event_id={ev_id}: {mismatch_reason}",
+                        event_id=ev_id,
+                        bot_action="rejected mismatched guide without overwriting locked text",
+                    )
+                await self._record_pending_failure(
+                    ev_id,
+                    det_en,
+                    det_bn,
+                    locked,
+                    source_hash=source_hash,
+                    reason=mismatch_reason,
+                    now_dt=now_dt,
+                )
+                return {"status": "rejected_mismatch", "reason": mismatch_reason, "reasons": all_bad}
 
             updated_langs: list[str] = []
             gen_iso = bundle.generated_at.astimezone(timezone.utc).isoformat()
@@ -331,14 +447,22 @@ class EventExplanationService:
             }
 
     @staticmethod
-    def _is_lang_ready(detail: dict[str, Any], source_hash: str) -> bool:
+    def _is_lang_ready(
+        detail: dict[str, Any],
+        source_hash: str,
+        *,
+        event: dict[str, Any] | None = None,
+        detail_en: dict[str, Any] | None = None,
+    ) -> bool:
         extra = detail.get("extra_json") or {}
         meta = extra.get("join_guide_meta") or {}
-        return (
-            bool((extra.get("join_guide_text") or "").strip())
-            and meta.get("status") == "ready"
-            and meta.get("source_hash") == source_hash
-        )
+        txt = (extra.get("join_guide_text") or "").strip()
+        if not (txt and meta.get("status") == "ready" and meta.get("source_hash") == source_hash):
+            return False
+        if event is not None and detail_en is not None:
+            ok, _ = validate_join_guide_text_numbers(txt, event, detail_en)
+            return ok
+        return True
 
     async def _record_pending_failure(
         self,
@@ -415,8 +539,8 @@ class EventExplanationService:
                 continue
 
             source_hash = compute_join_guide_source_hash(ev, det_en)
-            en_ready = lock_en or self._is_lang_ready(det_en, source_hash)
-            bn_ready = lock_bn or det_bn is None or self._is_lang_ready(det_bn, source_hash)
+            en_ready = lock_en or self._is_lang_ready(det_en, source_hash, event=ev, detail_en=det_en)
+            bn_ready = lock_bn or det_bn is None or self._is_lang_ready(det_bn, source_hash, event=ev, detail_en=det_en)
             if en_ready and bn_ready:
                 stats["cached"] += 1
                 continue

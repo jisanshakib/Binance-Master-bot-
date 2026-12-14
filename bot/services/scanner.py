@@ -405,8 +405,10 @@ class FullScanService:
                         report.skipped_hidden_or_deleted += 1
                     continue
 
+                # Brand-new running events notify once; existing published rows repair in place with zero backlog spam
+                should_notify = existing is None or was_needs_review
                 ev_row, action = await self.event_service.ingest_candidate(
-                    cand, now_utc=now_utc, allow_ended=False, notify=True
+                    cand, now_utc=now_utc, allow_ended=False, notify=should_notify
                 )
                 if (action == "created" or (action == "updated" and was_needs_review)) and ev_row is not None:
                     bucket["added"] += 1

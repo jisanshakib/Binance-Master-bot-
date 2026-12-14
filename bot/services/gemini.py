@@ -643,6 +643,70 @@ def validate_bn_translation_field(
     return len(reasons) == 0, reasons
 
 
+def validate_join_guide_text_numbers(
+    guide_text: str,
+    event: dict[str, Any],
+    detail_en: dict[str, Any],
+) -> tuple[bool, list[str]]:
+    """Verify a stored or generated join guide's dates & numbers match current verified event data.
+
+    Catches stale auto guides (e.g. old 2026-12-12/13 dates after RWA repair) and rejects any
+    generated guide whose dates/amounts contradict event fields.
+    """
+    from bot.formatting import format_utc_dhaka
+
+    raw_txt = (guide_text or "").strip()
+    if not raw_txt:
+        return True, []
+
+    reasons: list[str] = []
+    facts = build_verified_source_facts(event, detail_en)
+    facts_blob = json.dumps(facts, ensure_ascii=False, default=str)
+    s_at = event.get("start_at")
+    e_at = event.get("end_at")
+    extra_time_blob = (
+        f" {format_utc_dhaka(s_at, 'en')} {format_utc_dhaka(e_at, 'en')} "
+        f"{format_utc_dhaka(s_at, 'bn')} {format_utc_dhaka(e_at, 'bn')} "
+    )
+    # Include both UTC and Asia/Dhaka YYYY-MM-DD dates for start_at / end_at
+    from zoneinfo import ZoneInfo
+
+    dhaka_tz = ZoneInfo("Asia/Dhaka")
+    allowed_iso_dates: set[str] = {m.group(0)[:10] for m in _DATE_RE.finditer(facts_blob)}
+    for dt_val in (s_at, e_at):
+        if isinstance(dt_val, datetime):
+            utc_d = dt_val.replace(tzinfo=timezone.utc) if dt_val.tzinfo is None else dt_val.astimezone(timezone.utc)
+            allowed_iso_dates.add(utc_d.strftime("%Y-%m-%d"))
+            allowed_iso_dates.add(utc_d.astimezone(dhaka_tz).strftime("%Y-%m-%d"))
+
+    allowed_blob = facts_blob + extra_time_blob + " " + " ".join(sorted(allowed_iso_dates))
+    allowed_numbers = _extract_normalized_numbers(allowed_blob)
+    etype = str(event.get("event_type") or "")
+    if etype == "spot_tournament":
+        allowed_numbers.update({"1", "1000"})
+    elif etype == "alpha_points":
+        allowed_numbers.update({"1", "2", "15", "24", "23", "59", "100"})
+    elif etype == "alpha_trading":
+        allowed_numbers.update({"1", "2", "14"})
+
+    ascii_txt = raw_txt.translate(_BN_TO_ASCII_DIGITS)
+    for iso_d in sorted({m.group(0)[:10] for m in _DATE_RE.finditer(ascii_txt)}):
+        if allowed_iso_dates and iso_d not in allowed_iso_dates:
+            reasons.append(f"mismatched_date({iso_d})")
+
+    found_nums = _extract_normalized_numbers(ascii_txt)
+    for num in sorted(found_nums):
+        # Allow small step-list integers 1..9; verify all larger/decimal numbers against event facts
+        if num in {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9"}:
+            continue
+        if num not in allowed_numbers:
+            reasons.append(f"mismatched_number({num})")
+            if len(reasons) >= 6:
+                break
+
+    return len(reasons) == 0, reasons
+
+
 def compute_join_guide_source_hash(
     event: dict[str, Any], detail_en: dict[str, Any]
 ) -> str:

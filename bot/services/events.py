@@ -34,6 +34,79 @@ EVENT_TYPE_TO_SUBCATEGORY_KEY = {
     "alpha_trading": "alpha_trading_competition",
 }
 
+# Owner-locked Pending Review sector layout (Internal, Alpha, Web3 > DeFi/Booster/Pre-TGE/Unclassified)
+REVIEW_SECTOR_SPECS: tuple[tuple[str, str, str, str], ...] = (
+    ("internal", "🏦", "Internal", "Internal"),
+    ("alpha", "⭐", "Alpha", "Alpha"),
+    ("web3_defi", "🌐", "Web3 > DeFi", "Web3 > DeFi"),
+    ("web3_booster", "🚀", "Web3 > Booster", "Web3 > Booster"),
+    ("web3_pre_tge", "🌱", "Web3 > Pre-TGE", "Web3 > Pre-TGE"),
+    ("web3_unclassified", "❓", "Web3 > Unclassified", "Web3 > Unclassified"),
+)
+
+
+def classify_review_sector(
+    event: dict[str, Any],
+    *,
+    category_key: str | None = None,
+    subcategory_key: str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> str:
+    """Classify a pending-review event into its exact review sector.
+
+    Web3 events with unknown/unclassified subtype NEVER drop and NEVER guess into DeFi/Booster/Pre-TGE:
+    they route strictly to 'web3_unclassified' until classified by an admin.
+    """
+    extra = (detail.get("extra_json") or {}) if isinstance(detail, dict) else {}
+    if not extra and isinstance(event.get("extra_json"), dict):
+        extra = event["extra_json"]
+
+    cat = str(category_key or event.get("category_key") or "").strip().lower()
+    sub = str(subcategory_key or event.get("subcategory_key") or "").strip().lower()
+    etype = str(event.get("event_type") or "").strip().lower()
+    src = str(event.get("source") or "").strip().lower()
+
+    if bool(extra.get("web3_subtype_unknown")) or bool(event.get("web3_subtype_unknown")):
+        return "web3_unclassified"
+
+    if cat == "binance_internal" or etype == "spot_tournament" or sub == "spot_trading_tournament":
+        return "internal"
+    if (
+        cat == "binance_alpha"
+        or etype in ("alpha_trading", "alpha_points")
+        or sub in ("alpha_trading_competition", "alpha_points_events")
+    ):
+        return "alpha"
+    if (
+        cat == "binance_web3"
+        or etype in ("defi", "booster", "pre_tge", "web3_unclassified", "web3_unknown")
+        or sub in ("defi_event", "defi_events", "booster_campaign", "pre_tge")
+        or "web3" in src
+    ):
+        if etype == "defi":
+            return "web3_defi"
+        if etype == "booster":
+            return "web3_booster"
+        if etype == "pre_tge":
+            return "web3_pre_tge"
+        return "web3_unclassified"
+    return "web3_unclassified" if not etype else "internal"
+
+
+def review_sector_display(sector_key: str, lang: str = "en") -> tuple[str, str]:
+    """Return (icon, sector_name) for a Pending Review sector key (also maps legacy category keys)."""
+    legacy_map = {
+        "binance_internal": ("🏦", "Internal"),
+        "binance_alpha": ("⭐", "Alpha"),
+        "binance_web3": ("🌐", "Web3"),
+    }
+    for key, icon, name_en, name_bn in REVIEW_SECTOR_SPECS:
+        if key == sector_key:
+            return icon, (name_bn if lang == "bn" else name_en)
+    if sector_key in legacy_map:
+        return legacy_map[sector_key]
+    return "📂", sector_key
+
 LEGACY_REVIEW_REASON_EN = "flagged before reason tracking — check details"
 LEGACY_REVIEW_REASON_BN = "কারণ ট্র্যাকিংয়ের আগে ফ্ল্যাগ করা হয়েছে — বিস্তারিত যাচাই করুন"
 
@@ -1756,6 +1829,14 @@ class EventService:
                         )
                         if action in ("updated", "created"):
                             summary["repaired"] += 1
+                            if self.explanation_service is not None:
+                                try:
+                                    await self.explanation_service.mark_pending(
+                                        str(ev["id"]), reason="defi_repaired", now_utc=now_utc
+                                    )
+                                    self.explanation_service.enqueue_event(str(ev["id"]))
+                                except Exception:  # noqa: BLE001
+                                    pass
                             logger.info(
                                 "Repaired broken/pending DeFi row in place: event_id=%s source_id=%s",
                                 ev["id"],

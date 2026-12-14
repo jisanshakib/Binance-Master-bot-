@@ -25,6 +25,23 @@ LEADERBOARD_STALE_THRESHOLD_HOURS = 2
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _SEASON_EXTRACT_RE = re.compile(r"\bSeason\s+(\d+)\b", re.IGNORECASE)
 _SEASON_SHORT_RE = re.compile(r"\bS(\d+)\b")
+_BN_MONTHS_SHORT = (
+    "",
+    "জানু",
+    "ফেব্রু",
+    "মার্চ",
+    "এপ্রি",
+    "মে",
+    "জুন",
+    "জুলা",
+    "আগ",
+    "সেপ্টে",
+    "অক্টো",
+    "নভে",
+    "ডিসে",
+)
+_KEYCAP_DIGITS = ("0️⃣", "1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣")
+_DEFI_DIVIDER = "━━━━━━━━━━━━"
 _BN_MONTHS = (
     "",
     "জানুয়ারি",
@@ -1347,12 +1364,25 @@ def _clean_session_short_name(session: dict[str, Any], fallback_idx: int = 1) ->
     return cleaned or raw
 
 
+def _compact_defi_session_name(session: dict[str, Any], fallback_idx: int) -> str:
+    """Short, readable session label for minimal DeFi cards/lists (e.g. 'Ember', 'BlackOpal', 'FALX')."""
+    base = _clean_session_short_name(session, fallback_idx)
+    low = base.lower()
+    if "falx" in low:
+        return "FALX"
+    if "blackopal" in low:
+        return "BlackOpal"
+    if "ember" in low and ("bitwise" in low or "protocol" in low or low == "ember"):
+        return "Ember"
+    return base
+
+
 def render_event_button_label(event: dict[str, Any], detail: dict[str, Any], lang: str) -> str:
-    """Format button label per §2.3, pinning active equal-share DeFi events with ⭐.
+    """Format button label per §2.3, pinning active equal-share DeFi events with ⭐⭐.
 
     For multi-session DeFi where only some sessions are equal-share (e.g. RWA Earn FALX):
-      BN: '⭐ RWA Earn • একটি session-এ সমান ভাগ'
-      EN: '⭐ RWA Earn • Equal share in one session'
+      BN: '⭐⭐ RWA Earn · FALX সমান ভাগ'
+      EN: '⭐⭐ RWA Earn · FALX Equal Share'
     """
     norm = normalize_lang(lang)
     short_title = (detail.get("short_title") or detail.get("title") or "Event").strip()
@@ -1366,32 +1396,30 @@ def render_event_button_label(event: dict[str, Any], detail: dict[str, Any], lan
         return f"{prefix} {short_title} • {prize} • {date_part}"
 
     eq_scope, eq_sessions = get_defi_equal_share_sessions(event, detail)
-    if eq_scope == "partial":
-        eq_n = len(eq_sessions)
+    if eq_scope == "partial" and eq_sessions:
+        eq_names = "/".join(
+            _compact_defi_session_name(s, i) for i, s in enumerate(eq_sessions[:2], start=1)
+        )
         if norm == "bn":
-            tag = (
-                "একটি session-এ সমান ভাগ"
-                if eq_n == 1
-                else f"{to_bn_digits(eq_n)}টি session-এ সমান ভাগ"
-            )
+            tag = f"{eq_names} সমান ভাগ"
         else:
-            tag = (
-                "Equal share in one session"
-                if eq_n == 1
-                else f"Equal share in {eq_n} sessions"
-            )
+            tag = f"{eq_names} Equal Share"
         if status == "upcoming":
-            return f"⭐ 🟡 {short_title} • {tag}"
-        return f"⭐ {short_title} • {tag}"
+            return f"⭐⭐ 🟡 {short_title} · {tag}"
+        return f"⭐⭐ {short_title} · {tag}"
 
     is_eq_all = eq_scope == "all"
+    if is_eq_all:
+        tag = "সমান ভাগ" if norm == "bn" else "Equal Share"
+        if status == "upcoming":
+            return f"⭐⭐ 🟡 {short_title} · {tag}"
+        return f"⭐⭐ {short_title} · {tag}"
+
     if status == "upcoming":
         date_part = format_short_date(event.get("start_at"))
-        star = "⭐ " if is_eq_all else ""
-        return f"{star}🟡 {short_title} • {prize} • {t(norm, 'starts_label')} {date_part}"
+        return f"🟡 {short_title} • {prize} • {t(norm, 'starts_label')} {date_part}"
     date_part = format_short_date(event.get("end_at"))
-    icon = "⭐" if is_eq_all else "🏆"
-    return f"{icon} {short_title} • {prize} • {t(norm, 'ends_label')} {date_part}"
+    return f"🏆 {short_title} • {prize} • {t(norm, 'ends_label')} {date_part}"
 
 
 def _render_leaderboard_block(
@@ -3475,6 +3503,59 @@ def _clean_defi_prize_display(raw_text: Any, norm: str) -> str | None:
     return s
 
 
+def _format_dhaka_short_date_with_year(dt: datetime, norm: str) -> str:
+    """Short Dhaka date with year: BN '৩০ জানু ২০২৭', EN '30 Jan 2027'."""
+    dhaka_dt = ensure_utc(dt).astimezone(DHAKA_TZ)
+    if norm == "bn":
+        day_bn = to_bn_digits(dhaka_dt.day)
+        mon_bn = _BN_MONTHS_SHORT[dhaka_dt.month]
+        yr_bn = to_bn_digits(dhaka_dt.year)
+        return f"{day_bn} {mon_bn} {yr_bn}"
+    return f"{dhaka_dt.day} {dhaka_dt.strftime('%b')} {dhaka_dt.year}"
+
+
+def _format_defi_short_countdown(delta: timedelta, norm: str) -> str:
+    """Compact non-negative countdown for minimal DeFi header: '46d' / '৪৬ দিন' when >=1d, else '5h 20m'."""
+    total_s = max(0, int(delta.total_seconds()))
+    days = total_s // 86400
+    if days >= 1:
+        return f"{to_bn_digits(days)} দিন" if norm == "bn" else f"{days}d"
+    return format_countdown_duration(timedelta(seconds=total_s), norm)
+
+
+def _format_defi_min_deposit_plus(min_dep: str, dep_tok: str) -> str:
+    """Format compact minimum deposit with trailing '+', e.g. '100 USDC+'."""
+    raw = (min_dep or "").strip()
+    if raw:
+        cleaned = re.sub(r"^(?:min(?:imum)?\.?\s*|at\s+least\s+)", "", raw, flags=re.IGNORECASE).strip()
+        if cleaned and not cleaned.endswith("+"):
+            return f"{cleaned}+"
+        return cleaned
+    return (dep_tok or "").strip()
+
+
+def _format_defi_reward_compact(rew_pool: str) -> str:
+    """Normalize shorthand k pools cleanly (e.g. '$350k BNB' -> '$350,000 BNB')."""
+    raw = (rew_pool or "").strip()
+    if not raw:
+        return ""
+    m_k = re.match(r"^(\$?)(\d+(?:\.\d+)?)k(\s+[A-Za-z0-9]+)?$", raw, re.IGNORECASE)
+    if m_k:
+        prefix, num_s, tail = m_k.group(1), m_k.group(2), m_k.group(3) or ""
+        try:
+            expanded = int(Decimal(num_s) * 1000)
+            return f"{prefix}{expanded:,}{tail}"
+        except (InvalidOperation, ValueError):
+            pass
+    return raw
+
+
+def _session_keycap(idx: int) -> str:
+    if 1 <= idx <= 9:
+        return _KEYCAP_DIGITS[idx]
+    return f"{idx}."
+
+
 def _build_defi_status_line(
     event: dict[str, Any],
     extra: dict[str, Any],
@@ -3482,12 +3563,7 @@ def _build_defi_status_line(
     *,
     now_utc: datetime | None = None,
 ) -> str | None:
-    """Single compact live status + countdown + end date line for DeFi cards/alerts.
-
-    BN: '🟢 চলছে · শেষ হতে বাকি ৪৬ দিন ০ ঘণ্টা ০ মিনিট · শেষ ২৯ জানুয়ারি ২০২৭'
-    EN: '🟢 Running · Ends in 46d 0h 0m · Ends 29 Jan 2027'
-    Returns None when dates are missing/unknown (never invents fake dates).
-    """
+    """Single compact live status + countdown + end date line for Booster / Pre-TGE / DeFi alerts."""
     if bool(extra.get("dates_missing")):
         return None
     now_dt = ensure_utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
@@ -3528,83 +3604,128 @@ def _build_defi_status_line(
     )
 
 
-def _format_defi_session_section(
+def _build_defi_minimal_status_line(
+    event: dict[str, Any],
+    extra: dict[str, Any],
+    norm: str,
+    *,
+    now_utc: datetime | None = None,
+    prize_disp: str | None = None,
+) -> str | None:
+    """Single compact live status + fresh non-negative countdown + Dhaka end date (+ optional prize).
+
+    BN: '🟢 চলছে · বাকি ৪৬ দিন · শেষ ৩০ জানু ২০২৭ · 💰 $1,000,000'
+    EN: '🟢 Running · 46d left · Ends 30 Jan 2027 · 💰 $1,000,000'
+    Returns None when dates are missing/unknown (never invents fake dates).
+    """
+    prize_tail = f" · 💰 {escape(prize_disp)}" if prize_disp else ""
+    if bool(extra.get("dates_missing")):
+        return f"💰 {escape(prize_disp)}" if prize_disp else None
+    now_dt = ensure_utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
+    deposit_close = _parse_iso_or_utc_dt(extra.get("deposit_close_at"))
+    s_dt = _parse_iso_or_utc_dt(event.get("start_at"))
+    e_dt = deposit_close or _parse_iso_or_utc_dt(event.get("end_at"))
+    st = str(event.get("status") or "running").lower()
+
+    if st == "ended" or (e_dt is not None and now_dt >= e_dt and st != "upcoming"):
+        if e_dt is None:
+            return f"💰 {escape(prize_disp)}" if prize_disp else None
+        end_d = escape(_format_dhaka_short_date_with_year(e_dt, norm))
+        base = (
+            f"⚪ শেষ হয়ে গেছে · শেষ {end_d}"
+            if norm == "bn"
+            else f"⚪ Ended · Ended {end_d}"
+        )
+        return f"{base}{prize_tail}"
+
+    if st == "upcoming" or (s_dt is not None and now_dt < s_dt):
+        if s_dt is None:
+            return f"💰 {escape(prize_disp)}" if prize_disp else None
+        cd = escape(_format_defi_short_countdown(s_dt - now_dt, norm))
+        start_d = escape(_format_dhaka_short_date_with_year(s_dt, norm))
+        base = (
+            f"🟡 আসন্ন · শুরু হতে বাকি {cd} · শুরু {start_d}"
+            if norm == "bn"
+            else f"🟡 Upcoming · Starts in {cd} · Starts {start_d}"
+        )
+        return f"{base}{prize_tail}"
+
+    if e_dt is None:
+        return f"💰 {escape(prize_disp)}" if prize_disp else None
+    cd = escape(_format_defi_short_countdown(e_dt - now_dt, norm))
+    end_d = escape(_format_dhaka_short_date_with_year(e_dt, norm))
+    base = (
+        f"🟢 চলছে · বাকি {cd} · শেষ {end_d}"
+        if norm == "bn"
+        else f"🟢 Running · {cd} left · Ends {end_d}"
+    )
+    return f"{base}{prize_tail}"
+
+
+def _format_defi_compact_session_line(
     session: dict[str, Any],
     idx: int,
     norm: str,
     *,
-    show_session_star: bool = True,
+    is_equal_share: bool = False,
+) -> str:
+    """Single compact numbered session line for minimal DeFi card & notifications."""
+    short_name = _compact_defi_session_name(session, idx)
+    num_badge = f"⭐{_session_keycap(idx)}" if is_equal_share else _session_keycap(idx)
+    parts: list[str] = [f"{num_badge} {escape(short_name)}"]
+
+    min_part = _format_defi_min_deposit_plus(
+        str(session.get("min_deposit") or ""),
+        str(session.get("deposit_token") or ""),
+    )
+    if min_part:
+        parts.append(escape(min_part))
+
+    rew_part = _format_defi_reward_compact(str(session.get("reward_pool") or ""))
+    if rew_part:
+        parts.append(escape(rew_part))
+
+    if not is_equal_share:
+        apy = str(session.get("apy") or "").strip()
+        s_mech = str(session.get("reward_mechanic") or "").strip().lower()
+        if apy:
+            parts.append(f"APY {escape(apy)}")
+        elif s_mech == "apr_boost":
+            parts.append("Boosted APR")
+        elif s_mech == "proportional":
+            parts.append("আনুপাতিক" if norm == "bn" else "Proportional")
+
+    return " · ".join(parts)
+
+
+def _build_defi_equal_share_priority_block(
+    equal_rows: list[str], norm: str
 ) -> list[str]:
-    """Render one DeFi vault/session section cleanly (⭐ ONLY on verified equal-share sessions)."""
-    raw_name = str(session.get("name") or session.get("title") or f"Session {idx}").strip()
-    if not re.match(r"^(?:Session|Promotion|Vault|Pool|Phase|Strategy)\s+[A-Z0-9]+\b", raw_name, re.IGNORECASE):
-        heading = f"Session {idx}: {raw_name}"
+    """Owner-locked unique eye-catching equal-share priority block (per-session only).
+
+    NEVER promises everyone / first-come / no conditions — always eligible participants.
+    """
+    if norm == "bn":
+        hdr = "⭐⭐ <b>সমান ভাগের সুযোগ</b> ⭐⭐"
+        benefit = "👉 যোগ্য অংশগ্রহণকারীদের মধ্যে সমান ভাগ"
     else:
-        heading = raw_name
+        hdr = "⭐⭐ <b>Equal-Share Opportunity</b> ⭐⭐"
+        benefit = "👉 Split equally among eligible participants"
+    return [_DEFI_DIVIDER, hdr, *equal_rows, benefit, _DEFI_DIVIDER]
 
-    s_eq = bool(session.get("is_equal_share")) or str(session.get("reward_mechanic") or "").lower() == "equal_share"
-    if s_eq and show_session_star:
-        if norm == "bn":
-            lines: list[str] = [f"⭐ <b>{escape(heading)} — সবার জন্য সমান ভাগ!</b>"]
-        else:
-            lines = [f"⭐ <b>{escape(heading)} — Equal Share for Everyone!</b>"]
-    else:
-        lines = [f"<b>{escape(heading)}</b>"]
 
-    min_dep = str(session.get("min_deposit") or "").strip()
-    dep_tok = str(session.get("deposit_token") or "").strip()
-    if not min_dep and dep_tok:
-        dep_part = f"🪙 {escape(dep_tok)}"
-    elif min_dep:
-        dep_part = (
-            f"🪙 কমপক্ষে {escape(min_dep)}"
-            if norm == "bn"
-            else f"🪙 Min {escape(min_dep)}"
-        )
-    else:
-        dep_part = ""
-
-    rew_pool = str(session.get("reward_pool") or "").strip()
-    if rew_pool:
-        if norm == "bn":
-            rew_suffix = "সমান ভাগ" if s_eq else "ভাগ"
-            rew_part = f"🎁 {escape(rew_pool)} {rew_suffix}"
-        else:
-            rew_suffix = "equal share" if s_eq else "pool"
-            rew_part = f"🎁 {escape(rew_pool)} {rew_suffix}"
-    else:
-        rew_part = ""
-
-    core_parts = [p for p in (dep_part, rew_part) if p]
-    if core_parts:
-        lines.append(" · ".join(core_parts))
-
-    meta_parts: list[str] = []
-    apy = str(session.get("apy") or "").strip()
-    s_mech = str(session.get("reward_mechanic") or "").strip().lower()
-    if apy:
-        meta_parts.append(f"📈 APY: <b>{escape(apy)}</b>")
-    elif s_mech == "apr_boost":
-        meta_parts.append("📈 Boosted APR")
-    lock_p = str(session.get("lock_period") or "").strip()
-    if lock_p:
-        meta_parts.append(
-            f"🔒 লক: {escape(lock_p)}" if norm == "bn" else f"🔒 Lock: {escape(lock_p)}"
-        )
-    receipt = str(session.get("receipt_token_symbol") or "").strip()
-    if receipt:
-        meta_parts.append(f"🧾 {escape(receipt)}")
-    if meta_parts:
-        lines.append(" · ".join(meta_parts))
-
-    redemp = str(session.get("redemption_rules") or "").strip()
-    if redemp:
-        lines.append(
-            f"⏳ রিডেম্পশন: {escape(redemp)}"
-            if norm == "bn"
-            else f"⏳ Redemption: {escape(redemp)}"
-        )
-    return lines
+def _extract_short_defi_title(detail: dict[str, Any], event: dict[str, Any]) -> str:
+    short_t = str(detail.get("short_title") or "").strip()
+    if short_t and len(short_t) <= 36:
+        return short_t
+    raw_t = str(detail.get("title") or event.get("source_event_id") or "DeFi Event").strip()
+    # Shorten common announcement titles like "Introducing RWA Earn: Explore ..." -> "RWA Earn"
+    m_intro = re.match(r"^(?:Introducing|Binance\s+Wallet(?:\s+Launches)?)\s+([^:—–\-]{3,36})", raw_t, re.IGNORECASE)
+    if m_intro:
+        return m_intro.group(1).strip()
+    if ":" in raw_t and len(raw_t.split(":", 1)[0].strip()) <= 36:
+        return raw_t.split(":", 1)[0].strip()
+    return raw_t
 
 
 def render_defi_event(
@@ -3616,161 +3737,96 @@ def render_defi_event(
     *,
     now_utc: datetime | None = None,
 ) -> str:
-    """DeFi Event template (BN + EN) with per-session/vault sections, per-session ⭐ equal-share highlight,
-    live countdown, on-chain estimate, and zero fake 'Not published' filler.
+    """Owner-locked MINIMAL DeFi Event card (BN + EN).
+
+    - Short, scannable, fresh Dhaka countdown (never negative or cache-frozen)
+    - Plain numbered lines for non-equal sessions
+    - Unique eye-catching divider+stars+benefit priority block ONLY for equal-share session(s)
+    - Full lock/receipt/min/eligibility/redemption details live in the Join Guide / Details screen
     """
     norm = normalize_lang(lang)
     extra = detail.get("extra_json") or {}
-    eq_scope, eq_sessions = get_defi_equal_share_sessions(event, detail, vault)
+    eq_scope, _ = get_defi_equal_share_sessions(event, detail, vault)
 
-    raw_title = str(detail.get("title") or event.get("source_event_id") or "DeFi Event").strip()
-    group1: list[str] = [f"🌐 <b>{escape(raw_title)}</b>"]
-    if eq_scope == "all":
-        group1.append(
-            "⭐ <b>সবার জন্য সমান ভাগ!</b>"
-            if norm == "bn"
-            else "⭐ <b>Equal Share for Everyone!</b>"
-        )
-    elif eq_scope == "partial" and eq_sessions:
-        eq_names = ", ".join(_clean_session_short_name(s, i) for i, s in enumerate(eq_sessions, start=1))
-        if norm == "bn":
-            lbl = (
-                f"একটি session-এ সমান ভাগ ({escape(eq_names)})"
-                if len(eq_sessions) == 1
-                else f"{to_bn_digits(len(eq_sessions))}টি session-এ সমান ভাগ ({escape(eq_names)})"
-            )
-        else:
-            lbl = (
-                f"Equal share in one session ({escape(eq_names)})"
-                if len(eq_sessions) == 1
-                else f"Equal share in {len(eq_sessions)} sessions ({escape(eq_names)})"
-            )
-        group1.append(f"ℹ️ <i>{lbl}</i>")
-
-    status_line = _build_defi_status_line(event, extra, norm, now_utc=now_utc)
-    if status_line:
-        group1.append(status_line)
-
+    title_disp = _extract_short_defi_title(detail, event)
     prize_disp = _clean_defi_prize_display(
         event.get("prize_pool_text") or detail.get("reward_text"), norm
     )
-    if prize_disp:
-        if norm == "bn":
-            group1.append(f"💰 মোট reward <b>{escape(prize_disp)}</b>")
-        else:
-            group1.append(f"💰 Total reward <b>{escape(prize_disp)}</b>")
+    lines: list[str] = [f"🌐 <b>{escape(title_disp)}</b>"]
+    status_line = _build_defi_minimal_status_line(
+        event, extra, norm, now_utc=now_utc, prize_disp=prize_disp
+    )
+    if status_line:
+        lines.append(status_line)
 
-    groups: list[list[str]] = [group1]
-
-    # Per-session / per-vault breakdown when structured sessions exist
     raw_sessions = extra.get("sessions")
     sessions = [s for s in raw_sessions if isinstance(s, dict)] if isinstance(raw_sessions, list) else []
     if sessions:
+        pending_eq_rows: list[str] = []
         for idx, sess in enumerate(sessions[:8], start=1):
-            sec = _format_defi_session_section(sess, idx, norm)
-            if sec:
-                groups.append(sec)
+            s_eq = (
+                bool(sess.get("is_equal_share"))
+                or str(sess.get("reward_mechanic") or "").strip().lower() == "equal_share"
+            )
+            if s_eq:
+                pending_eq_rows.append(
+                    _format_defi_compact_session_line(sess, idx, norm, is_equal_share=True)
+                )
+            else:
+                if pending_eq_rows:
+                    lines.extend(_build_defi_equal_share_priority_block(pending_eq_rows, norm))
+                    pending_eq_rows = []
+                lines.append(
+                    _format_defi_compact_session_line(sess, idx, norm, is_equal_share=False)
+                )
+        if pending_eq_rows:
+            lines.extend(_build_defi_equal_share_priority_block(pending_eq_rows, norm))
     else:
-        # Single-vault verified details only (omit unknown fields cleanly; never spam 'Not published')
-        v_lines: list[str] = []
-        v_name = str(extra.get("vault_name") or "").strip()
-        protocol = str(extra.get("protocol") or "").strip()
-        if v_name and protocol and protocol.lower() not in v_name.lower():
-            v_lines.append(f"🏦 <b>{escape(v_name)}</b> · {escape(protocol)}")
-        elif v_name:
-            v_lines.append(f"🏦 <b>{escape(v_name)}</b>")
-        elif protocol:
-            v_lines.append(f"🔗 <b>{escape(protocol)}</b>")
-
-        min_dep = str(extra.get("min_deposit") or "").strip()
-        dep_tok = str(extra.get("deposit_token") or (vault or {}).get("deposit_token") or "").strip()
-        dep_parts: list[str] = []
-        if min_dep:
-            dep_parts.append(
-                f"🪙 কমপক্ষে <b>{escape(min_dep)}</b>"
-                if norm == "bn"
-                else f"🪙 Min <b>{escape(min_dep)}</b>"
-            )
-        elif dep_tok:
-            dep_parts.append(f"🪙 <b>{escape(dep_tok)}</b>")
+        # Single-vault compact summary
+        v_name = str(extra.get("vault_name") or extra.get("protocol") or title_disp).strip()
+        min_part = _format_defi_min_deposit_plus(
+            str(extra.get("min_deposit") or ""),
+            str(extra.get("deposit_token") or (vault or {}).get("deposit_token") or ""),
+        )
         apy = str(extra.get("apy") or "").strip()
-        if apy:
-            dep_parts.append(f"📈 APY: <b>{escape(apy)}</b>")
-        if dep_parts:
-            v_lines.append(" · ".join(dep_parts))
+        parts: list[str] = [escape(v_name)]
+        if min_part:
+            parts.append(escape(min_part))
+        if prize_disp and not status_line:
+            parts.append(escape(prize_disp))
+        if eq_scope == "all":
+            row_txt = f"⭐1️⃣ {' · '.join(parts)}"
+            lines.extend(_build_defi_equal_share_priority_block([row_txt], norm))
+        else:
+            if apy:
+                parts.append(f"APY {escape(apy)}")
+            elif str(extra.get("reward_mechanic") or "").strip().lower() == "apr_boost":
+                parts.append("Boosted APR")
+            if len(parts) > 1 or extra.get("vault_name"):
+                lines.append(f"1️⃣ {' · '.join(parts)}")
 
-        lock_p = str(extra.get("lock_period") or "").strip()
-        if lock_p:
-            v_lines.append(
-                f"🔒 {t(norm, 'label_hold_lock')}: <b>{escape(lock_p)}</b>"
-            )
-        redemp = str(extra.get("redemption_rules") or "").strip()
-        if redemp:
-            v_lines.append(f"⏳ {t(norm, 'label_redemption')}: {escape(redemp)}")
-        if v_lines:
-            groups.append(v_lines)
-
-    # Receipt token & On-chain participant stats (strictly labelled as on-chain estimate)
-    chain_lines: list[str] = []
-    if vault and vault.get("receipt_token"):
-        token_name = str(extra.get("receipt_token_symbol") or "").strip()
-        name_part = f"{escape(token_name)} — " if token_name else ""
-        chain_lines.append(
-            f"🧾 <b>{t(norm, 'label_receipt_token')}:</b> "
-            f"{name_part}<code>{escape(str(vault['receipt_token']))}</code> "
-            f"({vault.get('receipt_decimals')} decimals)"
-        )
-    elif extra.get("receipt_token_symbol") and not sessions:
-        chain_lines.append(
-            f"🧾 <b>{t(norm, 'label_receipt_token')}:</b> <b>{escape(str(extra['receipt_token_symbol']))}</b>"
-        )
-
+    # Compact on-chain estimate ONLY when live mint events exist
     if vault and onchain_stats and onchain_stats.get("mint_events", 0) > 0:
         uniq = int(onchain_stats["unique_participants"])
-        mints = int(onchain_stats["mint_events"])
-        receipt_sym = extra.get("receipt_token_symbol") or "receipt tokens"
-        total_minted = format_decimal(onchain_stats["total_minted"], max_decimals=6)
-        chain_lines.append(
-            f"👥 <b>{t(norm, 'label_participants')}:</b> <b>{uniq:,}</b> unique wallets "
-            f"({mints:,} mints)\n"
-            f"  <i>({escape(t(norm, 'onchain_estimate_label'))})</i>"
-        )
-        chain_lines.append(
-            f"📊 <b>{t(norm, 'label_total_deposited')}:</b> <b>{total_minted} {escape(receipt_sym)}</b>"
-        )
-        if onchain_stats.get("estimated_reward_per_person") is not None:
-            est = format_decimal(onchain_stats["estimated_reward_per_person"], max_decimals=2)
-            chain_lines.append(
-                f"🎁 <b>{t(norm, 'label_est_reward_per_user')}:</b> <b>~${est} USD</b>"
-            )
-        chain_lines.append(escape(t(norm, "defi_caveats")))
-    elif vault:
-        chain_lines.append(
-            f"👥 <b>{t(norm, 'label_participants')}:</b> {escape(t(norm, 'onchain_not_available'))}"
-        )
+        est_raw = onchain_stats.get("estimated_reward_per_person")
+        est_lbl = escape(t(norm, "onchain_estimate_label"))
+        if norm == "bn":
+            oc_line = f"👥 {uniq:,} ওয়ালেট <i>({est_lbl})</i>"
+            if est_raw is not None:
+                oc_line += f" · ~${format_decimal(est_raw, max_decimals=2)}/জন"
+        else:
+            oc_line = f"👥 {uniq:,} wallets <i>({est_lbl})</i>"
+            if est_raw is not None:
+                oc_line += f" · ~${format_decimal(est_raw, max_decimals=2)}/user"
+        lines.append(oc_line)
 
-    if chain_lines:
-        groups.append(chain_lines)
-
-    # Non-empty how_to_join on single-vault cards + compact curated join guide if present
-    guide_group: list[str] = []
-    if not sessions:
-        how_raw = str(detail.get("how_to_join") or "").strip()
-        if how_raw and how_raw.lower() not in ("not published", "প্রকাশিত হয়নি"):
-            guide_group.append(f"📘 <b>{t(norm, 'label_how_to_subscribe')}:</b>\n{escape(how_raw)}")
-    _append_compact_join_guide(guide_group, detail, norm)
-    if guide_group:
-        groups.append([g.lstrip("\n") for g in guide_group])
-
-    # Compact risk warning + official hyperlink footer
     link_label = "অফিসিয়াল লিংক" if norm == "bn" else "Official Link"
     link_html = format_official_hyperlink(
         event.get("official_url"), norm, with_icon=True, label=link_label
     )
     risk_short = "⚠️ মূলধন সুরক্ষিত নয়" if norm == "bn" else "⚠️ Principal is NOT protected"
-    groups.append([f"{risk_short} · {link_html}"])
-
-    return "\n\n".join("\n".join(g) for g in groups if g)
+    lines.append(f"{risk_short} · {link_html}")
+    return "\n".join(lines)
 
 
 def render_defi_equal_share_notification(
@@ -3782,111 +3838,78 @@ def render_defi_equal_share_notification(
     onchain_stats: dict[str, Any] | None = None,
     now_utc: datetime | None = None,
 ) -> str:
-    """Priority BN/EN notification for Equal-Share DeFi events (names specific equal-share session when partial)."""
+    """Priority BN/EN notification for Equal-Share DeFi events using the exact locked priority block.
+
+    Highlights ONLY equal-share session(s) inside the divider+stars+benefit block;
+    never promises everyone / first-come / no conditions.
+    """
     norm = normalize_lang(lang)
     det = detail or {}
     extra = det.get("extra_json") or {}
-    title = str(det.get("title") or event.get("source_event_id") or "DeFi Event").strip()
-    eq_scope, eq_sessions = get_defi_equal_share_sessions(event, det, vault)
-
-    if eq_scope == "partial" and eq_sessions:
-        eq_names = ", ".join(
-            _clean_session_short_name(s, i) for i, s in enumerate(eq_sessions, start=1)
-        )
-        if norm == "bn":
-            hdr = f"⭐ <b>DeFi সমান ভাগ — {escape(eq_names)}</b>"
-            explain = (
-                f"✨ <b>{escape(title)}</b>-এর শুধু <b>{escape(eq_names)}</b> session-এ সবার জন্য সমান ভাগ! "
-                "(একটি session-এ সমান ভাগ; বাকি session গুলো সমান ভাগ নয়)"
-                if len(eq_sessions) == 1
-                else f"✨ <b>{escape(title)}</b>-এর শুধু <b>{escape(eq_names)}</b> session গুলোতে সবার জন্য সমান ভাগ!"
-            )
-        else:
-            hdr = f"⭐ <b>DeFi Equal Share — {escape(eq_names)}</b>"
-            explain = (
-                f"✨ Equal share in one session: only <b>{escape(eq_names)}</b> in <b>{escape(title)}</b> "
-                "splits rewards equally among qualifying participants!"
-                if len(eq_sessions) == 1
-                else f"✨ Only <b>{escape(eq_names)}</b> sessions in <b>{escape(title)}</b> offer equal share!"
-            )
-    else:
-        if norm == "bn":
-            hdr = "⭐ <b>নতুন Equal-Share DeFi ইভেন্ট — সবার জন্য সমান ভাগ!</b>"
-            explain = "✨ শর্ত পূরণ করে অংশ নিলে সবাই সমান ভাগে রিওয়ার্ড পাবে!"
-        else:
-            hdr = "⭐ <b>New Equal-Share DeFi Event — Equal Share for Everyone!</b>"
-            explain = "✨ Every qualifying participant receives an equal share of the reward pool!"
-
-    group1: list[str] = [hdr, f"🌐 <b>{escape(title)}</b>"]
-    status_line = _build_defi_status_line(event, extra, norm, now_utc=now_utc)
-    if status_line:
-        group1.append(status_line)
+    title_disp = _extract_short_defi_title(det, event)
     prize_disp = _clean_defi_prize_display(
         event.get("prize_pool_text") or det.get("reward_text"), norm
     )
-    if prize_disp:
-        group1.append(
-            f"💰 মোট reward <b>{escape(prize_disp)}</b>"
-            if norm == "bn"
-            else f"💰 Total reward <b>{escape(prize_disp)}</b>"
-        )
-    group1.append(explain)
+    eq_scope, eq_sessions = get_defi_equal_share_sessions(event, det, vault)
 
-    group2: list[str] = []
+    lines: list[str] = [f"🌐 <b>{escape(title_disp)}</b>"]
+    status_line = _build_defi_minimal_status_line(
+        event, extra, norm, now_utc=now_utc, prize_disp=prize_disp
+    )
+    if status_line:
+        lines.append(status_line)
+
     raw_sessions = extra.get("sessions")
     sessions = [s for s in raw_sessions if isinstance(s, dict)] if isinstance(raw_sessions, list) else []
+    eq_rows: list[str] = []
     if eq_scope == "partial" and eq_sessions:
-        # Highlight ONLY the equal-share session(s) with ⭐ (never star boosted-APR/proportional sessions!)
         for s_item in eq_sessions[:4]:
             orig_idx = next(
                 (i for i, orig in enumerate(sessions, start=1) if orig is s_item), 1
             )
-            sec = _format_defi_session_section(s_item, orig_idx, norm, show_session_star=True)
-            group2.extend(sec[:2])
+            eq_rows.append(
+                _format_defi_compact_session_line(s_item, orig_idx, norm, is_equal_share=True)
+            )
     elif sessions:
         for idx, sess in enumerate(sessions[:4], start=1):
-            sec = _format_defi_session_section(sess, idx, norm, show_session_star=True)
-            group2.extend(sec[:2])
-    else:
-        min_dep = str(extra.get("min_deposit") or "").strip()
-        dep_tok = str(extra.get("deposit_token") or (vault or {}).get("deposit_token") or "").strip()
-        if min_dep:
-            group2.append(
-                f"🪙 কমপক্ষে <b>{escape(min_dep)}</b>"
-                if norm == "bn"
-                else f"🪙 Min deposit: <b>{escape(min_dep)}</b>"
+            eq_rows.append(
+                _format_defi_compact_session_line(sess, idx, norm, is_equal_share=True)
             )
-        elif dep_tok:
-            group2.append(f"🪙 {escape(dep_tok)}")
+    else:
+        v_name = str(extra.get("vault_name") or extra.get("protocol") or title_disp).strip()
+        min_part = _format_defi_min_deposit_plus(
+            str(extra.get("min_deposit") or ""),
+            str(extra.get("deposit_token") or (vault or {}).get("deposit_token") or ""),
+        )
+        parts = [escape(v_name)]
+        if min_part:
+            parts.append(escape(min_part))
+        if prize_disp:
+            parts.append(escape(prize_disp))
+        eq_rows.append(f"⭐1️⃣ {' · '.join(parts)}")
+
+    lines.extend(_build_defi_equal_share_priority_block(eq_rows, norm))
 
     if vault and onchain_stats and onchain_stats.get("mint_events", 0) > 0:
         uniq = int(onchain_stats["unique_participants"])
+        est_raw = onchain_stats.get("estimated_reward_per_person")
         if norm == "bn":
-            group2.append(
-                f"👥 অংশগ্রহণকারী: <b>{to_bn_digits(f'{uniq:,}')}</b> ওয়ালেট "
-                f"<i>({escape(t(norm, 'onchain_estimate_label'))})</i>"
-            )
+            oc_line = f"👥 {to_bn_digits(f'{uniq:,}')} ওয়ালেট (অন-চেইন আনুমানিক)"
+            if est_raw is not None:
+                oc_line += f" · ~${format_decimal(est_raw, max_decimals=2)}/জন"
         else:
-            group2.append(
-                f"👥 Participants: <b>{uniq:,}</b> wallets "
-                f"<i>({escape(t(norm, 'onchain_estimate_label'))})</i>"
-            )
-        if onchain_stats.get("estimated_reward_per_person") is not None:
-            est = format_decimal(onchain_stats["estimated_reward_per_person"], max_decimals=2)
-            group2.append(
-                f"🎁 জনপ্রতি আনুমানিক: <b>~${est} USD</b>"
-                if norm == "bn"
-                else f"🎁 Est. per person: <b>~${est} USD</b>"
-            )
+            oc_line = f"👥 {uniq:,} wallets (on-chain est.)"
+            if est_raw is not None:
+                oc_line += f" · ~${format_decimal(est_raw, max_decimals=2)}/user"
+        lines.append(oc_line)
 
     link_label = "অফিসিয়াল লিংক" if norm == "bn" else "Official Link"
     link_html = format_official_hyperlink(
         event.get("official_url"), norm, with_icon=True, label=link_label
     )
     risk_short = "⚠️ মূলধন সুরক্ষিত নয়" if norm == "bn" else "⚠️ Principal is NOT protected"
-    group3 = [f"{risk_short} · {link_html}"]
-
-    return "\n\n".join("\n".join(g) for g in (group1, group2, group3) if g)
+    lines.append(f"{risk_short} · {link_html}")
+    return "\n".join(lines)
 
 
 def render_defi_equal_share_update_notification(
@@ -4428,6 +4451,48 @@ def render_event_join_guide_view(
                 lines[body_idx] = escape(raw_source[: max_body - 3].rstrip() + "...")
             lines.append("")
             lines.append(rules_block)
+
+    if event.get("event_type") == "defi":
+        np = escape(t(norm, "not_published"))
+        raw_sessions = extra.get("sessions")
+        sess_list = [s for s in raw_sessions if isinstance(s, dict)] if isinstance(raw_sessions, list) else []
+        lock_vals = [str(s.get("lock_period") or "").strip() for s in sess_list if str(s.get("lock_period") or "").strip()]
+        receipt_vals = [str(s.get("receipt_token_symbol") or "").strip() for s in sess_list if str(s.get("receipt_token_symbol") or "").strip()]
+        min_vals = [str(s.get("min_deposit") or "").strip() for s in sess_list if str(s.get("min_deposit") or "").strip()]
+        redemp_vals = [str(s.get("redemption_rules") or "").strip() for s in sess_list if str(s.get("redemption_rules") or "").strip()]
+
+        lock_disp = escape(str(extra.get("lock_period") or "").strip() or (", ".join(dict.fromkeys(lock_vals)))) if (str(extra.get("lock_period") or "").strip() or lock_vals) else np
+        receipt_disp = escape(str(extra.get("receipt_token_symbol") or "").strip() or (", ".join(dict.fromkeys(receipt_vals)))) if (str(extra.get("receipt_token_symbol") or "").strip() or receipt_vals) else np
+        min_disp = escape(str(extra.get("min_deposit") or "").strip() or (", ".join(dict.fromkeys(min_vals)))) if (str(extra.get("min_deposit") or "").strip() or min_vals) else np
+        elig_raw = str(extra.get("eligibility") or "").strip()
+        elig_disp = escape(elig_raw) if elig_raw else np
+        redemp_disp = escape(str(extra.get("redemption_rules") or "").strip() or ("; ".join(dict.fromkeys(redemp_vals)))) if (str(extra.get("redemption_rules") or "").strip() or redemp_vals) else np
+
+        lines.append("")
+        if norm == "bn":
+            lines.append("📋 <b>মূল শর্ত ও বিবরণ:</b>")
+            lines.append(f"• 🔒 লক সময়কাল: {lock_disp}")
+            lines.append(f"• 🧾 রিসিট টোকেন: {receipt_disp}")
+            lines.append(f"• 🪙 সর্বনিম্ন ডিপোজিট: {min_disp}")
+            lines.append(f"• ✅ যোগ্যতা: {elig_disp}")
+            lines.append(f"• ⏳ রিডেম্পশন সতর্কতা: {redemp_disp}")
+        else:
+            lines.append("📋 <b>Key Rules &amp; Details:</b>")
+            lines.append(f"• 🔒 Lock period: {lock_disp}")
+            lines.append(f"• 🧾 Receipt token: {receipt_disp}")
+            lines.append(f"• 🪙 Minimum deposit: {min_disp}")
+            lines.append(f"• ✅ Eligibility: {elig_disp}")
+            lines.append(f"• ⏳ Redemption warning: {redemp_disp}")
+        if sess_list:
+            for idx_s, s_it in enumerate(sess_list[:8], start=1):
+                s_nm = escape(_clean_session_short_name(s_it, idx_s))
+                s_min = escape(str(s_it.get("min_deposit") or "").strip()) or np
+                s_lock = escape(str(s_it.get("lock_period") or "").strip()) or np
+                s_rcpt = escape(str(s_it.get("receipt_token_symbol") or "").strip()) or np
+                if norm == "bn":
+                    lines.append(f"  {_session_keycap(idx_s)} <b>{s_nm}</b> — কমপক্ষে {s_min} · লক: {s_lock} · রিসিট: {s_rcpt}")
+                else:
+                    lines.append(f"  {_session_keycap(idx_s)} <b>{s_nm}</b> — Min {s_min} · Lock: {s_lock} · Receipt: {s_rcpt}")
 
     lines.append("")
     lines.append(format_official_hyperlink(event.get("official_url"), norm, with_icon=True))

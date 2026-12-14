@@ -619,6 +619,7 @@ def build_application(
             await event_service.migrate_booster_and_pre_tge_rows()
             await event_service.cleanup_ended_first_seen_rows()
             await event_service.repair_broken_defi_events(ann_checker=ann_checker)
+            await explanation_service.purge_stale_auto_guides()
 
         app.bot_data["startup_defi_repair_task"] = _attach_task_logger(
             asyncio.create_task(_staggered_startup(2.5, _startup_repairs)),
