@@ -540,7 +540,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "invalid_callback_toast": "This button is outdated or invalid.",
         "btn_prev_page": "◀️ Previous",
         "btn_next_page": "Next ▶️",
-        "scan_progress_start": "🔍 <b>Full Scan Started</b>\nChecking Spot, Web3 (DeFi + Booster), and Alpha sources…",
+        "scan_progress_start": "🔍 <b>Full Scan Started</b>\nChecking Spot, Web3 (DeFi + Booster + Pre-TGE), and Alpha sources…",
+        "scan_progress_sources_header": "🔍 <b>Full Scan in Progress</b>",
+        "scan_progress_found_so_far": "Found so far: <b>{found}</b>",
         "scan_progress_validating": "🔍 <b>Full Scan in Progress</b>\nValidating discovered events & deduplicating…",
         "scan_progress_live": "🔍 <b>Full Scan in Progress</b>\nUpdating Spot leaderboards & on-chain DeFi counts…",
         "scan_already_running": "⏳ A full scan is already running. Please wait for it to finish.",
@@ -552,6 +554,21 @@ STRINGS: dict[str, dict[str, str]] = {
             "• Newly added: <b>{added}</b>\n"
             "• Failed / invalid: <b>{invalid}</b>"
         ),
+        "scan_summary_partial_header": (
+            "⚠️ <b>Owner Full Scan Complete (Partial)</b> ({duration})\n\n"
+            "• Found: <b>{found}</b>\n"
+            "• Already in bot / skipped: <b>{skipped}</b>\n"
+            "• Newly added: <b>{added}</b>\n"
+            "• Failed / invalid: <b>{invalid}</b>"
+        ),
+        "scan_summary_all_failed_header": (
+            "❌ <b>Owner Full Scan Failed — All Sources Failed</b> ({duration})\n\n"
+            "⚠️ Could not verify live events because all checked sources failed. "
+            "Existing events are untouched — please try again later."
+        ),
+        "scan_total_cap_note": "⏱️ Scan reached the maximum total time cap; partial results collected so far were kept.",
+        "scan_section_per_source": "Per-Source Breakdown",
+        "scan_section_per_type": "Per-Type Breakdown",
         "scan_section_added": "Newly Added Events",
         "scan_section_defi": "DeFi Events Scan",
         "scan_section_invalid": "Flagged / Invalid Events",
@@ -1320,7 +1337,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "invalid_callback_toast": "এই বাটনটি পুরানো বা অবৈধ।",
         "btn_prev_page": "◀️ আগের",
         "btn_next_page": "পরের ▶️",
-        "scan_progress_start": "🔍 <b>সম্পূর্ণ স্ক্যান শুরু হয়েছে</b>\nস্পট, ওয়েব৩ (DeFi + বুস্টার) এবং আলফা সূত্র চেক করা হচ্ছে…",
+        "scan_progress_start": "🔍 <b>সম্পূর্ণ স্ক্যান শুরু হয়েছে</b>\nস্পট, ওয়েব৩ (DeFi + বুস্টার + Pre-TGE) এবং আলফা সূত্র চেক করা হচ্ছে…",
+        "scan_progress_sources_header": "🔍 <b>সম্পূর্ণ স্ক্যান চলছে</b>",
+        "scan_progress_found_so_far": "এখন পর্যন্ত পাওয়া গেছে: <b>{found}</b>",
         "scan_progress_validating": "🔍 <b>সম্পূর্ণ স্ক্যান চলছে</b>\nইভেন্টগুলো যাচাই ও ডুপ্লিকেট চেক করা হচ্ছে…",
         "scan_progress_live": "🔍 <b>সম্পূর্ণ স্ক্যান চলছে</b>\nস্পট লিডারবোর্ড ও অন-চেইন DeFi ডেটা আপডেট করা হচ্ছে…",
         "scan_already_running": "⏳ একটি সম্পূর্ণ স্ক্যান ইতিমধ্যেই চলছে। শেষ হওয়া পর্যন্ত অপেক্ষা করুন।",
@@ -1332,6 +1351,21 @@ STRINGS: dict[str, dict[str, str]] = {
             "• নতুন যোগ হয়েছে: <b>{added}</b>\n"
             "• ব্যর্থ / অবৈধ: <b>{invalid}</b>"
         ),
+        "scan_summary_partial_header": (
+            "⚠️ <b>ওনার ফুল স্ক্যান সম্পন্ন (আংশিক)</b> ({duration})\n\n"
+            "• পাওয়া গেছে: <b>{found}</b>\n"
+            "• ইতিমধ্যেই আছে / স্কিপড: <b>{skipped}</b>\n"
+            "• নতুন যোগ হয়েছে: <b>{added}</b>\n"
+            "• ব্যর্থ / অবৈধ: <b>{invalid}</b>"
+        ),
+        "scan_summary_all_failed_header": (
+            "❌ <b>ওনার ফুল স্ক্যান ব্যর্থ — সব সূত্র ব্যর্থ হয়েছে</b> ({duration})\n\n"
+            "⚠️ সবগুলো সূত্র ব্যর্থ হওয়ায় লাইভ ইভেন্ট যাচাই করা যায়নি। "
+            "আগের কোনো ইভেন্ট বদলানো বা মুছে ফেলা হয়নি — পরে আবার চেষ্টা করুন।"
+        ),
+        "scan_total_cap_note": "⏱️ স্ক্যানের সর্বোচ্চ সময়সীমা পূর্ণ হয়েছে; এর আগ পর্যন্ত পাওয়া ফলাফল সংরক্ষণ করা হয়েছে।",
+        "scan_section_per_source": "সূত্রভিত্তিক ফলাফল",
+        "scan_section_per_type": "ইভেন্ট ধরন অনুযায়ী",
         "scan_section_added": "নতুন যোগ হওয়া ইভেন্ট",
         "scan_section_defi": "DeFi ইভেন্ট স্ক্যান",
         "scan_section_invalid": "অবৈধ / রিভিউ প্রয়োজন",

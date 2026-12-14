@@ -39,7 +39,7 @@ from bot.services.error_log import ErrorLogService
 from bot.services.events import EventCandidate, EventService
 from bot.services.notify import NotificationService
 from bot.services.scanner import FullScanService, format_scan_summary
-from tests.conftest import FakeBot, FakeContext, FakeUpdate, InMemoryDatabase
+from tests.conftest import FakeBot, FakeContext, FakeUpdate, InMemoryDatabase, InMemoryStore
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 OWNER_ID = 980001
@@ -876,10 +876,10 @@ async def test_repair_existing_broken_1day_ended_rwa_earn_row_in_place_no_duplic
 
 
 def test_version_bump_v1160_and_single_schema_sql_defi_kind() -> None:
-    assert BOT_VERSION == "1.22.0"
-    assert HealthState().build_payload()["version"] == "1.22.0"
+    assert BOT_VERSION == "1.23.1"
+    assert HealthState().build_payload()["version"] == "1.23.1"
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 1.22.0" in raw_sql[:400]
+    assert "Schema Version : 1.23.1" in raw_sql[:400]
     assert raw_sql.count("'defi_equal_share_update'") == 2
 
 
@@ -1790,12 +1790,12 @@ async def test_v1210_fallback_precedence_live_wins_manual_locked_wins_and_confli
 
 
 def test_e_version_bump_1180_and_single_schema_sql() -> None:
-    assert BOT_VERSION == "1.22.0"
-    assert HealthState().build_payload()["version"] == "1.22.0"
+    assert BOT_VERSION == "1.23.1"
+    assert HealthState().build_payload()["version"] == "1.23.1"
     sql_files = list((REPO_ROOT / "db").glob("*.sql"))
     assert len(sql_files) == 1 and sql_files[0].name == "schema.sql"
     raw_sql = sql_files[0].read_text(encoding="utf-8")
-    assert "Schema Version : 1.22.0" in raw_sql[:400]
+    assert "Schema Version : 1.23.1" in raw_sql[:400]
 
 
 # ===========================================================================
@@ -1830,7 +1830,7 @@ from bot.health import HealthState
 from bot.services.error_log import ErrorLogService
 from bot.services.events import EventCandidate, EventService
 from bot.services.notify import NotificationService
-from tests.conftest import FakeBot, FakeContext, FakeUpdate, InMemoryDatabase
+from tests.conftest import FakeBot, FakeContext, FakeUpdate, InMemoryDatabase, InMemoryStore
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 _2_OWNER_ID = 990001
@@ -2203,8 +2203,8 @@ async def test_web3_booster_pre_tge_separation_migration_and_pending_review() ->
 
     # Dedicated Pre-TGE card renders cleanly in BN + EN
     det_p = await db.get_event_detail(moved["id"], "en")
-    assert "🌟 <b>Project Z Exclusive Pre-TGE" in render_event_detail(moved, det_p, "en", now_utc=NOW_REF)
-    assert "🌟 <b>Project Z Exclusive Pre-TGE" in render_event_detail(moved, det_p, "bn", now_utc=NOW_REF)
+    assert "🌱 <b>Pre-TGE — Project Z (ZZZ)</b>" in render_event_detail(moved, det_p, "en", now_utc=NOW_REF)
+    assert "🌱 <b>Pre-TGE — Project Z (ZZZ)</b>" in render_event_detail(moved, det_p, "bn", now_utc=NOW_REF)
 
     # D. Missing critical Booster fields (dates / reward / tasks) -> Pending Review (NEVER published!)
     broken_booster = EventCandidate(
@@ -2237,10 +2237,10 @@ async def test_web3_booster_pre_tge_separation_migration_and_pending_review() ->
 
 
 def test_version_bump_v1170_and_single_schema_sql_booster_and_pre_tge() -> None:
-    assert BOT_VERSION == "1.22.0"
-    assert HealthState().build_payload()["version"] == "1.22.0"
+    assert BOT_VERSION == "1.23.1"
+    assert HealthState().build_payload()["version"] == "1.23.1"
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 1.22.0" in raw_sql[:400]
+    assert "Schema Version : 1.23.1" in raw_sql[:400]
     assert raw_sql.count("'pre_tge'") >= 3
     assert raw_sql.count("'booster_slots_low'") == 2
     assert raw_sql.count("'booster_slots_full'") == 2
@@ -2640,14 +2640,14 @@ async def test_defi_nfxcf_fixture_parse_dedup_needs_review_and_owner_scan_summar
 
 
 # ---------------------------------------------------------------------------
-# Section 5 (v1.22.0): Minimal DeFi Card, Join Guide Stale Purge & Number Guard,
+# Section 5 (v1.23.0): Minimal DeFi Card, Join Guide Stale Purge & Number Guard,
 # Ended-First-Seen Skip on DeFi Detection & Zero Backlog Spam
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 async def test_v1220_minimal_defi_card_exact_bn_en_details_guide_and_fresh_countdown() -> None:
-    """v1.22.0: Exact minimal DeFi card BN + EN, per-session priority block ONLY on FALX,
+    """v1.23.0: Exact minimal DeFi card BN + EN, per-session priority block ONLY on FALX,
     Details/Join Guide preserves lock/receipt/min/eligibility/redemption (unknown -> Not published),
     and countdown/end computed fresh in Dhaka without negative values."""
     from bot.formatting import render_event_join_guide_view, strip_html_to_plain_text
@@ -2718,7 +2718,7 @@ async def test_v1220_minimal_defi_card_exact_bn_en_details_guide_and_fresh_count
 
 @pytest.mark.asyncio
 async def test_v1220_stale_join_guide_purged_regenerated_locked_preserved_and_number_mismatch_rejected() -> None:
-    """v1.22.0:
+    """v1.23.0:
     1. Unlocked stale auto guide with wrong dates (2026-12-12/13) is deleted on purge/repair and regenerated.
     2. Admin-locked guide text is NEVER deleted or overwritten even when dates/numbers change.
     3. Generated guide whose numbers/dates contradict event data is rejected & logged (never saved).
@@ -2832,7 +2832,7 @@ async def test_v1220_stale_join_guide_purged_regenerated_locked_preserved_and_nu
 
 @pytest.mark.asyncio
 async def test_v1220_defi_detection_skips_ended_first_seen_and_no_backlog_spam_on_existing() -> None:
-    """v1.22.0: Newly detected already-ended DeFi events are skipped (never added/notified/reviewed),
+    """v1.23.0: Newly detected already-ended DeFi events are skipped (never added/notified/reviewed),
     while re-scanning existing running DeFi events creates zero duplicates and zero backlog spam."""
     db = InMemoryDatabase()
     bot = FakeBot()
@@ -2903,3 +2903,326 @@ async def test_v1220_defi_detection_skips_ended_first_seen_and_no_backlog_spam_o
     assert r2.defi_added == 0
     assert len(db.store.events) == 1
     assert len(bot.sent_messages) == 0
+
+
+# ---------------------------------------------------------------------------
+# Section 6 (v1.23.0): Pre-TGE 100% — 4 Past-Format Fixtures (Pieverse, Sentio,
+# Astra Nova, Bitway), Booster+Pre-TGE Split, Minimal Card BN+EN, 4 Lifecycle
+# Alerts (Deduped/Protected/Hide+Sub), Pending Review Web3>Pre-TGE & Auto-Repair
+# ---------------------------------------------------------------------------
+
+_PRETGE_FIXTURE_PIEVERSE = (
+    "pieverse-dual-2026",
+    "Introducing Pieverse (PIEVERSE) Exclusive Pre-TGE and Booster Campaign in Binance Wallet",
+    """
+Binance Wallet is excited to launch two exclusive events with Pieverse (PIEVERSE): a Pre-TGE and a Booster Campaign!
+
+Part 1: Pieverse Pre-TGE Subscription Details
+Subscription Period: 2026-12-16 08:00 to 2026-12-16 10:00 (UTC)
+Total Raise Amount: $200,000 in BNB
+Total Token Amount: 20,000,000 PIEVERSE
+Cap per Binance Wallet user: 3 BNB
+Allocation: Tokens will be allocated on a pro-rata basis proportional to the total BNB committed. Unused BNB will be automatically refunded after subscription closes.
+Eligibility: Users with at least 61 Binance Alpha Points can participate.
+Note: Tokens will be locked and cannot be traded immediately until the project enables circulation at TGE.
+
+Part 2: Pieverse Booster Campaign
+Activity Period: 2026-12-16 10:00 to 2026-12-30 23:59 (UTC)
+Total Rewards: 30,000,000 PIEVERSE
+Quest 1: Follow Pieverse on X and verify in Binance Wallet.
+Quest 2: Complete an on-chain check-in using Binance Wallet.
+Eligibility: Users with 61+ Binance Alpha Points.
+""",
+)
+
+_PRETGE_FIXTURE_SENTIO = (
+    "sentio-swapped-2026",
+    "Binance Wallet Launches Sentio (ST) Booster Campaign and Pre-TGE",
+    """
+Join the Sentio (ST) Booster Campaign and Exclusive Pre-TGE in Binance Wallet.
+
+Booster Campaign Details:
+Period: 2026-12-17 00:00 to 2026-12-31 23:59 (UTC)
+Reward Pool: 15,000,000 ST
+Task 1: Bridge at least 10 USDC on Sentio testnet.
+
+Pre-TGE Key Details:
+Commit Period: 2026-12-17 08:00 - 10:00 (UTC)
+Total Raise: $150,000 worth of BNB
+Pre-TGE Allocation: 30,000,000 ST
+Per-User Cap: 3 BNB
+Allocated proportionally to BNB committed; excess BNB refunded automatically.
+Alpha Points threshold: 65+ Binance Alpha Points.
+Tokens are non-tradable until TGE unlock.
+""",
+)
+
+_PRETGE_FIXTURE_ASTRA_NOVA = (
+    "astra-nova-2026",
+    "Exclusive Astra Nova (RVV) Pre-Token Generation Event (Pre-TGE) & Booster Program in Binance Wallet",
+    """
+Binance Wallet presents the Astra Nova (RVV) Pre-Token Generation Event (Pre-TGE) and Booster Program.
+
+Pre-TGE Details:
+Subscription Period: 2026-12-18 06:00 to 2026-12-18 08:00 (UTC)
+Target Raise: $250,000 in BNB
+Total Token Allocation: 50,000,000 RVV
+Max commitment per user: 3 BNB
+Pro-rata allocation; unused BNB returned automatically.
+Requires 61 Binance Alpha Points.
+Tokens will be locked until TGE; claim info: tokens claimable on Binance Wallet Assets page after TGE.
+
+Booster Program Details:
+Activity Period: 2026-12-18 08:00 to 2027-01-01 23:59 (UTC)
+Prize Pool: 40,000,000 RVV
+Quest 1: Complete Astra Nova social verification in Binance Wallet.
+""",
+)
+
+_PRETGE_FIXTURE_BITWAY = (
+    "bitway-pure-2026",
+    "Binance Wallet Exclusive Pre-TGE: Bitway (BTW)",
+    """
+Participate in the Bitway (BTW) Exclusive Pre-TGE on Binance Wallet!
+
+Pre-TGE Subscription Details:
+Commit Period: 2026-12-19 08:00 to 2026-12-19 10:00 (UTC)
+Total Raise Amount: $200,000 in BNB
+Total Token Amount: 25,000,000 BTW
+Cap per user: 3 BNB
+Pro-rata distribution; unused BNB automatically refunded.
+Eligibility: 61+ Binance Alpha Points.
+Tokens will be locked and cannot be traded immediately.
+""",
+)
+
+
+@pytest.mark.asyncio
+async def test_v1230_pretge_4_past_formats_dual_split_never_mixed_and_minimal_card_bn_en() -> None:
+    """v1.23.0: All 4 past formats (Pieverse, Sentio swapped title, Astra Nova Pre-Token Generation Event,
+    Bitway pure Pre-TGE) parse cleanly, split dual Booster+Pre-TGE into separate events without mixing,
+    and render the exact minimal BN + EN Pre-TGE card."""
+    from bot.checkers.announcements import parse_announcement_to_candidates
+    from bot.formatting import render_event_detail, strip_html_to_plain_text
+
+    now_ref = datetime(2026, 12, 14, 8, 0, tzinfo=timezone.utc)
+    db = InMemoryDatabase()
+    svc = EventService(db=db)
+
+    # 1. Dual fixtures (Pieverse, Sentio swapped order, Astra Nova Pre-Token Generation Event) -> 2 separate events each!
+    for code, title, body in (_PRETGE_FIXTURE_PIEVERSE, _PRETGE_FIXTURE_SENTIO, _PRETGE_FIXTURE_ASTRA_NOVA):
+        cands = parse_announcement_to_candidates(code, title, body)
+        assert len(cands) == 2
+        types = {c.event_type for c in cands}
+        assert types == {"booster", "pre_tge"}
+        for c in cands:
+            ev, act = await svc.ingest_candidate(c, now_utc=now_ref, notify=False)
+            assert ev is not None and act == "created"
+            assert ev["needs_review"] is False
+
+    # 2. Pure Pre-TGE fixture (Bitway) -> exactly 1 pre_tge event (no fake Booster!)
+    b_code, b_title, b_body = _PRETGE_FIXTURE_BITWAY
+    bitway_cands = parse_announcement_to_candidates(b_code, b_title, b_body)
+    assert len(bitway_cands) == 1 and bitway_cands[0].event_type == "pre_tge"
+    bw_ev, bw_act = await svc.ingest_candidate(bitway_cands[0], now_utc=now_ref, notify=False)
+    assert bw_ev is not None and bw_act == "created" and bw_ev["needs_review"] is False
+
+    # Verify DB has 3 separate boosters + 4 separate pre_tge events (ZERO mixing, ZERO URL collision!)
+    pre_evs = [e for e in db.store.events.values() if e["event_type"] == "pre_tge"]
+    bst_evs = [e for e in db.store.events.values() if e["event_type"] == "booster"]
+    assert len(pre_evs) == 4
+    assert len(bst_evs) == 3
+
+    # Verify Pieverse parsed fields + minimal card BN + EN
+    pv_ev = await db.get_event_by_source("binance_announcement", "pieverse-dual-2026:pre_tge")
+    assert pv_ev is not None
+    pv_det_en = await db.get_event_detail(pv_ev["id"], "en")
+    pv_det_bn = await db.get_event_detail(pv_ev["id"], "bn")
+    assert pv_det_en is not None and pv_det_bn is not None
+    ex = pv_det_en["extra_json"]
+    assert ex["project"] == "Pieverse" and ex["token"] == "PIEVERSE"
+    assert ex["total_raise_usd"] == "$200,000" and ex["raise_asset"] == "BNB"
+    assert ex["total_tokens_text"] == "20,000,000 PIEVERSE"
+    assert ex["per_user_cap"] == "3 BNB"
+    assert ex["allocation_rule"] == "pro_rata"
+    assert ex["unused_bnb_refund"] is True
+    assert ex["alpha_points_threshold"] == 61
+    assert ex["tokens_locked"] is True
+
+    # Render card while running (commit active, 2d left)
+    run_start = now_ref - timedelta(hours=1)
+    run_end = now_ref + timedelta(days=2)
+    pv_running = {**pv_ev, "status": "running", "start_at": run_start, "end_at": run_end}
+    pv_det_bn_run = {
+        **pv_det_bn,
+        "extra_json": {
+            **pv_det_bn["extra_json"],
+            "commit_start_at": run_start.isoformat(),
+            "commit_end_at": run_end.isoformat(),
+        },
+    }
+    pv_det_en_run = {
+        **pv_det_en,
+        "extra_json": {
+            **pv_det_en["extra_json"],
+            "commit_start_at": run_start.isoformat(),
+            "commit_end_at": run_end.isoformat(),
+        },
+    }
+
+    bn_plain = strip_html_to_plain_text(render_event_detail(pv_running, pv_det_bn_run, "bn", now_utc=now_ref))
+    en_plain = strip_html_to_plain_text(render_event_detail(pv_running, pv_det_en_run, "en", now_utc=now_ref))
+    assert "🌱 Pre-TGE — Pieverse (PIEVERSE)" in bn_plain
+    assert "🟢 চলছে · শেষ হতে বাকি ২ দিন" in bn_plain
+    assert "💰 মোট তোলা হবে: $200,000 BNB-তে" in bn_plain
+    assert "🪙 মোট token: 20,000,000 PIEVERSE" in bn_plain
+    assert "👤 সর্বোচ্চ: 3 BNB · ভাগ: জমা অনুযায়ী" in bn_plain
+    assert "🎯 Alpha Points: 61+" in bn_plain
+    assert "🕐 Commit শুরু:" in bn_plain and "শেষ:" in bn_plain
+    assert "🔒 Token lock থাকবে, সাথে সাথে বিক্রি নয়" in bn_plain
+    assert "📢 অফিসিয়াল লিংক" in bn_plain
+
+    assert "🌱 Pre-TGE — Pieverse (PIEVERSE)" in en_plain
+    assert "🟢 Running · Ends in 2d" in en_plain
+    assert "💰 Total raise: $200,000 in BNB" in en_plain
+    assert "🪙 Total tokens: 20,000,000 PIEVERSE" in en_plain
+    assert "👤 Max: 3 BNB · Allocation: Pro-rata" in en_plain
+    assert "🎯 Alpha Points: 61+" in en_plain
+    assert "🕐 Commit starts:" in en_plain and "Ends:" in en_plain
+    assert "🔒 Tokens stay locked, not immediately tradable" in en_plain
+    assert "📢 Official Link" in en_plain
+
+
+@pytest.mark.asyncio
+async def test_v1230_pretge_lifecycle_4_alerts_dedupe_across_restarts_hide_sub_review_and_ended_skip() -> None:
+    """v1.23.0:
+    1. All 4 Pre-TGE notifications (new detected, commit started, commit ended, official allocation result)
+       deliver BN+EN, respect category hide + per-user Web3 subscription, are protected, and dedupe across restarts.
+    2. Missing critical fields -> Pending Review Web3 > Pre-TGE (never invented); auto-repairs when data arrives.
+    3. Ended first-seen Pre-TGE skipped (never added/notified/reviewed).
+    4. Locked BN/EN fields are never overwritten on updates; schema.sql includes all 3 Pre-TGE alert kinds.
+    """
+    from bot.checkers.announcements import parse_announcement_to_candidates
+    from bot.ui import is_protected_notification_message
+
+    store = InMemoryStore()
+    db = InMemoryDatabase(store)
+    bot = FakeBot()
+    cache = BotCache()
+    await db.ensure_owner(TEST_OWNER_ID)
+    await db.upsert_user(7401, "web3_bn")
+    await db.set_user_language(7401, "bn")
+    await db.upsert_user(7402, "web3_en")
+    await db.set_user_language(7402, "en")
+    await db.upsert_user(7403, "web3_off")
+    await db.set_user_language(7403, "en")
+    await db.set_user_category_subscription(7403, "binance_web3", False)
+
+    notifier = NotificationService(db=db, bot=bot, cache=cache, owner_telegram_id=TEST_OWNER_ID)
+    svc = EventService(db=db, notifier=notifier, cache=cache)
+
+    # 1. Ended first-seen Pre-TGE -> skipped completely (0 rows, 0 notifications!)
+    ended_now = datetime(2026, 12, 25, 0, 0, tzinfo=timezone.utc)
+    bw_cands = parse_announcement_to_candidates(*_PRETGE_FIXTURE_BITWAY)
+    ev_end_skip, act_end_skip = await svc.ingest_candidate(bw_cands[0], now_utc=ended_now, notify=True)
+    assert ev_end_skip is None and act_end_skip == "skipped_ended_new"
+    assert bot.sent_messages == []
+
+    # 2. Missing commit dates -> Pending Review Web3 > Pre-TGE (never invents dates!)
+    bad_code, bad_title, bad_body = (
+        "pretge-missing-2026",
+        "Binance Wallet Exclusive Pre-TGE: NovaPay (NVP)",
+        "Pre-TGE Details:\nTotal Raise Amount: $200,000 in BNB\nCap per user: 3 BNB\nTokens locked.",
+    )
+    bad_cands = parse_announcement_to_candidates(bad_code, bad_title, bad_body)
+    assert len(bad_cands) == 1 and bad_cands[0].event_type == "pre_tge"
+    t_before = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
+    rev_ev, rev_act = await svc.ingest_candidate(bad_cands[0], now_utc=t_before, notify=True)
+    assert rev_ev is not None and rev_act == "needs_review"
+    sec_counts = await db.count_pending_review_by_sector()
+    assert sec_counts["web3_pre_tge"] == 1
+
+    # 3. Full lifecycle of Pieverse Pre-TGE (new -> commit started -> commit ended -> official allocation)
+    bot.sent_messages.clear()
+    pv_cands = parse_announcement_to_candidates(*_PRETGE_FIXTURE_PIEVERSE)
+    pv_pre = next(c for c in pv_cands if c.event_type == "pre_tge")
+    ev, act = await svc.ingest_candidate(pv_pre, now_utc=t_before, notify=True)
+    assert ev is not None and act == "created"
+    # Alert 1: New Pre-TGE detected (7401 BN + 7402 EN; 7403 unsubscribed!)
+    assert {m["chat_id"] for m in bot.sent_messages} == {7401, 7402}
+    bn_new = next(m for m in bot.sent_messages if m["chat_id"] == 7401)
+    en_new = next(m for m in bot.sent_messages if m["chat_id"] == 7402)
+    assert "নতুন Pre-TGE — Pieverse (PIEVERSE)" in bn_new["text"]
+    assert "New Pre-TGE — Pieverse (PIEVERSE)" in en_new["text"]
+    assert is_protected_notification_message(7401, bn_new["message_id"]) is True
+
+    # Lock BN short_title to verify updates NEVER overwrite locked BN edits!
+    await db.update_event_fields(ev["id"], {"locked_fields": ["bn.short_title"]})
+    det_bn_0 = await db.get_event_detail(ev["id"], "bn")
+    await db.upsert_event_detail(ev["id"], "bn", {**det_bn_0, "short_title": "Pieverse লকড"})
+
+    # Alert 2: Commit Started (at 2026-12-16 08:05 UTC)
+    bot.sent_messages.clear()
+    t_commit_live = datetime(2026, 12, 16, 8, 5, tzinfo=timezone.utc)
+    await notifier.process_lifecycle_notifications(now_utc=t_commit_live)
+    assert {m["chat_id"] for m in bot.sent_messages} == {7401, 7402}
+    bn_start = next(m["text"] for m in bot.sent_messages if m["chat_id"] == 7401)
+    en_start = next(m["text"] for m in bot.sent_messages if m["chat_id"] == 7402)
+    assert "Pre-TGE Commit শুরু হয়েছে" in bn_start
+    assert "Pre-TGE Commit Live" in en_start
+
+    # Restart simulation (new NotificationService against same DB store) -> ZERO duplicate commit-started!
+    bot.sent_messages.clear()
+    notifier2 = NotificationService(db=InMemoryDatabase(store), bot=bot, cache=BotCache(), owner_telegram_id=TEST_OWNER_ID)
+    await notifier2.process_lifecycle_notifications(now_utc=t_commit_live + timedelta(minutes=5))
+    assert bot.sent_messages == []
+
+    # Alert 3: Commit Ended (at 2026-12-16 10:01 UTC)
+    t_commit_end = datetime(2026, 12, 16, 10, 1, tzinfo=timezone.utc)
+    await notifier2.process_lifecycle_notifications(now_utc=t_commit_end)
+    assert {m["chat_id"] for m in bot.sent_messages} == {7401, 7402}
+    bn_end = next(m["text"] for m in bot.sent_messages if m["chat_id"] == 7401)
+    en_end = next(m["text"] for m in bot.sent_messages if m["chat_id"] == 7402)
+    assert "Pre-TGE Commit শেষ হয়েছে" in bn_end and "Binance Wallet" in bn_end
+    assert "Pre-TGE Commit Ended" in en_end and "Binance Wallet" in en_end
+
+    # Restart again -> ZERO duplicate commit-ended!
+    bot.sent_messages.clear()
+    await notifier2.process_lifecycle_notifications(now_utc=t_commit_end + timedelta(minutes=5))
+    assert bot.sent_messages == []
+
+    # Alert 4: Official Allocation Result arrives in updated announcement (personal unknown -> check Wallet Assets!)
+    updated_body = _PRETGE_FIXTURE_PIEVERSE[2] + (
+        "\nPre-TGE Allocation Result:\nTotal Committed: 45,200 BNB\nOversubscribed: 142x\nTotal Participants: 18,450\n"
+    )
+    pv_upd = next(
+        c for c in parse_announcement_to_candidates("pieverse-dual-2026", _PRETGE_FIXTURE_PIEVERSE[1], updated_body)
+        if c.event_type == "pre_tge"
+    )
+    svc2 = EventService(db=InMemoryDatabase(store), notifier=notifier2, cache=BotCache())
+    await svc2.ingest_candidate(pv_upd, now_utc=t_commit_end + timedelta(minutes=10), allow_ended=True, notify=True)
+    assert {m["chat_id"] for m in bot.sent_messages} == {7401, 7402}
+    bn_alloc = next(m["text"] for m in bot.sent_messages if m["chat_id"] == 7401)
+    en_alloc = next(m["text"] for m in bot.sent_messages if m["chat_id"] == 7402)
+    assert "Pre-TGE বরাদ্দ ফলাফল" in bn_alloc and "45,200 BNB" in bn_alloc and "142x" in bn_alloc and "ব্যক্তিগত বরাদ্দ" in bn_alloc
+    assert "Pre-TGE Allocation Result" in en_alloc and "45,200 BNB" in en_alloc and "142x" in en_alloc and "Personal allocation is unknown" in en_alloc
+
+    # Re-ingest same allocation update -> ZERO duplicate allocation alert, locked BN short_title preserved!
+    bot.sent_messages.clear()
+    await svc2.ingest_candidate(pv_upd, now_utc=t_commit_end + timedelta(minutes=15), allow_ended=True, notify=True)
+    assert bot.sent_messages == []
+    det_bn_after = await db.get_event_detail(ev["id"], "bn")
+    assert det_bn_after["short_title"] == "Pieverse লকড"
+
+    # Category hide check: hiding binance_web3 suppresses public Pre-TGE alerts!
+    w3_cat = await db.get_category_by_key("binance_web3")
+    await db.set_category_visibility(int(w3_cat["id"]), False)
+    bot.sent_messages.clear()
+    st_pre = next(c for c in parse_announcement_to_candidates(*_PRETGE_FIXTURE_SENTIO) if c.event_type == "pre_tge")
+    await svc2.ingest_candidate(st_pre, now_utc=t_before, notify=True)
+    assert bot.sent_messages == []
+
+    # Verify db/schema.sql includes all 3 Pre-TGE notification kinds
+    raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
+    for kind_k in ("pre_tge_commit_started", "pre_tge_commit_ended", "pre_tge_allocation"):
+        assert f"'{kind_k}'" in raw_sql

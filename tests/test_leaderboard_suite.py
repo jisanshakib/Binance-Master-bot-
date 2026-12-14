@@ -225,7 +225,7 @@ async def test_missing_page_aborts_whole_snapshot_and_keeps_last_good_data() -> 
     en_card = render_event_detail(ev, det_en, "en", snapshot=after_fail_snap)
     assert "👥 After Top 1,000: <b>545 users</b>" in en_card
     assert "📈 Total volume: <b>$286,247</b>" in en_card
-    assert "🕐 Binance data:" in en_card and "18:00 Dhaka" in en_card and "Received" in en_card
+    assert "🕐 Data as of " in en_card and "18:00" in en_card
     assert "0 users" not in en_card
     assert "$0" not in en_card
 
@@ -403,12 +403,12 @@ async def test_hash_change_notifies_once_and_persists_across_worker_restart() ->
         assert "📈 Total volume: <b>$26,000</b>" in en_card
         assert "🎁 Per 1,000 volume: <b>~61,538 SENT</b>" in en_card
         assert "🔒 Cap: 2,000 SENT" in en_card
-        assert "🕐 Binance data:" in en_card and "23:59 Dhaka" in en_card and "Received" in en_card
+        assert "🕐 Data as of " in en_card and "23:59" in en_card
         assert "👥 Top 1,000-এর পরে: <b>৫০ জন</b>" in bn_card
         assert "📈 মোট volume: <b>$26,000</b>" in bn_card
         assert "🎁 প্রতি 1,000 volume-এ: <b>~61,538 SENT</b>" in bn_card
         assert "🔒 Cap: 2,000 SENT" in bn_card
-        assert "🕐 Binance data:" in bn_card and "23:59 Dhaka" in bn_card and "Update পেয়েছি" in bn_card
+        assert "🕐 " in bn_card and "রাত ১১:৫৯-এর হিসাব" in bn_card
         assert not SCI_NOTATION_RE.search(en_card)
         assert not SCI_NOTATION_RE.search(bn_card)
 
@@ -986,8 +986,8 @@ async def test_delay_metrics_timezone_fixture_structured_info_log_and_admin_stat
 ) -> None:
     """Verify 22:59 Dhaka (16:59 UTC) -> 23:02 Dhaka (17:02 UTC) = 180s delay, structured INFO log
     (UTC + Dhaka, zero secrets), legacy LEADERBOARD_POLL_SECONDS warning, and missing columns warning."""
-    assert BOT_VERSION == "1.22.0"
-    assert HealthState().build_payload()["version"] == "1.22.0"
+    assert BOT_VERSION == "1.23.1"
+    assert HealthState().build_payload()["version"] == "1.23.1"
     assert "leaderboard_poll_seconds" not in Settings.model_fields
 
     # Verify load_settings ignores legacy LEADERBOARD_POLL_SECONDS=3600 and records warning value
@@ -1454,10 +1454,10 @@ async def test_probe_signal_changed_runs_full_fetch_aggregates_saves_and_notifie
     bn_msg = next(m["text"] for m in bot.sent_messages if m["chat_id"] == _2_USER_BN)
     assert "👥 After Top 1,000: <b>250 users</b>" in en_msg
     assert "📈 Total volume: <b>$200,000</b>" in en_msg
-    assert "🕐 Binance data:" in en_msg and "11:59 Dhaka" in en_msg and "Received" in en_msg
+    assert "🕐 Data as of " in en_msg and "11:59" in en_msg
     assert "👥 Top 1,000-এর পরে: <b>২৫০ জন</b>" in bn_msg
     assert "📈 মোট volume: <b>$200,000</b>" in bn_msg
-    assert "🕐 Binance data:" in bn_msg and "11:59 Dhaka" in bn_msg and "Update পেয়েছি" in bn_msg
+    assert "🕐 " in bn_msg and "সকাল ১১:৫৯-এর হিসাব" in bn_msg
 
     # Card reflects latest After-1,000 numbers
     det_en = await db.get_event_detail(ev["id"], "en")
@@ -1830,8 +1830,8 @@ def _make_spot_event_and_details(
 @pytest.mark.asyncio
 async def test_locked_style_a_usdt_value_bn_en_regular_final_countdown_and_ended_with_bn_translation() -> None:
     """Verify BN & EN fixtures for leaderboard update, final update, countdown, and ended summary — including translated BN rank table!"""
-    assert BOT_VERSION == "1.22.0"
-    assert HealthState().build_payload()["version"] == "1.22.0"
+    assert BOT_VERSION == "1.23.1"
+    assert HealthState().build_payload()["version"] == "1.23.1"
 
     db = InMemoryDatabase()
     cache = BotCache()
@@ -1872,7 +1872,7 @@ async def test_locked_style_a_usdt_value_bn_en_regular_final_countdown_and_ended
     assert "📈 মোট volume: <b>$487,976</b>" in bn_reg
     assert "🎁 প্রতি 1,000 volume-এ: <b>~0.1639 BNB ≈ $148.00</b>" in bn_reg
     assert "🔒 Cap: 0.1 BNB ≈ $90.28" in bn_reg
-    assert "🕐 Binance data:" in bn_reg and "22:59 Dhaka" in bn_reg and "Update পেয়েছি" in bn_reg
+    assert "🕐 " in bn_reg and "রাত ১০:৫৯-এর হিসাব" in bn_reg
     assert "📢" in bn_reg
     assert "https://" not in strip_html_to_plain_text(bn_reg)
 
@@ -1881,7 +1881,7 @@ async def test_locked_style_a_usdt_value_bn_en_regular_final_countdown_and_ended
     assert "📈 Total volume: <b>$487,976</b>" in en_reg
     assert "🎁 Per 1,000 volume: <b>~0.1639 BNB ≈ $148.00</b>" in en_reg
     assert "🔒 Cap: 0.1 BNB ≈ $90.28" in en_reg
-    assert "🕐 Binance data:" in en_reg and "22:59 Dhaka" in en_reg and "Received" in en_reg
+    assert "🕐 Data as of " in en_reg and "22:59" in en_reg
     assert "📢" in en_reg
 
     # 2. Final Leaderboard Update (BN + EN)
@@ -2171,7 +2171,7 @@ def test_short_leaderboard_card_exact_bn_and_en_format_stats_no_raw_url_no_top1(
         "🎁 Per 1,000 volume: <b>~0.352 BNB</b>",
         "🔒 Cap: 0.1 BNB",
         "",
-        "🕐 Binance data: 07:59 Dhaka · Received 07:59",
+        "🕐 Data as of 07:59",
         f'📢 <a href="{OFFICIAL_URL}">Official Link</a>',
     ]
 
@@ -2205,7 +2205,7 @@ def test_short_leaderboard_card_exact_bn_and_en_format_stats_no_raw_url_no_top1(
         "🎁 প্রতি 1,000 volume-এ: <b>~0.352 BNB</b>",
         "🔒 Cap: 0.1 BNB",
         "",
-        "🕐 Binance data: 07:59 Dhaka · Update পেয়েছি 07:59-এ",
+        "🕐 সকাল ৭:৫৯-এর হিসাব",
         f'📢 <a href="{OFFICIAL_URL}">অফিসিয়াল লিংক</a>',
     ]
     assert "https://" not in strip_html_to_plain_text(bn_html)
@@ -2230,7 +2230,7 @@ def test_short_card_unavailable_after_1000_uses_single_honest_line_and_html_esca
         "",
         "👥 After Top 1,000: not published yet",
         "",
-        "🕐 Binance data: 20:15 Dhaka · Received 20:15",
+        "🕐 Data as of 20:15",
         "📢 Official Link",
     ]
     assert "evil.example.com" not in en_html
@@ -2245,7 +2245,7 @@ def test_short_card_unavailable_after_1000_uses_single_honest_line_and_html_esca
         "",
         "👥 Top 1,000-এর পরে: এখনো প্রকাশিত হয়নি",
         "",
-        "🕐 Binance data: 20:15 Dhaka · Update পেয়েছি 20:15-এ",
+        "🕐 রাত ৮:১৫-এর হিসাব",
         "📢 অফিসিয়াল লিংক",
     ]
 
@@ -2436,7 +2436,7 @@ async def test_auto_probe_and_manual_update_send_identical_short_template_once_p
         assert lines[5].startswith("🎁 Per 1,000 volume: <b>~")
         assert lines[6].startswith("🔒 Cap: ")
         assert lines[7] == ""
-        assert lines[8].startswith("🕐 Binance data: ") and "Dhaka · Received " in lines[8]
+        assert lines[8].startswith("🕐 Data as of ")
         assert lines[-1] == f'📢 <a href="{OFFICIAL_URL}">Official Link</a>'
         assert "topSecretUser_" not in msg
         assert "https://" not in strip_html_to_plain_text(msg)
@@ -2605,8 +2605,8 @@ async def _5__noop_sleep(_s: float) -> None:
 
 def test_legacy_leaderboard_poll_seconds_3600_cannot_hijack_5min_light_probe_and_version_146() -> None:
     """Legacy LEADERBOARD_POLL_SECONDS=3600 must NOT turn the 5-min light probe into a 60-min probe."""
-    assert BOT_VERSION == "1.22.0"
-    assert HealthState().build_payload()["version"] == "1.22.0"
+    assert BOT_VERSION == "1.23.1"
+    assert HealthState().build_payload()["version"] == "1.23.1"
 
     keys = (
         "BOT_TOKEN",
@@ -3747,13 +3747,13 @@ async def test_edit_details_leaderboard_resource_id_uses_same_guided_flow_and_ap
 
 
 # ---------------------------------------------------------------------------
-# Section 7 (v1.22.0): Anti-Stall Probe Recovery + Admin Stats Probe Telemetry
+# Section 7 (v1.23.0): Anti-Stall Probe Recovery + Admin Stats Probe Telemetry
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 async def test_v1220_transient_errors_never_stall_30min_and_client_backoff_not_escalated() -> None:
-    """v1.22.0: Transient errors (timeout/503/network) use short 1m->3m->5m backoff (never 30m/hours),
+    """v1.23.0: Transient errors (timeout/503/network) use short 1m->3m->5m backoff (never 30m/hours),
     internal HTTP client backoff is NOT escalated into a 15-30m pause, and recovery clears failure state."""
     clear_after_1000_cache()
     db = InMemoryDatabase()
@@ -3849,7 +3849,7 @@ async def test_v1220_transient_errors_never_stall_30min_and_client_backoff_not_e
 
 @pytest.mark.asyncio
 async def test_v1220_admin_stats_shows_last_probe_time_and_result_bn_and_en() -> None:
-    """v1.22.0: Admin Stats shows last leaderboard probe time & result in BN + EN (ok, stale, error)."""
+    """v1.23.0: Admin Stats shows last leaderboard probe time & result in BN + EN (ok, stale, error)."""
     clear_after_1000_cache()
     db = InMemoryDatabase()
     await db.ensure_owner(_5_OWNER_ID)

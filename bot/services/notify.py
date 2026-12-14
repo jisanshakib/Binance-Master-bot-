@@ -38,6 +38,10 @@ from bot.formatting import (
     render_defi_equal_share_update_notification,
     render_event_ended_notification,
     render_leaderboard_notification_short,
+    render_pre_tge_allocation_notification,
+    render_pre_tge_commit_ended_notification,
+    render_pre_tge_commit_started_notification,
+    render_pre_tge_new_notification,
     render_spot_countdown_alert,
     strip_html_to_plain_text,
 )
@@ -546,6 +550,10 @@ class NotificationService:
                 return render_alpha_points_details_alert(
                     event, detail, lang, price_quote=price_quote, now_utc=now_utc
                 )
+            if event.get("event_type") == "pre_tge":
+                return render_pre_tge_new_notification(
+                    event, detail, lang, now_utc=now_utc
+                )
             if event.get("event_type") == "defi":
                 vault = (
                     await self.db.get_defi_vault(event_id)
@@ -607,6 +615,80 @@ class NotificationService:
 
         return await self.broadcast(
             event, "new_event", dedupe_key, _build, subcat=subcat
+        )
+
+    async def notify_pre_tge_commit_started(
+        self,
+        event: dict[str, Any],
+        *,
+        now_utc: datetime | None = None,
+    ) -> tuple[int, int]:
+        """Notify subscribed Web3 users once when a Pre-TGE commit window starts."""
+        event_id = str(event["id"])
+        subcat = await self.db.get_subcategory(int(event["subcategory_id"]))
+
+        async def _build(lang: str) -> str:
+            detail = await self.db.get_event_detail(event_id, lang) or await self.db.get_event_detail(
+                event_id, "en"
+            )
+            return render_pre_tge_commit_started_notification(
+                event, detail, lang, now_utc=now_utc
+            )
+
+        return await self.broadcast(
+            event, "pre_tge_commit_started", "pre_tge_commit_started", _build, subcat=subcat
+        )
+
+    async def notify_pre_tge_commit_ended(
+        self,
+        event: dict[str, Any],
+        *,
+        now_utc: datetime | None = None,
+    ) -> tuple[int, int]:
+        """Notify subscribed Web3 users once when a Pre-TGE commit window ends."""
+        event_id = str(event["id"])
+        subcat = await self.db.get_subcategory(int(event["subcategory_id"]))
+
+        async def _build(lang: str) -> str:
+            detail = await self.db.get_event_detail(event_id, lang) or await self.db.get_event_detail(
+                event_id, "en"
+            )
+            return render_pre_tge_commit_ended_notification(
+                event, detail, lang, now_utc=now_utc
+            )
+
+        return await self.broadcast(
+            event, "pre_tge_commit_ended", "pre_tge_commit_ended", _build, subcat=subcat
+        )
+
+    async def notify_pre_tge_allocation(
+        self,
+        event: dict[str, Any],
+        *,
+        allocation_result: dict[str, Any] | None = None,
+    ) -> tuple[int, int]:
+        """Notify subscribed Web3 users once when official source publishes Pre-TGE allocation result."""
+        event_id = str(event["id"])
+        res = allocation_result
+        if res is None:
+            det_en = await self.db.get_event_detail(event_id, "en") or {}
+            res = (det_en.get("extra_json") or {}).get("allocation_result")
+        if not isinstance(res, dict) or not (res.get("total_committed_bnb") or res.get("oversubscription")):
+            return 0, 0
+        res_hash = str(res.get("result_hash") or hashlib.sha256(str(sorted(res.items())).encode("utf-8")).hexdigest()[:16])
+        dedupe_key = f"pre_tge_alloc:{res_hash}"
+        subcat = await self.db.get_subcategory(int(event["subcategory_id"]))
+
+        async def _build(lang: str) -> str:
+            detail = await self.db.get_event_detail(event_id, lang) or await self.db.get_event_detail(
+                event_id, "en"
+            )
+            return render_pre_tge_allocation_notification(
+                event, detail, lang, allocation_result=res
+            )
+
+        return await self.broadcast(
+            event, "pre_tge_allocation", dedupe_key, _build, subcat=subcat
         )
 
     async def notify_defi_equal_share_update(
@@ -1440,7 +1522,10 @@ class NotificationService:
 
                 if now_dt >= end_at:
                     # Send ended notification BEFORE flipping status='ended' so a transient failure retries safely
-                    if (ev_id, "ended", "ended") not in sent_keys:
+                    if event.get("event_type") == "pre_tge":
+                        if (ev_id, "pre_tge_commit_ended", "pre_tge_commit_ended") not in sent_keys:
+                            await self.notify_pre_tge_commit_ended({**event, "status": "ended"}, now_utc=now_dt)
+                    elif (ev_id, "ended", "ended") not in sent_keys:
                         await self.notify_event_ended({**event, "status": "ended"}, now_utc=now_dt)
                     updated = await self.db.update_event_fields(event["id"], {"status": "ended"})
                     if self.cache is not None:
@@ -1450,6 +1535,13 @@ class NotificationService:
                         await self._process_alpha_claim_deadline(
                             updated, (det_en or {}).get("extra_json") or {}, now_dt
                         )
+                    elif updated.get("event_type") == "pre_tge":
+                        det_en = await self.db.get_event_detail(ev_id, "en") or {}
+                        alloc_res = (det_en.get("extra_json") or {}).get("allocation_result")
+                        if isinstance(alloc_res, dict) and (
+                            alloc_res.get("total_committed_bnb") or alloc_res.get("oversubscription")
+                        ):
+                            await self.notify_pre_tge_allocation(updated, allocation_result=alloc_res)
                     continue
 
                 if event["status"] == "upcoming" and now_dt >= start_at:
@@ -1460,7 +1552,16 @@ class NotificationService:
                 if event["status"] == "running":
                     rem = end_at - now_dt
                     etype = event.get("event_type")
-                    if etype == "alpha_trading":
+                    if etype == "pre_tge":
+                        if (ev_id, "pre_tge_commit_started", "pre_tge_commit_started") not in sent_keys:
+                            await self.notify_pre_tge_commit_started(event, now_utc=now_dt)
+                        det_p = await self.db.get_event_detail(ev_id, "en") or {}
+                        alloc_res = (det_p.get("extra_json") or {}).get("allocation_result")
+                        if isinstance(alloc_res, dict) and (
+                            alloc_res.get("total_committed_bnb") or alloc_res.get("oversubscription")
+                        ):
+                            await self.notify_pre_tge_allocation(event, allocation_result=alloc_res)
+                    elif etype == "alpha_trading":
                         handled_rounds = await self._process_alpha_schedule_alerts(event, now_dt)
                         if (
                             not handled_rounds

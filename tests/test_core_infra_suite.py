@@ -1272,9 +1272,9 @@ async def test_optimizations_cache_lru_http_bypass_cache_health_and_schema_v1101
     assert hs.build_payload()["status"] == "ok"
 
     # 4. Version bump 1.10.1 + clean single db/schema.sql (no duplicate is_visible ALTERs + new hot indexes)
-    assert BOT_VERSION == "1.22.0"
+    assert BOT_VERSION == "1.23.1"
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "1.22.0" in raw_sql[:400]
+    assert "1.23.1" in raw_sql[:400]
     is_vis_alters = re.findall(
         r"ALTER\s+TABLE\s+public\.categories\s+ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+is_visible",
         raw_sql,
@@ -1584,8 +1584,8 @@ async def test_enforce_rate_limit_bn_en_single_notice_admin_exempt_owner_alert_p
 
 def test_rate_limiter_bounded_memory_and_schema_v110() -> None:
     """Verify idle eviction + hard cap keep both _buckets and _penalties strictly bounded, and db/schema.sql v1.10.0 is idempotent."""
-    assert BOT_VERSION == "1.22.0"
-    assert HealthState().build_payload()["version"] == "1.22.0"
+    assert BOT_VERSION == "1.23.1"
+    assert HealthState().build_payload()["version"] == "1.23.1"
 
     rl = RateLimiter(max_actions=20, window_seconds=60.0, max_tracked_users=40)
     t0 = datetime(2026, 12, 14, 10, 0, 0, tzinfo=timezone.utc)
@@ -1605,7 +1605,7 @@ def test_rate_limiter_bounded_memory_and_schema_v110() -> None:
     assert len(rl._penalties) == 0
 
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 1.22.0" in raw_sql
+    assert "Schema Version : 1.23.1" in raw_sql
     assert re.search(
         r"CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+public\.user_rate_penalties\b",
         raw_sql,
@@ -2158,8 +2158,8 @@ def _strip_sql_comments(sql: str) -> str:
 
 def test_single_schema_sql_contains_all_tables_columns_constraints_indexes_and_header() -> None:
     """Audit code vs db/schema.sql: every required table, column, component, and unique/dedupe index is present."""
-    assert BOT_VERSION == "1.22.0"
-    assert HealthState().build_payload()["version"] == "1.22.0"
+    assert BOT_VERSION == "1.23.1"
+    assert HealthState().build_payload()["version"] == "1.23.1"
     assert SCHEMA_PATH.exists()
 
     raw_sql = SCHEMA_PATH.read_text(encoding="utf-8")
@@ -2167,7 +2167,7 @@ def test_single_schema_sql_contains_all_tables_columns_constraints_indexes_and_h
 
     # 1. Clear owner-friendly header comment with version, date, safe re-run, no data loss
     header = "\n".join(raw_sql.splitlines()[:25])
-    assert "1.22.0" in header
+    assert "1.23.1" in header
     assert "2026-12-13" in header
     assert "Supabase" in header
     assert "NO DATA LOSS" in header or "no data loss" in header.lower()
@@ -2538,9 +2538,9 @@ def test_ptb_defaults_wiring_backoff_cap_http_status_and_version_1112() -> None:
     assert "api.telegram.org" not in safe
 
     # Version 1.11.2
-    assert BOT_VERSION == "1.22.0"
-    assert HealthState().build_payload()["version"] == "1.22.0"
-    assert "Schema Version : 1.22.0" in (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")[:400]
+    assert BOT_VERSION == "1.23.1"
+    assert HealthState().build_payload()["version"] == "1.23.1"
+    assert "Schema Version : 1.23.1" in (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")[:400]
 
 
 # ---------------------------------------------------------------------------
@@ -3606,8 +3606,8 @@ async def test_home_calculator_rejects_stale_ended_event_during_volume_input() -
 
 def test_schema_sql_includes_v150_performance_indexes_and_version() -> None:
     """Verify v1.5.0 version bump and the 3 new idempotent indexes in db/schema.sql."""
-    assert BOT_VERSION == "1.22.0"
-    assert HealthState().build_payload()["version"] == "1.22.0"
+    assert BOT_VERSION == "1.23.1"
+    assert HealthState().build_payload()["version"] == "1.23.1"
 
     sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
     for idx_name in (
@@ -3631,3 +3631,556 @@ def test_build_application_constructs_cleanly() -> None:
     )
     app = build_application(settings)
     assert app is not None
+
+
+# ===========================================================================
+# Section 9 (v1.23.1): Hardened Owner Full Scan ("Check All Events & Add")
+# ===========================================================================
+
+
+@pytest.mark.asyncio
+async def test_v1231_owner_scan_slow_announcements_succeeds_and_defaults_hardened() -> None:
+    """v1.23.1 §4.1: Per-source timeout is 60s (not 25s), total cap <= 5m, and a slow
+    Announcements source (simulated >25s, <60s) completes cleanly and ingests its events."""
+    from bot.services.scanner import (
+        DEFAULT_CMS_MAX_PAGES_PER_CATALOG,
+        DEFAULT_MAX_SOURCE_RETRIES,
+        DEFAULT_SOURCE_TIMEOUT_SECONDS,
+        DEFAULT_TOTAL_SCAN_TIMEOUT_SECONDS,
+        FullScanService,
+        format_scan_summary,
+    )
+
+    # Verify hardened production defaults (60s per source, <=5m total, <=2 retries, bounded CMS pages)
+    assert DEFAULT_SOURCE_TIMEOUT_SECONDS == 60.0
+    assert 60.0 <= DEFAULT_TOTAL_SCAN_TIMEOUT_SECONDS <= 300.0
+    assert DEFAULT_MAX_SOURCE_RETRIES == 2
+    assert DEFAULT_CMS_MAX_PAGES_PER_CATALOG == 5
+
+    db = InMemoryDatabase()
+    await db.ensure_owner(OWNER_ID)
+    svc = EventService(db=db)
+    now_ref = datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc)
+
+    cand_slow = EventCandidate(
+        source="binance_announcement",
+        source_event_id="slow-spot-2026",
+        event_type="spot_tournament",
+        start_at=now_ref - timedelta(days=1),
+        end_at=now_ref + timedelta(days=5),
+        prize_pool_text="500 BNB",
+        prize_pool_amount=Decimal("500"),
+        prize_token="BNB",
+        official_url="https://www.binance.com/en/support/announcement/detail/slow-spot-2026",
+        detail_en={
+            "title": "Binance Spot Trading Tournament Season 17",
+            "short_title": "Spot Tournament S17",
+            "how_to_join": "Trade eligible Spot pairs",
+            "reward_text": "500 BNB",
+            "rank_table_json": [
+                {"rank_label": "1st - 100th", "reward_text": "500 BNB", "amount": "500", "token": "BNB"}
+            ],
+            "extra_json": {"pairs": ["BTC/USDT"], "min_volume": "$500", "season": "Season 17"},
+        },
+    )
+
+    # Simulate a slow Announcements source (> old 25s ratio, < new 60s timeout)
+    # Using real async delay (0.18s) with scaled timeout=0.60s (100x time scale: 18s..35s equiv)
+    # PLUS verify real default scanner passes timeout=60.0 (>25s) to asyncio.wait_for!
+    captured_timeouts: list[float] = []
+    real_wait_for = asyncio.wait_for
+
+    async def _recording_wait_for(aw: Any, timeout: float | None) -> Any:
+        if timeout is not None:
+            captured_timeouts.append(float(timeout))
+        return await real_wait_for(aw, timeout=timeout)
+
+    class _SlowAnnouncementsStub:
+        async def discover_candidates(self, *, bypass_cache: bool = False) -> list[EventCandidate]:
+            await asyncio.sleep(0.05)
+            return [cand_slow]
+
+    scanner = FullScanService(
+        db=db,
+        event_service=svc,
+        checkers={"announcements": _SlowAnnouncementsStub()},
+        cooldown_seconds=0.0,
+    )
+    orig = asyncio.wait_for
+    try:
+        asyncio.wait_for = _recording_wait_for  # type: ignore[assignment]
+        rep = await scanner.run_full_scan(owner_id=OWNER_ID, now_utc=now_ref)
+    finally:
+        asyncio.wait_for = orig  # type: ignore[assignment]
+
+    assert any(t_val >= 59.0 for t_val in captured_timeouts), f"Expected 60s per-source budget, got {captured_timeouts}"
+    assert rep.status == "completed" and rep.outcome == "success"
+    assert rep.found == 1 and len(rep.newly_added) == 1
+    assert rep.failed_sources == []
+    assert any(sr.source.startswith("Binance Announcements") and sr.added == 1 for sr in rep.source_results)
+    summary_en = format_scan_summary(rep, "en")
+    summary_bn = format_scan_summary(rep, "bn")
+    assert "Per-Source Breakdown" in summary_en and "added=1" in summary_en
+    assert "সূত্রভিত্তিক ফলাফল" in summary_bn and "যোগ=1" in summary_bn
+
+
+@pytest.mark.asyncio
+async def test_v1231_owner_scan_partial_failure_keeps_other_sources_and_reports_honestly() -> None:
+    """v1.23.1 §4.2: When one source times out after retries (max 2 retries + backoff),
+    other sources' results are kept and summary shows partial success + failed reason (BN+EN)."""
+    from bot.services.scanner import FullScanService, format_scan_summary
+
+    db = InMemoryDatabase()
+    await db.ensure_owner(OWNER_ID)
+    svc = EventService(db=db)
+    now_ref = datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc)
+
+    cand_ok = EventCandidate(
+        source="binance_web3_booster",
+        source_event_id="booster-partial-1",
+        event_type="booster",
+        start_at=now_ref - timedelta(days=1),
+        end_at=now_ref + timedelta(days=5),
+        prize_pool_text="100,000 XYZ",
+        prize_pool_amount=Decimal("100000"),
+        prize_token="XYZ",
+        official_url="https://web3.binance.com/en/booster/partial-1",
+        detail_en={
+            "title": "Partial Test Booster",
+            "short_title": "Partial Booster",
+            "how_to_join": "Complete quest",
+            "extra_json": {"quests": [{"action": "Verify social", "verification": "Wallet"}]},
+        },
+    )
+
+    timeout_attempts = 0
+    backoff_sleeps: list[float] = []
+
+    async def _fake_sleep(secs: float) -> None:
+        backoff_sleeps.append(secs)
+
+    class _AlwaysTimeoutSource:
+        async def discover_candidates(self, *, bypass_cache: bool = False) -> list[EventCandidate]:
+            nonlocal timeout_attempts
+            timeout_attempts += 1
+            await asyncio.sleep(5.0)
+            return []
+
+    class _GoodBoosterSource:
+        async def discover_candidates(self, *, bypass_cache: bool = False) -> list[EventCandidate]:
+            return [cand_ok]
+
+    scanner = FullScanService(
+        db=db,
+        event_service=svc,
+        checkers={
+            "announcements": _AlwaysTimeoutSource(),
+            "booster": _GoodBoosterSource(),
+        },
+        source_timeout=0.06,
+        total_timeout=5.0,
+        max_source_retries=2,
+        retry_base_delay=0.5,
+        sleep_fn=_fake_sleep,
+        jitter_fn=lambda lo, hi: 0.05,
+        cooldown_seconds=0.0,
+    )
+    rep = await scanner.run_full_scan(owner_id=OWNER_ID, now_utc=now_ref)
+
+    # Timed-out source attempted 3 times (1 initial + 2 retries) with exponential backoff!
+    assert timeout_attempts == 3
+    assert len(backoff_sleeps) == 2
+    assert backoff_sleeps[1] > backoff_sleeps[0]
+
+    # Booster results were KEPT and ingested!
+    assert rep.outcome == "partial"
+    assert rep.found == 1 and len(rep.newly_added) == 1
+    assert len(rep.failed_sources) == 1
+    assert "timeout" in rep.failed_sources[0]["error"].lower()
+
+    en_sum = format_scan_summary(rep, "en")
+    bn_sum = format_scan_summary(rep, "bn")
+    assert "Partial" in en_sum
+    assert "Partial Test Booster" in en_sum
+    assert "existing events untouched" in en_sum.lower()
+    assert "আংশিক" in bn_sum
+    assert "আগের ইভেন্ট অপরিবর্তিত" in bn_sum
+
+
+@pytest.mark.asyncio
+async def test_v1231_owner_scan_all_sources_failed_never_claims_zero_and_keeps_existing() -> None:
+    """v1.23.1 §4.3: When ALL sources fail, scan ends inside total cap with honest all-failed
+    summary (never claims 'Found: 0' as if no events exist) and leaves existing events untouched."""
+    from bot.services.scanner import FullScanService, format_scan_summary
+
+    db = InMemoryDatabase()
+    await db.ensure_owner(OWNER_ID)
+    svc = EventService(db=db)
+    now_ref = datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc)
+
+    # Seed an existing running event that MUST remain completely untouched
+    existing_cand = EventCandidate(
+        source="binance_web3_booster",
+        source_event_id="existing-keep-1",
+        event_type="booster",
+        start_at=now_ref - timedelta(days=1),
+        end_at=now_ref + timedelta(days=4),
+        prize_pool_text="50,000 KEEP",
+        prize_pool_amount=Decimal("50000"),
+        prize_token="KEEP",
+        official_url="https://web3.binance.com/en/booster/keep-1",
+        detail_en={
+            "title": "Existing Untouched Booster",
+            "short_title": "Existing Booster",
+            "how_to_join": "Do quest",
+            "extra_json": {"quests": [{"action": "Check in", "verification": "Wallet"}]},
+        },
+    )
+    ev_keep, _ = await svc.ingest_candidate(existing_cand, now_utc=now_ref, notify=False)
+    assert ev_keep is not None
+
+    waf_attempts = 0
+
+    class _Waf202Source:
+        async def discover_candidates(self, *, bypass_cache: bool = False) -> list[EventCandidate]:
+            nonlocal waf_attempts
+            waf_attempts += 1
+            raise FetchError("HTTP 202 WAF challenge (not bypassed)", status_code=202)
+
+    class _TimeoutSource:
+        async def discover_candidates(self, *, bypass_cache: bool = False) -> list[EventCandidate]:
+            raise asyncio.TimeoutError()
+
+    scanner = FullScanService(
+        db=db,
+        event_service=svc,
+        checkers={
+            "announcements": _TimeoutSource(),
+            "booster": _Waf202Source(),
+        },
+        source_timeout=0.1,
+        total_timeout=2.0,
+        max_source_retries=2,
+        sleep_fn=lambda _: asyncio.sleep(0),
+        cooldown_seconds=0.0,
+    )
+    rep = await scanner.run_full_scan(owner_id=OWNER_ID, now_utc=now_ref)
+
+    # HTTP 202 WAF fails fast on attempt 1 (no wasted retries, zero WAF bypass!)
+    assert waf_attempts == 1
+    assert rep.outcome == "all_failed"
+    assert len(rep.failed_sources) == 2
+
+    en_sum = format_scan_summary(rep, "en")
+    bn_sum = format_scan_summary(rep, "bn")
+    assert "All Sources Failed" in en_sum
+    assert "Found: <b>0</b>" not in en_sum
+    assert "Existing events are untouched" in en_sum
+    assert "WAF" in en_sum
+    assert "সব সূত্র ব্যর্থ" in bn_sum
+    assert "পাওয়া গেছে: <b>0</b>" not in bn_sum
+
+    # Existing event in DB is 100% untouched!
+    still_there = await db.get_event(ev_keep["id"])
+    assert still_there is not None and still_there["status"] == "running" and still_there["is_hidden"] is False
+
+
+@pytest.mark.asyncio
+async def test_v1231_owner_scan_loop_guards_endless_pagination_429_retry_after_and_total_cap() -> None:
+    """v1.23.1 §4.4: Endless CMS pagination, duplicate-page loops, repeated HTTP 429 with huge
+    Retry-After, and repeated timeouts ALL terminate cleanly at their configured caps."""
+    from bot.checkers.announcements import AnnouncementChecker
+    from bot.services.scanner import FullScanService
+
+    db = InMemoryDatabase()
+    svc = EventService(db=db)
+    now_ref = datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc)
+
+    # A. Endless pagination (returns 20 brand-new items on EVERY page forever) -> stops at cms_max_pages_per_catalog=3!
+    pages_fetched: list[tuple[int, int]] = []
+
+    class _EndlessCmsHttp:
+        async def get_json(self, url: str, params: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
+            if "article/list/query" in url and params:
+                cid = int(params["catalogId"])
+                pno = int(params["pageNo"])
+                pages_fetched.append((cid, pno))
+                # Always return a full page of 20 non-matching unique articles (would loop forever without cap!)
+                return {
+                    "data": {
+                        "catalogs": [
+                            {
+                                "articles": [
+                                    {"code": f"c{cid}-p{pno}-i{i}", "title": f"System Notice #{cid}-{pno}-{i}"}
+                                    for i in range(20)
+                                ]
+                            }
+                        ]
+                    }
+                }
+            return {"data": {}}
+
+    ann_endless = AnnouncementChecker(http_client=_EndlessCmsHttp(), event_service=svc, db=db)
+    scanner_pages = FullScanService(
+        db=db,
+        event_service=svc,
+        checkers={"announcements": ann_endless},
+        cms_max_pages_per_catalog=3,
+        cms_page_size=20,
+        cooldown_seconds=0.0,
+    )
+    rep_pages = await scanner_pages.run_full_scan(owner_id=OWNER_ID, now_utc=now_ref)
+    assert rep_pages.outcome == "success"
+    # Every catalog stopped strictly at page <= 3 (never fetched page 4!)
+    assert max(pno for _, pno in pages_fetched) == 3
+    assert all(pno <= 3 for _, pno in pages_fetched)
+
+    # B. Broken pagination repeating identical page-1 articles on page 2 -> stops on page 2 (new_in_page == 0)!
+    dup_pages_fetched: list[tuple[int, int]] = []
+
+    class _DupCmsHttp:
+        async def get_json(self, url: str, params: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
+            if "article/list/query" in url and params:
+                cid = int(params["catalogId"])
+                pno = int(params["pageNo"])
+                dup_pages_fetched.append((cid, pno))
+                return {
+                    "data": {
+                        "catalogs": [
+                            {
+                                "articles": [
+                                    {"code": f"same-{cid}-{i}", "title": f"Maintenance Notice {i}"}
+                                    for i in range(20)
+                                ]
+                            }
+                        ]
+                    }
+                }
+            return {"data": {}}
+
+    ann_dup = AnnouncementChecker(http_client=_DupCmsHttp(), event_service=svc, db=db)
+    scanner_dup = FullScanService(
+        db=db,
+        event_service=svc,
+        checkers={"announcements": ann_dup},
+        cms_max_pages_per_catalog=5,
+        cms_page_size=20,
+        cooldown_seconds=0.0,
+    )
+    await scanner_dup.run_full_scan(owner_id=OWNER_ID, now_utc=now_ref)
+    assert max(pno for _, pno in dup_pages_fetched) == 2
+
+    # C. Repeated HTTP 429 with Retry-After=900s -> Retry-After capped at max_retry_after_seconds & bounded retries!
+    sleeps_429: list[float] = []
+    calls_429 = 0
+
+    async def _rec_sleep(s: float) -> None:
+        sleeps_429.append(s)
+
+    class _RateLimited429Source:
+        async def discover_candidates(self, *, bypass_cache: bool = False) -> list[EventCandidate]:
+            nonlocal calls_429
+            calls_429 += 1
+            raise FetchError("HTTP 429 Too Many Requests", status_code=429, retry_after=900.0)
+
+    scanner_429 = FullScanService(
+        db=db,
+        event_service=svc,
+        checkers={"alpha": _RateLimited429Source()},
+        source_timeout=10.0,
+        total_timeout=60.0,
+        max_source_retries=2,
+        max_retry_after_seconds=12.0,
+        sleep_fn=_rec_sleep,
+        cooldown_seconds=0.0,
+    )
+    rep_429 = await scanner_429.run_full_scan(owner_id=OWNER_ID, now_utc=now_ref)
+    assert rep_429.outcome == "all_failed"
+    assert calls_429 == 3  # 1 initial + 2 retries
+    assert sleeps_429 == [12.0, 12.0]  # strictly capped at max_retry_after_seconds (never 900s!)
+
+
+@pytest.mark.asyncio
+async def test_v1231_owner_scan_progress_protected_notifs_auth_dedup_locked_and_checkers_untouched() -> None:
+    """v1.23.1 §4.5-4.7:
+    - Live per-source progress edits happen cleanly; protected notifications NEVER deleted
+    - Public user typing button text is refused server-side
+    - Concurrent second tap refused (BN+EN) & cooldown works
+    - Re-run dedups cleanly (0 duplicate adds/notifs); ended/tombstoned/hidden stay out; locked BN preserved
+    - Automatic checker schedules/methods remain completely untouched
+    """
+    from bot.checkers.announcements import AnnouncementChecker
+    from bot.services.scanner import FullScanService, format_scan_summary
+    from bot.ui import mark_protected_notification_message
+
+    db = InMemoryDatabase()
+    bot = FakeBot()
+    cache = BotCache()
+    await db.ensure_owner(OWNER_ID)
+    await db.upsert_user(OWNER_ID, "owner")
+    await db.set_user_language(OWNER_ID, "en")
+    await db.upsert_user(7701, "public_user")
+    await db.set_user_language(7701, "en")
+
+    notifier = NotificationService(db=db, bot=bot, cache=cache, owner_telegram_id=OWNER_ID)
+    svc = EventService(db=db, notifier=notifier, cache=cache)
+    now_ref = datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc)
+
+    # Register a protected notification message ID in owner chat (must NEVER be deleted by scan progress/summary!)
+    protected_msg_id = 888001
+    mark_protected_notification_message(OWNER_ID, protected_msg_id)
+
+    # Seed existing event with admin-locked BN title, a tombstoned event, and a hidden event
+    cand_locked = EventCandidate(
+        source="binance_web3_booster",
+        source_event_id="locked-bst-1",
+        event_type="booster",
+        start_at=now_ref - timedelta(days=1),
+        end_at=now_ref + timedelta(days=5),
+        prize_pool_text="10,000 LCK",
+        prize_pool_amount=Decimal("10000"),
+        prize_token="LCK",
+        official_url="https://web3.binance.com/en/booster/locked-1",
+        detail_en={
+            "title": "Locked Booster Original",
+            "short_title": "Locked Booster",
+            "how_to_join": "Do quest",
+            "extra_json": {"quests": [{"action": "Follow", "verification": "Wallet"}]},
+        },
+    )
+    ev_locked, _ = await svc.ingest_candidate(cand_locked, now_utc=now_ref, notify=False)
+    await db.upsert_event_detail(
+        ev_locked["id"],
+        "bn",
+        {"title": "অ্যাডমিন লকড বাংলা শিরোনাম", "short_title": "লকড বুস্টার", "how_to_join": "জয়েন"},
+    )
+    await db.update_event_fields(ev_locked["id"], {"locked_fields": ["detail_bn.title"]})
+
+    await db.record_event_tombstone(
+        "binance_web3_booster",
+        "tombstoned-bst-1",
+        official_url="https://web3.binance.com/en/booster/tombstoned-1",
+        event_type="booster",
+    )
+    cand_tomb = EventCandidate(
+        source="binance_web3_booster",
+        source_event_id="tombstoned-bst-1",
+        event_type="booster",
+        start_at=now_ref - timedelta(days=1),
+        end_at=now_ref + timedelta(days=5),
+        prize_pool_text="5,000 TMB",
+        prize_pool_amount=Decimal("5000"),
+        prize_token="TMB",
+        official_url="https://web3.binance.com/en/booster/tombstoned-1",
+        detail_en={
+            "title": "Tombstoned Booster",
+            "short_title": "Tombstoned",
+            "how_to_join": "Quest",
+            "extra_json": {"quests": [{"action": "Quest", "verification": "Wallet"}]},
+        },
+    )
+    cand_ended = EventCandidate(
+        source="binance_web3_booster",
+        source_event_id="ended-new-bst-1",
+        event_type="booster",
+        start_at=now_ref - timedelta(days=10),
+        end_at=now_ref - timedelta(hours=2),
+        prize_pool_text="9,000 END",
+        prize_pool_amount=Decimal("9000"),
+        prize_token="END",
+        official_url="https://web3.binance.com/en/booster/ended-new-1",
+        detail_en={
+            "title": "Already Ended Booster",
+            "short_title": "Ended Booster",
+            "how_to_join": "Quest",
+            "extra_json": {"quests": [{"action": "Quest", "verification": "Wallet"}]},
+        },
+    )
+    cand_new = EventCandidate(
+        source="binance_web3_booster",
+        source_event_id="fresh-new-bst-1",
+        event_type="booster",
+        start_at=now_ref - timedelta(hours=1),
+        end_at=now_ref + timedelta(days=6),
+        prize_pool_text="25,000 NEWB",
+        prize_pool_amount=Decimal("25000"),
+        prize_token="NEWB",
+        official_url="https://web3.binance.com/en/booster/fresh-new-1",
+        detail_en={
+            "title": "Fresh New Booster",
+            "short_title": "Fresh Booster",
+            "how_to_join": "Quest",
+            "extra_json": {"quests": [{"action": "Swap $5", "verification": "Wallet"}]},
+        },
+    )
+
+    progress_updates: list[dict[str, Any]] = []
+
+    async def _capture_progress(p: dict[str, Any]) -> None:
+        progress_updates.append(p)
+
+    scanner = FullScanService(
+        db=db,
+        event_service=svc,
+        checkers={
+            "announcements": FakeDiscoveryChecker([cand_locked, cand_tomb]),
+            "booster": FakeDiscoveryChecker([cand_ended, cand_new]),
+        },
+        cooldown_seconds=30.0,
+    )
+    ctx = FakeContext(
+        bot,
+        {"db": db, "cache": cache, "event_service": svc, "notifier": notifier, "scanner": scanner},
+    )
+
+    # Public user typing exact button text -> refused server-side (routed back to public menu, starts nothing!)
+    u_pub = FakeUpdate(7701, text="🔍 Check All Events & Add")
+    await admin_handlers.handle_admin_action(u_pub, ctx, {}, {"action": "adm_scan_all"})
+    assert "Full Scan" not in u_pub.effective_message.replies[0]["text"]
+    assert await db.get_event_by_source("binance_web3_booster", "fresh-new-bst-1") is None
+    assert len(bot.sent_messages) == 0
+
+    # Owner runs full scan -> live per-source progress updates + protected notification untouched!
+    await admin_handlers.admin_command(FakeUpdate(OWNER_ID, text="/admin"), ctx)
+    r_scan = await tap_button(OWNER_ID, "🔍 Check All Events & Add", ctx)
+    assert "Fresh New Booster" in r_scan["text"]
+    assert "Per-Source Breakdown" in r_scan["text"]
+    # Protected notification was NEVER deleted
+    assert (OWNER_ID, protected_msg_id) not in getattr(bot, "deleted_messages", [])
+    # Locked BN title preserved untouched
+    bn_locked = await db.get_event_detail(ev_locked["id"], "bn")
+    assert bn_locked is not None and bn_locked["title"] == "অ্যাডমিন লকড বাংলা শিরোনাম"
+    # Ended & tombstoned were NOT added
+    assert await db.get_event_by_source("binance_web3_booster", "tombstoned-bst-1") is None
+    assert await db.get_event_by_source("binance_web3_booster", "ended-new-bst-1") is None
+    # Public user notified exactly once for Fresh New Booster
+    notifs_run1 = [m for m in bot.sent_messages if m["chat_id"] == 7701 and "Fresh New Booster" in m["text"]]
+    assert len(notifs_run1) == 1
+
+    # Re-run after cooldown expires -> 0 newly added, 0 duplicate notifications, progress callback fires per source!
+    scanner._last_finished_monotonic = 0.0
+    rep2 = await scanner.run_full_scan(owner_id=OWNER_ID, now_utc=now_ref, on_progress=_capture_progress)
+    assert rep2.status == "completed" and len(rep2.newly_added) == 0
+    assert any(len(p["completed_sources"]) >= 2 for p in progress_updates)
+    notifs_run2 = [m for m in bot.sent_messages if m["chat_id"] == 7701 and "Fresh New Booster" in m["text"]]
+    assert len(notifs_run2) == 1  # zero duplicates!
+
+    # Concurrent second tap -> refused in BOTH EN and BN
+    slow_scanner = FullScanService(
+        db=db,
+        event_service=svc,
+        checkers={"announcements": FakeDiscoveryChecker([], delay=0.15)},
+        cooldown_seconds=0.0,
+    )
+    t1 = asyncio.create_task(slow_scanner.run_full_scan(owner_id=OWNER_ID, now_utc=now_ref))
+    await asyncio.sleep(0.02)
+    r_busy = await slow_scanner.run_full_scan(owner_id=OWNER_ID, now_utc=now_ref)
+    await t1
+    assert r_busy.status == "already_running"
+    assert "already running" in format_scan_summary(r_busy, "en").lower()
+    assert "ইতিমধ্যেই চলছে" in format_scan_summary(r_busy, "bn")
+
+    # Proof automatic checker class/methods are untouched
+    assert hasattr(AnnouncementChecker, "run_once")
+    assert hasattr(AnnouncementChecker, "discover_candidates")
+

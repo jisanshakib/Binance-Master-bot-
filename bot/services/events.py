@@ -627,9 +627,13 @@ def validate_event_candidate(
         if bool(extra_en.get("dates_missing")) and not any(
             "start and end timestamps" in e.lower() for e in errors
         ):
-            errors.append("Pre-TGE event requires verified start and end timestamps")
+            errors.append("Pre-TGE event requires verified commit start and end timestamps")
         prize_clean = str(candidate.prize_pool_text or "").strip().lower()
-        if (not prize_clean or prize_clean in ("not published", "প্রকাশিত হয়নি")) and not extra_en.get("token"):
+        has_raise = bool(str(extra_en.get("total_raise_text") or extra_en.get("total_raise_usd") or "").strip())
+        has_tokens = bool(str(extra_en.get("total_tokens_text") or "").strip()) or (
+            bool(prize_clean) and prize_clean not in ("not published", "প্রকাশিত হয়নি")
+        )
+        if not has_tokens and not has_raise and not extra_en.get("token"):
             errors.append("Pre-TGE event requires token or allocation details")
     else:
         errors.append(f"Unsupported event_type: {etype}")
@@ -820,9 +824,15 @@ class EventService:
             candidate_with_bn.source, candidate_with_bn.source_event_id
         )
         if existing is None and hasattr(self.db, "get_event_by_official_url"):
-            existing = await self.db.get_event_by_official_url(
+            url_match = await self.db.get_event_by_official_url(
                 candidate_with_bn.official_url
             )
+            # Never merge separate Booster & Pre-TGE events split from the same Binance announcement URL!
+            if url_match is not None and not (
+                {str(url_match.get("event_type") or ""), str(candidate_with_bn.event_type or "")}
+                == {"booster", "pre_tge"}
+            ):
+                existing = url_match
         if existing is None and candidate_with_bn.event_type == "defi":
             existing = await self._find_matching_defi_event(candidate_with_bn)
 
@@ -1068,6 +1078,19 @@ class EventService:
                 )
                 if changed_det:
                     self._invalidate_event_cache(existing["id"], existing.get("subcategory_id"))
+                    if (
+                        notify
+                        and self.notifier is not None
+                        and existing.get("event_type") == "pre_tge"
+                        and hasattr(self.notifier, "notify_pre_tge_allocation")
+                    ):
+                        new_alloc = (candidate_with_bn.detail_en.get("extra_json") or {}).get("allocation_result")
+                        if isinstance(new_alloc, dict) and (
+                            new_alloc.get("total_committed_bnb") or new_alloc.get("oversubscription")
+                        ):
+                            await self.notifier.notify_pre_tge_allocation(
+                                existing, allocation_result=new_alloc
+                            )
                 return existing, "unchanged"
 
             # Merge only UNLOCKED fields (§0.3)
@@ -1107,6 +1130,20 @@ class EventService:
                 await self.db.upsert_defi_vault(
                     {**candidate_with_bn.defi_vault, "event_id": updated["id"]}
                 )
+
+            if (
+                notify
+                and self.notifier is not None
+                and updated.get("event_type") == "pre_tge"
+                and hasattr(self.notifier, "notify_pre_tge_allocation")
+            ):
+                new_alloc = (candidate_with_bn.detail_en.get("extra_json") or {}).get("allocation_result")
+                if isinstance(new_alloc, dict) and (
+                    new_alloc.get("total_committed_bnb") or new_alloc.get("oversubscription")
+                ):
+                    await self.notifier.notify_pre_tge_allocation(
+                        updated, allocation_result=new_alloc
+                    )
 
             # Notification policy on update / repair:
             # - Startup silent repair passes notify=False -> zero spam notifications.
@@ -1260,7 +1297,12 @@ class EventService:
                 candidate.source, candidate.source_event_id
             )
             if existing is None and hasattr(self.db, "get_event_by_official_url"):
-                existing = await self.db.get_event_by_official_url(candidate.official_url)
+                url_match = await self.db.get_event_by_official_url(candidate.official_url)
+                if url_match is not None and not (
+                    {str(url_match.get("event_type") or ""), str(candidate.event_type or "")}
+                    == {"booster", "pre_tge"}
+                ):
+                    existing = url_match
             if existing is not None:
                 return existing
             if is_event_already_ended(candidate.end_at, now_utc=now_utc):

@@ -207,6 +207,25 @@ def _format_dhaka_24h_or_date(
     return f"{dhaka_dt.day} {dhaka_dt.strftime('%b')} {hhmm}{tz_tail}"
 
 
+def _format_dhaka_short_clock_or_date(
+    dt: datetime, today_dhaka: date, norm: str
+) -> str:
+    """Format compact Asia/Dhaka time-of-day (with short date prefix only when not today).
+
+    Same day: BN 'বিকাল ৫:৫৯', EN '17:59'
+    Other day: BN '১৪ ডিসে রাত ১১:৫৯', EN '14 Dec 23:59'
+    """
+    dhaka_dt = ensure_utc(dt).astimezone(DHAKA_TZ)
+    clock_str = format_dhaka_clock_only(dt, norm)
+    if dhaka_dt.date() == today_dhaka:
+        return clock_str
+    if norm == "bn":
+        day_bn = to_bn_digits(dhaka_dt.day)
+        mon_bn = _BN_MONTHS_SHORT[dhaka_dt.month]
+        return f"{day_bn} {mon_bn} {clock_str}"
+    return f"{dhaka_dt.day} {dhaka_dt.strftime('%b')} {clock_str}"
+
+
 def format_leaderboard_time_clarity(
     data_at: datetime | None,
     received_at: datetime | None,
@@ -218,19 +237,17 @@ def format_leaderboard_time_clarity(
     is_ended: bool = False,
     check_age_against_now: bool = True,
 ) -> list[str]:
-    """Render owner-locked leaderboard time-clarity lines (BN + EN).
+    """Render owner-locked SINGLE short Spot leaderboard time line (BN + EN).
 
-    BN:
-      🕐 Binance data: 10:59 Dhaka · Update পেয়েছি 12:01-এ
-      ℹ️ Binance leaderboard প্রায় ১ ঘণ্টা দেরিতে প্রকাশ করে
-    EN:
-      🕐 Binance data: 10:59 Dhaka · Received 12:01
-      ℹ️ Binance publishes leaderboard data about 1 hour late
+    Fresh (<= 2h old, or manual/ended):
+      BN: 🕐 বিকাল ৫:৫৯-এর হিসাব
+      EN: 🕐 Data as of 17:59
+    Late (> 2h old at render):
+      BN: 🕐 বিকাল ৫:৫৯-এর হিসাব · Binance দেরিতে দিয়েছে
+      EN: 🕐 Data as of 17:59 · Binance published late
 
-    Date is included when a timestamp's Asia/Dhaka calendar date is not today.
-    The ℹ️ explanation line is omitted when delay < 15 minutes (or admin manual entry).
-    When Binance data is > 2 hours old (and not manual/ended), displays a clear
-    stale badge (BN + EN) instead of the ~1h note.
+    Includes short Dhaka date prefix only when the stamp's Asia/Dhaka date is not today.
+    Never prints received-time or a second stale-age / ~1h warning line.
     """
     norm = normalize_lang(lang)
     d_dt = _parse_iso_or_utc_dt(data_at)
@@ -246,14 +263,13 @@ def format_leaderboard_time_clarity(
     now_dt = ensure_utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
     today_dhaka = now_dt.astimezone(DHAKA_TZ).date()
 
-    data_str = escape(_format_dhaka_24h_or_date(d_dt, today_dhaka, include_tz=True))
-    recv_str = escape(_format_dhaka_24h_or_date(r_dt, today_dhaka, include_tz=False))
+    time_str = escape(_format_dhaka_short_clock_or_date(d_dt, today_dhaka, norm))
     msuf = escape(manual_suffix) if manual_suffix else ""
 
     if norm == "bn":
-        lines = [f"🕐 Binance data: {data_str}{msuf} · Update পেয়েছি {recv_str}-এ"]
+        line = f"🕐 {time_str}-এর হিসাব{msuf}"
     else:
-        lines = [f"🕐 Binance data: {data_str}{msuf} · Received {recv_str}"]
+        line = f"🕐 Data as of {time_str}{msuf}"
 
     data_age = (now_dt - d_dt) if check_age_against_now else (r_dt - d_dt)
     if (
@@ -261,19 +277,11 @@ def format_leaderboard_time_clarity(
         and not is_ended
         and data_age > timedelta(hours=LEADERBOARD_STALE_THRESHOLD_HOURS)
     ):
-        age_str = escape(format_countdown_duration(data_age, norm))
         if norm == "bn":
-            lines.append(f"⚠️ পুরনো ডেটা (&gt;২ ঘণ্টা: {age_str} আগে)")
+            line += " · Binance দেরিতে দিয়েছে"
         else:
-            lines.append(f"⚠️ Stale data (&gt;2h old: {age_str} ago)")
-    elif not is_manual and (r_dt - d_dt) >= timedelta(
-        minutes=LEADERBOARD_DELAY_NOTE_THRESHOLD_MINUTES
-    ):
-        if norm == "bn":
-            lines.append("ℹ️ Binance leaderboard প্রায় ১ ঘণ্টা দেরিতে প্রকাশ করে")
-        else:
-            lines.append("ℹ️ Binance publishes leaderboard data about 1 hour late")
-    return lines
+            line += " · Binance published late"
+    return [line]
 
 
 def format_dhaka_event_datetime_short(
@@ -790,7 +798,7 @@ def render_leaderboard_notification_short(
         norm,
         now_utc=now_utc,
         is_ended=bool(is_final or str(event.get("status") or "").lower() == "ended"),
-        check_age_against_now=False,
+        check_age_against_now=(now_utc is not None),
     )
     if not time_lines:
         time_lines = [f"🕐 {escape(t(norm, 'not_published'))}"]
@@ -4187,6 +4195,82 @@ def render_booster_campaign(
     return "\n\n".join("\n".join(g) for g in groups if g)
 
 
+def _pre_tge_display_name(event: dict[str, Any], detail: dict[str, Any]) -> str:
+    extra = detail.get("extra_json") or {}
+    proj = str(extra.get("project") or "").strip()
+    tok = str(extra.get("token") or event.get("prize_token") or "").strip()
+    if proj:
+        proj_clean = re.sub(r"^Pre[- ]?TGE\s*[—–\-:]\s*", "", proj, flags=re.IGNORECASE).strip()
+        if tok and f"({tok.lower()})" not in proj_clean.lower():
+            return f"{proj_clean} ({tok})"
+        return proj_clean
+    raw_t = str(detail.get("short_title") or detail.get("title") or "Pre-TGE").strip()
+    cleaned = re.sub(r"^Pre[- ]?TGE\s*[—–\-:]\s*", "", raw_t, flags=re.IGNORECASE).strip()
+    cleaned = re.sub(r"\s+(?:Exclusive\s+)?Pre[- ]?TGE$", "", cleaned, flags=re.IGNORECASE).strip() or cleaned or raw_t
+    if tok and f"({tok.lower()})" not in cleaned.lower():
+        return f"{cleaned} ({tok})"
+    return cleaned
+
+
+def _pre_tge_status_line(
+    event: dict[str, Any], extra: dict[str, Any], norm: str, *, now_utc: datetime | None = None
+) -> str | None:
+    if bool(extra.get("dates_missing")):
+        return None
+    now_dt = ensure_utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
+    s_dt = _parse_iso_or_utc_dt(extra.get("commit_start_at")) or _parse_iso_or_utc_dt(event.get("start_at"))
+    e_dt = _parse_iso_or_utc_dt(extra.get("commit_end_at")) or _parse_iso_or_utc_dt(event.get("end_at"))
+    st = str(event.get("status") or "running").lower()
+
+    if st == "ended" or (e_dt is not None and now_dt >= e_dt and st != "upcoming"):
+        return "⚪ শেষ হয়েছে" if norm == "bn" else "⚪ Ended"
+    if st == "upcoming" or (s_dt is not None and now_dt < s_dt):
+        if s_dt is None:
+            return None
+        cd = escape(_format_defi_short_countdown(s_dt - now_dt, norm))
+        return (
+            f"🟡 আসন্ন · শুরু হতে বাকি {cd}"
+            if norm == "bn"
+            else f"🟡 Upcoming · Starts in {cd}"
+        )
+    if e_dt is None:
+        return None
+    cd = escape(_format_defi_short_countdown(e_dt - now_dt, norm))
+    return (
+        f"🟢 চলছে · শেষ হতে বাকি {cd}"
+        if norm == "bn"
+        else f"🟢 Running · Ends in {cd}"
+    )
+
+
+def _format_pre_tge_raise_line(extra: dict[str, Any], norm: str) -> str | None:
+    usd = str(extra.get("total_raise_usd") or "").strip()
+    asset = str(extra.get("raise_asset") or "BNB").strip()
+    raw = str(extra.get("total_raise_text") or "").strip()
+    if usd:
+        if norm == "bn":
+            return f"💰 মোট তোলা হবে: {escape(usd)} {escape(asset)}-তে"
+        return f"💰 Total raise: {escape(usd)} in {escape(asset)}"
+    if raw:
+        if norm == "bn":
+            return f"💰 মোট তোলা হবে: {escape(raw)}"
+        return f"💰 Total raise: {escape(raw)}"
+    return None
+
+
+def _format_pre_tge_cap_alloc_line(extra: dict[str, Any], norm: str) -> str | None:
+    cap = str(extra.get("per_user_cap") or "").strip()
+    alloc = str(extra.get("allocation_rule") or "").strip().lower()
+    parts: list[str] = []
+    if cap:
+        parts.append(f"👤 সর্বোচ্চ: {escape(cap)}" if norm == "bn" else f"👤 Max: {escape(cap)}")
+    if alloc == "pro_rata":
+        parts.append("ভাগ: জমা অনুযায়ী" if norm == "bn" else "Allocation: Pro-rata")
+    if not parts:
+        return None
+    return " · ".join(parts)
+
+
 def render_pre_tge_event(
     event: dict[str, Any],
     detail: dict[str, Any],
@@ -4194,48 +4278,225 @@ def render_pre_tge_event(
     *,
     now_utc: datetime | None = None,
 ) -> str:
-    """Dedicated Web3 Pre-TGE event card (strictly separate from Booster Campaigns)."""
+    """Owner-locked minimal Web3 Pre-TGE event card (BN + EN, strictly separate from Booster)."""
     norm = normalize_lang(lang)
     extra = detail.get("extra_json") or {}
-    raw_title = str(detail.get("title") or extra.get("project") or "Pre-TGE").strip()
-    hdr = raw_title if "pre-tge" in raw_title.lower() else f"Pre-TGE — {raw_title}"
+    name = _pre_tge_display_name(event, detail)
+    lines: list[str] = [f"🌱 <b>Pre-TGE — {escape(name)}</b>"]
 
-    group1: list[str] = [f"🌟 <b>{escape(hdr)}</b>"]
-    status_line = _build_defi_status_line(event, extra, norm, now_utc=now_utc)
+    status_line = _pre_tge_status_line(event, extra, norm, now_utc=now_utc)
     if status_line:
-        group1.append(status_line)
-    prize_disp = _clean_defi_prize_display(
-        detail.get("reward_text") or event.get("prize_pool_text"), norm
-    )
-    if prize_disp:
-        group1.append(
-            f"🎁 মোট বরাদ্দ: <b>{escape(prize_disp)}</b>"
+        lines.append(status_line)
+
+    raise_line = _format_pre_tge_raise_line(extra, norm)
+    if raise_line:
+        lines.append(raise_line)
+
+    tokens_txt = str(
+        extra.get("total_tokens_text") or detail.get("reward_text") or event.get("prize_pool_text") or ""
+    ).strip()
+    if tokens_txt and tokens_txt.lower() not in ("not published", "প্রকাশিত হয়নি") and tokens_txt != str(extra.get("total_raise_text") or "").strip():
+        lines.append(
+            f"🪙 মোট token: {escape(tokens_txt)}"
             if norm == "bn"
-            else f"🎁 Total allocation: <b>{escape(prize_disp)}</b>"
+            else f"🪙 Total tokens: {escape(tokens_txt)}"
         )
 
-    groups: list[list[str]] = [group1]
-    meta_lines: list[str] = []
-    if extra.get("alpha_threshold"):
-        meta_lines.append(
-            f"🎯 {t(norm, 'label_alpha_threshold_join')}: <b>{escape(str(extra['alpha_threshold']))}</b>"
-        )
-    if extra.get("tge_date"):
-        meta_lines.append(f"📅 TGE: <b>{escape(str(extra['tge_date']))}</b>")
-    if extra.get("unlock_date"):
-        meta_lines.append(f"🔓 {t(norm, 'label_unlock_date')}: <b>{escape(str(extra['unlock_date']))}</b>")
-    if extra.get("vesting"):
-        meta_lines.append(f"🔒 {t(norm, 'label_vesting')}: {escape(str(extra['vesting']))}")
-    if meta_lines:
-        groups.append(meta_lines)
+    cap_line = _format_pre_tge_cap_alloc_line(extra, norm)
+    if cap_line:
+        lines.append(cap_line)
 
-    how_raw = str(detail.get("how_to_join") or "").strip()
-    if how_raw and how_raw.lower() not in ("not published", "প্রকাশিত হয়নি"):
-        groups.append([f"📘 <b>{t(norm, 'label_how_to_claim')}:</b>\n{escape(how_raw)}"])
+    alpha_raw = str(extra.get("alpha_threshold") or "").strip()
+    if not alpha_raw and extra.get("alpha_points_threshold") is not None:
+        alpha_raw = f"{int(extra['alpha_points_threshold'])}+"
+    if alpha_raw and alpha_raw.lower() not in ("not published", "প্রকাশিত হয়নি"):
+        clean_ap = re.sub(r"\s*Alpha\s+Points.*$", "", alpha_raw, flags=re.IGNORECASE).strip()
+        lines.append(f"🎯 Alpha Points: {escape(clean_ap or alpha_raw)}")
+
+    s_dt = _parse_iso_or_utc_dt(extra.get("commit_start_at")) or _parse_iso_or_utc_dt(event.get("start_at"))
+    e_dt = _parse_iso_or_utc_dt(extra.get("commit_end_at")) or _parse_iso_or_utc_dt(event.get("end_at"))
+    if s_dt is not None and e_dt is not None and not extra.get("dates_missing"):
+        s_dh = escape(format_dhaka_event_datetime_short(s_dt, norm))
+        e_dh = escape(format_dhaka_event_datetime_short(e_dt, norm))
+        if norm == "bn":
+            lines.append(f"🕐 Commit শুরু: {s_dh} · শেষ: {e_dh}")
+        else:
+            lines.append(f"🕐 Commit starts: {s_dh} · Ends: {e_dh}")
+
+    alloc_res = extra.get("allocation_result")
+    if isinstance(alloc_res, dict) and (alloc_res.get("total_committed_bnb") or alloc_res.get("oversubscription")):
+        res_parts: list[str] = []
+        if alloc_res.get("total_committed_bnb"):
+            lbl_c = "মোট জমা" if norm == "bn" else "Total committed"
+            res_parts.append(f"{lbl_c}: {escape(str(alloc_res['total_committed_bnb']))}")
+        if alloc_res.get("oversubscription"):
+            res_parts.append(f"Oversubscribed: {escape(str(alloc_res['oversubscription']))}")
+        if res_parts:
+            lines.append(f"📊 {' · '.join(res_parts)}")
+
+    if extra.get("tokens_locked") or extra.get("vesting"):
+        lines.append(
+            "🔒 Token lock থাকবে, সাথে সাথে বিক্রি নয়"
+            if norm == "bn"
+            else "🔒 Tokens stay locked, not immediately tradable"
+        )
 
     link_label = "অফিসিয়াল লিংক" if norm == "bn" else "Official Link"
-    groups.append([format_official_hyperlink(event.get("official_url"), norm, with_icon=True, label=link_label)])
-    return "\n\n".join("\n".join(g) for g in groups if g)
+    lines.append(format_official_hyperlink(event.get("official_url"), norm, with_icon=True, label=link_label))
+    return "\n".join(lines)
+
+
+def render_pre_tge_new_notification(
+    event: dict[str, Any],
+    detail: dict[str, Any] | None,
+    lang: str,
+    *,
+    now_utc: datetime | None = None,
+) -> str:
+    """Notification 1: New Pre-TGE detected (BN + EN)."""
+    norm = normalize_lang(lang)
+    det = detail or {}
+    card = render_pre_tge_event(event, det, norm, now_utc=now_utc)
+    name = _pre_tge_display_name(event, det)
+    new_hdr = (
+        f"🌱 <b>নতুন Pre-TGE — {escape(name)}</b>"
+        if norm == "bn"
+        else f"🌱 <b>New Pre-TGE — {escape(name)}</b>"
+    )
+    parts = card.splitlines()
+    if parts:
+        parts[0] = new_hdr
+    return "\n".join(parts)
+
+
+def render_pre_tge_commit_started_notification(
+    event: dict[str, Any],
+    detail: dict[str, Any] | None,
+    lang: str,
+    *,
+    now_utc: datetime | None = None,
+) -> str:
+    """Notification 2: Pre-TGE Commit Started (BN + EN)."""
+    norm = normalize_lang(lang)
+    det = detail or {}
+    extra = det.get("extra_json") or {}
+    name = _pre_tge_display_name(event, det)
+    now_dt = ensure_utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
+    e_dt = _parse_iso_or_utc_dt(extra.get("commit_end_at")) or _parse_iso_or_utc_dt(event.get("end_at"))
+
+    lines: list[str] = [
+        f"🟢 <b>Pre-TGE Commit শুরু হয়েছে — {escape(name)}</b>"
+        if norm == "bn"
+        else f"🟢 <b>Pre-TGE Commit Live — {escape(name)}</b>"
+    ]
+    cap_line = _format_pre_tge_cap_alloc_line(extra, norm)
+    if cap_line:
+        if extra.get("unused_bnb_refund"):
+            cap_line += " (অব্যবহৃত BNB ফেরত)" if norm == "bn" else " (unused BNB refunded)"
+        lines.append(cap_line)
+    alpha_raw = str(extra.get("alpha_threshold") or "").strip()
+    if not alpha_raw and extra.get("alpha_points_threshold") is not None:
+        alpha_raw = f"{int(extra['alpha_points_threshold'])}+"
+    if alpha_raw:
+        clean_ap = re.sub(r"\s*Alpha\s+Points.*$", "", alpha_raw, flags=re.IGNORECASE).strip()
+        lines.append(f"🎯 Alpha Points: {escape(clean_ap or alpha_raw)}")
+    if e_dt is not None:
+        e_dh = escape(format_dhaka_event_datetime_short(e_dt, norm))
+        cd = escape(_format_defi_short_countdown(e_dt - now_dt, norm)) if e_dt > now_dt else ""
+        if norm == "bn":
+            tail = f" (বাকি {cd})" if cd else ""
+            lines.append(f"🕐 Commit শেষ: {e_dh} Dhaka{tail}")
+        else:
+            tail = f" ({cd} left)" if cd else ""
+            lines.append(f"🕐 Commit ends: {e_dh} Dhaka{tail}")
+    if extra.get("tokens_locked") or extra.get("vesting"):
+        lines.append(
+            "🔒 Token lock থাকবে, সাথে সাথে বিক্রি নয়"
+            if norm == "bn"
+            else "🔒 Tokens stay locked, not immediately tradable"
+        )
+    link_label = "অফিসিয়াল লিংক" if norm == "bn" else "Official Link"
+    lines.append(format_official_hyperlink(event.get("official_url"), norm, with_icon=True, label=link_label))
+    return "\n".join(lines)
+
+
+def render_pre_tge_commit_ended_notification(
+    event: dict[str, Any],
+    detail: dict[str, Any] | None,
+    lang: str,
+    *,
+    now_utc: datetime | None = None,
+) -> str:
+    """Notification 3: Pre-TGE Commit Ended (BN + EN)."""
+    _ = now_utc
+    norm = normalize_lang(lang)
+    det = detail or {}
+    extra = det.get("extra_json") or {}
+    name = _pre_tge_display_name(event, det)
+    e_dt = _parse_iso_or_utc_dt(extra.get("commit_end_at")) or _parse_iso_or_utc_dt(event.get("end_at"))
+
+    lines: list[str] = [
+        f"⚪ <b>Pre-TGE Commit শেষ হয়েছে — {escape(name)}</b>"
+        if norm == "bn"
+        else f"⚪ <b>Pre-TGE Commit Ended — {escape(name)}</b>"
+    ]
+    if e_dt is not None:
+        e_dh = escape(format_dhaka_event_datetime_short(e_dt, norm))
+        lines.append(f"🕐 শেষ হয়েছে: {e_dh} Dhaka" if norm == "bn" else f"🕐 Ended: {e_dh} Dhaka")
+    lines.append(
+        "ℹ️ অব্যবহৃত BNB ফেরত ও নিজের বরাদ্দ দেখতে Binance Wallet > Assets চেক করুন।"
+        if norm == "bn"
+        else "ℹ️ Check Binance Wallet > Assets for your unused BNB refund and allocation."
+    )
+    link_label = "অফিসিয়াল লিংক" if norm == "bn" else "Official Link"
+    lines.append(format_official_hyperlink(event.get("official_url"), norm, with_icon=True, label=link_label))
+    return "\n".join(lines)
+
+
+def render_pre_tge_allocation_notification(
+    event: dict[str, Any],
+    detail: dict[str, Any] | None,
+    lang: str,
+    *,
+    allocation_result: dict[str, Any] | None = None,
+) -> str:
+    """Notification 4: Pre-TGE Official Allocation Result (total only; personal allocation unknown -> check Wallet Assets)."""
+    norm = normalize_lang(lang)
+    det = detail or {}
+    extra = det.get("extra_json") or {}
+    res = allocation_result or extra.get("allocation_result") or {}
+    name = _pre_tge_display_name(event, det)
+
+    lines: list[str] = [
+        f"📊 <b>Pre-TGE বরাদ্দ ফলাফল — {escape(name)}</b>"
+        if norm == "bn"
+        else f"📊 <b>Pre-TGE Allocation Result — {escape(name)}</b>"
+    ]
+    stat_parts: list[str] = []
+    if res.get("total_committed_bnb"):
+        lbl_c = "মোট জমা" if norm == "bn" else "Total committed"
+        stat_parts.append(f"💰 {lbl_c}: <b>{escape(str(res['total_committed_bnb']))}</b>")
+    if res.get("oversubscription"):
+        stat_parts.append(f"Oversubscribed: <b>{escape(str(res['oversubscription']))}</b>")
+    if res.get("total_participants"):
+        lbl_p = "অংশগ্রহণকারী" if norm == "bn" else "Participants"
+        stat_parts.append(f"👥 {lbl_p}: <b>{escape(str(res['total_participants']))}</b>")
+    if stat_parts:
+        lines.append(" · ".join(stat_parts))
+    lines.append(
+        "ℹ️ ব্যক্তিগত বরাদ্দ বট জানে না — নিজের বরাদ্দ দেখতে Binance Wallet > Assets চেক করুন।"
+        if norm == "bn"
+        else "ℹ️ Personal allocation is unknown — check Binance Wallet > Assets for your share."
+    )
+    if extra.get("tokens_locked") or extra.get("vesting"):
+        lines.append(
+            "🔒 Token lock থাকবে, সাথে সাথে বিক্রি নয়"
+            if norm == "bn"
+            else "🔒 Tokens stay locked, not immediately tradable"
+        )
+    link_label = "অফিসিয়াল লিংক" if norm == "bn" else "Official Link"
+    lines.append(format_official_hyperlink(event.get("official_url"), norm, with_icon=True, label=link_label))
+    return "\n".join(lines)
 
 
 def render_booster_slots_low_notification(

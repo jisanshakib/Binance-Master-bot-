@@ -59,7 +59,7 @@ from bot.services.events import (
     validate_event_candidate,
 )
 from bot.services.gemini import format_gemini_failure_message
-from bot.services.scanner import format_scan_summary
+from bot.services.scanner import format_scan_progress, format_scan_summary
 from bot.services.prices import format_price_source_label
 from bot.ui import (
     load_user_session,
@@ -3801,31 +3801,60 @@ async def _owner_scan_all(
         )
         return
 
+    rem_cd = (
+        scanner.cooldown_remaining_seconds()
+        if hasattr(scanner, "cooldown_remaining_seconds")
+        else 0
+    )
+    if rem_cd > 0:
+        await show_screen(
+            update,
+            context,
+            screen="adm_scan_done",
+            text=t(lang, "scan_cooldown", seconds=rem_cd),
+            rows=[[back_lbl, panel_lbl]],
+            button_map={back_lbl: {"action": "adm_menu"}, panel_lbl: {"action": "adm_menu"}},
+            lang=lang,
+        )
+        return
+
     progress_msg = await send_transient_screen(
         update,
         context,
         t(lang, "scan_progress_start"),
         parse_mode=ParseMode.HTML,
     )
+    last_progress_text = t(lang, "scan_progress_start")
 
-    async def _progress(stage: str) -> None:
-        key = {
-            "spot_alpha_web3": "scan_progress_start",
-            "validating": "scan_progress_validating",
-            "live_data": "scan_progress_live",
-        }.get(stage, "scan_progress_start")
-        if progress_msg is not None and hasattr(progress_msg, "edit_text"):
-            try:
-                await progress_msg.edit_text(
-                    text=t(lang, key),
-                    parse_mode=ParseMode.HTML,
-                    disable_web_page_preview=True,
-                )
-            except Exception:  # noqa: BLE001
-                pass
+    async def _on_progress(progress_payload: dict[str, Any]) -> None:
+        nonlocal last_progress_text
+        if progress_msg is None or not hasattr(progress_msg, "edit_text"):
+            return
+        new_text = format_scan_progress(progress_payload, lang)
+        if not new_text or new_text == last_progress_text:
+            return
+        try:
+            await progress_msg.edit_text(
+                text=new_text,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
+            last_progress_text = new_text
+        except Exception:  # noqa: BLE001
+            pass
 
-    report = await scanner.run_full_scan(owner_id=user_id, progress_cb=_progress)
-    summary_text = format_scan_summary(report, lang)
+    try:
+        report = await scanner.run_full_scan(
+            owner_id=user_id, on_progress=_on_progress
+        )
+        summary_text = format_scan_summary(report, lang)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Owner full scan unexpected failure: %s", exc)
+        summary_text = (
+            "❌ <b>ওনার ফুল স্ক্যান ব্যর্থ হয়েছে</b>\nআগের কোনো ইভেন্ট বদলানো হয়নি — পরে আবার চেষ্টা করুন।"
+            if lang == "bn"
+            else "❌ <b>Owner Full Scan Failed</b>\nExisting events are untouched — please try again later."
+        )
     await show_screen(
         update,
         context,

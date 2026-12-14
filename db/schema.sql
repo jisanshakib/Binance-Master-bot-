@@ -1,7 +1,7 @@
 -- ============================================================================
 -- Binance Events Telegram Bot — ONE Complete Database SQL File (db/schema.sql)
 -- ============================================================================
--- Schema Version : 1.22.0
+-- Schema Version : 1.23.1
 -- Last Updated   : 2026-12-14 (baseline 2026-12-13)
 --
 -- WHAT THIS FILE IS (Simple Guide):
@@ -163,7 +163,8 @@ CREATE TABLE IF NOT EXISTS public.notifications_log (
             'alpha_round_start', 'alpha_mult_drop', 'alpha_round_end', 'alpha_claim_deadline',
             'alpha_claim_live', 'alpha_claim_phase', 'alpha_claim_ending',
             'defi_equal_share_update',
-            'booster_slots_low', 'booster_slots_full', 'booster_claim_ending'
+            'booster_slots_low', 'booster_slots_full', 'booster_claim_ending',
+            'pre_tge_commit_started', 'pre_tge_commit_ended', 'pre_tge_allocation'
         )
     ),
     dedupe_key text,
@@ -391,7 +392,8 @@ ALTER TABLE public.notifications_log
             'alpha_round_start', 'alpha_mult_drop', 'alpha_round_end', 'alpha_claim_deadline',
             'alpha_claim_live', 'alpha_claim_phase', 'alpha_claim_ending',
             'defi_equal_share_update',
-            'booster_slots_low', 'booster_slots_full', 'booster_claim_ending'
+            'booster_slots_low', 'booster_slots_full', 'booster_claim_ending',
+            'pre_tge_commit_started', 'pre_tge_commit_ended', 'pre_tge_allocation'
         )
     );
 

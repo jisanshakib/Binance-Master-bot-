@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 import logging
@@ -111,8 +112,8 @@ _CAMPAIGN_ID_URL_RE = re.compile(
 )
 PAIR_RE = re.compile(r"\b([A-Z0-9]{2,12}/(?:USDT|USDC|BTC|BNB|FDUSD|ETH|TRY|EUR))\b")
 POOL_RE = re.compile(
-    r"(?:prize\s+pool(?:\s+of)?|share(?:\s+up\s+to)?|total(?:\s+of)?|rewards?\s+of)\s+"
-    r"(?:up\s+to\s+)?(?:a\s+total\s+prize\s+pool\s+of\s+)?\$?([0-9][0-9,]*(?:\.[0-9]+)?)\s+([A-Za-z][A-Za-z0-9]{1,12})\b",
+    r"(?:(?:prize|reward)\s+pool(?:\s+of)?|total\s+rewards?(?:\s+of)?|share(?:\s+up\s+to)?|total(?:\s+of)?|rewards?\s+of)\s*(?:[:\-]\s*)?"
+    r"(?:up\s+to\s+)?(?:a\s+total\s+(?:prize|reward)\s+pool\s+of\s+)?\$?([0-9][0-9,]*(?:\.[0-9]+)?)\s+([A-Za-z][A-Za-z0-9]{1,12})\b",
     re.IGNORECASE,
 )
 _INVALID_POOL_TOKENS = frozenset(
@@ -595,6 +596,328 @@ _DEFI_ACTION_CUES = (
 )
 
 
+_PRE_TGE_SIGNAL_RE = re.compile(
+    r"\bpre[- ]?(?:tge|token\s+generation\s+event)\b", re.IGNORECASE
+)
+_SAME_DAY_TIME_RANGE_RE = re.compile(
+    r"(\d{4}-\d{2}-\d{2})\s+(\d{1,2}:\d{2})(?::(\d{2}))?\s*(?:\(?UTC\)?)?\s*"
+    r"(?:to|-|–|—|until)\s*"
+    r"(\d{1,2}:\d{2})(?::(\d{2}))?\s*(?:\(?UTC\)?)?",
+    re.IGNORECASE,
+)
+_PRE_TGE_PROJECT_TICKER_RE = re.compile(
+    r"\b([A-Z][A-Za-z0-9]+(?:\s+[A-Z][A-Za-z0-9]+){0,2})\s*\(([A-Z][A-Z0-9]{1,12})\)",
+)
+_PRE_TGE_SKIP_PROJECTS = frozenset(
+    {
+        "binance", "binance wallet", "web3", "exclusive", "pre-tge", "pre tge",
+        "booster", "campaign", "token generation event", "utc", "bnb", "usd",
+    }
+)
+_PRE_TGE_RAISE_RE = re.compile(
+    r"(?:total\s+raise(?:\s+amount)?|target\s+raise|fundraising\s+goal|raise(?:\s+up\s+to)?)\s*[:\-]?\s*"
+    r"\$?([0-9][0-9,]*(?:\.[0-9]+)?)\s*(?:USD|USDT|USDC)?\s*(?:worth\s+of\s+|in\s+)?(BNB|USDT|USDC)?",
+    re.IGNORECASE,
+)
+_PRE_TGE_TOTAL_TOKENS_RE = re.compile(
+    r"(?:total\s+token(?:\s+amount|\s+allocation|\s+supply\s+for\s+pre[- ]?tge)?|"
+    r"pre[- ]?tge\s+allocation|subscription\s+allocation)\s*[:\-]?\s*"
+    r"([0-9][0-9,]*(?:\.[0-9]+)?)\s+([A-Z][A-Z0-9]{1,12})\b",
+    re.IGNORECASE,
+)
+_PRE_TGE_CAP_RE = re.compile(
+    r"(?:cap\s+per\s+(?:binance\s+wallet\s+)?user|per[- ]user\s+cap|"
+    r"max(?:imum)?\s+(?:commit(?:ment)?|subscription|deposit)\s+(?:per\s+user|cap)?|"
+    r"up\s+to)\s*[:\-]?\s*([0-9]+(?:\.[0-9]+)?)\s*(BNB)\b",
+    re.IGNORECASE,
+)
+_PRE_TGE_PRO_RATA_RE = re.compile(
+    r"\b(?:pro[- ]?rata|proportional(?:ly)?\s+to\s+(?:the\s+)?(?:total\s+)?BNB\s+(?:committed|deposited|subscribed)|"
+    r"allocated\s+proportionally)\b",
+    re.IGNORECASE,
+)
+_PRE_TGE_REFUND_RE = re.compile(
+    r"\b(?:unused|unallocated|excess|remaining)\s+BNB\b[^\n.]{0,80}\b(?:refund(?:ed)?|return(?:ed)?)\b"
+    r"|\b(?:refund(?:ed)?|return(?:ed)?)\b[^\n.]{0,60}\b(?:unused|unallocated|excess)\s+BNB\b",
+    re.IGNORECASE,
+)
+_PRE_TGE_LOCK_RE = re.compile(
+    r"(?:tokens?\s+(?:will\s+be\s+|are\s+)?(?:locked|non[- ]?tradable|not\s+(?:immediately\s+)?tradable)|"
+    r"cannot\s+be\s+traded\s+immediately|lock[- ]?up\s+period|vesting)[^\n.]{0,160}",
+    re.IGNORECASE,
+)
+_PRE_TGE_CLAIM_RE = re.compile(
+    r"(?:claim(?:ing)?\s+(?:info|time|period|starts?|opens?|tokens?)|"
+    r"tokens?\s+(?:will\s+be\s+)?(?:credited|distributed|claimable))[^\n.]{0,160}",
+    re.IGNORECASE,
+)
+_PRE_TGE_ALLOC_COMMITTED_RE = re.compile(
+    r"(?:total\s+(?:BNB\s+)?(?:committed|subscribed|deposited)|final\s+(?:BNB\s+)?committed)\s*[:\-]?\s*"
+    r"([0-9][0-9,]*(?:\.[0-9]+)?)\s*BNB\b",
+    re.IGNORECASE,
+)
+_PRE_TGE_ALLOC_OVERSUB_RE = re.compile(
+    r"(?:oversubscribed(?:\s+by)?|oversubscription(?:\s+rate)?)\s*[:\-]?\s*"
+    r"([0-9][0-9,]*(?:\.[0-9]+)?\s*(?:x|%))",
+    re.IGNORECASE,
+)
+_PRE_TGE_ALLOC_PARTICIPANTS_RE = re.compile(
+    r"(?:total\s+(?:pre[- ]?tge\s+)?participants|participating\s+users)\s*[:\-]?\s*([0-9][0-9,]*)",
+    re.IGNORECASE,
+)
+
+
+def _has_pre_tge_signal(title: str, body: str) -> bool:
+    t_low = title.lower()
+    b_low = body.lower()
+    combined = f"{t_low} {b_low}"
+    if not _PRE_TGE_SIGNAL_RE.search(combined):
+        return False
+    if "alpha points" in t_low and not any(
+        k in combined for k in ("binance wallet", "web3", "bnb", "commit", "subscription cap", "total raise")
+    ):
+        return False
+    return any(
+        k in combined
+        for k in ("binance wallet", "web3", "bnb", "subscribe", "commit", "total raise", "pre-tge", "pre-token generation")
+    )
+
+
+def has_dual_booster_and_pre_tge(title: str, body: str) -> bool:
+    """Return True when ONE Binance announcement bundles BOTH Booster Campaign AND Pre-TGE."""
+    combined = f"{title}\n{body}".lower()
+    has_booster = "booster" in combined and any(
+        k in combined for k in ("binance wallet", "web3", "quest", "task", "campaign", "program", "airdrop")
+    )
+    return has_booster and _has_pre_tge_signal(title, body)
+
+
+def _split_booster_and_pre_tge_sections(body: str) -> tuple[str, str]:
+    """Split a combined Booster + Pre-TGE announcement into (booster_text, pre_tge_text) cleanly."""
+    lines = body.splitlines()
+    booster_lines: list[str] = []
+    pre_tge_lines: list[str] = []
+    shared_lines: list[str] = []
+    current = "shared"
+
+    for ln in lines:
+        s = ln.strip()
+        low = s.lower()
+        is_heading = (
+            bool(s)
+            and len(s) <= 110
+            and (
+                s.endswith(":")
+                or bool(re.match(r"^(?:#+\s*|\d+[.)]\s*|part\s+\d+|section\s+\d+|how\s+to\s+participate|key\s+details)", low))
+                or (
+                    ("pre-tge" in low or "pre-token generation" in low or "booster" in low)
+                    and len(s.split()) <= 14
+                )
+            )
+        )
+        if is_heading:
+            has_p = bool(_PRE_TGE_SIGNAL_RE.search(low)) or "subscription details" in low or "commit period" in low
+            has_b = "booster" in low
+            if has_p and not has_b:
+                current = "pre_tge"
+            elif has_b and not has_p:
+                current = "booster"
+            elif any(k in low for k in ("terms & conditions", "terms and conditions", "disclaimer", "note:")):
+                current = "shared"
+        if current == "pre_tge":
+            pre_tge_lines.append(ln)
+        elif current == "booster":
+            booster_lines.append(ln)
+        else:
+            shared_lines.append(ln)
+
+    b_text = "\n".join(booster_lines).strip()
+    p_text = "\n".join(pre_tge_lines).strip()
+    return (b_text or body), (p_text or body)
+
+
+def _extract_pre_tge_window(text: str) -> tuple[datetime | None, datetime | None]:
+    """Extract (commit_start_utc, commit_end_utc) from Pre-TGE section text."""
+    m_full = PERIOD_RANGE_RE.search(text)
+    if m_full:
+        s_dt = parse_utc_datetime(m_full.group(1))
+        e_dt = parse_utc_datetime(m_full.group(2))
+        if s_dt and e_dt and s_dt < e_dt:
+            return s_dt, e_dt
+    m_same = _SAME_DAY_TIME_RANGE_RE.search(text)
+    if m_same:
+        d_part = m_same.group(1)
+        s_hm = m_same.group(2)
+        s_sec = m_same.group(3)
+        e_hm = m_same.group(4)
+        e_sec = m_same.group(5)
+        s_dt = parse_utc_datetime(f"{d_part} {s_hm}" + (f":{s_sec}" if s_sec else ""))
+        e_dt = parse_utc_datetime(f"{d_part} {e_hm}" + (f":{e_sec}" if e_sec else ""))
+        if s_dt and e_dt and s_dt < e_dt:
+            return s_dt, e_dt
+    ranges = _extract_defi_date_ranges(text)
+    if ranges:
+        return ranges[0]
+    return None, None
+
+
+def _extract_pre_tge_project_and_token(title: str, body: str) -> tuple[str, str | None]:
+    """Extract clean (project_name, token_symbol) e.g. ('Pieverse', 'PIEVERSE')."""
+    for src_txt in (title, body[:1200]):
+        for m in _PRE_TGE_PROJECT_TICKER_RE.finditer(src_txt):
+            proj = m.group(1).strip()
+            tok = m.group(2).strip().upper()
+            if tok in ("UTC", "BNB", "USD", "USDT", "USDC", "TGE", "APR", "APY"):
+                continue
+            proj_clean = re.sub(
+                r"^(?:Introducing|Binance\s+Wallet(?:\s+Launches)?|Exclusive|Launch(?:ing|es)?|With|Join|Participate\s+in)\s+",
+                "",
+                proj,
+                flags=re.IGNORECASE,
+            ).strip()
+            if proj_clean and proj_clean.lower() not in _PRE_TGE_SKIP_PROJECTS:
+                return proj_clean, tok
+
+    p_m = re.search(r"(?:Project|Token)\s+Name\s*[:\-]\s*([A-Za-z0-9][A-Za-z0-9 \-]{1,36})", body, re.IGNORECASE)
+    t_m = re.search(r"(?:Token\s+)?(?:Symbol|Ticker)\s*[:\-]\s*\$?([A-Z][A-Z0-9]{1,12})\b", body, re.IGNORECASE)
+    proj_val = p_m.group(1).strip() if p_m else ""
+    tok_val = t_m.group(1).strip().upper() if t_m else None
+    if proj_val:
+        return proj_val, tok_val
+    t_clean = re.sub(
+        r"^(?:Introducing|Binance\s+Wallet(?:\s+Exclusive|\s+Launches)?|Exclusive)\s+",
+        "",
+        title,
+        flags=re.IGNORECASE,
+    )
+    t_clean = re.split(
+        r"\b(?:Pre[- ]?TGE|Pre[- ]?Token|Booster|Campaign|in\s+Binance)\b",
+        t_clean,
+        maxsplit=1,
+        flags=re.IGNORECASE,
+    )[0].strip(" :—–-()")
+    return (t_clean or title[:32].strip()), tok_val
+
+
+def parse_pre_tge_fields(
+    title: str,
+    section_body: str,
+    full_body: str,
+) -> dict[str, Any]:
+    """Parse all verified Web3 Pre-TGE fields from official announcement text (never invents missing fields)."""
+    project, token = _extract_pre_tge_project_and_token(title, f"{section_body}\n{full_body}")
+    commit_start, commit_end = _extract_pre_tge_window(section_body)
+    if (commit_start is None or commit_end is None) and section_body == full_body:
+        commit_start, commit_end = _extract_pre_tge_window(full_body)
+
+    total_raise_usd: str | None = None
+    raise_asset: str | None = None
+    total_raise_text: str | None = None
+    m_raise = _PRE_TGE_RAISE_RE.search(section_body) or _PRE_TGE_RAISE_RE.search(full_body)
+    if m_raise:
+        amt_str = m_raise.group(1).strip()
+        asset = (m_raise.group(2) or "BNB").strip().upper()
+        total_raise_usd = f"${amt_str}"
+        raise_asset = asset
+        total_raise_text = f"${amt_str} in {asset}"
+
+    total_tokens_text: str | None = None
+    total_tokens_amount: Decimal | None = None
+    m_tok = _PRE_TGE_TOTAL_TOKENS_RE.search(section_body) or _PRE_TGE_TOTAL_TOKENS_RE.search(full_body)
+    if m_tok:
+        tok_num_s = m_tok.group(1).strip()
+        tok_sym = m_tok.group(2).strip().upper()
+        if tok_sym not in _INVALID_POOL_TOKENS:
+            if not token:
+                token = tok_sym
+            total_tokens_text = f"{tok_num_s} {tok_sym}"
+            try:
+                total_tokens_amount = Decimal(tok_num_s.replace(",", ""))
+            except InvalidOperation:
+                total_tokens_amount = None
+    elif token:
+        m_tok2 = re.search(
+            rf"([0-9][0-9,]*(?:\.[0-9]+)?)\s+{re.escape(token)}\b",
+            section_body,
+            re.IGNORECASE,
+        )
+        if m_tok2:
+            total_tokens_text = f"{m_tok2.group(1)} {token}"
+            try:
+                total_tokens_amount = Decimal(m_tok2.group(1).replace(",", ""))
+            except InvalidOperation:
+                total_tokens_amount = None
+
+    per_user_cap: str | None = None
+    m_cap = _PRE_TGE_CAP_RE.search(section_body) or _PRE_TGE_CAP_RE.search(full_body)
+    if m_cap:
+        per_user_cap = f"{m_cap.group(1).strip()} {m_cap.group(2).strip().upper()}"
+
+    is_pro_rata = bool(_PRE_TGE_PRO_RATA_RE.search(section_body) or _PRE_TGE_PRO_RATA_RE.search(full_body))
+    unused_bnb_refund = bool(_PRE_TGE_REFUND_RE.search(section_body) or _PRE_TGE_REFUND_RE.search(full_body))
+
+    thresh_m = re.search(
+        r"(?:at\s+least|>=?|minimum\s+of|require[sd]?\s+|threshold\s*[:\-]?\s*)?(\d{1,4})\+?\s*(?:Binance\s+)?Alpha\s+Points",
+        section_body,
+        re.IGNORECASE,
+    ) or re.search(
+        r"(?:at\s+least|>=?|minimum\s+of|require[sd]?\s+|threshold\s*[:\-]?\s*)?(\d{1,4})\+?\s*(?:Binance\s+)?Alpha\s+Points",
+        full_body,
+        re.IGNORECASE,
+    )
+    alpha_pts_num = int(thresh_m.group(1)) if thresh_m else None
+    alpha_threshold = f"{alpha_pts_num}+" if alpha_pts_num is not None else None
+
+    lock_m = _PRE_TGE_LOCK_RE.search(section_body) or _PRE_TGE_LOCK_RE.search(full_body)
+    lock_text = lock_m.group(0).strip() if lock_m else None
+    tokens_locked = bool(lock_m) or bool(
+        re.search(r"\b(?:locked|non[- ]?tradable|not\s+tradable)\b", section_body, re.IGNORECASE)
+    )
+
+    claim_m = _PRE_TGE_CLAIM_RE.search(section_body) or _PRE_TGE_CLAIM_RE.search(full_body)
+    claim_info = claim_m.group(0).strip() if claim_m else None
+    tge_m = re.search(r"(?:TGE(?:\s+date)?|listing\s+time)\s*[:\-]\s*([^\n.]{4,80})", section_body, re.IGNORECASE)
+    tge_date = tge_m.group(1).strip() if tge_m else None
+
+    alloc_committed_m = _PRE_TGE_ALLOC_COMMITTED_RE.search(section_body) or _PRE_TGE_ALLOC_COMMITTED_RE.search(full_body)
+    alloc_oversub_m = _PRE_TGE_ALLOC_OVERSUB_RE.search(section_body) or _PRE_TGE_ALLOC_OVERSUB_RE.search(full_body)
+    alloc_part_m = _PRE_TGE_ALLOC_PARTICIPANTS_RE.search(section_body) or _PRE_TGE_ALLOC_PARTICIPANTS_RE.search(full_body)
+    allocation_result: dict[str, Any] | None = None
+    if alloc_committed_m or alloc_oversub_m:
+        committed_bnb = f"{alloc_committed_m.group(1).strip()} BNB" if alloc_committed_m else None
+        oversub = alloc_oversub_m.group(1).strip() if alloc_oversub_m else None
+        participants_s = alloc_part_m.group(1).strip() if alloc_part_m else None
+        res_sig = f"{committed_bnb or ''}|{oversub or ''}|{participants_s or ''}"
+        allocation_result = {
+            "total_committed_bnb": committed_bnb,
+            "oversubscription": oversub,
+            "total_participants": participants_s,
+            "result_hash": hashlib.sha256(res_sig.encode("utf-8")).hexdigest()[:16],
+        }
+
+    return {
+        "project": project,
+        "token": token,
+        "commit_start_at": commit_start,
+        "commit_end_at": commit_end,
+        "total_raise_usd": total_raise_usd,
+        "raise_asset": raise_asset,
+        "total_raise_text": total_raise_text,
+        "total_tokens_text": total_tokens_text,
+        "total_tokens_amount": total_tokens_amount,
+        "per_user_cap": per_user_cap,
+        "allocation_rule": "pro_rata" if is_pro_rata else None,
+        "unused_bnb_refund": unused_bnb_refund,
+        "alpha_points_threshold": alpha_pts_num,
+        "alpha_threshold": alpha_threshold,
+        "tokens_locked": tokens_locked,
+        "vesting": lock_text,
+        "claim_info": claim_info,
+        "tge_date": tge_date,
+        "allocation_result": allocation_result,
+    }
+
+
 def classify_announcement(title: str, body: str) -> str | None:
     """Classify an official Binance announcement strictly into our 5 types (§3, §4)."""
     t_low = title.lower()
@@ -617,19 +940,16 @@ def classify_announcement(title: str, body: str) -> str | None:
     ):
         return "alpha_trading"
 
-    # 3. Booster Campaign (Web3 — Booster ONLY, never mixes pure Pre-TGE)
+    # 3. Booster Campaign (Web3 — when dual Booster+Pre-TGE, parse_announcement_to_candidates splits BOTH!)
     if "booster" in t_low and any(
         k in combined for k in ("binance wallet", "web3", "pre-tge", "alpha points", "campaign", "airdrop")
     ):
         return "booster"
 
-    # 3B. Web3 Pre-TGE (Web3 — Pre-TGE ONLY, strictly separate from Booster)
-    if (
-        re.search(r"\bpre[- ]?tge\b", t_low)
-        and "booster" not in t_low
-        and any(k in combined for k in ("binance wallet", "web3", "tge", "subscribe", "bnb"))
-        and "alpha points" not in t_low
-    ):
+    # 3B. Web3 Pre-TGE (Web3 — Pre-TGE / Pre-Token Generation Event ONLY, strictly separate from Booster)
+    if _PRE_TGE_SIGNAL_RE.search(t_low) and "booster" not in t_low and _has_pre_tge_signal(title, body):
+        return "pre_tge"
+    if not body and _PRE_TGE_SIGNAL_RE.search(t_low) and "alpha points" not in t_low:
         return "pre_tge"
 
     # 4. Alpha Points Events (Alpha): Airdrop / TGE / Pre-TGE / Alpha Box / Claim
@@ -647,6 +967,10 @@ def classify_announcement(title: str, body: str) -> str | None:
         )
     ):
         return "alpha_points"
+
+    # Body-level pure Pre-TGE (when title omitted 'Pre-TGE' but body has Pre-TGE + commit/BNB cap)
+    if body and _has_pre_tge_signal(title, body) and "booster" not in combined:
+        return "pre_tge"
 
     # Exclusions to prevent CEX Simple Earn / maintenance / listing / gacha false positives
     if any(excl in t_low for excl in _NON_DEFI_TITLE_EXCLUSIONS):
@@ -1989,27 +2313,54 @@ def parse_announcement_to_candidate(
         }
 
     elif event_type == "pre_tge":
-        thresh_m = re.search(r"(\d{1,4})\s*(?:Binance\s+)?Alpha\s+Points", body, re.IGNORECASE)
-        vest_m = re.search(r"(?:vesting|lock-?up)[^\n.]{0,160}", body, re.IGNORECASE)
-        tge_m = re.search(r"(?:TGE(?:\s+date)?|listing)\s*[:\-]?\s*([^\n.]{4,80})", body, re.IGNORECASE)
+        pf = parse_pre_tge_fields(title, body, body)
+        if pf["commit_start_at"] is not None and pf["commit_end_at"] is not None:
+            start_at = pf["commit_start_at"]
+            end_at = pf["commit_end_at"]
+        if pf["total_tokens_text"]:
+            prize_pool_text = pf["total_tokens_text"]
+            prize_amount = pf["total_tokens_amount"]
+            prize_token = pf["token"] or prize_token
+        elif pf["total_raise_text"] and not prize_pool_text:
+            prize_pool_text = pf["total_raise_text"]
+        proj_disp = pf["project"] or title
+        tok_disp = pf["token"] or prize_token
+        pre_short = (
+            f"{proj_disp} ({tok_disp})"
+            if tok_disp and f"({tok_disp.lower()})" not in proj_disp.lower()
+            else proj_disp
+        )
         extra_en = {
-            "project": title,
-            "token": prize_token,
-            "alpha_threshold": f"{thresh_m.group(1)}+ Alpha Points" if thresh_m else None,
-            "vesting": vest_m.group(0).strip() if vest_m else None,
+            "project": proj_disp,
+            "token": tok_disp,
+            "commit_start_at": start_at.astimezone(timezone.utc).isoformat() if isinstance(start_at, datetime) else None,
+            "commit_end_at": end_at.astimezone(timezone.utc).isoformat() if isinstance(end_at, datetime) else None,
+            "total_raise_usd": pf["total_raise_usd"],
+            "raise_asset": pf["raise_asset"],
+            "total_raise_text": pf["total_raise_text"],
+            "total_tokens_text": pf["total_tokens_text"],
+            "per_user_cap": pf["per_user_cap"],
+            "allocation_rule": pf["allocation_rule"],
+            "unused_bnb_refund": pf["unused_bnb_refund"],
+            "alpha_points_threshold": pf["alpha_points_threshold"],
+            "alpha_threshold": pf["alpha_threshold"],
+            "tokens_locked": pf["tokens_locked"],
+            "vesting": pf["vesting"],
+            "claim_info": pf["claim_info"],
             "unlock_date": None,
-            "tge_date": tge_m.group(1).strip() if tge_m else None,
+            "tge_date": pf["tge_date"],
+            "allocation_result": pf["allocation_result"],
             "dates_missing": start_at is None or end_at is None,
         }
         detail_en = {
-            "title": title,
-            "short_title": short_title,
+            "title": f"Pre-TGE — {pre_short}" if "pre-tge" not in pre_short.lower() else pre_short,
+            "short_title": pre_short[:28],
             "how_to_join": (
                 "1. Open Binance Wallet > Discover > Pre-TGE.\n"
-                "2. Check eligibility / Alpha Points and subscribe before the window closes.\n"
-                "3. Claim tokens once TGE unlock opens."
+                "2. Check Alpha Points eligibility and commit BNB up to the per-user cap before commit ends.\n"
+                "3. Allocation is pro-rata; unused BNB is refunded and allocated tokens stay locked until TGE."
             ),
-            "reward_text": prize_pool_text,
+            "reward_text": pf["total_tokens_text"] or prize_pool_text,
             "rank_table_json": [],
             "extra_json": extra_en,
         }
@@ -2069,6 +2420,103 @@ def parse_announcement_to_candidate(
         detail_bn=None,
         leaderboard_url=resolved_landing if event_type == "spot_tournament" else None,
     )
+
+
+def parse_announcement_to_candidates(
+    article_code: str,
+    title: str,
+    body: str,
+    official_url: str | None = None,
+    landing_url: str | None = None,
+) -> list[EventCandidate]:
+    """Parse an official Binance announcement into 1 or 2 EventCandidates.
+
+    When ONE announcement contains BOTH a Booster Campaign AND a Pre-TGE
+    (e.g. Pieverse, Sentio, Astra Nova, Bitway), splits cleanly into TWO
+    strictly separate candidates (one 'booster' + one 'pre_tge'), never mixed!
+    """
+    if has_dual_booster_and_pre_tge(title, body):
+        url = official_url or f"{ANNOUNCEMENT_BASE_URL}{article_code}"
+        booster_sec, pre_tge_sec = _split_booster_and_pre_tge_sections(body)
+        out: list[EventCandidate] = []
+
+        # 1. Booster candidate (keyed on article_code)
+        b_cand = parse_announcement_to_candidate(
+            article_code,
+            title,
+            booster_sec,
+            official_url=url,
+            landing_url=landing_url,
+        )
+        if b_cand is not None and b_cand.event_type == "booster":
+            out.append(b_cand)
+
+        # 2. Pre-TGE candidate (strictly separate, keyed on f"{article_code}:pre_tge")
+        pf = parse_pre_tge_fields(title, pre_tge_sec, body)
+        p_start = pf["commit_start_at"]
+        p_end = pf["commit_end_at"]
+        proj_disp = pf["project"] or title
+        tok_disp = pf["token"]
+        pre_short = (
+            f"{proj_disp} ({tok_disp})"
+            if tok_disp and f"({tok_disp.lower()})" not in proj_disp.lower()
+            else proj_disp
+        )
+        prize_txt = pf["total_tokens_text"] or pf["total_raise_text"] or ""
+        extra_pre = {
+            "project": proj_disp,
+            "token": tok_disp,
+            "commit_start_at": p_start.astimezone(timezone.utc).isoformat() if isinstance(p_start, datetime) else None,
+            "commit_end_at": p_end.astimezone(timezone.utc).isoformat() if isinstance(p_end, datetime) else None,
+            "total_raise_usd": pf["total_raise_usd"],
+            "raise_asset": pf["raise_asset"],
+            "total_raise_text": pf["total_raise_text"],
+            "total_tokens_text": pf["total_tokens_text"],
+            "per_user_cap": pf["per_user_cap"],
+            "allocation_rule": pf["allocation_rule"],
+            "unused_bnb_refund": pf["unused_bnb_refund"],
+            "alpha_points_threshold": pf["alpha_points_threshold"],
+            "alpha_threshold": pf["alpha_threshold"],
+            "tokens_locked": pf["tokens_locked"],
+            "vesting": pf["vesting"],
+            "claim_info": pf["claim_info"],
+            "unlock_date": None,
+            "tge_date": pf["tge_date"],
+            "allocation_result": pf["allocation_result"],
+            "dates_missing": p_start is None or p_end is None,
+            "split_from_announcement": str(article_code),
+        }
+        p_cand = EventCandidate(
+            source="binance_announcement",
+            source_event_id=f"{article_code}:pre_tge",
+            event_type="pre_tge",
+            start_at=p_start,
+            end_at=p_end,
+            prize_pool_text=prize_txt,
+            prize_pool_amount=pf["total_tokens_amount"],
+            prize_token=tok_disp,
+            official_url=url,
+            detail_en={
+                "title": f"Pre-TGE — {pre_short}" if "pre-tge" not in pre_short.lower() else pre_short,
+                "short_title": pre_short[:28],
+                "how_to_join": (
+                    "1. Open Binance Wallet > Discover > Pre-TGE.\n"
+                    "2. Check Alpha Points eligibility and commit BNB up to the per-user cap before commit ends.\n"
+                    "3. Allocation is pro-rata; unused BNB is refunded and allocated tokens stay locked until TGE."
+                ),
+                "reward_text": pf["total_tokens_text"] or prize_txt,
+                "rank_table_json": [],
+                "extra_json": extra_pre,
+            },
+            detail_bn=None,
+        )
+        out.append(p_cand)
+        return out
+
+    single = parse_announcement_to_candidate(
+        article_code, title, body, official_url=official_url, landing_url=landing_url
+    )
+    return [single] if single is not None else []
 
 
 # Live-verified curated fallback ONLY for exact (article_code, landing_url) pairs whose
@@ -2722,29 +3170,40 @@ class AnnouncementChecker:
                 self._mark_seen(self._seen_non_event_codes, code)
                 continue
             landing_url = _extract_landing_url(detail, body)
-            cand = parse_announcement_to_candidate(code, title, body, landing_url=landing_url)
-            cand = await self._enrich_defi_candidate_from_landing(
-                code, title, body, landing_url, cand, bypass_cache=bypass_cache
-            )
-            if cand is not None:
+            parsed_cands = parse_announcement_to_candidates(code, title, body, landing_url=landing_url)
+            for cand in parsed_cands:
+                cand = await self._enrich_defi_candidate_from_landing(
+                    code, title, body, landing_url, cand, bypass_cache=bypass_cache
+                )
+                if cand is None:
+                    continue
+                cand_src_id = cand.source_event_id
+                if cand_src_id != code and await self._is_tombstoned(cand_src_id):
+                    continue
+                if not bypass_cache and cand_src_id != code and await self._has_ended_seen_marker(cand_src_id):
+                    continue
                 if is_past_retention_window(cand.end_at, now_utc=now_utc):
-                    self._mark_seen(self._seen_non_event_codes, code)
+                    if len(parsed_cands) == 1:
+                        self._mark_seen(self._seen_non_event_codes, code)
                     continue
                 if is_event_already_ended(cand.end_at, now_utc=now_utc):
                     existing_ev = None
                     if self.db is not None and hasattr(self.db, "get_event_by_source"):
-                        existing_ev = await self.db.get_event_by_source("binance_announcement", code)
+                        existing_ev = await self.db.get_event_by_source("binance_announcement", cand_src_id)
                     if existing_ev is None and self.db is not None and hasattr(self.db, "get_event_by_official_url"):
-                        existing_ev = await self.db.get_event_by_official_url(cand.official_url)
+                        url_match = await self.db.get_event_by_official_url(cand.official_url)
+                        if url_match is not None and url_match.get("event_type") == cand.event_type:
+                            existing_ev = url_match
                     if existing_ev is None:
                         if cand.end_at is not None:
                             await self._record_ended_seen_marker(
-                                code, cand.end_at, official_url=cand.official_url, now_utc=now_utc
+                                cand_src_id, cand.end_at, official_url=cand.official_url, now_utc=now_utc
                             )
-                        self._mark_seen(self._seen_non_event_codes, code)
+                        if len(parsed_cands) == 1:
+                            self._mark_seen(self._seen_non_event_codes, code)
                         continue
                 elif cand.end_at is not None:
-                    await self._clear_ended_seen_marker(code)
+                    await self._clear_ended_seen_marker(cand_src_id)
                 candidates.append(cand)
         def _has_any_eq_defi(c: EventCandidate) -> bool:
             if c.event_type != "defi":
@@ -2849,13 +3308,10 @@ class AnnouncementChecker:
                                 )
                         continue
                     landing_url = _extract_landing_url(detail, body)
-                    candidate = parse_announcement_to_candidate(
+                    parsed_cands = parse_announcement_to_candidates(
                         code, title, body, landing_url=landing_url
                     )
-                    candidate = await self._enrich_defi_candidate_from_landing(
-                        code, title, body, landing_url, candidate, bypass_cache=False
-                    )
-                    if candidate is None:
+                    if not parsed_cands:
                         logger.warning(
                             "Classified announcement could not be parsed (missing dates/core fields): code=%s title=%s",
                             code,
@@ -2871,25 +3327,40 @@ class AnnouncementChecker:
                                 bot_action="skipped incomplete announcement (never published half-parsed)",
                             )
                         continue
-                    if is_past_retention_window(candidate.end_at, now_utc=now_utc):
-                        self._mark_seen(self._seen_non_event_codes, code)
-                        continue
-                    if is_event_already_ended(candidate.end_at, now_utc=now_utc):
-                        existing_ev = None
-                        if self.db is not None and hasattr(self.db, "get_event_by_source"):
-                            existing_ev = await self.db.get_event_by_source("binance_announcement", code)
-                        if existing_ev is None and self.db is not None and hasattr(self.db, "get_event_by_official_url"):
-                            existing_ev = await self.db.get_event_by_official_url(candidate.official_url)
-                        if existing_ev is None:
-                            if candidate.end_at is not None:
-                                await self._record_ended_seen_marker(
-                                    code, candidate.end_at, official_url=candidate.official_url, now_utc=now_utc
-                                )
-                            self._mark_seen(self._seen_non_event_codes, code)
+                    for candidate in parsed_cands:
+                        candidate = await self._enrich_defi_candidate_from_landing(
+                            code, title, body, landing_url, candidate, bypass_cache=False
+                        )
+                        if candidate is None:
                             continue
-                    elif candidate.end_at is not None:
-                        await self._clear_ended_seen_marker(code)
-                    parsed_batch.append(candidate)
+                        cand_src_id = candidate.source_event_id
+                        if cand_src_id != code and await self._is_tombstoned(cand_src_id):
+                            continue
+                        if cand_src_id != code and await self._has_ended_seen_marker(cand_src_id):
+                            continue
+                        if is_past_retention_window(candidate.end_at, now_utc=now_utc):
+                            if len(parsed_cands) == 1:
+                                self._mark_seen(self._seen_non_event_codes, code)
+                            continue
+                        if is_event_already_ended(candidate.end_at, now_utc=now_utc):
+                            existing_ev = None
+                            if self.db is not None and hasattr(self.db, "get_event_by_source"):
+                                existing_ev = await self.db.get_event_by_source("binance_announcement", cand_src_id)
+                            if existing_ev is None and self.db is not None and hasattr(self.db, "get_event_by_official_url"):
+                                url_match = await self.db.get_event_by_official_url(candidate.official_url)
+                                if url_match is not None and url_match.get("event_type") == candidate.event_type:
+                                    existing_ev = url_match
+                            if existing_ev is None:
+                                if candidate.end_at is not None:
+                                    await self._record_ended_seen_marker(
+                                        cand_src_id, candidate.end_at, official_url=candidate.official_url, now_utc=now_utc
+                                    )
+                                if len(parsed_cands) == 1:
+                                    self._mark_seen(self._seen_non_event_codes, code)
+                                continue
+                        elif candidate.end_at is not None:
+                            await self._clear_ended_seen_marker(cand_src_id)
+                        parsed_batch.append(candidate)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(
                         "Failed processing announcement code=%s: %s", code, exc

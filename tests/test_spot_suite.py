@@ -217,7 +217,7 @@ async def test_short_spot_card_with_mock_after_1000_data_exact_decimal_math_and_
     assert "📈 Total volume: <b>$267,000</b>" in en_card
     assert "🎁 Per 1,000 volume: <b>~5,993 SENT</b>" in en_card
     assert "🔒 Cap: 2,000 SENT" in en_card
-    assert "🕐 Binance data:" in en_card and "20:00 Dhaka" in en_card and "Received" in en_card
+    assert "🕐 Data as of " in en_card and "20:00" in en_card
     # Top 10 username MUST NOT appear in compact Spot card
     assert "wh***1" not in en_card
     assert not SCI_NOTATION_RE.search(en_card)
@@ -228,7 +228,7 @@ async def test_short_spot_card_with_mock_after_1000_data_exact_decimal_math_and_
     assert "📈 মোট volume: <b>$267,000</b>" in bn_card
     assert "🎁 প্রতি 1,000 volume-এ: <b>~5,993 SENT</b>" in bn_card
     assert "🔒 Cap: 2,000 SENT" in bn_card
-    assert "🕐 Binance data:" in bn_card and "20:00 Dhaka" in bn_card and "Update পেয়েছি" in bn_card
+    assert "🕐 " in bn_card and "রাত ৮:০০-এর হিসাব" in bn_card
     assert "wh***1" not in bn_card
 
     # Verify per-snapshot-hash caching (cache key exists and hits without recomputing)
@@ -522,7 +522,7 @@ async def test_exact_compact_spot_card_en_and_bn_shape_and_removed_fields() -> N
         "🎁 Per 1,000 volume: ~0.3145 BNB",
         "🔒 Cap: 0.1 BNB",
         "",
-        "🕐 Binance data: 06:59 Dhaka · Received 06:59",
+        "🕐 Data as of 06:59",
         "📢 Official Binance Link",
     ]
     assert bn_visible_lines == [
@@ -539,7 +539,7 @@ async def test_exact_compact_spot_card_en_and_bn_shape_and_removed_fields() -> N
         "🎁 প্রতি 1,000 volume-এ: ~0.3145 BNB",
         "🔒 Cap: 0.1 BNB",
         "",
-        "🕐 Binance data: 06:59 Dhaka · Update পেয়েছি 06:59-এ",
+        "🕐 সকাল ৬:৫৯-এর হিসাব",
         "📢 অফিসিয়াল Binance লিংক",
     ]
 
@@ -800,9 +800,9 @@ async def test_html_escaping_and_entity_error_plain_fallback_without_raw_url() -
 
 def test_version_bumped_and_dhaka_compact_time_formatting() -> None:
     """Verify BOT_VERSION bumped to 1.4.5 for deploy verification and exact BN/EN Dhaka formatting."""
-    assert BOT_VERSION == "1.22.0"
+    assert BOT_VERSION == "1.23.1"
     hs = HealthState()
-    assert hs.build_payload()["version"] == "1.22.0"
+    assert hs.build_payload()["version"] == "1.23.1"
 
     dt_afternoon = datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc)
     dt_morning = datetime(2026, 12, 13, 0, 59, tzinfo=timezone.utc)
@@ -983,8 +983,8 @@ def _non_spot_candidates() -> list[EventCandidate]:
 
 def test_parse_volume_bengali_digits_commas_invalid_and_version_148() -> None:
     """Volume parser accepts Bengali digits, commas, $, USD and rejects invalid/negative/zero/huge inputs."""
-    assert BOT_VERSION == "1.22.0"
-    assert HealthState().build_payload()["version"] == "1.22.0"
+    assert BOT_VERSION == "1.23.1"
+    assert HealthState().build_payload()["version"] == "1.23.1"
 
     assert parse_calculator_volume_usd("5000") == (Decimal("5000"), None)
     assert parse_calculator_volume_usd("5,000") == (Decimal("5000"), None)
@@ -1594,7 +1594,7 @@ def test_exact_locked_spot_card_style1_bn_and_en() -> None:
         "🎁 প্রতি 1,000 volume-এ: <b>~5,040 SENT ≈ $133.71</b>\n"
         "🔒 Cap: 2,000 SENT ≈ $53.06\n"
         "\n"
-        "🕐 Binance data: 09:59 Dhaka · Update পেয়েছি 09:59-এ\n"
+        "🕐 সকাল ৯:৫৯-এর হিসাব\n"
         f'📢 <a href="{S15_URL}">অফিসিয়াল Binance লিংক</a>'
     )
     assert bn_html == expected_bn
@@ -1616,7 +1616,7 @@ def test_exact_locked_spot_card_style1_bn_and_en() -> None:
         "🎁 Per 1,000 volume: <b>~5,040 SENT ≈ $133.71</b>\n"
         "🔒 Cap: 2,000 SENT ≈ $53.06\n"
         "\n"
-        "🕐 Binance data: 09:59 Dhaka · Received 09:59\n"
+        "🕐 Data as of 09:59\n"
         f'📢 <a href="{S15_URL}">Official Binance Link</a>'
     )
     assert en_html == expected_en
@@ -1648,7 +1648,7 @@ def test_exact_locked_leaderboard_notification_style_a_bn_and_en() -> None:
         "🎁 প্রতি 1,000 volume-এ: <b>~5,040 SENT ≈ $133.71</b>\n"
         "🔒 Cap: 2,000 SENT ≈ $53.06\n"
         "\n"
-        "🕐 Binance data: 09:59 Dhaka · Update পেয়েছি 09:59-এ\n"
+        "🕐 সকাল ৯:৫৯-এর হিসাব\n"
         f'📢 <a href="{S15_URL}">অফিসিয়াল লিংক</a>'
     )
     assert bn_notif == expected_bn
@@ -1665,7 +1665,7 @@ def test_exact_locked_leaderboard_notification_style_a_bn_and_en() -> None:
         "🎁 Per 1,000 volume: <b>~5,040 SENT ≈ $133.71</b>\n"
         "🔒 Cap: 2,000 SENT ≈ $53.06\n"
         "\n"
-        "🕐 Binance data: 09:59 Dhaka · Received 09:59\n"
+        "🕐 Data as of 09:59\n"
         f'📢 <a href="{S15_URL}">Official Link</a>'
     )
     assert en_notif == expected_en
@@ -1706,13 +1706,13 @@ def test_stale_price_hides_usd_and_drops_price_time_in_card_and_notification() -
         assert "🔒 Cap: 2,000 SENT\n" in en_card
         assert "≈ $" not in en_card
         assert "Price:" not in en_card
-        assert "🕐 Binance data: 09:59 Dhaka · Received 09:59\n" in en_card
+        assert "🕐 Data as of 09:59\n" in en_card
 
         assert "🎁 প্রতি 1,000 volume-এ: <b>~5,040 SENT</b>" in bn_card
         assert "🔒 Cap: 2,000 SENT\n" in bn_card
         assert "≈ $" not in bn_card
         assert "দাম:" not in bn_card
-        assert "🕐 Binance data: 09:59 Dhaka · Update পেয়েছি 09:59-এ\n" in bn_card
+        assert "🕐 সকাল ৯:৫৯-এর হিসাব\n" in bn_card
 
         en_notif = render_leaderboard_notification_short(ev, det_en, "en", snapshot=snap, price_quote=pq)
         bn_notif = render_leaderboard_notification_short(ev, det_bn, "bn", snapshot=snap, price_quote=pq)
@@ -1751,7 +1751,7 @@ def test_stablecoin_and_unavailable_variants_bn_and_en() -> None:
     assert "🎁 Per 1,000 volume: <b>~$5.20</b>" in en_st
     assert "🔒 Cap: $500\n" in en_st
     assert "≈" not in en_st and "Price:" not in en_st
-    assert "🕐 Binance data: 09:59 Dhaka · Received 09:59\n" in en_st
+    assert "🕐 Data as of 09:59\n" in en_st
 
     assert "📊 Pair: ETH/USDC · BTC/USDC" in bn_st
     assert "🎁 প্রতি 1,000 volume-এ: <b>~$5.20</b>" in bn_st
@@ -1892,8 +1892,8 @@ async def test_escaping_fallback_and_admin_preview_matches_user_view_with_price(
 
 def test_other_four_event_templates_share_consistent_visual_language_and_version_145() -> None:
     """Alpha Trading, Alpha Points, DeFi, and Booster templates use consistent emoji + bold values + grouping."""
-    assert BOT_VERSION == "1.22.0"
-    assert HealthState().build_payload()["version"] == "1.22.0"
+    assert BOT_VERSION == "1.23.1"
+    assert HealthState().build_payload()["version"] == "1.23.1"
 
     now = datetime(2026, 12, 13, 6, 0, tzinfo=timezone.utc)
     base = {
@@ -2093,8 +2093,8 @@ def _spot_fixture(status: str = "running") -> tuple[dict[str, Any], dict[str, An
 
 
 def test_leaderboard_time_clarity_exact_bn_en_and_delay_threshold_and_not_today() -> None:
-    """Verify exact owner-locked BN/EN lines, 15-min delay threshold, and date-when-not-today."""
-    # 2026-12-14 04:59 UTC == 10:59 Dhaka; 06:01 UTC == 12:01 Dhaka (62 min delay >= 15 min)
+    """Verify exact owner-locked single short BN/EN leaderboard time line (fresh <=2h, late >2h, not-today)."""
+    # Fresh <=2h (same day): 2026-12-14 04:59 UTC == 10:59 Dhaka; 06:05 UTC == 12:05 Dhaka (1h 06m old)
     data_utc = datetime(2026, 12, 14, 4, 59, tzinfo=timezone.utc)
     recv_utc = datetime(2026, 12, 14, 6, 1, tzinfo=timezone.utc)
     now_same_day = datetime(2026, 12, 14, 6, 5, tzinfo=timezone.utc)
@@ -2102,43 +2102,39 @@ def test_leaderboard_time_clarity_exact_bn_en_and_delay_threshold_and_not_today(
     bn_lines = format_leaderboard_time_clarity(data_utc, recv_utc, "bn", now_utc=now_same_day)
     en_lines = format_leaderboard_time_clarity(data_utc, recv_utc, "en", now_utc=now_same_day)
 
-    assert bn_lines == [
-        "🕐 Binance data: 10:59 Dhaka · Update পেয়েছি 12:01-এ",
-        "ℹ️ Binance leaderboard প্রায় ১ ঘণ্টা দেরিতে প্রকাশ করে",
+    assert bn_lines == ["🕐 সকাল ১০:৫৯-এর হিসাব"]
+    assert en_lines == ["🕐 Data as of 10:59"]
+
+    # Owner exact example: 17:59 Dhaka (11:59 UTC) rendered at 22:29 Dhaka (16:29 UTC) -> 4h 30m old (>2h)
+    data_1759 = datetime(2026, 12, 14, 11, 59, tzinfo=timezone.utc)
+    recv_2229 = datetime(2026, 12, 14, 16, 29, tzinfo=timezone.utc)
+    assert format_leaderboard_time_clarity(data_1759, recv_2229, "bn", now_utc=recv_2229) == [
+        "🕐 বিকাল ৫:৫৯-এর হিসাব · Binance দেরিতে দিয়েছে"
     ]
-    assert en_lines == [
-        "🕐 Binance data: 10:59 Dhaka · Received 12:01",
-        "ℹ️ Binance publishes leaderboard data about 1 hour late",
+    assert format_leaderboard_time_clarity(data_1759, recv_2229, "en", now_utc=recv_2229) == [
+        "🕐 Data as of 17:59 · Binance published late"
+    ]
+    # Fresh <=2h at 19:59 Dhaka (13:59 UTC): exact 2h boundary -> NO late suffix!
+    assert format_leaderboard_time_clarity(data_1759, data_1759 + timedelta(hours=2), "bn", now_utc=data_1759 + timedelta(hours=2)) == [
+        "🕐 বিকাল ৫:৫৯-এর হিসাব"
+    ]
+    assert format_leaderboard_time_clarity(data_1759, data_1759 + timedelta(hours=2), "en", now_utc=data_1759 + timedelta(hours=2)) == [
+        "🕐 Data as of 17:59"
     ]
 
-    # Boundary: delay 14m 59s (< 15 min) -> ℹ️ omitted, data + received times ALWAYS shown
-    recv_14m59s = data_utc + timedelta(minutes=14, seconds=59)
-    bn_small = format_leaderboard_time_clarity(data_utc, recv_14m59s, "bn", now_utc=now_same_day)
-    en_small = format_leaderboard_time_clarity(data_utc, recv_14m59s, "en", now_utc=now_same_day)
-    assert bn_small == ["🕐 Binance data: 10:59 Dhaka · Update পেয়েছি 11:13-এ"]
-    assert en_small == ["🕐 Binance data: 10:59 Dhaka · Received 11:13"]
-
-    # Boundary: delay == 15m 0s (>= 15 min) -> ℹ️ shown
-    recv_15m = data_utc + timedelta(minutes=15)
-    bn_15m = format_leaderboard_time_clarity(data_utc, recv_15m, "bn", now_utc=now_same_day)
-    en_15m = format_leaderboard_time_clarity(data_utc, recv_15m, "en", now_utc=now_same_day)
-    assert len(bn_15m) == 2 and bn_15m[1].startswith("ℹ️ ")
-    assert len(en_15m) == 2 and en_15m[1].startswith("ℹ️ ")
-
-    # Not-today Dhaka calendar date: data on 14 Dec 23:59 Dhaka (17:59 UTC), received 15 Dec 01:02 Dhaka (19:02 UTC)
+    # Not-today Dhaka calendar date: data on 14 Dec 23:59 Dhaka (17:59 UTC), rendered 15 Dec 01:10 Dhaka (19:10 UTC)
     data_prev = datetime(2026, 12, 14, 17, 59, tzinfo=timezone.utc)
     recv_next = datetime(2026, 12, 14, 19, 2, tzinfo=timezone.utc)
-    now_next = datetime(2026, 12, 14, 19, 10, tzinfo=timezone.utc)  # 15 Dec 01:10 Dhaka
+    now_next = datetime(2026, 12, 14, 19, 10, tzinfo=timezone.utc)  # 15 Dec 01:10 Dhaka (1h 11m old <= 2h)
     en_cross = format_leaderboard_time_clarity(data_prev, recv_next, "en", now_utc=now_next)
     bn_cross = format_leaderboard_time_clarity(data_prev, recv_next, "bn", now_utc=now_next)
-    assert en_cross[0] == "🕐 Binance data: 14 Dec 23:59 Dhaka · Received 01:02"
-    assert bn_cross[0] == "🕐 Binance data: 14 Dec 23:59 Dhaka · Update পেয়েছি 01:02-এ"
-    assert len(en_cross) == 2 and len(bn_cross) == 2
+    assert en_cross == ["🕐 Data as of 14 Dec 23:59"]
+    assert bn_cross == ["🕐 ১৪ ডিসে রাত ১১:৫৯-এর হিসাব"]
 
-    # Both timestamps on a previous day (now is 16 Dec Dhaka)
+    # Previous day and >2h old (now is 16 Dec Dhaka)
     now_later = datetime(2026, 12, 16, 4, 0, tzinfo=timezone.utc)
     en_old = format_leaderboard_time_clarity(data_utc, recv_utc, "en", now_utc=now_later)
-    assert en_old[0] == "🕐 Binance data: 14 Dec 10:59 Dhaka · Received 14 Dec 12:01"
+    assert en_old == ["🕐 Data as of 14 Dec 10:59 · Binance published late"]
 
 
 @pytest.mark.asyncio
@@ -2185,13 +2181,13 @@ async def test_time_clarity_on_spot_card_regular_and_final_notifications_and_per
     )
     assert changed is True
 
-    # Regular notification has exact time clarity lines (BN + EN)
+    # Regular notification has single short time line (BN + EN, no received-time or second line)
     bn_notif = next(m["text"] for m in bot.sent_messages if m["chat_id"] == 7101)
     en_notif = next(m["text"] for m in bot.sent_messages if m["chat_id"] == 7102)
-    assert "🕐 Binance data: 10:59 Dhaka · Update পেয়েছি 12:01-এ" in bn_notif
-    assert "ℹ️ Binance leaderboard প্রায় ১ ঘণ্টা দেরিতে প্রকাশ করে" in bn_notif
-    assert "🕐 Binance data: 10:59 Dhaka · Received 12:01" in en_notif
-    assert "ℹ️ Binance publishes leaderboard data about 1 hour late" in en_notif
+    assert "🕐 সকাল ১০:৫৯-এর হিসাব" in bn_notif
+    assert "Update পেয়েছি" not in bn_notif and "⚠️" not in bn_notif
+    assert "🕐 Data as of 10:59" in en_notif
+    assert "Received" not in en_notif and "⚠️" not in en_notif
 
     # Re-polling SAME snapshot 20 minutes later does NOT overwrite persisted received_at!
     unchanged = await lb.process_snapshot(
@@ -2215,22 +2211,20 @@ async def test_time_clarity_on_spot_card_regular_and_final_notifications_and_per
 
     spot_bn = render_event_detail(ev, det_bn, "bn", snapshot=snap, now_utc=now_ref + timedelta(minutes=20))
     spot_en = render_event_detail(ev, det_en, "en", snapshot=snap, now_utc=now_ref + timedelta(minutes=20))
-    assert "🕐 Binance data: 10:59 Dhaka · Update পেয়েছি 12:01-এ" in spot_bn
-    assert "ℹ️ Binance leaderboard প্রায় ১ ঘণ্টা দেরিতে প্রকাশ করে" in spot_bn
-    assert "🕐 Binance data: 10:59 Dhaka · Received 12:01" in spot_en
-    assert "ℹ️ Binance publishes leaderboard data about 1 hour late" in spot_en
+    assert "🕐 সকাল ১০:৫৯-এর হিসাব" in spot_bn
+    assert "Update পেয়েছি" not in spot_bn and "⚠️" not in spot_bn
+    assert "🕐 Data as of 10:59" in spot_en
+    assert "Received" not in spot_en and "⚠️" not in spot_en
 
-    # Final leaderboard notification also renders time clarity (BN + EN)
+    # Final leaderboard notification also renders single short time line (BN + EN)
     final_bn = render_leaderboard_notification_short(
         ev, det_bn, "bn", snapshot=snap, is_final=True, now_utc=now_ref
     )
     final_en = render_leaderboard_notification_short(
         ev, det_en, "en", snapshot=snap, is_final=True, now_utc=now_ref
     )
-    assert "Final Leaderboard Update" in final_bn and "🕐 Binance data: 10:59 Dhaka · Update পেয়েছি 12:01-এ" in final_bn
-    assert "ℹ️ Binance leaderboard প্রায় ১ ঘণ্টা দেরিতে প্রকাশ করে" in final_bn
-    assert "Final Leaderboard Update" in final_en and "🕐 Binance data: 10:59 Dhaka · Received 12:01" in final_en
-    assert "ℹ️ Binance publishes leaderboard data about 1 hour late" in final_en
+    assert "Final Leaderboard Update" in final_bn and "🕐 সকাল ১০:৫৯-এর হিসাব" in final_bn
+    assert "Final Leaderboard Update" in final_en and "🕐 Data as of 10:59" in final_en
 
 
 # ---------------------------------------------------------------------------
@@ -2536,12 +2530,12 @@ async def test_countdown_across_all_categories_and_notifications_and_unknown_omi
 
 
 # ---------------------------------------------------------------------------
-# 5. Spot Card v1.22.0 Fixes: No Price-Time Line + >2h Stale Badge (BN + EN)
+# 5. Spot Card v1.23.0 Fixes: No Price-Time Line + >2h Stale Badge (BN + EN)
 # ---------------------------------------------------------------------------
 
 
 def test_v1220_spot_card_no_price_time_line_keeps_usdt_and_shows_stale_badge_over_2h() -> None:
-    """v1.22.0:
+    """v1.23.0:
     1. Spot card BN + EN removes '💱 দাম: ...' / '💱 Price: ...' entirely while keeping per-1,000 & cap ≈ $...
     2. Running Spot card shows clear stale badge when Binance data is > 2 hours old (e.g. 14:59 vs 19:17 = 4h 18m),
        omits contradictory ~1h note when stale, and omits stale badge when <= 2h old or ended.
@@ -2566,16 +2560,18 @@ def test_v1220_spot_card_no_price_time_line_keeps_usdt_and_shows_stale_badge_ove
         assert "≈ $133.71" in html_out
         assert "≈ $53.06" in html_out
         assert "⚠️" not in html_out
-    assert "ℹ️ Binance leaderboard প্রায় ১ ঘণ্টা দেরিতে প্রকাশ করে" in bn_fresh
-    assert "ℹ️ Binance publishes leaderboard data about 1 hour late" in en_fresh
+    assert "🕐 সকাল ১০:৫৯-এর হিসাব\n" in bn_fresh
+    assert "Binance দেরিতে দিয়েছে" not in bn_fresh and "Update পেয়েছি" not in bn_fresh
+    assert "🕐 Data as of 10:59\n" in en_fresh
+    assert "Binance published late" not in en_fresh and "Received" not in en_fresh
 
-    # Case B: Exact owner report scenario (Binance data 14:59 Dhaka, Received 19:17 Dhaka = 4h 18m old > 2h)
+    # Case B: Exact owner example (17:59 Dhaka rendered at 22:29 Dhaka = 4h 30m old > 2h)
     clear_after_1000_cache()
-    data_stale = datetime(2026, 12, 14, 8, 59, tzinfo=timezone.utc)   # 14:59 Dhaka
-    recv_stale = datetime(2026, 12, 14, 13, 17, tzinfo=timezone.utc)  # 19:17 Dhaka
-    now_stale = datetime(2026, 12, 14, 13, 17, tzinfo=timezone.utc)   # 19:17 Dhaka (4h 18m old)
+    data_stale = datetime(2026, 12, 14, 11, 59, tzinfo=timezone.utc)  # 17:59 Dhaka (বিকাল ৫:৫৯)
+    recv_stale = datetime(2026, 12, 14, 16, 29, tzinfo=timezone.utc)  # 22:29 Dhaka
+    now_stale = datetime(2026, 12, 14, 16, 29, tzinfo=timezone.utc)   # 22:29 Dhaka (4h 30m old)
     snap_stale = _season15_snapshot()
-    snap_stale["snapshot_hash"] = "stale-hash-v1220"
+    snap_stale["snapshot_hash"] = "stale-hash-v1221"
     snap_stale["binance_updated_at"] = data_stale
     snap_stale["received_at"] = recv_stale
     snap_stale["fetched_at"] = recv_stale
@@ -2586,35 +2582,47 @@ def test_v1220_spot_card_no_price_time_line_keeps_usdt_and_shows_stale_badge_ove
         assert "💱" not in html_out
         assert "≈ $133.71" in html_out
         assert "≈ $53.06" in html_out
-    assert "🕐 Binance data: 14:59 Dhaka · Update পেয়েছি 19:17-এ" in bn_stale
-    assert "⚠️ পুরনো ডেটা (&gt;২ ঘণ্টা: ৪ ঘণ্টা ১৮ মিনিট আগে)" in bn_stale
-    assert "প্রায় ১ ঘণ্টা দেরিতে" not in bn_stale
-    assert "🕐 Binance data: 14:59 Dhaka · Received 19:17" in en_stale
-    assert "⚠️ Stale data (&gt;2h old: 4h 18m ago)" in en_stale
-    assert "about 1 hour late" not in en_stale
+        assert "⚠️" not in html_out
+    assert "🕐 বিকাল ৫:৫৯-এর হিসাব · Binance দেরিতে দিয়েছে\n" in bn_stale
+    assert "Update পেয়েছি" not in bn_stale and "পুরনো ডেটা" not in bn_stale
+    assert "🕐 Data as of 17:59 · Binance published late\n" in en_stale
+    assert "Received" not in en_stale and "Stale data" not in en_stale
 
-    # Boundary: exactly 2h 00m 00s -> NOT stale; 2h 00m 01s -> stale
+    # Leaderboard notification ALSO uses the exact same single short line (BN + EN, fresh & late)!
+    notif_late_bn = render_leaderboard_notification_short(
+        ev, det_bn, "bn", snapshot=snap_stale, price_quote=quote, now_utc=now_stale
+    )
+    notif_late_en = render_leaderboard_notification_short(
+        ev, det_en, "en", snapshot=snap_stale, price_quote=quote, now_utc=now_stale
+    )
+    assert "🕐 বিকাল ৫:৫৯-এর হিসাব · Binance দেরিতে দিয়েছে\n" in notif_late_bn
+    assert "Update পেয়েছি" not in notif_late_bn and "⚠️" not in notif_late_bn
+    assert "🕐 Data as of 17:59 · Binance published late\n" in notif_late_en
+    assert "Received" not in notif_late_en and "⚠️" not in notif_late_en
+
+    # Boundary: exactly 2h 00m 00s -> NO late suffix; 2h 00m 01s -> late suffix on SAME single line
     at_2h = format_leaderboard_time_clarity(data_stale, recv_stale, "en", now_utc=data_stale + timedelta(hours=2))
-    assert not any("Stale data" in line for line in at_2h)
+    assert at_2h == ["🕐 Data as of 17:59"]
     over_2h = format_leaderboard_time_clarity(
         data_stale, recv_stale, "en", now_utc=data_stale + timedelta(hours=2, seconds=1)
     )
-    assert any("Stale data" in line for line in over_2h)
+    assert over_2h == ["🕐 Data as of 17:59 · Binance published late"]
 
-    # Ended Spot event -> finalized snapshot MUST NOT show misleading stale badge
+    # Ended Spot event -> finalized snapshot MUST NOT show late suffix
     ev_ended = {**ev, "status": "ended"}
     en_ended = render_event_detail(ev_ended, det_en, "en", snapshot=snap_stale, price_quote=quote, now_utc=now_stale)
-    assert "Stale data" not in en_ended
+    assert "🕐 Data as of 17:59\n" in en_ended
+    assert "Binance published late" not in en_ended
 
 
 # ---------------------------------------------------------------------------
-# 6. Version Bump Verification (v1.22.0)
+# 6. Version Bump Verification (v1.23.0)
 # ---------------------------------------------------------------------------
 
 
 def test_version_bump_v1130_and_single_schema_sql() -> None:
-    """Confirm BOT_VERSION, HealthState payload, and db/schema.sql are all bumped to 1.22.0."""
-    assert BOT_VERSION == "1.22.0"
-    assert HealthState().build_payload()["version"] == "1.22.0"
+    """Confirm BOT_VERSION, HealthState payload, and db/schema.sql are all bumped to 1.23.0."""
+    assert BOT_VERSION == "1.23.1"
+    assert HealthState().build_payload()["version"] == "1.23.1"
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 1.22.0" in raw_sql[:400]
+    assert "Schema Version : 1.23.1" in raw_sql[:400]

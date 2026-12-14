@@ -632,8 +632,8 @@ async def test_admin_preview_parity_and_alpha_short_notifications_preserve_spot_
     assert "👥 Top 1,000-এর পরে: <b>৫৯৮ জন</b>" in spot_style_a
 
     # 4. Version bump check
-    assert BOT_VERSION == "1.22.0"
-    assert HealthState().build_payload()["version"] == "1.22.0"
+    assert BOT_VERSION == "1.23.1"
+    assert HealthState().build_payload()["version"] == "1.23.1"
 
 
 # ===========================================================================
@@ -980,16 +980,16 @@ async def test_join_guide_and_effective_volume_calculator_share_full_schedule_bn
 
 
 # ---------------------------------------------------------------------------
-# 5. Version Bump Verification (v1.22.0)
+# 5. Version Bump Verification (v1.23.0)
 # ---------------------------------------------------------------------------
 
 
 def test_version_bump_v1140_and_single_schema_sql() -> None:
-    """Confirm BOT_VERSION, HealthState payload, and db/schema.sql are bumped to 1.22.0."""
-    assert BOT_VERSION == "1.22.0"
-    assert HealthState().build_payload()["version"] == "1.22.0"
+    """Confirm BOT_VERSION, HealthState payload, and db/schema.sql are bumped to 1.23.0."""
+    assert BOT_VERSION == "1.23.1"
+    assert HealthState().build_payload()["version"] == "1.23.1"
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 1.22.0" in raw_sql[:400]
+    assert "Schema Version : 1.23.1" in raw_sql[:400]
 
 
 # ===========================================================================
@@ -1628,11 +1628,11 @@ def test_alpha_points_join_guide_covers_all_verified_rules_bn_and_en() -> None:
 
 def test_schema_sql_v190_alpha_claim_sub_and_alert_kinds_idempotent() -> None:
     """Verify db/schema.sql v1.9.0 adds sub_alpha_claim and Alpha Claim notification kinds idempotently."""
-    assert BOT_VERSION == "1.22.0"
-    assert HealthState().build_payload()["version"] == "1.22.0"
+    assert BOT_VERSION == "1.23.1"
+    assert HealthState().build_payload()["version"] == "1.23.1"
 
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 1.22.0" in raw_sql
+    assert "Schema Version : 1.23.1" in raw_sql
     assert re.search(
         r"ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+sub_alpha_claim\s+boolean\s+NOT\s+NULL\s+DEFAULT\s+true",
         raw_sql,
@@ -2309,17 +2309,17 @@ async def test_event_ended_immediate_and_post_end_spot_probing_final_notificatio
     final_en = next(m["text"] for m in bot.sent_messages if m["chat_id"] == _3_USER_EN)
     assert "🏆 <b>Season 16 Final Leaderboard Update</b>" in final_bn
     assert "👥 Top 1,000-এর পরে: <b>৫১০ জন</b>" in final_bn
-    assert "🕐 Binance data:" in final_bn and "Update পেয়েছি" in final_bn
+    assert "🕐 " in final_bn and "-এর হিসাব" in final_bn
     assert "🏆 <b>Season 16 Final Leaderboard Update</b>" in final_en
     assert "👥 After Top 1,000: <b>510 users</b>" in final_en
-    assert "🕐 Binance data:" in final_en and "Received" in final_en
+    assert "🕐 Data as of " in final_en
 
     # Ended Spot card now shows ended status + final snapshot + time clarity
     det_en_after = await db.get_event_detail(ev["id"], "en")
     ended_card_en = render_event_detail(ev_ended, det_en_after, "en")
     assert "⚪ Ended" in ended_card_en
     assert "510 users" in ended_card_en
-    assert "🕐 Binance data:" in ended_card_en and "Received" in ended_card_en
+    assert "🕐 Data as of " in ended_card_en
 
     # Detail calculator still works on ended event and labels output as Final snapshot
     await browse_handlers.start_spot_reward_calculator(
@@ -2358,11 +2358,11 @@ async def test_event_ended_immediate_and_post_end_spot_probing_final_notificatio
 
 def test_schema_sql_v180_subscriptions_and_alert_kinds_idempotent() -> None:
     """Verify db/schema.sql has idempotent subscription columns, expanded notification kinds, and version 1.8.0."""
-    assert BOT_VERSION == "1.22.0"
-    assert HealthState().build_payload()["version"] == "1.22.0"
+    assert BOT_VERSION == "1.23.1"
+    assert HealthState().build_payload()["version"] == "1.23.1"
 
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 1.22.0" in raw_sql
+    assert "Schema Version : 1.23.1" in raw_sql
     for col in ("sub_binance_internal", "sub_binance_web3", "sub_binance_alpha"):
         assert re.search(
             rf"ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+{col}\s+boolean\s+NOT\s+NULL\s+DEFAULT\s+true",

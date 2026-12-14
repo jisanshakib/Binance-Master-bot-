@@ -1019,11 +1019,11 @@ async def test_public_typed_label_and_demoted_admin_strictly_blocked() -> None:
 
 def test_schema_sql_category_visibility_idempotent_and_version_bumped() -> None:
     """Verify db/schema.sql has idempotent categories.is_visible + notifications_log.suppressed without resetting visibility on upsert."""
-    assert BOT_VERSION == "1.22.0"
-    assert HealthState().build_payload()["version"] == "1.22.0"
+    assert BOT_VERSION == "1.23.1"
+    assert HealthState().build_payload()["version"] == "1.23.1"
 
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 1.22.0" in raw_sql
+    assert "Schema Version : 1.23.1" in raw_sql
     assert re.search(
         r"ALTER\s+TABLE\s+public\.categories\s+ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+is_visible\s+boolean\s+NOT\s+NULL\s+DEFAULT\s+true",
         raw_sql,
@@ -1830,10 +1830,10 @@ async def test_9_10_11_12_user_msg_delete_protected_notifs_48h_failure_calculato
     assert bot.deleted_messages == []
 
     # Version 1.21.0 & single db/schema.sql check
-    assert BOT_VERSION == "1.22.0"
-    assert HealthState().build_payload()["version"] == "1.22.0"
+    assert BOT_VERSION == "1.23.1"
+    assert HealthState().build_payload()["version"] == "1.23.1"
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 1.22.0" in raw_sql[:400]
+    assert "Schema Version : 1.23.1" in raw_sql[:400]
     assert "'pending_review'" in raw_sql
     assert "idx_events_needs_review_subcat_created" in raw_sql
     assert "flagged before reason tracking" in raw_sql
@@ -2746,10 +2746,10 @@ async def test_restart_persistence_rapid_taps_zero_orphans_and_rate_limit_cleanu
 
 
 def test_version_1110_and_single_schema_sql_retention_and_screen_columns() -> None:
-    assert BOT_VERSION == "1.22.0"
-    assert HealthState().build_payload()["version"] == "1.22.0"
+    assert BOT_VERSION == "1.23.1"
+    assert HealthState().build_payload()["version"] == "1.23.1"
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 1.22.0" in raw_sql[:400]
+    assert "Schema Version : 1.23.1" in raw_sql[:400]
     assert "CREATE TABLE IF NOT EXISTS public.event_retention_tombstones" in raw_sql
     assert "screen_message_id bigint" in raw_sql
     assert "screen_message_sent_at timestamptz" in raw_sql
@@ -3650,12 +3650,12 @@ async def test_v1190_running_to_ended_kept_visible_20_days_then_cleared_and_tomb
 
 
 def test_v1190_version_and_single_schema_sql() -> None:
-    assert BOT_VERSION == "1.22.0"
-    assert HealthState().build_payload()["version"] == "1.22.0"
+    assert BOT_VERSION == "1.23.1"
+    assert HealthState().build_payload()["version"] == "1.23.1"
     sql_files = list((REPO_ROOT / "db").glob("*.sql"))
     assert len(sql_files) == 1 and sql_files[0].name == "schema.sql"
     raw_sql = sql_files[0].read_text(encoding="utf-8")
-    assert "Schema Version : 1.22.0" in raw_sql[:400]
+    assert "Schema Version : 1.23.1" in raw_sql[:400]
 
 
 @pytest.mark.asyncio
@@ -4094,14 +4094,14 @@ async def test_v1200_rule8_manual_wizard_ended_warn_default_cancel_and_explicit_
 
 
 # ---------------------------------------------------------------------------
-# Section 8 (v1.22.0): Pending Review 6 Sectors (incl. Web3 > Unclassified)
+# Section 8 (v1.23.0): Pending Review 6 Sectors (incl. Web3 > Unclassified)
 # & Tidy Protected Deduplicated Review Notification (BN + EN)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 async def test_v1220_pending_review_6_sectors_unclassified_and_tidy_notice_bn_en() -> None:
-    """v1.22.0:
+    """v1.23.0:
     1. Pending Review lists Internal, Alpha, Web3 > DeFi, Web3 > Booster, Web3 > Pre-TGE, Web3 > Unclassified
        with live counts (including 0 and hidden categories) and Reply Keyboard + Back navigation.
     2. Unknown Web3 subtype routes strictly to Web3 > Unclassified (counted, never dropped or guessed).
