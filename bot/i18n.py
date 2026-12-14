@@ -581,6 +581,17 @@ STRINGS: dict[str, dict[str, str]] = {
         "btn_filter_ended": "⚪ Ended",
         "btn_filter_deleted": "🗑️ Deleted",
         "btn_open_premium_webapp": "⚡ Open BME Premium Portal",
+        "btn_view_premium_benefits": "View Premium Benefits",
+        "btn_profile": "Profile",
+        "btn_renew_premium": "🔄 Renew Premium",
+        "nonpremium_home_title": (
+            "👑 <b>Binance Master Event (BME) — Premium</b>\n\n"
+            "An active BME Premium subscription is required to access live Binance events, "
+            "reward calculators, leaderboards &amp; instant alerts.\n\n"
+            "Use the buttons below to view Premium benefits or check your Profile:"
+        ),
+        "profile_renew_prompt": "⏳ Your subscription is expiring soon. Tap below to renew early — remaining days are added on top:",
+        "profile_subscribe_prompt": "⚡ Tap below to activate BME Premium with USDT (BSC) or apply as a 5,000+ Channel Admin:",
         "premium_pitch_message": (
             "👑 <b>Binance Master Event (BME) — Premium Access</b>\n\n"
             "Unlock the full edge across every verified Binance opportunity:\n"
@@ -1394,6 +1405,17 @@ STRINGS: dict[str, dict[str, str]] = {
         "btn_filter_ended": "⚪ শেষ",
         "btn_filter_deleted": "🗑️ ডিলিটেড",
         "btn_open_premium_webapp": "⚡ BME প্রিমিয়াম পোর্টাল খুলুন",
+        "btn_view_premium_benefits": "প্রিমিয়াম সুবিধা দেখুন",
+        "btn_profile": "প্রোফাইল",
+        "btn_renew_premium": "🔄 প্রিমিয়াম রিনিউ করুন",
+        "nonpremium_home_title": (
+            "👑 <b>Binance Master Event (BME) — প্রিমিয়াম</b>\n\n"
+            "লাইভ বাইন্যান্স ইভেন্ট, রিওয়ার্ড ক্যালকুলেটর, লিডারবোর্ড ও তাৎক্ষণিক অ্যালার্ট পেতে "
+            "একটি সক্রিয় BME প্রিমিয়াম সাবস্ক্রিপশন প্রয়োজন।\n\n"
+            "নিচের বাটন থেকে প্রিমিয়াম সুবিধা দেখুন অথবা আপনার প্রোফাইল চেক করুন:"
+        ),
+        "profile_renew_prompt": "⏳ আপনার সাবস্ক্রিপশনের মেয়াদ শীঘ্রই শেষ হবে। আগেই রিনিউ করলে বাকি দিন যোগ হবে:",
+        "profile_subscribe_prompt": "⚡ USDT (BSC) দিয়ে BME প্রিমিয়াম চালু করতে বা ৫,০০০+ চ্যানেল অ্যাডমিন আবেদন করতে নিচে ট্যাপ করুন:",
         "premium_pitch_message": (
             "👑 <b>Binance Master Event (BME) — প্রিমিয়াম অ্যাক্সেস</b>\n\n"
             "বাইন্যান্সের প্রতিটি ভেরিফায়েড ইভেন্টে সবার আগে এগিয়ে থাকুন:\n"

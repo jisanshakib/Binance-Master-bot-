@@ -942,3 +942,152 @@ async def test_v201_telegram_only_restriction_screen_cache_no_store_and_zero_lea
                 assert r_ok.status_code == 200 and r_ok.json()["user"]["role"] == expected_role
     finally:
         await server.stop()
+
+
+@pytest.mark.asyncio
+async def test_v201_nonpremium_two_buttons_profile_states_typed_block_and_expiry_transition() -> None:
+    """Non-subscriber sees ONLY 2 reply buttons (View Premium Benefits + Profile) in BN & EN;
+    typed/stale premium labels are blocked server-side with zero event leak; Profile shows all states
+    (none / active+expiring renew / unlimited / expired); premium user & owner/admin menus unchanged;
+    expiry transitions seamlessly back to the 2-button menu."""
+    db = InMemoryDatabase()
+    bot = FakeBot()
+    cache = BotCache()
+    await db.ensure_owner(OWNER_ID)
+    await db.add_admin(OWNER_ID, ADMIN_ID, "admin_bme")
+
+    sub_svc = SubscriptionService(
+        db=db,
+        premium_enabled=True,
+        webapp_url="https://bme.example.com/webapp",
+        bot=bot,
+        owner_telegram_id=OWNER_ID,
+    )
+    ctx = FakeContext(
+        bot,
+        {
+            "db": db,
+            "cache": cache,
+            "subscription_service": sub_svc,
+        },
+    )
+
+    # 1. Non-premium EN user: /start -> English -> EXACT 2 reply buttons!
+    u_en = FakeUpdate(USER_A, username="free_en", text="/start")
+    await start_handlers.start_command(u_en, ctx)
+    u_pick_en = FakeUpdate(USER_A, username="free_en", text=BTN_LANG_EN)
+    await start_handlers.dispatch_text_message(u_pick_en, ctx)
+    sess_en = await db.get_user_session(USER_A)
+    assert sess_en is not None and sess_en["screen"] == "nonpremium_menu"
+    assert sess_en["keyboard_rows"] == [["View Premium Benefits"], ["Profile"]]
+
+    # Tapping "View Premium Benefits" keeps exact 2 buttons + sends benefits pitch + inline WebApp button
+    u_ben = FakeUpdate(USER_A, username="free_en", text="View Premium Benefits")
+    await start_handlers.dispatch_text_message(u_ben, ctx)
+    assert (await db.get_user_session(USER_A))["keyboard_rows"] == [["View Premium Benefits"], ["Profile"]]
+    assert any(
+        getattr(r.get("reply_markup"), "inline_keyboard", None)
+        and r["reply_markup"].inline_keyboard[0][0].web_app.url == "https://bme.example.com/webapp"
+        for r in u_ben.effective_message.replies
+    )
+
+    # Tapping "Profile" with NO subscription -> clearly "No active subscription", Unlimited: No, exact 2 buttons!
+    u_prof = FakeUpdate(USER_A, username="free_en", text="Profile")
+    await start_handlers.dispatch_text_message(u_prof, ctx)
+    prof_screen = u_prof.effective_message.replies[0]["text"]
+    assert "No active subscription" in prof_screen
+    assert "Unlimited: <b>No</b>" in prof_screen
+    assert (await db.get_user_session(USER_A))["keyboard_rows"] == [["View Premium Benefits"], ["Profile"]]
+
+    # Typed premium button label from non-premium -> blocked server-side, returns 2-button menu, zero leak!
+    for typed_lbl in ("🏦 Binance Internal", "🧮 Reward Calculator", "⚙️ Profile / Settings"):
+        u_typed = FakeUpdate(USER_A, username="free_en", text=typed_lbl)
+        await start_handlers.dispatch_text_message(u_typed, ctx)
+        assert (await db.get_user_session(USER_A))["keyboard_rows"] == [["View Premium Benefits"], ["Profile"]]
+        assert any("Premium Feature Locked" in r["text"] for r in u_typed.effective_message.replies)
+
+    # 2. Non-premium BN user: exact 2 Bangla buttons!
+    await db.upsert_user(USER_B, "free_bn")
+    await db.set_user_language(USER_B, "bn")
+    u_bn_menu = FakeUpdate(USER_B, username="free_bn", text="/menu")
+    await start_handlers.menu_command(u_bn_menu, ctx)
+    sess_bn = await db.get_user_session(USER_B)
+    assert sess_bn is not None and sess_bn["keyboard_rows"] == [["প্রিমিয়াম সুবিধা দেখুন"], ["প্রোফাইল"]]
+
+    u_bn_prof = FakeUpdate(USER_B, username="free_bn", text="প্রোফাইল")
+    await start_handlers.dispatch_text_message(u_bn_prof, ctx)
+    assert "কোনো সক্রিয় সাবস্ক্রিপশন নেই" in u_bn_prof.effective_message.replies[0]["text"]
+    assert "আনলিমিটেড: <b>না</b>" in u_bn_prof.effective_message.replies[0]["text"]
+    assert (await db.get_user_session(USER_B))["keyboard_rows"] == [["প্রিমিয়াম সুবিধা দেখুন"], ["প্রোফাইল"]]
+
+    # 3. Profile rendering for active+expiring (3d left -> Renew button!), unlimited (Yes, no renew), expired
+    now_dt = datetime.now(timezone.utc)
+    sub_expiring = {
+        "status": "active",
+        "plan": "monthly",
+        "starts_at": now_dt - timedelta(days=27),
+        "expires_at": now_dt + timedelta(days=3),
+        "unlimited": False,
+    }
+    txt_exp_en, show_btn_en, is_renew_en = start_handlers.render_user_profile_card(sub_expiring, "en", now_utc=now_dt)
+    assert "Active" in txt_exp_en and "1 Month (30 days)" in txt_exp_en and "3 days" in txt_exp_en
+    assert "Dhaka" in txt_exp_en and "Unlimited: <b>No</b>" in txt_exp_en
+    assert show_btn_en is True and is_renew_en is True
+
+    txt_exp_bn, show_btn_bn, is_renew_bn = start_handlers.render_user_profile_card(sub_expiring, "bn", now_utc=now_dt)
+    assert "সক্রিয়" in txt_exp_bn and "১ মাস (৩০ দিন)" in txt_exp_bn and "৩ দিন" in txt_exp_bn
+    assert "আনলিমিটেড: <b>না</b>" in txt_exp_bn and show_btn_bn is True and is_renew_bn is True
+
+    sub_unlim = {
+        "status": "active",
+        "plan": "channel_admin",
+        "starts_at": now_dt - timedelta(days=10),
+        "expires_at": None,
+        "unlimited": True,
+    }
+    txt_unlim, show_btn_u, is_renew_u = start_handlers.render_user_profile_card(sub_unlim, "en", now_utc=now_dt)
+    assert "Unlimited (Active)" in txt_unlim and "Unlimited: <b>Yes</b>" in txt_unlim
+    assert show_btn_u is False and is_renew_u is False
+
+    sub_expired = {
+        "status": "expired",
+        "plan": "monthly",
+        "starts_at": now_dt - timedelta(days=35),
+        "expires_at": now_dt - timedelta(days=5),
+        "unlimited": False,
+    }
+    txt_dead, show_btn_d, is_renew_d = start_handlers.render_user_profile_card(sub_expired, "en", now_utc=now_dt)
+    assert "Expired" in txt_dead and "No active subscription" in txt_dead and "0 days" in txt_dead
+    assert show_btn_d is True and is_renew_d is False
+
+    # 4. Active premium user gets FULL existing menu; then expires -> stale button tap returns 2-button menu!
+    await sub_svc.grant_subscription(USER_A, days=3, actor_id=OWNER_ID, actor_role="owner", now_utc=now_dt)
+    u_prem = FakeUpdate(USER_A, username="free_en", text="/menu")
+    await start_handlers.menu_command(u_prem, ctx)
+    sess_prem = await db.get_user_session(USER_A)
+    assert sess_prem is not None and sess_prem["screen"] == "main_menu"
+    flat_prem_btns = [lbl for row in sess_prem["keyboard_rows"] for lbl in row]
+    assert "🏦 Binance Internal" in flat_prem_btns and "🧮 Reward Calculator" in flat_prem_btns
+
+    # Now expire USER_A's subscription (stale full-menu session still in DB!) and tap "🏦 Binance Internal"
+    await db.mark_subscription_status(USER_A, "expired", unlimited=False)
+    sub_svc.invalidate_user(USER_A)
+    u_stale = FakeUpdate(USER_A, username="free_en", text="🏦 Binance Internal")
+    await start_handlers.dispatch_text_message(u_stale, ctx)
+    sess_after_exp = await db.get_user_session(USER_A)
+    assert sess_after_exp is not None and sess_after_exp["screen"] == "nonpremium_menu"
+    assert sess_after_exp["keyboard_rows"] == [["View Premium Benefits"], ["Profile"]]
+    assert any("Premium Feature Locked" in r["text"] for r in u_stale.effective_message.replies)
+
+    # 5. Owner and Admin menus remain completely unchanged!
+    await db.upsert_user(OWNER_ID, "owner_bme")
+    await db.set_user_language(OWNER_ID, "en")
+    u_own = FakeUpdate(OWNER_ID, username="owner_bme", text="/start")
+    await start_handlers.start_command(u_own, ctx)
+    assert (await db.get_user_session(OWNER_ID))["screen"] == "owner_menu"
+
+    await db.upsert_user(ADMIN_ID, "admin_bme")
+    await db.set_user_language(ADMIN_ID, "en")
+    u_adm = FakeUpdate(ADMIN_ID, username="admin_bme", text="/start")
+    await start_handlers.start_command(u_adm, ctx)
+    assert (await db.get_user_session(ADMIN_ID))["screen"] == "admin_menu"

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from html import escape as _html_escape
 from typing import Any
 
@@ -17,13 +17,14 @@ from telegram.ext import (
     filters,
 )
 
-from bot.i18n import BTN_LANG_BN, BTN_LANG_EN, LANG_PROMPT, normalize_lang, t
+from bot.formatting import ensure_utc, format_dhaka_event_datetime
+from bot.i18n import BTN_LANG_BN, BTN_LANG_EN, LANG_PROMPT, normalize_lang, t, to_bn_digits
 from bot.security import (
     format_penalty_duration,
     get_configured_owner_id,
     resolve_user_role,
 )
-from bot.services.subscription import build_webapp_inline_markup
+from bot.services.subscription import build_webapp_inline_markup, compute_days_left
 from bot.ui import (
     load_user_session,
     mark_protected_notification_message,
@@ -293,6 +294,257 @@ async def show_language_choice(
     )
 
 
+def build_nonpremium_menu_layout(
+    lang: str,
+) -> tuple[list[list[str]], dict[str, dict[str, Any]]]:
+    """Exact 2-button ReplyKeyboard for non-subscribers when PREMIUM_ENABLED=true."""
+    norm = normalize_lang(lang)
+    benefits_lbl = t(norm, "btn_view_premium_benefits")
+    profile_lbl = t(norm, "btn_profile")
+    rows = [[benefits_lbl], [profile_lbl]]
+    bmap = {
+        benefits_lbl: {"action": "nonprem_benefits"},
+        profile_lbl: {"action": "profile_open"},
+    }
+    return rows, bmap
+
+
+def _get_webapp_url(context: ContextTypes.DEFAULT_TYPE) -> str:
+    sub_svc = context.bot_data.get("subscription_service")
+    url = getattr(sub_svc, "webapp_url", "") if sub_svc is not None else ""
+    if not url:
+        settings_obj = context.bot_data.get("settings")
+        url = getattr(settings_obj, "webapp_url", "") if settings_obj is not None else ""
+    return str(url or "").strip()
+
+
+async def is_non_premium_locked(
+    context: ContextTypes.DEFAULT_TYPE,
+    user_id: int,
+    *,
+    role: str = "public",
+    bypass_cache: bool = False,
+) -> bool:
+    """True iff PREMIUM_ENABLED=true and this public user does NOT have an active subscription."""
+    if role in ("owner", "admin"):
+        return False
+    sub_svc = context.bot_data.get("subscription_service")
+    if sub_svc is None or not getattr(sub_svc, "premium_enabled", False):
+        return False
+    return not await sub_svc.is_user_premium(int(user_id), bypass_cache=bypass_cache)
+
+
+def _format_plan_duration(sub: dict[str, Any], lang: str) -> str:
+    """Format duration taken (days/months) cleanly in BN or EN."""
+    norm = normalize_lang(lang)
+    if sub.get("unlimited"):
+        return "আনলিমিটেড" if norm == "bn" else "Unlimited"
+    starts = sub.get("starts_at")
+    expires = sub.get("expires_at")
+    days: int | None = None
+    if isinstance(starts, datetime) and isinstance(expires, datetime):
+        delta_d = max(1, int(round((ensure_utc(expires) - ensure_utc(starts)).total_seconds() / 86400.0)))
+        days = delta_d
+    plan = str(sub.get("plan") or "").lower()
+    if days is not None:
+        if days == 365:
+            return "১ বছর (৩৬৫ দিন)" if norm == "bn" else "1 Year (365 days)"
+        if days % 30 == 0:
+            months = max(1, days // 30)
+            if norm == "bn":
+                return f"{to_bn_digits(months)} মাস ({to_bn_digits(days)} দিন)"
+            m_word = "Month" if months == 1 else "Months"
+            return f"{months} {m_word} ({days} days)"
+        return f"{to_bn_digits(days)} দিন" if norm == "bn" else f"{days} days"
+    fallback_map = {
+        "monthly": ("১ মাস (৩০ দিন)", "1 Month (30 days)"),
+        "quarterly": ("৩ মাস (৯০ দিন)", "3 Months (90 days)"),
+        "biannual": ("৬ মাস (১৮০ দিন)", "6 Months (180 days)"),
+        "yearly": ("১ বছর (৩৬৫ দিন)", "1 Year (365 days)"),
+    }
+    if plan in fallback_map:
+        return fallback_map[plan][0] if norm == "bn" else fallback_map[plan][1]
+    return "—"
+
+
+def render_user_profile_card(
+    sub: dict[str, Any] | None,
+    lang: str,
+    *,
+    now_utc: datetime | None = None,
+) -> tuple[str, bool, bool]:
+    """Render BN/EN Profile card. Returns (html_text, show_webapp_btn, is_expiring_renew)."""
+    norm = normalize_lang(lang)
+    now_dt = ensure_utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
+
+    if not sub:
+        if norm == "bn":
+            text = (
+                "👤 <b>আপনার প্রোফাইল</b>\n\n"
+                "• স্ট্যাটাস: <b>⚪ কোনো সক্রিয় সাবস্ক্রিপশন নেই</b>\n"
+                "• প্ল্যান মেয়াদ: <b>—</b>\n"
+                "• শুরুর তারিখ: <b>—</b>\n"
+                "• মেয়াদ শেষ (ঢাকা): <b>—</b>\n"
+                "• বাকি দিন: <b>০ দিন</b>\n"
+                "• আনলিমিটেড: <b>না</b>"
+            )
+        else:
+            text = (
+                "👤 <b>Your Profile</b>\n\n"
+                "• Status: <b>⚪ No active subscription</b>\n"
+                "• Plan Duration: <b>—</b>\n"
+                "• Start Date: <b>—</b>\n"
+                "• Expiry (Dhaka): <b>—</b>\n"
+                "• Days Remaining: <b>0 days</b>\n"
+                "• Unlimited: <b>No</b>"
+            )
+        return text, True, False
+
+    is_unlim = bool(sub.get("unlimited"))
+    starts = sub.get("starts_at")
+    exp = sub.get("expires_at")
+    raw_status = str(sub.get("status") or "expired").lower()
+    is_active = raw_status == "active" and (
+        is_unlim or (isinstance(exp, datetime) and ensure_utc(exp) > now_dt)
+    )
+    days_left = None if (is_active and is_unlim) else (compute_days_left(sub, now_utc=now_dt) if is_active else 0)
+    dur_str = _format_plan_duration(sub, norm)
+    start_str = f"{format_dhaka_event_datetime(starts, norm)} Dhaka" if isinstance(starts, datetime) else "—"
+    if is_unlim and is_active:
+        exp_str = "কখনো নয় (আনলিমিটেড)" if norm == "bn" else "Never (Unlimited)"
+    elif isinstance(exp, datetime):
+        exp_str = f"{format_dhaka_event_datetime(exp, norm)} Dhaka"
+    else:
+        exp_str = "—"
+
+    if is_active and is_unlim:
+        status_str = "👑 আনলিমিটেড (সক্রিয়)" if norm == "bn" else "👑 Unlimited (Active)"
+        days_str = "∞ (আনলিমিটেড)" if norm == "bn" else "∞ (Unlimited)"
+    elif is_active:
+        status_str = "🟢 সক্রিয়" if norm == "bn" else "🟢 Active"
+        d_val = int(days_left or 0)
+        days_str = f"{to_bn_digits(d_val)} দিন" if norm == "bn" else f"{d_val} {'day' if d_val == 1 else 'days'}"
+    elif raw_status == "cancelled":
+        status_str = "🔴 বাতিল (কোনো সক্রিয় সাবস্ক্রিপশন নেই)" if norm == "bn" else "🔴 Cancelled (No active subscription)"
+        days_str = "০ দিন" if norm == "bn" else "0 days"
+    else:
+        status_str = "⚪ মেয়াদ শেষ (কোনো সক্রিয় সাবস্ক্রিপশন নেই)" if norm == "bn" else "⚪ Expired (No active subscription)"
+        days_str = "০ দিন" if norm == "bn" else "0 days"
+
+    unlim_yes_no = ("হ্যাঁ" if is_unlim and is_active else "না") if norm == "bn" else ("Yes" if is_unlim and is_active else "No")
+    is_expiring_soon = bool(is_active and not is_unlim and (days_left or 0) <= 7)
+    show_webapp_btn = (not is_active) or is_expiring_soon
+
+    if norm == "bn":
+        text = (
+            "👤 <b>আপনার প্রোফাইল</b>\n\n"
+            f"• স্ট্যাটাস: <b>{status_str}</b>\n"
+            f"• প্ল্যান মেয়াদ: <b>{dur_str}</b>\n"
+            f"• শুরুর তারিখ: <b>{start_str}</b>\n"
+            f"• মেয়াদ শেষ (ঢাকা): <b>{exp_str}</b>\n"
+            f"• বাকি দিন: <b>{days_str}</b>\n"
+            f"• আনলিমিটেড: <b>{unlim_yes_no}</b>"
+        )
+    else:
+        text = (
+            "👤 <b>Your Profile</b>\n\n"
+            f"• Status: <b>{status_str}</b>\n"
+            f"• Plan Duration: <b>{dur_str}</b>\n"
+            f"• Start Date: <b>{start_str}</b>\n"
+            f"• Expiry (Dhaka): <b>{exp_str}</b>\n"
+            f"• Days Remaining: <b>{days_str}</b>\n"
+            f"• Unlimited: <b>{unlim_yes_no}</b>"
+        )
+    return text, show_webapp_btn, is_expiring_soon
+
+
+async def show_nonpremium_menu(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    lang: str,
+    *,
+    prefix_note: str | None = None,
+    show_benefits_prompt: bool = False,
+    is_gate_denial: bool = False,
+) -> None:
+    """Show the locked 2-button non-premium menu ('View Premium Benefits' + 'Profile')."""
+    norm = normalize_lang(lang)
+    rows, bmap = build_nonpremium_menu_layout(norm)
+    body = t(norm, "nonpremium_home_title")
+    if prefix_note:
+        body = f"{prefix_note}\n\n{body}"
+    await show_screen(
+        update,
+        context,
+        screen="nonpremium_menu",
+        text=body,
+        rows=rows,
+        button_map=bmap,
+        lang=norm,
+    )
+    if show_benefits_prompt:
+        await send_premium_prompt(update, context, norm, is_gate_denial=is_gate_denial)
+
+
+async def show_profile(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    now_utc: datetime | None = None,
+) -> None:
+    """Show user's subscription Profile (non-premium keeps exact 2-button menu; premium gets Back/Main)."""
+    if not update.effective_user or not update.effective_message:
+        return
+    user_id = int(update.effective_user.id)
+    user = await get_cached_user(context, user_id)
+    if not user or not user.get("language"):
+        await show_language_choice(update, context)
+        return
+    norm = normalize_lang(user["language"])
+    role = await resolve_user_role(context, user_id, update=update)
+    sub_svc = context.bot_data.get("subscription_service")
+    sub = await sub_svc.get_subscription(user_id, bypass_cache=True) if sub_svc is not None else None
+    text, show_webapp_btn, is_expiring_soon = render_user_profile_card(sub, norm, now_utc=now_utc)
+
+    nonprem = await is_non_premium_locked(context, user_id, role=role, bypass_cache=True)
+    if nonprem:
+        rows, bmap = build_nonpremium_menu_layout(norm)
+        screen_name = "nonpremium_profile"
+    else:
+        back_lbl = t(norm, "btn_back")
+        main_lbl = t(norm, "btn_main_menu")
+        rows = [[back_lbl, main_lbl]]
+        bmap = {
+            back_lbl: {"action": "settings_open"},
+            main_lbl: {"action": "main_menu"},
+        }
+        screen_name = "profile"
+
+    await show_screen(
+        update,
+        context,
+        screen=screen_name,
+        text=text,
+        rows=rows,
+        button_map=bmap,
+        lang=norm,
+    )
+
+    if show_webapp_btn:
+        webapp_url = _get_webapp_url(context)
+        btn_label = t(norm, "btn_renew_premium") if is_expiring_soon else t(norm, "btn_open_premium_webapp")
+        prompt_text = t(norm, "profile_renew_prompt") if is_expiring_soon else t(norm, "profile_subscribe_prompt")
+        markup = build_webapp_inline_markup(btn_label, webapp_url)
+        if markup is not None:
+            sent = await update.effective_message.reply_text(
+                prompt_text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=markup,
+                disable_web_page_preview=True,
+            )
+            await track_extra_screen_message(context, user_id, sent)
+
+
 async def send_premium_prompt(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -304,11 +556,7 @@ async def send_premium_prompt(
     if not update.effective_message or not update.effective_user:
         return
     norm = normalize_lang(lang)
-    sub_svc = context.bot_data.get("subscription_service")
-    webapp_url = getattr(sub_svc, "webapp_url", "") if sub_svc is not None else ""
-    if not webapp_url:
-        settings_obj = context.bot_data.get("settings")
-        webapp_url = getattr(settings_obj, "webapp_url", "") if settings_obj is not None else ""
+    webapp_url = _get_webapp_url(context)
     text = t(norm, "premium_gate_denied" if is_gate_denial else "premium_pitch_message")
     markup = build_webapp_inline_markup(t(norm, "btn_open_premium_webapp"), webapp_url)
     sent = await update.effective_message.reply_text(
@@ -327,7 +575,7 @@ async def check_premium_access_or_prompt(
     *,
     role: str = "public",
 ) -> bool:
-    """Strict server-side feature gate; prompts with inline WebApp button when denied."""
+    """Strict server-side feature gate; replaces stale menu with 2-button non-premium menu + WebApp prompt."""
     sub_svc = context.bot_data.get("subscription_service")
     if sub_svc is None or not getattr(sub_svc, "premium_enabled", False):
         return True
@@ -340,7 +588,9 @@ async def check_premium_access_or_prompt(
         return True
     user = await get_cached_user(context, user_id)
     lang = normalize_lang((user or {}).get("language") or "en")
-    await send_premium_prompt(update, context, lang, is_gate_denial=True)
+    await show_nonpremium_menu(
+        update, context, lang, show_benefits_prompt=True, is_gate_denial=True
+    )
     return False
 
 
@@ -400,6 +650,18 @@ async def show_main_menu(
         lang = user["language"]
 
     norm = normalize_lang(lang)
+    role = await resolve_user_role(context, user_id, update=update)
+    if await is_non_premium_locked(context, user_id, role=role):
+        await show_nonpremium_menu(
+            update,
+            context,
+            norm,
+            prefix_note=prefix_note,
+            show_benefits_prompt=show_pitch_if_unsubscribed,
+            is_gate_denial=False,
+        )
+        return
+
     rows, bmap = await build_main_menu_layout(db, norm, cache=cache)
     has_visible_cats = any(v.get("action") == "cat" for v in bmap.values())
     body = t(norm, "main_menu_title") if has_visible_cats else t(norm, "main_menu_all_hidden")
@@ -414,11 +676,6 @@ async def show_main_menu(
         button_map=bmap,
         lang=norm,
     )
-    if show_pitch_if_unsubscribed:
-        sub_svc = context.bot_data.get("subscription_service")
-        if sub_svc is not None and getattr(sub_svc, "premium_enabled", False):
-            if not await sub_svc.is_user_premium(user_id):
-                await send_premium_prompt(update, context, norm, is_gate_denial=False)
 
 
 async def show_role_home(
@@ -573,6 +830,15 @@ async def dispatch_text_message(
             update, context, prefix_note=t(lang, "admin_text_fallback_note")
         )
         return
+    if await is_non_premium_locked(context, user_id, role=role):
+        await show_nonpremium_menu(
+            update,
+            context,
+            lang,
+            show_benefits_prompt=True,
+            is_gate_denial=True,
+        )
+        return
     await show_main_menu(
         update,
         context,
@@ -617,6 +883,19 @@ async def _execute_mapped_action(
         return
 
     db = context.bot_data["db"]
+    if act == "nonprem_benefits":
+        if not await is_non_premium_locked(context, user_id, role=role, bypass_cache=True):
+            await show_main_menu(update, context)
+            return
+        user_row = await get_cached_user(context, user_id)
+        lang_cur = normalize_lang((user_row or {}).get("language") or "en")
+        await show_nonpremium_menu(
+            update, context, lang_cur, show_benefits_prompt=True, is_gate_denial=False
+        )
+        return
+    if act == "profile_open":
+        await show_profile(update, context)
+        return
     if act == "main_menu":
         await show_main_menu(update, context)
         return
@@ -718,6 +997,21 @@ async def _execute_mapped_action(
             update, context, str(action_obj["event_id"])
         )
         return
+    if act in (
+        "settings_open",
+        "settings_toggle_notif",
+        "settings_subs",
+        "settings_sub_toggle",
+        "settings_alpha_claim_toggle",
+        "settings_about",
+    ):
+        if await is_non_premium_locked(context, user_id, role=role):
+            user_row = await get_cached_user(context, user_id)
+            lang_cur = normalize_lang((user_row or {}).get("language") or "en")
+            await show_nonpremium_menu(
+                update, context, lang_cur, show_benefits_prompt=True, is_gate_denial=True
+            )
+            return
     if act == "settings_open":
         await settings_handlers.show_settings(update, context)
         return

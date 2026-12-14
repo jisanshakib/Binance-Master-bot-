@@ -33,6 +33,7 @@ def _build_settings_rows_and_map(
     lang: str, notif_on: bool
 ) -> tuple[list[list[str]], dict[str, dict[str, Any]]]:
     notif_state = t(lang, "notif_on") if notif_on else t(lang, "notif_off")
+    profile_lbl = t(lang, "btn_profile")
     lang_lbl = t(lang, "btn_change_lang")
     notif_lbl = t(lang, "btn_toggle_notif", notif_state=notif_state)
     subs_lbl = t(lang, "btn_notif_subscription")
@@ -41,6 +42,7 @@ def _build_settings_rows_and_map(
     main_lbl = t(lang, "btn_main_menu")
 
     rows = [
+        [profile_lbl],
         [lang_lbl],
         [notif_lbl],
         [subs_lbl],
@@ -48,6 +50,7 @@ def _build_settings_rows_and_map(
         [back_lbl, main_lbl],
     ]
     bmap = {
+        profile_lbl: {"action": "profile_open"},
         lang_lbl: {"action": "settings_lang"},
         notif_lbl: {"action": "settings_toggle_notif"},
         subs_lbl: {"action": "settings_subs"},
