@@ -775,6 +775,14 @@ STRINGS: dict[str, dict[str, str]] = {
         "wiz_btn_preview_bn": "🇧🇩 Preview Bengali",
         "wiz_bad_date": "Invalid date format. Use <code>YYYY-MM-DD HH:MM UTC</code> (e.g. <code>2026-12-10 10:00 UTC</code>).",
         "wiz_end_before_start": "End date/time must be AFTER the start date/time. Please try again.",
+        "wiz_ended_warn": (
+            "⚠️ <b>Warning: This event has ALREADY ENDED!</b>\n"
+            "End time: <code>{end_time}</code>\n\n"
+            "Default action is <b>Cancel</b>. If you explicitly confirm adding it, it will be stored "
+            "as <b>Ended</b> (visible up to 20 days after end, then cleared + tombstoned; no new-event notification)."
+        ),
+        "btn_wiz_ended_cancel": "❌ Cancel (Default)",
+        "btn_wiz_ended_confirm": "⚠️ Yes, Add Ended Event",
         "wiz_bad_pool": "Please include BOTH amount and token symbol (e.g. <code>400 BNB</code>).",
         "wiz_bad_url": "Invalid link. Must start with <code>https://www.binance.com/</code> or <code>https://web3.binance.com/</code>.",
         "wiz_need_quest": "Please add at least 1 quest before sending /done.",
@@ -1546,6 +1554,14 @@ STRINGS: dict[str, dict[str, str]] = {
         "wiz_btn_preview_bn": "🇧🇩 বাংলা প্রিভিউ",
         "wiz_bad_date": "তারিখের ফরম্যাট সঠিক নয়। <code>YYYY-MM-DD HH:MM UTC</code> ব্যবহার করুন (যেমন <code>2026-12-10 10:00 UTC</code>)।",
         "wiz_end_before_start": "শেষের সময় অবশ্যই শুরুর সময়ের পরে হতে হবে। আবার চেষ্টা করুন।",
+        "wiz_ended_warn": (
+            "⚠️ <b>সতর্কতা: এই ইভেন্টটি ইতিমধ্যেই শেষ হয়ে গেছে!</b>\n"
+            "শেষ সময়: <code>{end_time}</code>\n\n"
+            "ডিফল্ট অ্যাকশন হলো <b>বাতিল</b>। আপনি যদি নিশ্চিতভাবে যোগ করেন, তবে এটি <b>শেষ হয়েছে</b> "
+            "হিসেবে থাকবে (শেষের ২০ দিন পর স্বয়ংক্রিয়ভাবে মুছে টুম্বস্টোন হবে; কোনো নতুন-ইভেন্ট নোটিফিকেশন যাবে না)।"
+        ),
+        "btn_wiz_ended_cancel": "❌ বাতিল (ডিফল্ট)",
+        "btn_wiz_ended_confirm": "⚠️ হ্যাঁ, শেষ হওয়া ইভেন্ট যোগ করুন",
         "wiz_bad_pool": "পরিমাণ এবং টোকেন সিম্বল উভয়ই লিখুন (যেমন <code>400 BNB</code>)।",
         "wiz_bad_url": "অবৈধ লিংক। অবশ্যই <code>https://www.binance.com/</code> বা <code>https://web3.binance.com/</code> দিয়ে শুরু হতে হবে।",
         "wiz_need_quest": "/done পাঠানোর আগে কমপক্ষে ১টি কোয়েস্ট যোগ করুন।",

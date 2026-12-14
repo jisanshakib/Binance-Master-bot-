@@ -614,9 +614,10 @@ def build_application(
             asyncio.create_task(_independent_lb_startup(1.5)),
             "startup_probe",
         )
-        # In-place repair for broken DeFi rows + Booster/Pre-TGE separation migration (silent, zero duplicates)
+        # In-place repair for broken DeFi rows + Booster/Pre-TGE separation + Rule 7 ended-first-seen cleanup (silent, zero duplicates)
         async def _startup_repairs() -> None:
             await event_service.migrate_booster_and_pre_tge_rows()
+            await event_service.cleanup_ended_first_seen_rows()
             await event_service.repair_broken_defi_events(ann_checker=ann_checker)
 
         app.bot_data["startup_defi_repair_task"] = _attach_task_logger(

@@ -15,6 +15,7 @@ from bot.checkers.http_client import OfficialBinanceClient
 from bot.services.events import (
     EventCandidate,
     EventService,
+    is_event_already_ended,
     is_official_binance_url,
     is_past_retention_window,
     parse_money_amount_and_token,
@@ -2133,6 +2134,43 @@ class AnnouncementChecker:
         except Exception:  # noqa: BLE001
             return False
 
+    async def _has_ended_seen_marker(self, code: str) -> bool:
+        """Return True if this announcement code has a lightweight ended-first-seen marker (Rule 6)."""
+        if self.db is None or not hasattr(self.db, "get_ended_first_seen"):
+            return False
+        try:
+            url = f"{ANNOUNCEMENT_BASE_URL}{code}"
+            row = await self.db.get_ended_first_seen(
+                "binance_announcement", str(code), official_url=url
+            )
+            return row is not None
+        except Exception:  # noqa: BLE001
+            return False
+
+    async def _record_ended_seen_marker(
+        self, code: str, end_at: datetime, *, official_url: str | None = None, now_utc: datetime | None = None
+    ) -> None:
+        if self.db is None or not hasattr(self.db, "record_ended_first_seen"):
+            return
+        try:
+            await self.db.record_ended_first_seen(
+                "binance_announcement",
+                str(code),
+                end_at,
+                official_url=official_url or f"{ANNOUNCEMENT_BASE_URL}{code}",
+                now_utc=now_utc,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    async def _clear_ended_seen_marker(self, code: str) -> None:
+        if self.db is None or not hasattr(self.db, "clear_ended_first_seen"):
+            return
+        try:
+            await self.db.clear_ended_first_seen("binance_announcement", str(code))
+        except Exception:  # noqa: BLE001
+            pass
+
     async def try_gemini_ambiguous_draft(
         self,
         article_code: str,
@@ -2156,6 +2194,15 @@ class AnnouncementChecker:
             existing = await self.db.get_event_by_source("binance_announcement", str(article_code))
             if existing is not None:
                 return existing, "exists"
+            # Rule 1 & Rule 6: NEVER call Gemini on an announcement already seen ended or whose body dates already ended!
+            if await self._has_ended_seen_marker(str(article_code)):
+                return None, "skipped_ended_new"
+            pre_ranges = _extract_defi_date_ranges(body)
+            if pre_ranges:
+                pre_end = max(r[1] for r in pre_ranges)
+                if is_event_already_ended(pre_end, now_utc=now_utc):
+                    await self._record_ended_seen_marker(str(article_code), pre_end, now_utc=now_utc)
+                    return None, "skipped_ended_new"
             cls_draft = await self.gemini.classify_ambiguous_announcement(title, body)
             if cls_draft is None:
                 return None, "none"
@@ -2175,6 +2222,10 @@ class AnnouncementChecker:
             )
             if is_past_retention_window(end_at, now_utc=now_utc):
                 return None, "expired_retention"
+            if is_event_already_ended(end_at, now_utc=now_utc):
+                if end_at is not None:
+                    await self._record_ended_seen_marker(str(article_code), end_at, now_utc=now_utc)
+                return None, "skipped_ended_new"
             prize_text = (field_draft.prize_pool_text if field_draft else None) or ""
             prize_amt, prize_tok = parse_money_amount_and_token(prize_text)
 
@@ -2467,6 +2518,8 @@ class AnnouncementChecker:
                 self._mark_seen(self._seen_non_event_codes, code)
                 self._mark_seen(self._gemini_seen_codes, code)
                 continue
+            if not bypass_cache and await self._has_ended_seen_marker(code):
+                continue
             pre_cls = classify_announcement(title, "")
             if pre_cls is None and not self._title_needs_body_inspection(title):
                 continue
@@ -2490,6 +2543,21 @@ class AnnouncementChecker:
                 if is_past_retention_window(cand.end_at, now_utc=now_utc):
                     self._mark_seen(self._seen_non_event_codes, code)
                     continue
+                if is_event_already_ended(cand.end_at, now_utc=now_utc):
+                    existing_ev = None
+                    if self.db is not None and hasattr(self.db, "get_event_by_source"):
+                        existing_ev = await self.db.get_event_by_source("binance_announcement", code)
+                    if existing_ev is None and self.db is not None and hasattr(self.db, "get_event_by_official_url"):
+                        existing_ev = await self.db.get_event_by_official_url(cand.official_url)
+                    if existing_ev is None:
+                        if cand.end_at is not None:
+                            await self._record_ended_seen_marker(
+                                code, cand.end_at, official_url=cand.official_url, now_utc=now_utc
+                            )
+                        self._mark_seen(self._seen_non_event_codes, code)
+                        continue
+                elif cand.end_at is not None:
+                    await self._clear_ended_seen_marker(code)
                 candidates.append(cand)
         def _has_any_eq_defi(c: EventCandidate) -> bool:
             if c.event_type != "defi":
@@ -2518,6 +2586,8 @@ class AnnouncementChecker:
                 if await self._is_tombstoned(code):
                     self._mark_seen(self._seen_non_event_codes, code)
                     self._mark_seen(self._gemini_seen_codes, code)
+                    continue
+                if await self._has_ended_seen_marker(code):
                     continue
                 # Quick pre-filter on title (also inspect body for body-disambiguated campaign titles)
                 pre_cls = classify_announcement(title, "")
@@ -2549,6 +2619,7 @@ class AnnouncementChecker:
                                     "needs_review",
                                     "tombstoned",
                                     "expired_retention",
+                                    "skipped_ended_new",
                                 ):
                                     self._mark_seen(self._gemini_seen_codes, code)
                         except Exception as g_exc:  # noqa: BLE001
@@ -2582,6 +2653,7 @@ class AnnouncementChecker:
                                     "needs_review",
                                     "tombstoned",
                                     "expired_retention",
+                                    "skipped_ended_new",
                                 ):
                                     self._mark_seen(self._gemini_seen_codes, code)
                             except Exception as g_exc:  # noqa: BLE001
@@ -2615,6 +2687,21 @@ class AnnouncementChecker:
                     if is_past_retention_window(candidate.end_at, now_utc=now_utc):
                         self._mark_seen(self._seen_non_event_codes, code)
                         continue
+                    if is_event_already_ended(candidate.end_at, now_utc=now_utc):
+                        existing_ev = None
+                        if self.db is not None and hasattr(self.db, "get_event_by_source"):
+                            existing_ev = await self.db.get_event_by_source("binance_announcement", code)
+                        if existing_ev is None and self.db is not None and hasattr(self.db, "get_event_by_official_url"):
+                            existing_ev = await self.db.get_event_by_official_url(candidate.official_url)
+                        if existing_ev is None:
+                            if candidate.end_at is not None:
+                                await self._record_ended_seen_marker(
+                                    code, candidate.end_at, official_url=candidate.official_url, now_utc=now_utc
+                                )
+                            self._mark_seen(self._seen_non_event_codes, code)
+                            continue
+                    elif candidate.end_at is not None:
+                        await self._clear_ended_seen_marker(code)
                     parsed_batch.append(candidate)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(

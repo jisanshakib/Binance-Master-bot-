@@ -28,6 +28,8 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
+from bot.config import EVENT_RETENTION_DAYS
+
 logger = logging.getLogger(__name__)
 
 REQUIRED_TABLES: tuple[str, ...] = (
@@ -106,6 +108,10 @@ REQUIRED_COLUMNS_BY_TABLE: dict[str, tuple[str, ...]] = {
     "event_retention_tombstones": (
         "source", "source_event_id", "official_url", "event_type",
         "ended_at", "deleted_at",
+    ),
+    "ended_first_seen_markers": (
+        "source", "source_event_id", "official_url",
+        "seen_end_at", "first_seen_at", "last_seen_at",
     ),
 }
 
@@ -876,11 +882,11 @@ class Database:
     ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
         """Return events for users (§2.3):
         - Exclude hidden, deleted, and needs_review
-        - Ended events kept for 7 days then hidden from list
+        - Ended events (tracked while running/upcoming) stay visible for 20 days after end_at
         - Sorted: Running (end_at ASC), Upcoming (start_at ASC), Ended (end_at DESC)
         """
         now_dt = now_utc or datetime.now(timezone.utc)
-        ended_cutoff = now_dt - timedelta(days=7)
+        ended_cutoff = now_dt - timedelta(days=EVENT_RETENTION_DAYS)
         use_vis = self._has_column("categories", "is_visible")
         vis_clause = "AND c.is_visible = true" if use_vis else ""
         sql_tpl = """
@@ -1245,6 +1251,29 @@ class Database:
                 """
                 SELECT * FROM events
                 WHERE event_type = 'alpha_trading'
+                  AND status = 'ended'
+                  AND is_hidden = false
+                  AND needs_review = false
+                  AND end_at >= %s
+                ORDER BY end_at DESC
+                """,
+                (cutoff,),
+            )
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def list_ended_booster_events_for_claim_alerts(
+        self,
+        lookback_days: int = EVENT_RETENTION_DAYS,
+        now_utc: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return recently ended Booster events (within 20d) so post-end claim deadline alerts still fire."""
+        now_dt = now_utc or datetime.now(timezone.utc)
+        cutoff = now_dt - timedelta(days=max(1, int(lookback_days)))
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                """
+                SELECT * FROM events
+                WHERE event_type = 'booster'
                   AND status = 'ended'
                   AND is_hidden = false
                   AND needs_review = false
@@ -2620,6 +2649,207 @@ class Database:
                 self._record_missing_column("event_retention_tombstones", "source")
                 return False
             raise
+
+    # ------------------------------------------------------------------
+    # Lightweight Ended-First-Seen Markers (Rule 6 — NOT permanent tombstones)
+    # ------------------------------------------------------------------
+    async def record_ended_first_seen(
+        self,
+        source: str,
+        source_event_id: str,
+        end_at: datetime,
+        *,
+        official_url: str | None = None,
+        now_utc: datetime | None = None,
+    ) -> bool:
+        """Record a lightweight seen marker for an event first seen already ended."""
+        ts = now_utc or datetime.now(timezone.utc)
+        norm_url = (official_url or "").strip().rstrip("/") or None
+        try:
+            async with self._tx() as conn:
+                await conn.execute(
+                    """
+                    INSERT INTO ended_first_seen_markers (
+                        source, source_event_id, official_url, seen_end_at, first_seen_at, last_seen_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (source, source_event_id) DO UPDATE
+                    SET official_url = COALESCE(EXCLUDED.official_url, ended_first_seen_markers.official_url),
+                        seen_end_at = EXCLUDED.seen_end_at,
+                        last_seen_at = EXCLUDED.last_seen_at
+                    """,
+                    (str(source), str(source_event_id), norm_url, end_at, ts, ts),
+                )
+            return True
+        except Exception as exc:
+            if "ended_first_seen_markers" in str(exc).lower() and "does not exist" in str(exc).lower():
+                self._record_missing_column("ended_first_seen_markers", "source")
+                return False
+            raise
+
+    async def get_ended_first_seen(
+        self,
+        source: str,
+        source_event_id: str,
+        *,
+        official_url: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Fetch lightweight ended-first-seen marker for (source, source_event_id) or URL."""
+        norm_url = (official_url or "").strip().rstrip("/").lower() or None
+        try:
+            async with self._tx() as conn:
+                if norm_url:
+                    cur = await conn.execute(
+                        """
+                        SELECT source, source_event_id, official_url, seen_end_at, first_seen_at, last_seen_at
+                        FROM ended_first_seen_markers
+                        WHERE (source = %s AND source_event_id = %s)
+                           OR (official_url IS NOT NULL AND lower(rtrim(official_url, '/')) = %s)
+                        LIMIT 1
+                        """,
+                        (str(source), str(source_event_id), norm_url),
+                    )
+                else:
+                    cur = await conn.execute(
+                        """
+                        SELECT source, source_event_id, official_url, seen_end_at, first_seen_at, last_seen_at
+                        FROM ended_first_seen_markers
+                        WHERE source = %s AND source_event_id = %s
+                        LIMIT 1
+                        """,
+                        (str(source), str(source_event_id)),
+                    )
+                row = await cur.fetchone()
+                return dict(row) if row else None
+        except Exception as exc:
+            if "ended_first_seen_markers" in str(exc).lower() and "does not exist" in str(exc).lower():
+                self._record_missing_column("ended_first_seen_markers", "source")
+                return None
+            raise
+
+    async def clear_ended_first_seen(
+        self,
+        source: str,
+        source_event_id: str,
+    ) -> bool:
+        """Remove a lightweight seen marker when the source later corrects/extends end_at into the future."""
+        try:
+            async with self._tx() as conn:
+                cur = await conn.execute(
+                    "DELETE FROM ended_first_seen_markers WHERE source = %s AND source_event_id = %s",
+                    (str(source), str(source_event_id)),
+                )
+                return int(cur.rowcount or 0) > 0
+        except Exception as exc:
+            if "ended_first_seen_markers" in str(exc).lower() and "does not exist" in str(exc).lower():
+                self._record_missing_column("ended_first_seen_markers", "source")
+                return False
+            raise
+
+    async def cleanup_created_after_end_events(
+        self,
+        *,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        """One-time Rule 7 cleanup: remove auto-added rows created AFTER their end_at (created_at > end_at),
+        record lightweight seen markers (Rule 6), keep rows created while running/upcoming (Rule 3),
+        and NEVER remove manual or locked rows (keep & report them). Zero notifications sent.
+        """
+        now_dt = now_utc or datetime.now(timezone.utc)
+        removed_ids: list[str] = []
+        manual_or_locked: list[dict[str, Any]] = []
+        kept_running_when_added = 0
+        checked = 0
+
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                """
+                SELECT e.id, e.source, e.source_event_id, e.official_url, e.event_type,
+                       e.is_manual, e.locked_fields, e.created_at, e.end_at,
+                       COALESCE(d_en.title, e.source_event_id) AS title
+                FROM events e
+                LEFT JOIN event_details d_en ON d_en.event_id = e.id AND d_en.language = 'en'
+                WHERE e.end_at IS NOT NULL
+                """
+            )
+            rows = [dict(r) for r in await cur.fetchall()]
+            to_delete: list[dict[str, Any]] = []
+            for row in rows:
+                checked += 1
+                c_at = row.get("created_at")
+                e_at = row.get("end_at")
+                if not isinstance(c_at, datetime) or not isinstance(e_at, datetime):
+                    continue
+                c_u = c_at.astimezone(timezone.utc) if c_at.tzinfo else c_at.replace(tzinfo=timezone.utc)
+                e_u = e_at.astimezone(timezone.utc) if e_at.tzinfo else e_at.replace(tzinfo=timezone.utc)
+                if c_u <= e_u:
+                    kept_running_when_added += 1
+                    continue
+                locked = list(row.get("locked_fields") or [])
+                if bool(row.get("is_manual")) or len(locked) > 0:
+                    manual_or_locked.append(
+                        {
+                            "id": str(row["id"]),
+                            "source": str(row["source"]),
+                            "source_event_id": str(row["source_event_id"]),
+                            "title": str(row.get("title") or row["source_event_id"]),
+                            "reason": "manual" if row.get("is_manual") else "locked_fields",
+                        }
+                    )
+                    continue
+                to_delete.append(row)
+
+            if to_delete:
+                removed_ids = [str(r["id"]) for r in to_delete]
+                try:
+                    await conn.execute("SAVEPOINT sp_seen_markers")
+                    for row in to_delete:
+                        norm_url = (row.get("official_url") or "").strip().rstrip("/") or None
+                        await conn.execute(
+                            """
+                            INSERT INTO ended_first_seen_markers (
+                                source, source_event_id, official_url, seen_end_at, first_seen_at, last_seen_at
+                            )
+                            VALUES (%s, %s, %s, %s, %s, %s)
+                            ON CONFLICT (source, source_event_id) DO UPDATE
+                            SET official_url = COALESCE(EXCLUDED.official_url, ended_first_seen_markers.official_url),
+                                seen_end_at = EXCLUDED.seen_end_at,
+                                last_seen_at = EXCLUDED.last_seen_at
+                            """,
+                            (
+                                str(row["source"]),
+                                str(row["source_event_id"]),
+                                norm_url,
+                                row["end_at"],
+                                now_dt,
+                                now_dt,
+                            ),
+                        )
+                    await conn.execute("RELEASE SAVEPOINT sp_seen_markers")
+                except Exception as sm_exc:
+                    await conn.execute("ROLLBACK TO SAVEPOINT sp_seen_markers")
+                    if "ended_first_seen_markers" in str(sm_exc).lower() and "does not exist" in str(sm_exc).lower():
+                        self._record_missing_column("ended_first_seen_markers", "source")
+                    else:
+                        raise
+
+                await conn.execute(
+                    "DELETE FROM notifications_log WHERE event_id = ANY(%s::uuid[])",
+                    (removed_ids,),
+                )
+                await conn.execute(
+                    "DELETE FROM events WHERE id = ANY(%s::uuid[])",
+                    (removed_ids,),
+                )
+
+        return {
+            "checked": checked,
+            "removed": len(removed_ids),
+            "removed_ids": removed_ids,
+            "kept_running_when_added": kept_running_when_added,
+            "kept_manual_or_locked": len(manual_or_locked),
+            "manual_or_locked_rows": manual_or_locked,
+        }
 
     async def prune_expired_events(
         self,

@@ -1535,3 +1535,37 @@ class NotificationService:
                         )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Ended Alpha claim alert query failed: %s", exc)
+
+        # Rule 4: Also check recently-ended Booster events (within 20d) for post-end claim deadline warnings
+        if hasattr(self.db, "list_ended_booster_events_for_claim_alerts"):
+            try:
+                ended_boosters = await self.db.list_ended_booster_events_for_claim_alerts(
+                    now_utc=now_dt
+                )
+                for b_ev in ended_boosters:
+                    try:
+                        b_id = str(b_ev["id"])
+                        det_b = await self.db.get_event_detail(b_id, "en") or {}
+                        c_dl = _parse_iso_or_utc_dt(
+                            (det_b.get("extra_json") or {}).get("claim_deadline_at")
+                        )
+                        if c_dl is not None and timedelta(0) < (c_dl - now_dt) <= timedelta(hours=24):
+                            already_sent = (
+                                await self.db.has_notification_been_sent(
+                                    b_id, "booster_claim_ending", "booster_claim_24h"
+                                )
+                                if hasattr(self.db, "has_notification_been_sent")
+                                else False
+                            )
+                            if not already_sent:
+                                await self.notify_booster_claim_ending(
+                                    b_ev, claim_deadline_at=c_dl, now_utc=now_dt
+                                )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "Ended Booster claim alert check failed for event_id=%s: %s",
+                            b_ev.get("id"),
+                            exc,
+                        )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Ended Booster claim alert query failed: %s", exc)

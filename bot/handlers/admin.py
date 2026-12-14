@@ -49,6 +49,7 @@ from bot.services.events import (
     EventCandidate,
     compute_status_from_dates,
     format_review_reason,
+    is_event_already_ended,
     is_official_binance_url,
     parse_money_amount_and_token,
     sum_rank_table_rewards,
@@ -723,6 +724,12 @@ async def _dispatch_admin_action(
         )
     elif act == "wiz_publish":
         await _wiz_publish(update, context, session, action_obj)
+    elif act == "wiz_ended_confirm":
+        await _wiz_confirm_ended(update, context, session, action_obj)
+    elif act == "wiz_ended_cancel":
+        db = context.bot_data["db"]
+        lang = await _get_admin_lang(db, user_id, cache=context.bot_data.get("cache"))
+        await show_admin_menu(update, context, prefix_note=t(lang, "wiz_cancelled"))
     elif act == "wiz_done_quests":
         await _wiz_finish_booster_quests(update, context, session)
     else:
@@ -758,6 +765,11 @@ async def handle_admin_text_input(
             await _wiz_receive_start_at(update, context, session)
         elif screen == "wiz_end_at":
             await _wiz_receive_end_at(update, context, session)
+        elif screen == "wiz_confirm_ended":
+            # Rule 8: default is Cancel on any non-confirm input
+            db = context.bot_data["db"]
+            lang = await _get_admin_lang(db, user_id, cache=context.bot_data.get("cache"))
+            await show_admin_menu(update, context, prefix_note=t(lang, "wiz_cancelled"))
         elif screen == "wiz_prize_pool":
             await _wiz_receive_prize_pool(update, context, session)
         elif screen == "wiz_type_fields":
@@ -4974,6 +4986,95 @@ async def _wiz_receive_end_at(
         )
         return
     wiz["end_at"] = dt
+    if is_event_already_ended(dt):
+        wiz["ended_confirmed"] = False
+        token = uuid.uuid4().hex[:12]
+        cancel_lbl = t(lang, "btn_wiz_ended_cancel")
+        confirm_lbl = t(lang, "btn_wiz_ended_confirm")
+        await show_screen(
+            update,
+            context,
+            screen="wiz_confirm_ended",
+            text=t(lang, "wiz_ended_warn", end_time=escape(format_utc_dhaka(dt, lang))),
+            rows=[[cancel_lbl], [confirm_lbl]],
+            button_map={
+                cancel_lbl: {"action": "wiz_ended_cancel"},
+                confirm_lbl: {"action": "wiz_ended_confirm", "token": token},
+            },
+            lang=lang,
+            state_json={
+                "wiz": _serialize_wiz(wiz),
+                "pending": "wiz_ended_confirm",
+                "token": token,
+                "after": "step_8",
+            },
+        )
+        return
+    wiz["ended_confirmed"] = False
+    nav_rows, nav_map = _wiz_nav(lang, back_step=7)
+    await show_screen(
+        update,
+        context,
+        screen="wiz_prize_pool",
+        text=t(lang, "wiz_step_8"),
+        rows=nav_rows,
+        button_map=nav_map,
+        lang=lang,
+        state_json={"wiz": _serialize_wiz(wiz)},
+    )
+
+
+async def _wiz_confirm_ended(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    session: dict[str, Any],
+    action_obj: dict[str, Any],
+) -> None:
+    """Rule 8: Handle explicit admin confirmation to add an already-ended event."""
+    db = context.bot_data["db"]
+    user_id = update.effective_user.id
+    lang = await _get_admin_lang(db, user_id, cache=context.bot_data.get("cache"))
+    state = session.get("state_json") or {}
+    if (
+        session.get("screen") != "wiz_confirm_ended"
+        or state.get("pending") != "wiz_ended_confirm"
+        or state.get("token") != action_obj.get("token")
+    ):
+        await show_admin_menu(update, context, prefix_note=t(lang, "wiz_cancelled"))
+        return
+
+    wiz = _deserialize_wiz(dict(state.get("wiz") or {}))
+    wiz["ended_confirmed"] = True
+    if state.get("after") == "publish":
+        event_service = context.bot_data["event_service"]
+        cand = _build_candidate_from_wiz(wiz)
+        val = validate_event_candidate(cand, allow_ended=True)
+        if not val.ok:
+            nav_rows, nav_map = _wiz_nav(lang, back_step=4)
+            await show_screen(
+                update,
+                context,
+                screen="wiz_preview",
+                text=t(lang, "wiz_validation_failed", errors=escape("\n• ".join(val.errors))),
+                rows=nav_rows,
+                button_map=nav_map,
+                lang=lang,
+                state_json={"wiz": _serialize_wiz(wiz)},
+            )
+            return
+        event_row, action = await event_service.ingest_candidate(
+            cand, allow_ended=True, notify=True
+        )
+        if event_row:
+            await db.log_audit(
+                user_id,
+                "manual_add_event",
+                str(event_row["id"]),
+                {"action": action, "title_en": wiz["title_en"], "confirmed_ended": True},
+            )
+        await show_admin_menu(update, context, prefix_note=t(lang, "wiz_published"))
+        return
+
     nav_rows, nav_map = _wiz_nav(lang, back_step=7)
     await show_screen(
         update,
@@ -5428,8 +5529,33 @@ async def _wiz_publish(
     lang = await _get_admin_lang(db, user_id)
     wiz = _deserialize_wiz(dict(state.get("wiz") or {}))
     cand = _build_candidate_from_wiz(wiz)
+    allow_ended = bool(wiz.get("ended_confirmed"))
 
-    val = validate_event_candidate(cand)
+    if not allow_ended and is_event_already_ended(cand.end_at):
+        token = uuid.uuid4().hex[:12]
+        cancel_lbl = t(lang, "btn_wiz_ended_cancel")
+        confirm_lbl = t(lang, "btn_wiz_ended_confirm")
+        await show_screen(
+            update,
+            context,
+            screen="wiz_confirm_ended",
+            text=t(lang, "wiz_ended_warn", end_time=escape(format_utc_dhaka(cand.end_at, lang))),
+            rows=[[cancel_lbl], [confirm_lbl]],
+            button_map={
+                cancel_lbl: {"action": "wiz_ended_cancel"},
+                confirm_lbl: {"action": "wiz_ended_confirm", "token": token},
+            },
+            lang=lang,
+            state_json={
+                "wiz": _serialize_wiz(wiz),
+                "pending": "wiz_ended_confirm",
+                "token": token,
+                "after": "publish",
+            },
+        )
+        return
+
+    val = validate_event_candidate(cand, allow_ended=allow_ended)
     if not val.ok:
         nav_rows, nav_map = _wiz_nav(lang, back_step=4)
         await show_screen(
@@ -5444,13 +5570,15 @@ async def _wiz_publish(
         )
         return
 
-    event_row, action = await event_service.ingest_candidate(cand, notify=True)
+    event_row, action = await event_service.ingest_candidate(
+        cand, allow_ended=allow_ended, notify=True
+    )
     if event_row:
         await db.log_audit(
             user_id,
             "manual_add_event",
             str(event_row["id"]),
-            {"action": action, "title_en": wiz["title_en"]},
+            {"action": action, "title_en": wiz["title_en"], "confirmed_ended": allow_ended},
         )
     await show_admin_menu(update, context, prefix_note=t(lang, "wiz_published"))
 

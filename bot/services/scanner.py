@@ -11,7 +11,11 @@ from typing import Any, Awaitable, Callable
 
 from bot.formatting import escape
 from bot.i18n import normalize_lang, t
-from bot.services.events import EVENT_TYPE_TO_SUBCATEGORY_KEY, EventCandidate
+from bot.services.events import (
+    EVENT_TYPE_TO_SUBCATEGORY_KEY,
+    EventCandidate,
+    is_event_already_ended,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -382,6 +386,13 @@ class FullScanService:
                     )
                 )
 
+                if existing is None and is_event_already_ended(cand.end_at, now_utc=now_utc):
+                    report.skipped += 1
+                    bucket["skipped"] += 1
+                    if is_defi:
+                        report.defi_skipped += 1
+                    continue
+
                 if existing is not None and not should_try_defi_enrich:
                     report.skipped += 1
                     bucket["skipped"] += 1
@@ -412,7 +423,15 @@ class FullScanService:
                             "category_bn": cat_bn,
                         }
                     )
-                elif action in ("unchanged", "updated", "skipped_hidden_or_deleted", "rejected_keep_old"):
+                elif action in (
+                    "unchanged",
+                    "updated",
+                    "skipped_hidden_or_deleted",
+                    "skipped_ended_new",
+                    "skipped_tombstoned",
+                    "skipped_expired_retention",
+                    "rejected_keep_old",
+                ):
                     report.skipped += 1
                     bucket["skipped"] += 1
                     if is_defi:

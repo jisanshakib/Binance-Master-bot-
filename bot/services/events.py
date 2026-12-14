@@ -96,6 +96,22 @@ def _ensure_utc(dt: datetime | None) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
+def is_event_already_ended(
+    end_at: datetime | None,
+    *,
+    now_utc: datetime | None = None,
+) -> bool:
+    """Return True iff end_at is present and already at or before now_utc.
+
+    Used to ensure the bot NEVER adds an already-ended event as new (no card, no needs_review, no notify).
+    """
+    e_utc = _ensure_utc(end_at)
+    if e_utc is None:
+        return False
+    now_dt = _ensure_utc(now_utc) or datetime.now(timezone.utc)
+    return e_utc <= now_dt
+
+
 def is_past_retention_window(
     end_at: datetime | None,
     *,
@@ -732,6 +748,55 @@ class EventService:
         if existing is None and candidate_with_bn.event_type == "defi":
             existing = await self._find_matching_defi_event(candidate_with_bn)
 
+        # Ended-first-seen rule: NEVER add a genuinely already-ended event as new (no card, no needs_review, no notify).
+        # Inverted dates (start_at >= end_at) are corrupted parses and still route to needs_review.
+        # Events already tracked while running/upcoming remain in DB and stay visible for 20 days after end_at.
+        _s_check = _ensure_utc(candidate_with_bn.start_at)
+        _e_check = _ensure_utc(candidate_with_bn.end_at)
+        _dates_order_valid = _s_check is None or _e_check is None or _s_check < _e_check
+        if (
+            existing is None
+            and not allow_ended
+            and _dates_order_valid
+            and is_event_already_ended(candidate_with_bn.end_at, now_utc=now_utc)
+        ):
+            if (
+                not candidate_with_bn.is_manual
+                and candidate_with_bn.end_at is not None
+                and hasattr(self.db, "record_ended_first_seen")
+            ):
+                try:
+                    await self.db.record_ended_first_seen(
+                        candidate_with_bn.source,
+                        candidate_with_bn.source_event_id,
+                        candidate_with_bn.end_at,
+                        official_url=candidate_with_bn.official_url,
+                        now_utc=now_utc,
+                    )
+                except Exception as sm_exc:  # noqa: BLE001
+                    logger.debug("Ended-first-seen marker write skipped: %s", type(sm_exc).__name__)
+            logger.info(
+                "Skipping already-ended event before first seen (source=%s id=%s end_at=%s)",
+                candidate_with_bn.source,
+                candidate_with_bn.source_event_id,
+                candidate_with_bn.end_at,
+            )
+            return None, "skipped_ended_new"
+
+        # Rule 6: If the source previously had a lightweight ended-first-seen marker and now shows
+        # a corrected/extended future end_at (> now), clear the marker so it can be added normally.
+        if (
+            candidate_with_bn.end_at is not None
+            and not is_event_already_ended(candidate_with_bn.end_at, now_utc=now_utc)
+            and hasattr(self.db, "clear_ended_first_seen")
+        ):
+            try:
+                await self.db.clear_ended_first_seen(
+                    candidate_with_bn.source, candidate_with_bn.source_event_id
+                )
+            except Exception as sm_exc:  # noqa: BLE001
+                logger.debug("Ended-first-seen marker clear skipped: %s", type(sm_exc).__name__)
+
         # Never resurrect or mutate a hidden or deleted event from auto-checkers/scans (§4)
         if (
             existing is not None
@@ -1102,6 +1167,24 @@ class EventService:
                 existing = await self.db.get_event_by_official_url(candidate.official_url)
             if existing is not None:
                 return existing
+            if is_event_already_ended(candidate.end_at, now_utc=now_utc):
+                if candidate.end_at is not None and hasattr(self.db, "record_ended_first_seen"):
+                    try:
+                        await self.db.record_ended_first_seen(
+                            candidate.source,
+                            candidate.source_event_id,
+                            candidate.end_at,
+                            official_url=candidate.official_url,
+                            now_utc=now_utc,
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+                logger.info(
+                    "Skipping already-ended AI draft before first seen source=%s id=%s",
+                    candidate.source,
+                    candidate.source_event_id,
+                )
+                return None
             subcat_key = EVENT_TYPE_TO_SUBCATEGORY_KEY.get(candidate.event_type)
             subcat = await self.db.get_subcategory_by_key(subcat_key) if subcat_key else None
             if not subcat:
@@ -1635,6 +1718,13 @@ class EventService:
                                         landing_url=landing,
                                     ) or cand
                     if cand is not None:
+                        # Never auto-publish a pending/unseen DeFi row whose real parsed dates are already ended
+                        if ev.get("needs_review") and is_event_already_ended(cand.end_at, now_utc=now_utc):
+                            logger.info(
+                                "Skipping startup repair publish for already-ended pending DeFi row event_id=%s",
+                                ev["id"],
+                            )
+                            continue
                         _, action = await self.ingest_candidate(
                             cand, now_utc=now_utc, allow_ended=False, notify=False
                         )
@@ -2192,5 +2282,64 @@ class EventService:
                 int(summary.get("deleted_notifications") or 0),
                 int(summary.get("tombstones_recorded") or 0),
                 summary.get("cutoff_utc"),
+            )
+        return summary
+
+    async def cleanup_ended_first_seen_rows(
+        self,
+        *,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        """One-time startup Rule 7 cleanup (idempotent, ZERO notifications).
+
+        - Removes auto-added rows whose created_at > end_at (added already-ended) and stores
+          lightweight seen markers per Rule 6.
+        - Keeps rows created while running/upcoming (Rule 3).
+        - Keeps manual/locked rows untouched and reports them explicitly.
+        """
+        if not hasattr(self.db, "cleanup_created_after_end_events"):
+            return {
+                "checked": 0,
+                "removed": 0,
+                "removed_ids": [],
+                "kept_running_when_added": 0,
+                "kept_manual_or_locked": 0,
+                "manual_or_locked_rows": [],
+            }
+        now_dt = _ensure_utc(now_utc) or datetime.now(timezone.utc)
+        summary = await self.db.cleanup_created_after_end_events(now_utc=now_dt)
+        removed_ids = list(summary.get("removed_ids") or [])
+        if removed_ids and self.cache is not None:
+            for eid in removed_ids:
+                try:
+                    self.cache.invalidate_event(eid)
+                except Exception:  # noqa: BLE001
+                    pass
+            if hasattr(self.cache, "invalidate_all_events"):
+                try:
+                    self.cache.invalidate_all_events()
+                except Exception:  # noqa: BLE001
+                    pass
+        if summary.get("removed", 0) > 0 or summary.get("kept_manual_or_locked", 0) > 0:
+            try:
+                await self.db.log_audit(
+                    0,
+                    "cleanup_ended_first_seen_rows",
+                    None,
+                    {
+                        "checked": int(summary.get("checked") or 0),
+                        "removed": int(summary.get("removed") or 0),
+                        "kept_running_when_added": int(summary.get("kept_running_when_added") or 0),
+                        "kept_manual_or_locked": int(summary.get("kept_manual_or_locked") or 0),
+                        "manual_or_locked_rows": list(summary.get("manual_or_locked_rows") or [])[:20],
+                    },
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed writing cleanup_ended_first_seen_rows audit log: %s", type(exc).__name__)
+            logger.info(
+                "Rule 7 cleanup complete: removed=%d kept_running=%d kept_manual_or_locked=%d",
+                int(summary.get("removed") or 0),
+                int(summary.get("kept_running_when_added") or 0),
+                int(summary.get("kept_manual_or_locked") or 0),
             )
         return summary

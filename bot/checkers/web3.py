@@ -16,6 +16,7 @@ from bot.checkers.http_client import OfficialBinanceClient
 from bot.services.events import (
     EventCandidate,
     EventService,
+    is_event_already_ended,
     is_past_retention_window,
     parse_money_amount_and_token,
 )
@@ -102,6 +103,20 @@ class Web3Checker:
                     continue
                 if is_past_retention_window(end_at, now_utc=now_utc):
                     continue
+                if is_event_already_ended(end_at, now_utc=now_utc):
+                    existing_ev = None
+                    if self.db is not None and hasattr(self.db, "get_event_by_source"):
+                        existing_ev = await self.db.get_event_by_source("binance_web3_defi", ev_id)
+                    if existing_ev is None and self.db is not None and hasattr(self.db, "get_event_by_official_url"):
+                        existing_ev = await self.db.get_event_by_official_url(official_url)
+                    if existing_ev is None:
+                        if self.db is not None and hasattr(self.db, "record_ended_first_seen"):
+                            await self.db.record_ended_first_seen(
+                                "binance_web3_defi", ev_id, end_at, official_url=official_url, now_utc=now_utc
+                            )
+                        continue
+                elif self.db is not None and hasattr(self.db, "clear_ended_first_seen"):
+                    await self.db.clear_ended_first_seen("binance_web3_defi", ev_id)
                 if (
                     self.db is not None
                     and hasattr(self.db, "is_event_tombstoned")
@@ -319,6 +334,20 @@ class Web3Checker:
                     continue
                 if is_past_retention_window(end_at, now_utc=now_utc):
                     continue
+                if is_event_already_ended(end_at, now_utc=now_utc):
+                    existing_ev = None
+                    if self.db is not None and hasattr(self.db, "get_event_by_source"):
+                        existing_ev = await self.db.get_event_by_source("binance_web3_booster", ev_id)
+                    if existing_ev is None and self.db is not None and hasattr(self.db, "get_event_by_official_url"):
+                        existing_ev = await self.db.get_event_by_official_url(official_url)
+                    if existing_ev is None:
+                        if self.db is not None and hasattr(self.db, "record_ended_first_seen"):
+                            await self.db.record_ended_first_seen(
+                                "binance_web3_booster", ev_id, end_at, official_url=official_url, now_utc=now_utc
+                            )
+                        continue
+                elif self.db is not None and hasattr(self.db, "clear_ended_first_seen"):
+                    await self.db.clear_ended_first_seen("binance_web3_booster", ev_id)
                 if (
                     self.db is not None
                     and hasattr(self.db, "is_event_tombstoned")

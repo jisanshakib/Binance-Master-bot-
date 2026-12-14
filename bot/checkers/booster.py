@@ -34,6 +34,7 @@ from bot.services.events import (
     EventService,
     compute_status_from_dates,
     get_shared_event_detail_lock,
+    is_event_already_ended,
     is_past_retention_window,
     parse_money_amount_and_token,
 )
@@ -504,6 +505,20 @@ class BoosterChecker:
                 aid = str(camp.get("opCampaignIdStr") or camp.get("opCampaignId") or "").strip()
                 if not aid:
                     continue
+                if end_dt is not None and is_event_already_ended(end_dt, now_utc=now_dt):
+                    existing_ev = (
+                        await self.db.get_event_by_source("binance_web3_booster", aid)
+                        if (self.db is not None and hasattr(self.db, "get_event_by_source"))
+                        else None
+                    )
+                    if existing_ev is None:
+                        if self.db is not None and hasattr(self.db, "record_ended_first_seen"):
+                            await self.db.record_ended_first_seen(
+                                "binance_web3_booster", aid, end_dt, now_utc=now_dt
+                            )
+                        continue
+                elif end_dt is not None and self.db is not None and hasattr(self.db, "clear_ended_first_seen"):
+                    await self.db.clear_ended_first_seen("binance_web3_booster", aid)
                 if (
                     self.db is not None
                     and hasattr(self.db, "is_event_tombstoned")
@@ -524,6 +539,20 @@ class BoosterChecker:
                         fetched_at=now_dt,
                     )
                     if cand is not None:
+                        if is_event_already_ended(cand.end_at, now_utc=now_dt):
+                            existing_ev = (
+                                await self.db.get_event_by_source("binance_web3_booster", aid)
+                                if (self.db is not None and hasattr(self.db, "get_event_by_source"))
+                                else None
+                            )
+                            if existing_ev is None:
+                                if cand.end_at is not None and self.db is not None and hasattr(self.db, "record_ended_first_seen"):
+                                    await self.db.record_ended_first_seen(
+                                        "binance_web3_booster", aid, cand.end_at, official_url=cand.official_url, now_utc=now_dt
+                                    )
+                                continue
+                        elif cand.end_at is not None and self.db is not None and hasattr(self.db, "clear_ended_first_seen"):
+                            await self.db.clear_ended_first_seen("binance_web3_booster", aid)
                         candidates.append(cand)
                 except Exception as exc:  # noqa: BLE001
                     self._activate_backoff(f"airdropId={aid}: {exc}")
