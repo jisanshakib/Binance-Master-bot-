@@ -11,6 +11,7 @@ from urllib.parse import urljoin
 
 _EVM_ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 
+from bot.checkers.announcements import detect_defi_reward_mechanic
 from bot.checkers.http_client import OfficialBinanceClient
 from bot.services.events import (
     EventCandidate,
@@ -58,6 +59,7 @@ class Web3Checker:
         self.events = event_service
         self.db = db
         self.error_log = error_log
+        self.last_source_status: dict[str, dict[str, Any]] = {}
 
     async def discover_defi_candidates(
         self, *, bypass_cache: bool = False, now_utc: datetime | None = None
@@ -127,6 +129,86 @@ class Web3Checker:
                         "prize_pool_usd": parsed_usd,
                         "share_rule": str(item.get("shareRule") or "equal"),
                     }
+                raw_share_rule = str(item.get("shareRule") or "").strip().lower()
+                reward_desc = str(item.get("rewardDescription") or "").strip()
+                desc_eq, desc_mech = detect_defi_reward_mechanic(f"{title}\n{reward_desc}")
+                if raw_share_rule in ("equal", "equal_share", "equally_shared"):
+                    is_eq_share = True
+                    reward_mech = "equal_share"
+                elif raw_share_rule in ("proportional", "pro_rata"):
+                    is_eq_share = False
+                    reward_mech = "proportional"
+                elif raw_share_rule in ("apr_boost", "apy_boost"):
+                    is_eq_share = False
+                    reward_mech = "apr_boost"
+                else:
+                    is_eq_share = desc_eq
+                    reward_mech = desc_mech
+
+                if vault_meta is not None:
+                    vault_meta["share_rule"] = (
+                        "equal" if is_eq_share else (raw_share_rule or reward_mech or "unknown")
+                    )
+
+                raw_sessions = item.get("sessions") or item.get("subVaults") or item.get("pools") or []
+                parsed_sessions: list[dict[str, Any]] = []
+                if isinstance(raw_sessions, list):
+                    for idx_s, s_item in enumerate(raw_sessions, start=1):
+                        if not isinstance(s_item, dict):
+                            continue
+                        s_name = str(
+                            s_item.get("name") or s_item.get("title") or s_item.get("vaultName") or f"Session {idx_s}"
+                        ).strip()
+                        s_dep_tok = s_item.get("depositToken")
+                        s_min_val = s_item.get("minDeposit")
+                        s_min = (
+                            f"{s_min_val} {s_dep_tok}"
+                            if s_min_val and s_dep_tok
+                            else (str(s_min_val) if s_min_val else None)
+                        )
+                        s_rew = str(s_item.get("rewardPool") or "").strip() or None
+                        s_rule = str(s_item.get("shareRule") or "").strip().lower()
+                        s_desc = str(s_item.get("rewardDescription") or "").strip()
+                        s_eq, s_mech = detect_defi_reward_mechanic(f"{s_name}\n{s_desc}")
+                        if s_rule in ("equal", "equal_share"):
+                            s_eq, s_mech = True, "equal_share"
+                        elif s_rule in ("proportional", "pro_rata"):
+                            s_eq, s_mech = False, "proportional"
+                        elif s_rule in ("apr_boost", "apy_boost"):
+                            s_eq, s_mech = False, "apr_boost"
+                        parsed_sessions.append(
+                            {
+                                "name": s_name,
+                                "protocol": s_item.get("protocolName"),
+                                "deposit_token": s_dep_tok,
+                                "min_deposit": s_min,
+                                "reward_pool": s_rew,
+                                "apy": s_item.get("apyText")
+                                or (f"{s_item['apy']}%" if s_item.get("apy") else None),
+                                "lock_period": s_item.get("lockPeriod"),
+                                "redemption_rules": s_item.get("redemptionRules"),
+                                "receipt_token_symbol": s_item.get("receiptTokenSymbol"),
+                                "is_equal_share": s_eq,
+                                "reward_mechanic": s_mech,
+                            }
+                        )
+
+                if parsed_sessions:
+                    eq_cnt = sum(1 for ps in parsed_sessions if ps.get("is_equal_share"))
+                    if eq_cnt == len(parsed_sessions):
+                        is_eq_share = True
+                        equal_share_scope = "all"
+                        reward_mech = "equal_share"
+                    elif eq_cnt > 0:
+                        is_eq_share = False
+                        equal_share_scope = "partial"
+                        reward_mech = "mixed"
+                    else:
+                        is_eq_share = False
+                        equal_share_scope = "none"
+                else:
+                    equal_share_scope = "all" if is_eq_share else "none"
+
                 extra = {
                     "vault_name": item.get("vaultName") or title,
                     "protocol": item.get("protocolName") or "Binance Wallet DeFi",
@@ -139,6 +221,12 @@ class Web3Checker:
                     "lock_period": item.get("lockPeriod"),
                     "redemption_rules": item.get("redemptionRules"),
                     "receipt_token_symbol": item.get("receiptTokenSymbol"),
+                    "campaign_id": ev_id,
+                    "sessions": parsed_sessions,
+                    "is_equal_share": is_eq_share,
+                    "equal_share_scope": equal_share_scope,
+                    "reward_mechanic": reward_mech,
+                    "dates_missing": False,
                 }
                 candidates.append(
                     EventCandidate(
@@ -168,6 +256,11 @@ class Web3Checker:
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Failed parsing Web3 DeFi campaign: %s", exc)
+        # Priority order: equal-share DeFi candidates first so priority alerts fire immediately
+        candidates.sort(
+            key=lambda c: 0 if (c.detail_en.get("extra_json") or {}).get("is_equal_share") else 1
+        )
+        self.last_source_status["web3_defi"] = {"ok": True, "count": len(candidates), "error": None}
         return candidates
 
     async def discover_booster_candidates(
@@ -286,8 +379,18 @@ class Web3Checker:
         ):
             try:
                 processed += await fn()
+                self.last_source_status[f"web3_{label}"] = {
+                    "ok": True,
+                    "status": "ok",
+                    "error": None,
+                }
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Web3 %s poll failed: %s", label, exc)
+                self.last_source_status[f"web3_{label}"] = {
+                    "ok": False,
+                    "status": "failed",
+                    "error": str(exc)[:180],
+                }
                 errors.append((label, exc))
                 if self.error_log is not None:
                     await self.error_log.log(

@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import logging
 import time
+from decimal import Decimal, InvalidOperation
 from typing import Any
 from urllib.parse import urlparse
 
 import httpx
+
+from bot.formatting import is_defi_equal_share
 
 logger = logging.getLogger(__name__)
 
@@ -226,6 +229,7 @@ class OnChainChecker:
         reorg_safety: int = REORG_SAFETY_BLOCKS,
         cache: Any | None = None,
         error_log: Any | None = None,
+        notifier: Any | None = None,
     ) -> None:
         self.rpc = rpc_pool
         self.db = db
@@ -233,6 +237,77 @@ class OnChainChecker:
         self.reorg_safety = reorg_safety
         self.cache = cache
         self.error_log = error_log
+        self.notifier = notifier
+
+    async def _maybe_notify_equal_share_update(
+        self,
+        event_id: Any,
+        vault: dict[str, Any],
+        stats: dict[str, Any],
+    ) -> bool:
+        """Notify on material participant / per-person reward changes for active equal-share DeFi events."""
+        if self.notifier is None or not hasattr(self.notifier, "notify_defi_equal_share_update"):
+            return False
+        uniq = int(stats.get("unique_participants") or 0)
+        est_raw = stats.get("estimated_reward_per_person")
+        if uniq <= 0 or est_raw is None:
+            return False
+        try:
+            est_dec = est_raw if isinstance(est_raw, Decimal) else Decimal(str(est_raw))
+        except (InvalidOperation, ValueError):
+            return False
+        if not est_dec.is_finite() or est_dec <= 0:
+            return False
+
+        event = await self.db.get_event(event_id) if hasattr(self.db, "get_event") else None
+        if not event or event.get("event_type") != "defi":
+            return False
+        if event.get("status") != "running" or event.get("is_hidden") or event.get("needs_review"):
+            return False
+
+        det_en = await self.db.get_event_detail(event_id, "en")
+        if not det_en or not is_defi_equal_share(event, det_en, vault):
+            return False
+
+        extra_en = dict(det_en.get("extra_json") or {})
+        prev = extra_en.get("equal_share_last_notified")
+        is_material = False
+        if not isinstance(prev, dict) or prev.get("participants") is None:
+            # First verified on-chain milestone (avoid noise on 1-2 test wallets)
+            is_material = uniq >= 10
+        else:
+            prev_p = int(prev.get("participants") or 0)
+            try:
+                prev_est = Decimal(str(prev.get("per_person") or "0"))
+            except (InvalidOperation, ValueError):
+                prev_est = Decimal("0")
+            p_diff = abs(uniq - prev_p)
+            p_pct = (p_diff / prev_p) if prev_p > 0 else 1.0
+            e_diff = abs(est_dec - prev_est)
+            e_pct = float(e_diff / prev_est) if prev_est > 0 else 1.0
+            if (p_diff >= 50 and p_pct >= 0.20) or (e_diff >= Decimal("1") and e_pct >= 0.15):
+                is_material = True
+
+        if not is_material:
+            return False
+
+        dedupe_key = f"eq:{uniq}:{est_dec.quantize(Decimal('0.01'))}"
+        await self.notifier.notify_defi_equal_share_update(
+            event, stats, dedupe_key=dedupe_key
+        )
+        marker = {
+            "participants": uniq,
+            "per_person": str(est_dec.quantize(Decimal("0.01"))),
+        }
+        for lang in ("en", "bn"):
+            det_l = await self.db.get_event_detail(event_id, lang)
+            if det_l:
+                upd = dict(det_l)
+                ex_l = dict(det_l.get("extra_json") or {})
+                ex_l["equal_share_last_notified"] = marker
+                upd["extra_json"] = ex_l
+                await self.db.upsert_event_detail(event_id, lang, upd)
+        return True
 
     async def _fetch_chunk_resilient(
         self,
@@ -334,6 +409,11 @@ class OnChainChecker:
         stats = (await self.db.get_defi_onchain_stats(event_id)) or {}
         if self.cache is not None and stats:
             self.cache.set_onchain_stats(str(event_id), stats)
+        if stats:
+            try:
+                await self._maybe_notify_equal_share_update(event_id, vault, stats)
+            except Exception as n_exc:  # noqa: BLE001
+                logger.warning("Equal-share on-chain notify failed for event_id=%s: %s", event_id, n_exc)
         return stats
 
     async def scan_event_by_id(self, event_id: str) -> dict[str, Any] | None:

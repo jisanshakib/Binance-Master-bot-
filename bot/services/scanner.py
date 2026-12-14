@@ -23,6 +23,7 @@ EVENT_TYPE_CATEGORY_LABEL = {
     "spot_tournament": ("Binance Internal / Spot Trading Tournament", "বাইন্যান্স ইন্টারনাল / স্পট ট্রেডিং টুর্নামেন্ট"),
     "defi": ("Binance Web3 / DeFi Event", "বাইন্যান্স ওয়েব৩ / DeFi ইভেন্ট"),
     "booster": ("Binance Web3 / Booster Campaign", "বাইন্যান্স ওয়েব৩ / বুস্টার ক্যাম্পেইন"),
+    "pre_tge": ("Binance Web3 / Pre-TGE", "বাইন্যান্স ওয়েব৩ / Pre-TGE"),
     "alpha_points": ("Binance Alpha / Alpha Points Events", "বাইন্যান্স আলফা / আলফা পয়েন্টস ইভেন্ট"),
     "alpha_trading": ("Binance Alpha / Alpha Trading Competition", "বাইন্যান্স আলফা / আলফা ট্রেডিং কম্পিটিশন"),
 }
@@ -268,6 +269,15 @@ class FullScanService:
                     )
                 )
 
+            booster_chk = self.checkers.get("booster")
+            if booster_chk is not None:
+                source_tasks.append(
+                    _run_source(
+                        "Binance Web3 Booster (Official API)",
+                        booster_chk.discover_candidates(bypass_cache=True),
+                    )
+                )
+
             alpha = self.checkers.get("alpha")
             if alpha is not None:
                 source_tasks.append(
@@ -294,7 +304,38 @@ class FullScanService:
 
             report.found = len(all_candidates)
 
-            # Stage 2: Validate, deduplicate, skip existing/hidden/deleted, add missing
+            # Collect honest non-fatal dead-source warnings from checkers (e.g. Web3 Discover API status)
+            for _chk_name, _chk in self.checkers.items():
+                status_map = getattr(_chk, "last_source_status", None)
+                if isinstance(status_map, dict):
+                    already_reported = {fs["source"] for fs in report.failed_sources}
+                    for src_key, st_info in status_map.items():
+                        if (
+                            isinstance(st_info, dict)
+                            and (st_info.get("ok") is False or st_info.get("status") == "failed")
+                            and src_key not in already_reported
+                        ):
+                            err_str = str(st_info.get("error") or "source failed")[:180]
+                            report.failed_sources.append({"source": src_key, "error": err_str})
+                            already_reported.add(src_key)
+
+            # Priority ordering: Equal-share DeFi events (whole or per-session) are processed & notified FIRST!
+            def _candidate_priority_key(cand: EventCandidate) -> tuple[int, int]:
+                ex = cand.detail_en.get("extra_json") or {}
+                is_eq_defi = cand.event_type == "defi" and (
+                    bool(ex.get("is_equal_share"))
+                    or ex.get("equal_share_scope") in ("all", "partial")
+                    or any(
+                        isinstance(s, dict) and s.get("is_equal_share")
+                        for s in (ex.get("sessions") or [])
+                    )
+                )
+                has_sessions = cand.event_type == "defi" and bool(ex.get("sessions"))
+                return (0 if is_eq_defi else 1, 0 if has_sessions else 1)
+
+            all_candidates.sort(key=_candidate_priority_key)
+
+            # Stage 2: Validate, deduplicate, skip existing/hidden/deleted, enrich DeFi, add missing
             await _notify_progress("validating")
             for cand in all_candidates:
                 if cand.event_type not in EVENT_TYPE_TO_SUBCATEGORY_KEY:
@@ -308,14 +349,40 @@ class FullScanService:
                     report.defi_found += 1
                 title = (cand.detail_en.get("title") or cand.source_event_id).strip()
 
-                # Check if already present in DB by (source, source_event_id) OR official_url
+                # Check if already present in DB by (source, source_event_id), official_url, or cross-source DeFi match
                 existing = await self.db.get_event_by_source(
                     cand.source, cand.source_event_id
                 )
                 if existing is None and hasattr(self.db, "get_event_by_official_url"):
                     existing = await self.db.get_event_by_official_url(cand.official_url)
+                if existing is None and is_defi and hasattr(self.event_service, "_find_matching_defi_event"):
+                    existing = await self.event_service._find_matching_defi_event(cand)
 
-                if existing is not None:
+                was_needs_review = bool(existing.get("needs_review")) if existing is not None else False
+                was_broken_ended = bool(
+                    existing is not None
+                    and is_defi
+                    and existing.get("status") == "ended"
+                    and cand.end_at is not None
+                )
+                cand_ex = cand.detail_en.get("extra_json") or {}
+                should_try_defi_enrich = bool(
+                    existing is not None
+                    and is_defi
+                    and not existing.get("is_hidden")
+                    and existing.get("status") not in ("hidden", "deleted")
+                    and (
+                        was_needs_review
+                        or was_broken_ended
+                        or existing.get("source") != cand.source
+                        or bool(cand_ex.get("sessions"))
+                        or bool(cand_ex.get("is_equal_share"))
+                        or cand_ex.get("equal_share_scope") in ("all", "partial")
+                        or cand.defi_vault is not None
+                    )
+                )
+
+                if existing is not None and not should_try_defi_enrich:
                     report.skipped += 1
                     bucket["skipped"] += 1
                     if is_defi:
@@ -330,7 +397,7 @@ class FullScanService:
                 ev_row, action = await self.event_service.ingest_candidate(
                     cand, now_utc=now_utc, allow_ended=False, notify=True
                 )
-                if action == "created" and ev_row is not None:
+                if (action == "created" or (action == "updated" and was_needs_review)) and ev_row is not None:
                     bucket["added"] += 1
                     if is_defi:
                         report.defi_added += 1
@@ -345,7 +412,7 @@ class FullScanService:
                             "category_bn": cat_bn,
                         }
                     )
-                elif action in ("unchanged", "updated", "skipped_hidden_or_deleted"):
+                elif action in ("unchanged", "updated", "skipped_hidden_or_deleted", "rejected_keep_old"):
                     report.skipped += 1
                     bucket["skipped"] += 1
                     if is_defi:

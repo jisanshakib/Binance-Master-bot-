@@ -84,6 +84,7 @@ SUBCAT_TO_EVENT_TYPES: dict[str, list[tuple[str, str]]] = {
     "spot_trading_tournament": [("spot_tournament", "Spot Trading Tournament")],
     "defi_event": [("defi", "DeFi Event")],
     "booster_campaign": [("booster", "Booster Campaign")],
+    "pre_tge": [("pre_tge", "Pre-TGE")],
     "alpha_points_events": [("alpha_points", "Alpha Points Events")],
     "alpha_trading_competition": [("alpha_trading", "Alpha Trading Competition")],
 }
@@ -161,6 +162,19 @@ EDIT_FIELDS_BY_TYPE: dict[str, list[tuple[str, str]]] = {
         ("unlock_date", "Unlock Date"),
         ("quests", "Quests"),
         ("how_to_join", "How to Claim"),
+        ("join_guide", "Join Guide (BN/EN)"),
+        ("official_url", "Official Link"),
+    ],
+    "pre_tge": [
+        ("title", "Title"),
+        ("short_title", "Short Title"),
+        ("start_at", "Start Date (UTC)"),
+        ("end_at", "End Date (UTC)"),
+        ("prize_pool", "Total Allocation / Pool"),
+        ("alpha_threshold", "Alpha Points Threshold"),
+        ("tge_date", "TGE Date"),
+        ("unlock_date", "Unlock Date"),
+        ("how_to_join", "How to Join"),
         ("join_guide", "Join Guide (BN/EN)"),
         ("official_url", "Official Link"),
     ],
@@ -1092,6 +1106,22 @@ async def _show_admin_stats(
         text += f"\n🛡️ রেট লিমিট: বর্তমানে পজ <b>{rl_paused}</b> জন | আজকের পেনাল্টি <b>{rl_today}</b>টি"
     else:
         text += f"\n🛡️ Rate limit: currently paused <b>{rl_paused}</b> | penalties today <b>{rl_today}</b>"
+    booster_chk = (context.bot_data.get("checkers") or {}).get("booster")
+    if booster_chk is not None and hasattr(booster_chk, "get_stats"):
+        b_st = booster_chk.get_stats()
+        avg_s = b_st.get("avg_interval_seconds")
+        min_s = b_st.get("min_interval_seconds")
+        max_s = b_st.get("max_interval_seconds")
+        samples = int(b_st.get("sample_count") or 0)
+        b_fail = int(b_st.get("failed_checks") or 0)
+        if avg_s is not None and samples > 0:
+            freq_txt = f"avg {avg_s:.0f}s (min {min_s:.0f}s / max {max_s:.0f}s, n={samples})"
+        else:
+            freq_txt = "এখনো লাইভ পরিবর্তনের ডেটা নেই" if lang == "bn" else "no live change samples yet"
+        if lang == "bn":
+            text += f"\n🚀 Booster পোলার: {escape(freq_txt)} · ব্যর্থ চেক: <b>{b_fail}</b>"
+        else:
+            text += f"\n🚀 Booster poller: {escape(freq_txt)} · failed checks: <b>{b_fail}</b>"
     back_lbl = t(lang, "btn_back")
     panel_lbl = t(lang, "btn_admin_panel")
     await show_screen(

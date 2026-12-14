@@ -1399,6 +1399,7 @@ class Database:
     ALLOWED_EVENT_UPDATE_COLUMNS = frozenset(
         {
             "subcategory_id",
+            "event_type",
             "status",
             "is_hidden",
             "start_at",

@@ -52,7 +52,60 @@ PERIOD_RANGE_RE = re.compile(
     re.IGNORECASE,
 )
 DATE_ONLY_RANGE_RE = re.compile(
-    r"\b(\d{4}-\d{2}-\d{2})\s*(?:to|–|—|until)\s*(\d{4}-\d{2}-\d{2})\b",
+    r"\b(\d{4}[-/]\d{2}[-/]\d{2})\s*(?:to|-|–|—|until)\s*(\d{4}[-/]\d{2}[-/]\d{2})\b",
+    re.IGNORECASE,
+)
+_MONTH_MAP: dict[str, int] = {
+    "jan": 1, "january": 1,
+    "feb": 2, "february": 2,
+    "mar": 3, "march": 3,
+    "apr": 4, "april": 4,
+    "may": 5,
+    "jun": 6, "june": 6,
+    "jul": 7, "july": 7,
+    "aug": 8, "august": 8,
+    "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10,
+    "nov": 11, "november": 11,
+    "dec": 12, "december": 12,
+}
+_MONTH_PAT = (
+    r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
+    r"Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+)
+_NAMED_RANGE_MDY_RE = re.compile(
+    rf"\b({_MONTH_PAT})\s+(\d{{1,2}})(?:st|nd|rd|th)?(?:,?\s*(\d{{4}}))?\s*"
+    rf"(?:to|-|–|—|until)\s*"
+    rf"({_MONTH_PAT})\s+(\d{{1,2}})(?:st|nd|rd|th)?,?\s*(\d{{4}})\b",
+    re.IGNORECASE,
+)
+_NAMED_RANGE_DMY_RE = re.compile(
+    rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+({_MONTH_PAT})(?:\s+(\d{{4}}))?\s*"
+    rf"(?:to|-|–|—|until)\s*"
+    rf"(\d{{1,2}})(?:st|nd|rd|th)?\s+({_MONTH_PAT})\s+(\d{{4}})\b",
+    re.IGNORECASE,
+)
+_DEFI_EQUAL_SHARE_RE = re.compile(
+    r"(?:"
+    r"\bequally\s+(?:share[ds]?|split|divided|distributed)\b"
+    r"|\bequal\s+(?:share|split)\b"
+    r"|\b(?:shared?|split)\s+equally\b"
+    r"|\bevenly\s+(?:split|shared|distributed|divided)\b"
+    r"|\bevery(?:one|[\s-]+eligible[^\n.]{0,40})\s+(?:gets?|receives?)\s+(?:an?\s+)?equal\s+share\b"
+    r"|সবার\s+জন্য\s+সমান\s+ভাগ"
+    r")",
+    re.IGNORECASE,
+)
+_DEFI_PROPORTIONAL_RE = re.compile(
+    r"\b(?:proportional(?:ly)?|pro[\s-]?rata|based\s+on\s+(?:your\s+)?(?:deposit|subscription|stake|tvl|amount))\b",
+    re.IGNORECASE,
+)
+_DEFI_APR_BOOST_RE = re.compile(
+    r"\b(?:apr\s+boost|apy\s+boost|bonus\s+apr|bonus\s+apy|extra\s+apr|extra\s+apy|boosted\s+(?:apr|apy|yield))\b",
+    re.IGNORECASE,
+)
+_CAMPAIGN_ID_URL_RE = re.compile(
+    r"https://(?:www\.|web3\.)binance\.com/[^\s\"'<>]*(?:campaignId|activityId)=([A-Za-z0-9_-]{3,40})[^\s\"'<>]*",
     re.IGNORECASE,
 )
 PAIR_RE = re.compile(r"\b([A-Z0-9]{2,12}/(?:USDT|USDC|BTC|BNB|FDUSD|ETH|TRY|EUR))\b")
@@ -180,13 +233,217 @@ def _extract_body_text(detail_payload: dict[str, Any]) -> str:
 
 
 def parse_utc_datetime(text: str) -> datetime | None:
-    cleaned = text.strip().replace("(UTC)", "").replace("UTC", "").strip()
+    cleaned = text.strip().replace("(UTC)", "").replace("UTC", "").replace("/", "-").strip()
     for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
         try:
             return datetime.strptime(cleaned, fmt).replace(tzinfo=timezone.utc)
         except ValueError:
             continue
     return None
+
+
+def _extract_defi_date_ranges(body: str) -> list[tuple[datetime, datetime]]:
+    """Extract all valid UTC date ranges from DeFi announcements (ISO timestamps, date-only, named months)."""
+    ranges: list[tuple[datetime, datetime]] = []
+    for s_str, e_str in PERIOD_RANGE_RE.findall(body):
+        s_dt = parse_utc_datetime(s_str)
+        e_dt = parse_utc_datetime(e_str)
+        if s_dt and e_dt and s_dt < e_dt:
+            ranges.append((s_dt, e_dt))
+
+    for s_date, e_date in DATE_ONLY_RANGE_RE.findall(body):
+        s_dt = parse_utc_datetime(f"{s_date} 00:00:00")
+        e_dt = parse_utc_datetime(f"{e_date} 23:59:59")
+        if s_dt and e_dt and s_dt < e_dt:
+            ranges.append((s_dt, e_dt))
+
+    for m in _NAMED_RANGE_MDY_RE.finditer(body):
+        m1, d1, y1, m2, d2, y2 = m.groups()
+        try:
+            yr2 = int(y2)
+            yr1 = int(y1) if y1 else yr2
+            s_dt = datetime(yr1, _MONTH_MAP[m1.lower()], int(d1), 0, 0, 0, tzinfo=timezone.utc)
+            e_dt = datetime(yr2, _MONTH_MAP[m2.lower()], int(d2), 23, 59, 59, tzinfo=timezone.utc)
+            if s_dt < e_dt:
+                ranges.append((s_dt, e_dt))
+        except (ValueError, KeyError):
+            continue
+
+    for m in _NAMED_RANGE_DMY_RE.finditer(body):
+        d1, m1, y1, d2, m2, y2 = m.groups()
+        try:
+            yr2 = int(y2)
+            yr1 = int(y1) if y1 else yr2
+            s_dt = datetime(yr1, _MONTH_MAP[m1.lower()], int(d1), 0, 0, 0, tzinfo=timezone.utc)
+            e_dt = datetime(yr2, _MONTH_MAP[m2.lower()], int(d2), 23, 59, 59, tzinfo=timezone.utc)
+            if s_dt < e_dt:
+                ranges.append((s_dt, e_dt))
+        except (ValueError, KeyError):
+            continue
+
+    return ranges
+
+
+def detect_defi_reward_mechanic(text: str) -> tuple[bool, str]:
+    """Detect DeFi reward distribution mechanic strictly from announcement terms (never assume equal-share)."""
+    if not text:
+        return False, "unknown"
+    if _DEFI_EQUAL_SHARE_RE.search(text):
+        return True, "equal_share"
+    if _DEFI_PROPORTIONAL_RE.search(text):
+        return False, "proportional"
+    if _DEFI_APR_BOOST_RE.search(text):
+        return False, "apr_boost"
+    return False, "unknown"
+
+
+_SESSION_HDR_RE = re.compile(
+    r"^\s*(?:[-•*]\s*)?(?:(Session|Vault|Pool|Phase|Strategy)\s*(\d+)?\s*[:\-–—]\s*(.+?))$",
+    re.IGNORECASE,
+)
+_SESSION_INLINE_MIN_RE = re.compile(
+    r"(?:>=|≥|min(?:imum)?(?:\s+deposit|\s+subscription)?(?:\s+of)?|at\s+least|subscribe|deposit)\s*"
+    r"\$?([0-9][0-9,]*(?:\.[0-9]+)?\s*(?:USDC|USDT|BNB|ETH|BTC|FDUSD|USD1))\b",
+    re.IGNORECASE,
+)
+_SESSION_REWARD_RE = re.compile(
+    r"(?:"
+    r"(\$[0-9][0-9,]*(?:\.[0-9]+)?\s*(?:in\s+)?(?:USDC|USDT|BNB|ETH|BTC|USD|FDUSD|[A-Z]{2,8}))\b"
+    r"|(?:reward(?:s|\s+pool)?|pool|share(?:\s+of)?|prize)\s*(?:of|:)?\s*(\$?[0-9][0-9,]*(?:\.[0-9]+)?\s*(?:in\s+)?(?:USDC|USDT|BNB|ETH|BTC|USD|FDUSD|[A-Z]{2,8}))\b"
+    r"|(\$?[0-9][0-9,]*(?:\.[0-9]+)?\s*(?:in\s+)?(?:USDC|USDT|BNB|ETH|BTC|USD|FDUSD|[A-Z]{2,8}))\s+(?:reward(?:\s+pool)?|pool|prize|bonus)\b"
+    r"|(?:/|\|)\s*(\$?[0-9][0-9,]*(?:\.[0-9]+)?\s*(?:in\s+)?(?:USDC|USDT|BNB|ETH|BTC|USD|FDUSD|[A-Z]{2,8}))\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _clean_reward_pool_str(raw: str) -> str:
+    cleaned = re.sub(r"\s+in\s+", " ", raw.strip(), flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
+def _parse_single_defi_session_block(name: str, block_text: str) -> dict[str, Any]:
+    """Parse verified per-session/per-vault fields strictly from one DeFi session text block."""
+    min_m = _SESSION_INLINE_MIN_RE.search(block_text)
+    min_deposit = re.sub(r"\s+", " ", min_m.group(1).strip()) if min_m else None
+    _, dep_tok = parse_money_amount_and_token(min_deposit) if min_deposit else (None, None)
+
+    reward_pool: str | None = None
+    for rm in _SESSION_REWARD_RE.finditer(block_text):
+        cand_r = rm.group(1) or rm.group(2) or rm.group(3) or rm.group(4)
+        if not cand_r:
+            continue
+        cleaned_r = _clean_reward_pool_str(cand_r)
+        # Skip if it's literally the minimum deposit amount (e.g. "100 USDC")
+        if min_deposit and cleaned_r.lstrip("$").lower() == min_deposit.lower():
+            continue
+        amt_r, tok_r = parse_money_amount_and_token(cleaned_r)
+        if amt_r is not None and amt_r > 0 and tok_r and tok_r not in _INVALID_POOL_TOKENS:
+            reward_pool = cleaned_r
+            break
+
+    apy_m = re.search(r"(~?\d+(?:\.\d+)?%\s*(?:APY|APR))", block_text, re.IGNORECASE)
+    lock_m = re.search(
+        r"(?:lock(?:-?up)?\s+period|hold\s+period|\d+[- ](?:day|month)\s+lock|hold\s+[^\n.]{0,60})[^\n.]{0,80}",
+        block_text,
+        re.IGNORECASE,
+    )
+    red_m = re.search(r"(?:redemption|redeem)[^\n.]{0,140}", block_text, re.IGNORECASE)
+    receipt_m = re.search(r"\b(nFXCF|nOPAL|ctDefi[A-Z]+|sUSDe|st[A-Z]{2,6})\b", block_text)
+    s_ranges = _extract_defi_date_ranges(block_text)
+    is_eq, mech = detect_defi_reward_mechanic(block_text)
+
+    protos = [
+        p
+        for p in ("Ember", "Bitwise", "Plume", "BlackOpal", "FALX", "NestVault", "Concrete", "Pharos", "Unitas", "Venus", "Lista", "Pendle", "Morpho")
+        if re.search(rf"\b{p}\b", f"{name} {block_text}", re.IGNORECASE)
+    ]
+
+    session: dict[str, Any] = {
+        "name": name.strip(),
+        "protocol": " + ".join(protos[:3]) if protos else None,
+        "deposit_token": dep_tok,
+        "min_deposit": min_deposit,
+        "reward_pool": reward_pool,
+        "apy": apy_m.group(1).strip() if apy_m else None,
+        "lock_period": lock_m.group(0).strip() if lock_m else None,
+        "redemption_rules": red_m.group(0).strip() if red_m else None,
+        "receipt_token_symbol": receipt_m.group(1) if receipt_m else None,
+        "is_equal_share": is_eq,
+        "reward_mechanic": mech,
+        "start_at": min(r[0] for r in s_ranges).strftime("%Y-%m-%dT%H:%M:%SZ") if s_ranges else None,
+        "end_at": max(r[1] for r in s_ranges).strftime("%Y-%m-%dT%H:%M:%SZ") if s_ranges else None,
+    }
+    return session
+
+
+def _parse_defi_sessions(title: str, body: str) -> list[dict[str, Any]]:
+    """Parse per-session / per-vault sections from multi-vault DeFi announcements (e.g. RWA Earn)."""
+    _ = title
+    lines = body.splitlines()
+    blocks: list[tuple[str, list[str]]] = []
+
+    # 1. Explicit Session / Vault / Pool section headings
+    cur_name: str | None = None
+    cur_lines: list[str] = []
+    for raw_ln in lines:
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        if re.match(r"^(?:terms\s*&?\s*conditions|risk\s+warning|disclaimer|how\s+to\s+(?:participate|subscribe)|notes?)\s*:?$", ln, re.IGNORECASE):
+            if cur_name is not None:
+                blocks.append((cur_name, cur_lines))
+                cur_name = None
+                cur_lines = []
+            continue
+        hm = _SESSION_HDR_RE.match(ln)
+        if hm:
+            kind_lbl = hm.group(1).capitalize()
+            num_lbl = hm.group(2)
+            rest = hm.group(3).strip()
+            # Split inline details after first comma/semicolon/pipe/colon if present on same line
+            hdr_part = rest
+            tail_part = ""
+            m_split = re.match(r"^([^|:;]+?)\s*(?:[|:;]|(?=\b(?:min|>=|≥|deposit|subscribe)\b))(.*)$", rest, re.IGNORECASE)
+            if m_split and m_split.group(2).strip():
+                hdr_part = m_split.group(1).strip(" -–—")
+                tail_part = m_split.group(2).strip(" |:;-–—")
+            if cur_name is not None:
+                blocks.append((cur_name, cur_lines))
+            full_name = f"{kind_lbl} {num_lbl}: {hdr_part}" if num_lbl else f"{kind_lbl}: {hdr_part}"
+            cur_name = full_name
+            cur_lines = [tail_part] if tail_part else []
+        elif cur_name is not None:
+            cur_lines.append(ln)
+    if cur_name is not None:
+        blocks.append((cur_name, cur_lines))
+
+    sessions: list[dict[str, Any]] = []
+    if blocks:
+        for b_name, b_lines in blocks:
+            sess = _parse_single_defi_session_block(b_name, "\n".join([b_name, *b_lines]))
+            if sess["min_deposit"] or sess["reward_pool"] or sess["apy"] or sess["receipt_token_symbol"]:
+                sessions.append(sess)
+        if sessions:
+            return sessions
+
+    # 2. Pipe-delimited multi-vault table rows (e.g. "Ember + Bitwise | >=100 USDC | 300,000 USDC")
+    for idx_r, raw_ln in enumerate(lines, start=1):
+        ln = raw_ln.strip()
+        if "|" not in ln:
+            continue
+        cells = [c.strip() for c in ln.split("|") if c.strip()]
+        if len(cells) < 2:
+            continue
+        if re.match(r"^(?:session|vault|protocol|product|name)$", cells[0], re.IGNORECASE):
+            continue
+        row_text = " | ".join(cells)
+        if _SESSION_INLINE_MIN_RE.search(row_text) and _SESSION_REWARD_RE.search(row_text):
+            sess = _parse_single_defi_session_block(f"Session {len(sessions) + 1}: {cells[0]}", row_text)
+            sessions.append(sess)
+
+    return sessions
 
 
 _NON_DEFI_TITLE_EXCLUSIONS = (
@@ -261,11 +518,20 @@ def classify_announcement(title: str, body: str) -> str | None:
     ):
         return "alpha_trading"
 
-    # 3. Booster Campaign (Web3) — checked BEFORE DeFi so Booster always stays its own type
+    # 3. Booster Campaign (Web3 — Booster ONLY, never mixes pure Pre-TGE)
     if "booster" in t_low and any(
-        k in combined for k in ("binance wallet", "web3", "pre-tge", "alpha points")
+        k in combined for k in ("binance wallet", "web3", "pre-tge", "alpha points", "campaign", "airdrop")
     ):
         return "booster"
+
+    # 3B. Web3 Pre-TGE (Web3 — Pre-TGE ONLY, strictly separate from Booster)
+    if (
+        re.search(r"\bpre[- ]?tge\b", t_low)
+        and "booster" not in t_low
+        and any(k in combined for k in ("binance wallet", "web3", "tge", "subscribe", "bnb"))
+        and "alpha points" not in t_low
+    ):
+        return "pre_tge"
 
     # 4. Alpha Points Events (Alpha): Airdrop / TGE / Pre-TGE / Alpha Box / Claim
     if (
@@ -1178,6 +1444,8 @@ def parse_announcement_to_candidate(
     # Extract promotion period(s)
     if event_type == "alpha_trading":
         parsed_ranges = _extract_alpha_round_ranges(body)
+    elif event_type == "defi":
+        parsed_ranges = _extract_defi_date_ranges(body)
     else:
         parsed_ranges = []
         for s_str, e_str in PERIOD_RANGE_RE.findall(body):
@@ -1185,24 +1453,22 @@ def parse_announcement_to_candidate(
             e_dt = parse_utc_datetime(e_str)
             if s_dt and e_dt and s_dt < e_dt:
                 parsed_ranges.append((s_dt, e_dt))
-        if not parsed_ranges and event_type == "defi":
-            for s_date, e_date in DATE_ONLY_RANGE_RE.findall(body):
-                s_dt = parse_utc_datetime(f"{s_date} 00:00:00")
-                e_dt = parse_utc_datetime(f"{e_date} 23:59:59")
-                if s_dt and e_dt and s_dt < e_dt:
-                    parsed_ranges.append((s_dt, e_dt))
 
     start_at: datetime | None = None
     end_at: datetime | None = None
     if parsed_ranges:
-        start_at = min(r[0] for r in parsed_ranges) if event_type == "alpha_points" else parsed_ranges[0][0]
-        # For multi-round Alpha Trading and multi-phase Alpha Points, overall end is the last end
+        start_at = (
+            min(r[0] for r in parsed_ranges)
+            if event_type in ("alpha_points", "defi")
+            else parsed_ranges[0][0]
+        )
+        # For multi-round Alpha Trading, multi-phase Alpha Points, and multi-session DeFi, overall end is the last end
         end_at = (
             max(r[1] for r in parsed_ranges)
-            if event_type in ("alpha_trading", "alpha_points")
+            if event_type in ("alpha_trading", "alpha_points", "defi")
             else parsed_ranges[0][1]
         )
-    elif event_type not in ("defi", "alpha_points"):
+    elif event_type not in ("defi", "alpha_points", "booster", "pre_tge"):
         return None
 
     # Extract prize pool (never parses '$200K Worth' as '200 K')
@@ -1480,8 +1746,9 @@ def parse_announcement_to_candidate(
         }
 
     elif event_type == "defi":
+        sessions = _parse_defi_sessions(title, body)
         dep_m = re.search(
-            r"(?:deposit|subscribe|minimum(?:\s+deposit|\s+subscription)?(?:\s+of)?)\s+(?:at\s+least\s+)?\$?([0-9][0-9,]*(?:\.[0-9]+)?\s*(?:USDC|USDT|BNB|ETH|BTC))\b",
+            r"(?:deposit|subscribe|minimum(?:\s+deposit|\s+subscription)?(?:\s+of)?|>=|≥)\s*(?:at\s+least\s+)?\$?([0-9][0-9,]*(?:\.[0-9]+)?\s*(?:USDC|USDT|BNB|ETH|BTC))\b",
             body,
             re.IGNORECASE,
         )
@@ -1502,27 +1769,79 @@ def parse_announcement_to_candidate(
         ]
         protocol_name = ", ".join(proto_matches) if proto_matches else "Binance Wallet DeFi"
 
-        # If body states "$1,000,000 worth of rewards" or "pool of $50,000 in BNB", capture accurately without inventing
-        if not prize_pool_text:
-            usd_rew_m = re.search(
-                r"(?:total\s+of\s+|pool\s+of\s+|share\s+(?:up\s+to\s+)?|rewards?\s+(?:pool\s+)?of\s+)\$"
-                r"([0-9][0-9,]*(?:\.[0-9]+)?)\s*(?:in\s+([A-Z0-9]{2,10})\b|worth\s+of\s+rewards)",
-                body,
-                re.IGNORECASE,
-            )
-            if usd_rew_m:
-                raw_n = usd_rew_m.group(1)
-                raw_tok = usd_rew_m.group(2)
-                tok_n = raw_tok.upper() if raw_tok else "USD"
-                if tok_n not in _INVALID_POOL_TOKENS or tok_n == "USD":
-                    prize_pool_text = f"{raw_n} {tok_n}"
-                    prize_amount, prize_token = parse_money_amount_and_token(prize_pool_text)
+        # For multi-session DeFi campaigns (e.g. RWA Earn "$1,000,000 total reward pool" across sessions),
+        # prefer explicit campaign-level total USD reward pool over a single sub-session's pool.
+        usd_rew_m = re.search(
+            r"(?:total\s+of\s+|pool\s+of\s+|share\s+(?:up\s+to\s+)?|rewards?\s+(?:pool\s+)?of\s+)?\$"
+            r"([0-9][0-9,]*(?:\.[0-9]+)?)\s*(?:in\s+([A-Z0-9]{2,10})\b|(?:worth\s+of\s+rewards|total(?:\s+rewards?)?(?:\s+pool)?|in\s+rewards))",
+            f"{title}\n{body}",
+            re.IGNORECASE,
+        )
+        if usd_rew_m and (not prize_pool_text or len(sessions) >= 2):
+            raw_n = usd_rew_m.group(1)
+            raw_tok = usd_rew_m.group(2)
+            tok_n = raw_tok.upper() if raw_tok else "USD"
+            if tok_n not in _INVALID_POOL_TOKENS or tok_n == "USD":
+                cand_text = f"{raw_n} {tok_n}"
+                cand_amt, cand_tok = parse_money_amount_and_token(cand_text)
+                if cand_amt is not None and (
+                    not prize_pool_text
+                    or prize_amount is None
+                    or cand_amt > prize_amount
+                ):
+                    prize_pool_text = cand_text
+                    prize_amount, prize_token = cand_amt, cand_tok
 
         min_dep_text = dep_m.group(1).strip() if dep_m else None
         _, dep_tok = parse_money_amount_and_token(min_dep_text) if min_dep_text else (None, None)
+        if not min_dep_text and sessions:
+            first_min = next((s["min_deposit"] for s in sessions if s.get("min_deposit")), None)
+            if first_min:
+                min_dep_text = first_min
+                _, dep_tok = parse_money_amount_and_token(min_dep_text)
         if not dep_tok:
             tok_hint_m = re.search(r"\b(USDC|USDT|BNB|ETH)\b", body)
             dep_tok = tok_hint_m.group(1).upper() if tok_hint_m else None
+
+        if sessions:
+            eq_sessions_n = sum(
+                1
+                for s in sessions
+                if s.get("is_equal_share")
+                or str(s.get("reward_mechanic") or "").lower() == "equal_share"
+            )
+            if eq_sessions_n == len(sessions):
+                is_equal_share = True
+                equal_share_scope = "all"
+                reward_mechanic = "equal_share"
+            elif eq_sessions_n > 0:
+                # Per-session equal share ONLY (not whole event — e.g. RWA Earn FALX session only)
+                is_equal_share = False
+                equal_share_scope = "partial"
+                reward_mechanic = "mixed"
+            else:
+                is_equal_share = False
+                equal_share_scope = "none"
+                reward_mechanic = next(
+                    (
+                        str(s["reward_mechanic"])
+                        for s in sessions
+                        if s.get("reward_mechanic") and s["reward_mechanic"] != "unknown"
+                    ),
+                    "unknown",
+                )
+        else:
+            is_equal_share, reward_mechanic = detect_defi_reward_mechanic(f"{title}\n{body}")
+            equal_share_scope = "all" if is_equal_share else "none"
+
+        campaign_urls: list[str] = []
+        campaign_id: str | None = None
+        for cm in _CAMPAIGN_ID_URL_RE.finditer(_clean_cms_text(body)):
+            c_url = cm.group(0).rstrip(".,);")
+            if is_official_binance_url(c_url):
+                campaign_urls.append(c_url)
+                if campaign_id is None:
+                    campaign_id = cm.group(1)
 
         extra_en = {
             "vault_name": title,
@@ -1534,6 +1853,12 @@ def parse_announcement_to_candidate(
             "redemption_rules": red_m.group(0).strip() if red_m else None,
             "receipt_token_symbol": receipt_m.group(1) if receipt_m else None,
             "dates_missing": start_at is None or end_at is None,
+            "sessions": sessions,
+            "is_equal_share": is_equal_share,
+            "equal_share_scope": equal_share_scope,
+            "reward_mechanic": reward_mechanic,
+            "campaign_id": campaign_id,
+            "campaign_urls": campaign_urls,
         }
         detail_en = {
             "title": title,
@@ -1548,28 +1873,66 @@ def parse_announcement_to_candidate(
             "extra_json": extra_en,
         }
 
-    else:  # booster
+    elif event_type == "pre_tge":
         thresh_m = re.search(r"(\d{1,4})\s*(?:Binance\s+)?Alpha\s+Points", body, re.IGNORECASE)
-        quests: list[dict[str, str]] = []
-        for qm in re.finditer(r"(?:Quest|Task)\s*\d*[:.\-]\s*([^\n]+)", body, re.IGNORECASE):
-            quests.append({"action": qm.group(1).strip(), "verification": "Verified in Binance Wallet"})
         vest_m = re.search(r"(?:vesting|lock-?up)[^\n.]{0,160}", body, re.IGNORECASE)
+        tge_m = re.search(r"(?:TGE(?:\s+date)?|listing)\s*[:\-]?\s*([^\n.]{4,80})", body, re.IGNORECASE)
         extra_en = {
             "project": title,
             "token": prize_token,
-            "stages": "Multi-week Booster Campaign",
+            "alpha_threshold": f"{thresh_m.group(1)}+ Alpha Points" if thresh_m else None,
+            "vesting": vest_m.group(0).strip() if vest_m else None,
+            "unlock_date": None,
+            "tge_date": tge_m.group(1).strip() if tge_m else None,
+            "dates_missing": start_at is None or end_at is None,
+        }
+        detail_en = {
+            "title": title,
+            "short_title": short_title,
+            "how_to_join": (
+                "1. Open Binance Wallet > Discover > Pre-TGE.\n"
+                "2. Check eligibility / Alpha Points and subscribe before the window closes.\n"
+                "3. Claim tokens once TGE unlock opens."
+            ),
+            "reward_text": prize_pool_text,
+            "rank_table_json": [],
+            "extra_json": extra_en,
+        }
+
+    else:  # booster
+        from bot.checkers.booster import extract_total_slots_from_text
+
+        thresh_m = re.search(r"(\d{1,4})\s*(?:Binance\s+)?Alpha\s+Points", body, re.IGNORECASE)
+        cost_m = re.search(
+            r"(?:deduct|consume|cost)[^\n.]{0,40}?(\d{1,3})\s*(?:Binance\s+)?Alpha\s+Points",
+            body,
+            re.IGNORECASE,
+        )
+        quests: list[dict[str, Any]] = []
+        for qm in re.finditer(r"(?:Quest|Task)\s*\d*[:.\-]\s*([^\n]+)", body, re.IGNORECASE):
+            quests.append({"action": qm.group(1).strip(), "verification": "Verified in Binance Wallet"})
+        vest_m = re.search(r"(?:vesting|lock-?up)[^\n.]{0,160}", body, re.IGNORECASE)
+        slots_n = extract_total_slots_from_text(f"{title}\n{body}")
+        extra_en = {
+            "project": title,
+            "token": prize_token,
+            "stages": "Booster Campaign",
             "alpha_threshold": f"{thresh_m.group(1)} Alpha Points (checked)" if thresh_m else None,
+            "alpha_points_threshold": int(thresh_m.group(1)) if thresh_m else None,
+            "alpha_points_cost": int(cost_m.group(1)) if cost_m else None,
+            "total_slots": slots_n,
             "quests": quests,
             "vesting": vest_m.group(0).strip() if vest_m else None,
             "unlock_date": None,
             "tge_date": None,
+            "dates_missing": start_at is None or end_at is None,
         }
         detail_en = {
             "title": title,
             "short_title": short_title,
             "how_to_join": (
                 "1. Open Binance Wallet > Discover > Booster.\n"
-                "2. Complete each weekly quest and verify inside the Wallet.\n"
+                "2. Complete each task and verify inside Binance Wallet.\n"
                 "3. Once the project unlocks tokens after lock-up, claim manually (small BNB gas may be required)."
             ),
             "reward_text": prize_pool_text,
@@ -1860,12 +2223,25 @@ class AnnouncementChecker:
                     self._mark_seen(self._seen_non_event_codes, code)
                     continue
                 candidates.append(cand)
+        def _has_any_eq_defi(c: EventCandidate) -> bool:
+            if c.event_type != "defi":
+                return False
+            ex = c.detail_en.get("extra_json") or {}
+            if ex.get("is_equal_share") or ex.get("equal_share_scope") in ("all", "partial"):
+                return True
+            return any(
+                isinstance(s, dict) and s.get("is_equal_share")
+                for s in (ex.get("sessions") or [])
+            )
+
+        candidates.sort(key=lambda c: 0 if _has_any_eq_defi(c) else 1)
         return candidates
 
     async def run_once(self, *, now_utc: datetime | None = None) -> int:
         processed = 0
         try:
             articles = await self.fetch_recent_articles(raise_on_error=True)
+            parsed_batch: list[EventCandidate] = []
             for art in articles:
                 code = str(art.get("code") or art.get("id") or "").strip()
                 title = str(art.get("title") or "").strip()
@@ -1968,8 +2344,7 @@ class AnnouncementChecker:
                     if is_past_retention_window(candidate.end_at, now_utc=now_utc):
                         self._mark_seen(self._seen_non_event_codes, code)
                         continue
-                    await self.events.ingest_candidate(candidate, now_utc=now_utc)
-                    processed += 1
+                    parsed_batch.append(candidate)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(
                         "Failed processing announcement code=%s: %s", code, exc
@@ -1984,6 +2359,32 @@ class AnnouncementChecker:
                             event_name=title,
                             bot_action="skipped announcement, continued cycle",
                         )
+            # Priority: Equal-share DeFi announcements (whole or per-session) are ingested & notified FIRST
+            parsed_batch.sort(
+                key=lambda c: 0
+                if (
+                    c.event_type == "defi"
+                    and (
+                        bool((c.detail_en.get("extra_json") or {}).get("is_equal_share"))
+                        or (c.detail_en.get("extra_json") or {}).get("equal_share_scope") in ("all", "partial")
+                        or any(
+                            isinstance(s, dict) and s.get("is_equal_share")
+                            for s in ((c.detail_en.get("extra_json") or {}).get("sessions") or [])
+                        )
+                    )
+                )
+                else 1
+            )
+            for candidate in parsed_batch:
+                try:
+                    await self.events.ingest_candidate(candidate, now_utc=now_utc)
+                    processed += 1
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Failed ingesting announcement code=%s: %s",
+                        candidate.source_event_id,
+                        exc,
+                    )
             await self.db.record_checker_run("announcements", True)
         except Exception as exc:  # noqa: BLE001
             logger.exception("Announcement checker run failed: %s", exc)

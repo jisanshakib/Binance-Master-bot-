@@ -243,6 +243,100 @@ def format_leaderboard_time_clarity(
     return lines
 
 
+def format_dhaka_event_datetime_short(
+    dt: datetime | None,
+    lang: str = "en",
+    *,
+    include_year: bool = False,
+) -> str:
+    """Compact Dhaka event date+time without trailing 'Dhaka' (for inline countdown tails).
+
+    BN: '১৭ ডিসেম্বর বিকাল ৪:০০' (or '২৯ জানুয়ারি ২০২৭' when date-only / include_year)
+    EN: '17 Dec 16:00'
+    """
+    norm = normalize_lang(lang)
+    if dt is None:
+        return t(norm, "not_published")
+    dhaka_dt = ensure_utc(dt).astimezone(DHAKA_TZ)
+    clock_str = format_dhaka_clock_only(dt, norm)
+    if norm == "bn":
+        day_bn = to_bn_digits(dhaka_dt.day)
+        month_bn = _BN_MONTHS[dhaka_dt.month]
+        year_part = f" {to_bn_digits(dhaka_dt.year)}" if include_year else ""
+        return f"{day_bn} {month_bn}{year_part} {clock_str}"
+    year_part = f" {dhaka_dt.year}" if include_year else ""
+    return f"{dhaka_dt.day} {dhaka_dt.strftime('%b')}{year_part} {clock_str}"
+
+
+def format_dhaka_date_with_year(dt: datetime | None, lang: str = "en") -> str:
+    """Format Dhaka calendar date with year (e.g. '২৯ জানুয়ারি ২০২৭' / '29 Jan 2027')."""
+    norm = normalize_lang(lang)
+    if dt is None:
+        return t(norm, "not_published")
+    dhaka_dt = ensure_utc(dt).astimezone(DHAKA_TZ)
+    if norm == "bn":
+        return f"{to_bn_digits(dhaka_dt.day)} {_BN_MONTHS[dhaka_dt.month]} {to_bn_digits(dhaka_dt.year)}"
+    return f"{dhaka_dt.day} {dhaka_dt.strftime('%b')} {dhaka_dt.year}"
+
+
+def format_leaderboard_countdown_line(
+    event: dict[str, Any],
+    lang: str = "en",
+    *,
+    now_utc: datetime | None = None,
+    is_final: bool = False,
+) -> str | None:
+    """Live single-line countdown for regular & final leaderboard notifications (computed at send time).
+
+    BN running: '🟢 শেষ হতে বাকি ২ দিন ১ ঘণ্টা ৫৯ মিনিট · শেষ ১৭ ডিসেম্বর বিকাল ৪:০০'
+    EN running: '🟢 Ends in 2d 1h 59m · Ends 17 Dec 16:00'
+    BN ended/final: '⚪ শেষ হয়ে গেছে · শেষ ১৭ ডিসেম্বর বিকাল ৪:০০'
+    EN ended/final: '⚪ Ended · Ends 17 Dec 16:00'
+    """
+    norm = normalize_lang(lang)
+    now_dt = ensure_utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
+    s_dt = _parse_iso_or_utc_dt(event.get("start_at"))
+    e_dt = _parse_iso_or_utc_dt(event.get("end_at"))
+    st = str(event.get("status") or "running").lower()
+
+    include_yr = bool(
+        e_dt is not None
+        and e_dt.astimezone(DHAKA_TZ).year != now_dt.astimezone(DHAKA_TZ).year
+    )
+
+    if is_final or st == "ended" or (e_dt is not None and now_dt >= e_dt):
+        if e_dt is not None:
+            e_disp = escape(format_dhaka_event_datetime_short(e_dt, norm, include_year=include_yr))
+            return (
+                f"⚪ শেষ হয়ে গেছে · শেষ {e_disp}"
+                if norm == "bn"
+                else f"⚪ Ended · Ended {e_disp}"
+            )
+        return "⚪ শেষ হয়ে গেছে" if norm == "bn" else "⚪ Ended"
+
+    if st == "upcoming" or (s_dt is not None and now_dt < s_dt):
+        if s_dt is None:
+            return None
+        cd = escape(format_countdown_duration(s_dt - now_dt, norm))
+        s_yr = s_dt.astimezone(DHAKA_TZ).year != now_dt.astimezone(DHAKA_TZ).year
+        s_disp = escape(format_dhaka_event_datetime_short(s_dt, norm, include_year=s_yr))
+        return (
+            f"🟡 শুরু হতে বাকি {cd} · শুরু {s_disp}"
+            if norm == "bn"
+            else f"🟡 Starts in {cd} · Starts {s_disp}"
+        )
+
+    if e_dt is None:
+        return None
+    cd = escape(format_countdown_duration(e_dt - now_dt, norm))
+    e_disp = escape(format_dhaka_event_datetime_short(e_dt, norm, include_year=include_yr))
+    return (
+        f"🟢 শেষ হতে বাকি {cd} · শেষ {e_disp}"
+        if norm == "bn"
+        else f"🟢 Ends in {cd} · Ends {e_disp}"
+    )
+
+
 def format_dhaka_event_datetime(dt: datetime | None, lang: str = "en") -> str:
     """Format event start/end time in Asia/Dhaka with Bengali month & numerals in BN.
 
@@ -590,6 +684,11 @@ def render_leaderboard_notification_short(
     else:
         header_line = f"🏆 <b>{short_name} Leaderboard Updated</b>"
 
+    countdown_line = format_leaderboard_countdown_line(
+        event, norm, now_utc=now_utc, is_final=is_final
+    )
+    header_group = [header_line, countdown_line] if countdown_line else [header_line]
+
     stats_lines: list[str] = []
     if eff_count is not None and int(eff_count) > 0 and eff_vol is not None and eff_vol > 0:
         cnt_int = int(eff_count)
@@ -662,7 +761,7 @@ def render_leaderboard_notification_short(
         time_lines = [f"🕐 {escape(t(norm, 'not_published'))}"]
     footer_lines = time_lines + [link_html]
 
-    return "\n\n".join([header_line, "\n".join(stats_lines), "\n".join(footer_lines)])
+    return "\n\n".join(["\n".join(header_group), "\n".join(stats_lines), "\n".join(footer_lines)])
 
 
 def render_spot_countdown_alert(
@@ -1165,24 +1264,111 @@ def _status_label(status: str, lang: str) -> str:
     return t(lang, f"status_{status}")
 
 
-def render_event_button_label(event: dict[str, Any], detail: dict[str, Any], lang: str) -> str:
-    """Format inline button label per §2.3:
-    '🏆 <Event short title> • <Prize pool> • Ends <date>'
+def get_defi_equal_share_sessions(
+    event: dict[str, Any],
+    detail: dict[str, Any] | None = None,
+    vault: dict[str, Any] | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Determine equal-share scope per session (never conflates 1 equal-share session with whole event).
+
+    Returns (scope, equal_share_sessions):
+      - ('all', eq_sessions)     : single-vault equal-share OR every session is equal-share
+      - ('partial', eq_sessions) : multi-session DeFi where only some sessions are equal-share
+      - ('none', [])             : no verified equal-share sessions
     """
+    if str(event.get("event_type") or "").lower() != "defi":
+        return "none", []
+    extra = (detail or {}).get("extra_json") or {}
+    raw_sessions = extra.get("sessions")
+    sessions = [s for s in raw_sessions if isinstance(s, dict)] if isinstance(raw_sessions, list) else []
+    if sessions:
+        eq_sessions = [
+            s
+            for s in sessions
+            if s.get("is_equal_share") is True
+            or str(s.get("reward_mechanic") or "").strip().lower() == "equal_share"
+        ]
+        if not eq_sessions:
+            return "none", []
+        if len(eq_sessions) == len(sessions):
+            return "all", eq_sessions
+        return "partial", eq_sessions
+
+    if extra.get("is_equal_share") is True:
+        return "all", []
+    mech = str(extra.get("reward_mechanic") or "").strip().lower()
+    if mech == "equal_share":
+        return "all", []
+    if mech in ("proportional", "apr_boost"):
+        return "none", []
+    if vault is not None:
+        sr = str(vault.get("share_rule") or "").strip().lower()
+        if sr in ("equal", "equal_share", "equally_shared"):
+            return "all", []
+    return "none", []
+
+
+def is_defi_equal_share(
+    event: dict[str, Any],
+    detail: dict[str, Any] | None = None,
+    vault: dict[str, Any] | None = None,
+) -> bool:
+    """Return True iff a DeFi event has whole-event or per-session verified equal-share mechanics."""
+    scope, _ = get_defi_equal_share_sessions(event, detail, vault)
+    return scope in ("all", "partial")
+
+
+def _clean_session_short_name(session: dict[str, Any], fallback_idx: int = 1) -> str:
+    raw = str(session.get("name") or session.get("title") or f"Session {fallback_idx}").strip()
+    cleaned = re.sub(r"^(?:Session|Vault|Pool|Phase)\s*\d+\s*[:\-–—]\s*", "", raw, flags=re.IGNORECASE).strip()
+    return cleaned or raw
+
+
+def render_event_button_label(event: dict[str, Any], detail: dict[str, Any], lang: str) -> str:
+    """Format button label per §2.3, pinning active equal-share DeFi events with ⭐.
+
+    For multi-session DeFi where only some sessions are equal-share (e.g. RWA Earn FALX):
+      BN: '⭐ RWA Earn • একটি session-এ সমান ভাগ'
+      EN: '⭐ RWA Earn • Equal share in one session'
+    """
+    norm = normalize_lang(lang)
     short_title = (detail.get("short_title") or detail.get("title") or "Event").strip()
     if len(short_title) > 28:
         short_title = short_title[:25].rstrip() + "..."
-    prize = (event.get("prize_pool_text") or "").strip() or t(lang, "not_published")
+    prize = (event.get("prize_pool_text") or "").strip() or t(norm, "not_published")
     status = event.get("status", "running")
     if status == "ended":
-        prefix = f"⚪ [{t(lang, 'ended_prefix')}]"
+        prefix = f"⚪ [{t(norm, 'ended_prefix')}]"
         date_part = format_short_date(event.get("end_at"))
         return f"{prefix} {short_title} • {prize} • {date_part}"
+
+    eq_scope, eq_sessions = get_defi_equal_share_sessions(event, detail)
+    if eq_scope == "partial":
+        eq_n = len(eq_sessions)
+        if norm == "bn":
+            tag = (
+                "একটি session-এ সমান ভাগ"
+                if eq_n == 1
+                else f"{to_bn_digits(eq_n)}টি session-এ সমান ভাগ"
+            )
+        else:
+            tag = (
+                "Equal share in one session"
+                if eq_n == 1
+                else f"Equal share in {eq_n} sessions"
+            )
+        if status == "upcoming":
+            return f"⭐ 🟡 {short_title} • {tag}"
+        return f"⭐ {short_title} • {tag}"
+
+    is_eq_all = eq_scope == "all"
     if status == "upcoming":
         date_part = format_short_date(event.get("start_at"))
-        return f"🟡 {short_title} • {prize} • {t(lang, 'starts_label')} {date_part}"
+        star = "⭐ " if is_eq_all else ""
+        return f"{star}🟡 {short_title} • {prize} • {t(norm, 'starts_label')} {date_part}"
     date_part = format_short_date(event.get("end_at"))
-    return f"🏆 {short_title} • {prize} • {t(lang, 'ends_label')} {date_part}"
+    icon = "⭐" if is_eq_all else "🏆"
+    return f"{icon} {short_title} • {prize} • {t(norm, 'ends_label')} {date_part}"
 
 
 def _render_leaderboard_block(
@@ -3260,6 +3446,149 @@ def render_alpha_points_ending_alert(
     return "\n\n".join("\n".join(g) for g in (group1, group2) if g)
 
 
+def _clean_defi_prize_display(raw_text: Any, norm: str) -> str | None:
+    """Normalize DeFi prize pool text cleanly (e.g. '1,000,000 USD' -> '$1,000,000'), or None if unpublished."""
+    s = str(raw_text or "").strip()
+    if not s:
+        return None
+    low = s.lower()
+    if low in ("not published", "প্রকাশিত হয়নি", "tbd", "tba", "n/a", "none"):
+        return None
+    m_usd = re.match(r"^\$?\s*([0-9][0-9,]*(?:\.[0-9]+)?)\s*(?:USD)\s*$", s, re.IGNORECASE)
+    if m_usd:
+        return f"${m_usd.group(1)}"
+    return s
+
+
+def _build_defi_status_line(
+    event: dict[str, Any],
+    extra: dict[str, Any],
+    norm: str,
+    *,
+    now_utc: datetime | None = None,
+) -> str | None:
+    """Single compact live status + countdown + end date line for DeFi cards/alerts.
+
+    BN: '🟢 চলছে · শেষ হতে বাকি ৪৬ দিন ০ ঘণ্টা ০ মিনিট · শেষ ২৯ জানুয়ারি ২০২৭'
+    EN: '🟢 Running · Ends in 46d 0h 0m · Ends 29 Jan 2027'
+    Returns None when dates are missing/unknown (never invents fake dates).
+    """
+    if bool(extra.get("dates_missing")):
+        return None
+    now_dt = ensure_utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
+    deposit_close = _parse_iso_or_utc_dt(extra.get("deposit_close_at"))
+    s_dt = _parse_iso_or_utc_dt(event.get("start_at"))
+    e_dt = deposit_close or _parse_iso_or_utc_dt(event.get("end_at"))
+    st = str(event.get("status") or "running").lower()
+
+    if st == "ended" or (e_dt is not None and now_dt >= e_dt and st != "upcoming"):
+        if e_dt is None:
+            return None
+        end_d = escape(format_dhaka_date_with_year(e_dt, norm))
+        return (
+            f"⚪ শেষ হয়ে গেছে · শেষ {end_d}"
+            if norm == "bn"
+            else f"⚪ Ended · Ended {end_d}"
+        )
+
+    if st == "upcoming" or (s_dt is not None and now_dt < s_dt):
+        if s_dt is None:
+            return None
+        cd = escape(format_countdown_duration(s_dt - now_dt, norm))
+        start_d = escape(format_dhaka_date_with_year(s_dt, norm))
+        return (
+            f"🟡 আসন্ন · শুরু হতে বাকি {cd} · শুরু {start_d}"
+            if norm == "bn"
+            else f"🟡 Upcoming · Starts in {cd} · Starts {start_d}"
+        )
+
+    if e_dt is None:
+        return None
+    cd = escape(format_countdown_duration(e_dt - now_dt, norm))
+    end_d = escape(format_dhaka_date_with_year(e_dt, norm))
+    return (
+        f"🟢 চলছে · শেষ হতে বাকি {cd} · শেষ {end_d}"
+        if norm == "bn"
+        else f"🟢 Running · Ends in {cd} · Ends {end_d}"
+    )
+
+
+def _format_defi_session_section(
+    session: dict[str, Any],
+    idx: int,
+    norm: str,
+    *,
+    show_session_star: bool = True,
+) -> list[str]:
+    """Render one DeFi vault/session section cleanly (⭐ ONLY on verified equal-share sessions)."""
+    raw_name = str(session.get("name") or session.get("title") or f"Session {idx}").strip()
+    if not re.match(r"^(?:Session|Vault|Pool|Phase)\s+\d+\b", raw_name, re.IGNORECASE):
+        heading = f"Session {idx}: {raw_name}"
+    else:
+        heading = raw_name
+
+    s_eq = bool(session.get("is_equal_share")) or str(session.get("reward_mechanic") or "").lower() == "equal_share"
+    if s_eq and show_session_star:
+        if norm == "bn":
+            lines: list[str] = [f"⭐ <b>{escape(heading)} — সবার জন্য সমান ভাগ!</b>"]
+        else:
+            lines = [f"⭐ <b>{escape(heading)} — Equal Share for Everyone!</b>"]
+    else:
+        lines = [f"<b>{escape(heading)}</b>"]
+
+    min_dep = str(session.get("min_deposit") or "").strip()
+    dep_tok = str(session.get("deposit_token") or "").strip()
+    if not min_dep and dep_tok:
+        dep_part = f"🪙 {escape(dep_tok)}"
+    elif min_dep:
+        dep_part = (
+            f"🪙 কমপক্ষে {escape(min_dep)}"
+            if norm == "bn"
+            else f"🪙 Min {escape(min_dep)}"
+        )
+    else:
+        dep_part = ""
+
+    rew_pool = str(session.get("reward_pool") or "").strip()
+    if rew_pool:
+        if norm == "bn":
+            rew_suffix = "সমান ভাগ" if s_eq else "ভাগ"
+            rew_part = f"🎁 {escape(rew_pool)} {rew_suffix}"
+        else:
+            rew_suffix = "equal share" if s_eq else "pool"
+            rew_part = f"🎁 {escape(rew_pool)} {rew_suffix}"
+    else:
+        rew_part = ""
+
+    core_parts = [p for p in (dep_part, rew_part) if p]
+    if core_parts:
+        lines.append(" · ".join(core_parts))
+
+    meta_parts: list[str] = []
+    apy = str(session.get("apy") or "").strip()
+    if apy:
+        meta_parts.append(f"📈 APY: <b>{escape(apy)}</b>")
+    lock_p = str(session.get("lock_period") or "").strip()
+    if lock_p:
+        meta_parts.append(
+            f"🔒 লক: {escape(lock_p)}" if norm == "bn" else f"🔒 Lock: {escape(lock_p)}"
+        )
+    receipt = str(session.get("receipt_token_symbol") or "").strip()
+    if receipt:
+        meta_parts.append(f"🧾 {escape(receipt)}")
+    if meta_parts:
+        lines.append(" · ".join(meta_parts))
+
+    redemp = str(session.get("redemption_rules") or "").strip()
+    if redemp:
+        lines.append(
+            f"⏳ রিডেম্পশন: {escape(redemp)}"
+            if norm == "bn"
+            else f"⏳ Redemption: {escape(redemp)}"
+        )
+    return lines
+
+
 def render_defi_event(
     event: dict[str, Any],
     detail: dict[str, Any],
@@ -3269,97 +3598,333 @@ def render_defi_event(
     *,
     now_utc: datetime | None = None,
 ) -> str:
-    """§4D DeFi Event template with live countdown, on-chain participant stats & mandatory warnings."""
+    """DeFi Event template (BN + EN) with per-session/vault sections, per-session ⭐ equal-share highlight,
+    live countdown, on-chain estimate, and zero fake 'Not published' filler.
+    """
+    norm = normalize_lang(lang)
     extra = detail.get("extra_json") or {}
-    dates_unknown = bool(extra.get("dates_missing"))
-    deposit_close = _parse_iso_or_utc_dt(extra.get("deposit_close_at"))
-    target_start = None if dates_unknown else event.get("start_at")
-    target_end = None if dates_unknown else (deposit_close or event.get("end_at"))
-    countdown_lines = build_event_countdown_lines(
-        str(event.get("status") or "running"),
-        target_start,
-        target_end,
-        lang,
-        now_utc=now_utc,
-        omit_when_unknown=True,
+    eq_scope, eq_sessions = get_defi_equal_share_sessions(event, detail, vault)
+
+    raw_title = str(detail.get("title") or event.get("source_event_id") or "DeFi Event").strip()
+    group1: list[str] = [f"🌐 <b>{escape(raw_title)}</b>"]
+    if eq_scope == "all":
+        group1.append(
+            "⭐ <b>সবার জন্য সমান ভাগ!</b>"
+            if norm == "bn"
+            else "⭐ <b>Equal Share for Everyone!</b>"
+        )
+    elif eq_scope == "partial" and eq_sessions:
+        eq_names = ", ".join(_clean_session_short_name(s, i) for i, s in enumerate(eq_sessions, start=1))
+        if norm == "bn":
+            lbl = (
+                f"একটি session-এ সমান ভাগ ({escape(eq_names)})"
+                if len(eq_sessions) == 1
+                else f"{to_bn_digits(len(eq_sessions))}টি session-এ সমান ভাগ ({escape(eq_names)})"
+            )
+        else:
+            lbl = (
+                f"Equal share in one session ({escape(eq_names)})"
+                if len(eq_sessions) == 1
+                else f"Equal share in {len(eq_sessions)} sessions ({escape(eq_names)})"
+            )
+        group1.append(f"ℹ️ <i>{lbl}</i>")
+
+    status_line = _build_defi_status_line(event, extra, norm, now_utc=now_utc)
+    if status_line:
+        group1.append(status_line)
+
+    prize_disp = _clean_defi_prize_display(
+        event.get("prize_pool_text") or detail.get("reward_text"), norm
     )
-    group1: list[str] = [
-        f"🌐 <b>{escape(detail.get('title') or '')}</b>",
-        f"🏦 {t(lang, 'label_vault_name')}: <b>{_val(extra.get('vault_name'), lang)}</b>",
-        f"🔗 {t(lang, 'label_protocol')}: <b>{_val(extra.get('protocol'), lang)}</b>",
-        f"{t(lang, 'label_status')}: <b>{_status_label(event['status'], lang)}</b>",
-        *countdown_lines,
-        f"📅 <b>{t(lang, 'label_period')}:</b>\n"
-        f"  • {t(lang, 'starts_label')}: {escape(format_utc_dhaka(event.get('start_at'), lang))}\n"
-        f"  • {t(lang, 'ends_label')}: {escape(format_utc_dhaka(event.get('end_at'), lang))}",
-    ]
+    if prize_disp:
+        if norm == "bn":
+            group1.append(f"💰 মোট reward <b>{escape(prize_disp)}</b>")
+        else:
+            group1.append(f"💰 Total reward <b>{escape(prize_disp)}</b>")
 
-    group2: list[str] = [
-        f"🪙 {t(lang, 'label_deposit_token')}: "
-        f"<b>{_val(extra.get('deposit_token') or (vault or {}).get('deposit_token'), lang)}</b>",
-        f"🎯 {t(lang, 'label_min_deposit')}: <b>{_val(extra.get('min_deposit'), lang)}</b>",
-        f"📈 {t(lang, 'label_apy')}: <b>{_val(extra.get('apy'), lang)}</b>",
-        f"💰 {t(lang, 'label_reward_sharing')}: "
-        f"<b>{_val(detail.get('reward_text') or event.get('prize_pool_text'), lang)}</b>",
-        f"🔒 {t(lang, 'label_hold_lock')}: <b>{_val(extra.get('lock_period'), lang)}</b>",
-        f"⏳ <b>{t(lang, 'label_redemption')}:</b>\n{_val(extra.get('redemption_rules'), lang)}",
-    ]
+    groups: list[list[str]] = [group1]
 
-    group3: list[str] = []
+    # Per-session / per-vault breakdown when structured sessions exist
+    raw_sessions = extra.get("sessions")
+    sessions = [s for s in raw_sessions if isinstance(s, dict)] if isinstance(raw_sessions, list) else []
+    if sessions:
+        for idx, sess in enumerate(sessions[:8], start=1):
+            sec = _format_defi_session_section(sess, idx, norm)
+            if sec:
+                groups.append(sec)
+    else:
+        # Single-vault verified details only (omit unknown fields cleanly; never spam 'Not published')
+        v_lines: list[str] = []
+        v_name = str(extra.get("vault_name") or "").strip()
+        protocol = str(extra.get("protocol") or "").strip()
+        if v_name and protocol and protocol.lower() not in v_name.lower():
+            v_lines.append(f"🏦 <b>{escape(v_name)}</b> · {escape(protocol)}")
+        elif v_name:
+            v_lines.append(f"🏦 <b>{escape(v_name)}</b>")
+        elif protocol:
+            v_lines.append(f"🔗 <b>{escape(protocol)}</b>")
+
+        min_dep = str(extra.get("min_deposit") or "").strip()
+        dep_tok = str(extra.get("deposit_token") or (vault or {}).get("deposit_token") or "").strip()
+        dep_parts: list[str] = []
+        if min_dep:
+            dep_parts.append(
+                f"🪙 কমপক্ষে <b>{escape(min_dep)}</b>"
+                if norm == "bn"
+                else f"🪙 Min <b>{escape(min_dep)}</b>"
+            )
+        elif dep_tok:
+            dep_parts.append(f"🪙 <b>{escape(dep_tok)}</b>")
+        apy = str(extra.get("apy") or "").strip()
+        if apy:
+            dep_parts.append(f"📈 APY: <b>{escape(apy)}</b>")
+        if dep_parts:
+            v_lines.append(" · ".join(dep_parts))
+
+        lock_p = str(extra.get("lock_period") or "").strip()
+        if lock_p:
+            v_lines.append(
+                f"🔒 {t(norm, 'label_hold_lock')}: <b>{escape(lock_p)}</b>"
+            )
+        redemp = str(extra.get("redemption_rules") or "").strip()
+        if redemp:
+            v_lines.append(f"⏳ {t(norm, 'label_redemption')}: {escape(redemp)}")
+        if v_lines:
+            groups.append(v_lines)
+
+    # Receipt token & On-chain participant stats (strictly labelled as on-chain estimate)
+    chain_lines: list[str] = []
     if vault and vault.get("receipt_token"):
-        token_name = extra.get("receipt_token_symbol") or ""
+        token_name = str(extra.get("receipt_token_symbol") or "").strip()
         name_part = f"{escape(token_name)} — " if token_name else ""
-        group3.append(
-            f"🧾 <b>{t(lang, 'label_receipt_token')}:</b> "
+        chain_lines.append(
+            f"🧾 <b>{t(norm, 'label_receipt_token')}:</b> "
             f"{name_part}<code>{escape(str(vault['receipt_token']))}</code> "
             f"({vault.get('receipt_decimals')} decimals)"
         )
-    elif extra.get("receipt_token"):
-        group3.append(
-            f"🧾 <b>{t(lang, 'label_receipt_token')}:</b> {_val(extra.get('receipt_token'), lang)}"
-        )
-    else:
-        group3.append(
-            f"🧾 <b>{t(lang, 'label_receipt_token')}:</b> {escape(t(lang, 'not_published'))}"
+    elif extra.get("receipt_token_symbol") and not sessions:
+        chain_lines.append(
+            f"🧾 <b>{t(norm, 'label_receipt_token')}:</b> <b>{escape(str(extra['receipt_token_symbol']))}</b>"
         )
 
-    # On-chain participant count (§7.2: ONLY if vault metadata exists)
     if vault and onchain_stats and onchain_stats.get("mint_events", 0) > 0:
         uniq = int(onchain_stats["unique_participants"])
         mints = int(onchain_stats["mint_events"])
         receipt_sym = extra.get("receipt_token_symbol") or "receipt tokens"
         total_minted = format_decimal(onchain_stats["total_minted"], max_decimals=6)
-        group3.append(
-            f"👥 <b>{t(lang, 'label_participants')}:</b> <b>{uniq:,}</b> unique wallets "
+        chain_lines.append(
+            f"👥 <b>{t(norm, 'label_participants')}:</b> <b>{uniq:,}</b> unique wallets "
             f"({mints:,} mints)\n"
-            f"  <i>({escape(t(lang, 'onchain_estimate_label'))})</i>"
+            f"  <i>({escape(t(norm, 'onchain_estimate_label'))})</i>"
         )
-        group3.append(
-            f"📊 <b>{t(lang, 'label_total_deposited')}:</b> <b>{total_minted} {escape(receipt_sym)}</b>"
+        chain_lines.append(
+            f"📊 <b>{t(norm, 'label_total_deposited')}:</b> <b>{total_minted} {escape(receipt_sym)}</b>"
         )
         if onchain_stats.get("estimated_reward_per_person") is not None:
             est = format_decimal(onchain_stats["estimated_reward_per_person"], max_decimals=2)
-            group3.append(f"🎁 <b>{t(lang, 'label_est_reward_per_user')}:</b> <b>~${est} USD</b>")
-        group3.append(escape(t(lang, "defi_caveats")))
-    else:
-        group3.append(
-            f"👥 <b>{t(lang, 'label_participants')}:</b> {escape(t(lang, 'onchain_not_available'))}"
+            chain_lines.append(
+                f"🎁 <b>{t(norm, 'label_est_reward_per_user')}:</b> <b>~${est} USD</b>"
+            )
+        chain_lines.append(escape(t(norm, "defi_caveats")))
+    elif vault:
+        chain_lines.append(
+            f"👥 <b>{t(norm, 'label_participants')}:</b> {escape(t(norm, 'onchain_not_available'))}"
         )
 
-    group4: list[str] = [
-        t(lang, "defi_risk_warning"),
-        f"\n📘 <b>{t(lang, 'label_how_to_subscribe')}:</b>\n{_val(detail.get('how_to_join'), lang)}",
-    ]
-    _append_compact_join_guide(group4, detail, lang)
+    if chain_lines:
+        groups.append(chain_lines)
 
-    group5: list[str] = [
-        format_official_hyperlink(event.get("official_url"), lang, with_icon=True),
-        f"🕐 <i>{t(lang, 'label_last_updated')}: "
-        f"{escape(format_utc_dhaka(event.get('updated_at'), lang))}</i>",
-    ]
-    return "\n\n".join(
-        "\n".join(g) for g in (group1, group2, group3, group4, group5) if g
+    # Non-empty how_to_join on single-vault cards + compact curated join guide if present
+    guide_group: list[str] = []
+    if not sessions:
+        how_raw = str(detail.get("how_to_join") or "").strip()
+        if how_raw and how_raw.lower() not in ("not published", "প্রকাশিত হয়নি"):
+            guide_group.append(f"📘 <b>{t(norm, 'label_how_to_subscribe')}:</b>\n{escape(how_raw)}")
+    _append_compact_join_guide(guide_group, detail, norm)
+    if guide_group:
+        groups.append([g.lstrip("\n") for g in guide_group])
+
+    # Compact risk warning + official hyperlink footer
+    link_label = "অফিসিয়াল লিংক" if norm == "bn" else "Official Link"
+    link_html = format_official_hyperlink(
+        event.get("official_url"), norm, with_icon=True, label=link_label
     )
+    risk_short = "⚠️ মূলধন সুরক্ষিত নয়" if norm == "bn" else "⚠️ Principal is NOT protected"
+    groups.append([f"{risk_short} · {link_html}"])
+
+    return "\n\n".join("\n".join(g) for g in groups if g)
+
+
+def render_defi_equal_share_notification(
+    event: dict[str, Any],
+    detail: dict[str, Any] | None,
+    lang: str,
+    *,
+    vault: dict[str, Any] | None = None,
+    onchain_stats: dict[str, Any] | None = None,
+    now_utc: datetime | None = None,
+) -> str:
+    """Priority BN/EN notification for Equal-Share DeFi events (names specific equal-share session when partial)."""
+    norm = normalize_lang(lang)
+    det = detail or {}
+    extra = det.get("extra_json") or {}
+    title = str(det.get("title") or event.get("source_event_id") or "DeFi Event").strip()
+    eq_scope, eq_sessions = get_defi_equal_share_sessions(event, det, vault)
+
+    if eq_scope == "partial" and eq_sessions:
+        eq_names = ", ".join(
+            _clean_session_short_name(s, i) for i, s in enumerate(eq_sessions, start=1)
+        )
+        if norm == "bn":
+            hdr = f"⭐ <b>DeFi সমান ভাগ — {escape(eq_names)}</b>"
+            explain = (
+                f"✨ <b>{escape(title)}</b>-এর শুধু <b>{escape(eq_names)}</b> session-এ সবার জন্য সমান ভাগ! "
+                "(একটি session-এ সমান ভাগ; বাকি session গুলো সমান ভাগ নয়)"
+                if len(eq_sessions) == 1
+                else f"✨ <b>{escape(title)}</b>-এর শুধু <b>{escape(eq_names)}</b> session গুলোতে সবার জন্য সমান ভাগ!"
+            )
+        else:
+            hdr = f"⭐ <b>DeFi Equal Share — {escape(eq_names)}</b>"
+            explain = (
+                f"✨ Equal share in one session: only <b>{escape(eq_names)}</b> in <b>{escape(title)}</b> "
+                "splits rewards equally among qualifying participants!"
+                if len(eq_sessions) == 1
+                else f"✨ Only <b>{escape(eq_names)}</b> sessions in <b>{escape(title)}</b> offer equal share!"
+            )
+    else:
+        if norm == "bn":
+            hdr = "⭐ <b>নতুন Equal-Share DeFi ইভেন্ট — সবার জন্য সমান ভাগ!</b>"
+            explain = "✨ শর্ত পূরণ করে অংশ নিলে সবাই সমান ভাগে রিওয়ার্ড পাবে!"
+        else:
+            hdr = "⭐ <b>New Equal-Share DeFi Event — Equal Share for Everyone!</b>"
+            explain = "✨ Every qualifying participant receives an equal share of the reward pool!"
+
+    group1: list[str] = [hdr, f"🌐 <b>{escape(title)}</b>"]
+    status_line = _build_defi_status_line(event, extra, norm, now_utc=now_utc)
+    if status_line:
+        group1.append(status_line)
+    prize_disp = _clean_defi_prize_display(
+        event.get("prize_pool_text") or det.get("reward_text"), norm
+    )
+    if prize_disp:
+        group1.append(
+            f"💰 মোট reward <b>{escape(prize_disp)}</b>"
+            if norm == "bn"
+            else f"💰 Total reward <b>{escape(prize_disp)}</b>"
+        )
+    group1.append(explain)
+
+    group2: list[str] = []
+    raw_sessions = extra.get("sessions")
+    sessions = [s for s in raw_sessions if isinstance(s, dict)] if isinstance(raw_sessions, list) else []
+    if eq_scope == "partial" and eq_sessions:
+        # Highlight ONLY the equal-share session(s) with ⭐ (never star boosted-APR/proportional sessions!)
+        for s_item in eq_sessions[:4]:
+            orig_idx = next(
+                (i for i, orig in enumerate(sessions, start=1) if orig is s_item), 1
+            )
+            sec = _format_defi_session_section(s_item, orig_idx, norm, show_session_star=True)
+            group2.extend(sec[:2])
+    elif sessions:
+        for idx, sess in enumerate(sessions[:4], start=1):
+            sec = _format_defi_session_section(sess, idx, norm, show_session_star=True)
+            group2.extend(sec[:2])
+    else:
+        min_dep = str(extra.get("min_deposit") or "").strip()
+        dep_tok = str(extra.get("deposit_token") or (vault or {}).get("deposit_token") or "").strip()
+        if min_dep:
+            group2.append(
+                f"🪙 কমপক্ষে <b>{escape(min_dep)}</b>"
+                if norm == "bn"
+                else f"🪙 Min deposit: <b>{escape(min_dep)}</b>"
+            )
+        elif dep_tok:
+            group2.append(f"🪙 {escape(dep_tok)}")
+
+    if vault and onchain_stats and onchain_stats.get("mint_events", 0) > 0:
+        uniq = int(onchain_stats["unique_participants"])
+        if norm == "bn":
+            group2.append(
+                f"👥 অংশগ্রহণকারী: <b>{to_bn_digits(f'{uniq:,}')}</b> ওয়ালেট "
+                f"<i>({escape(t(norm, 'onchain_estimate_label'))})</i>"
+            )
+        else:
+            group2.append(
+                f"👥 Participants: <b>{uniq:,}</b> wallets "
+                f"<i>({escape(t(norm, 'onchain_estimate_label'))})</i>"
+            )
+        if onchain_stats.get("estimated_reward_per_person") is not None:
+            est = format_decimal(onchain_stats["estimated_reward_per_person"], max_decimals=2)
+            group2.append(
+                f"🎁 জনপ্রতি আনুমানিক: <b>~${est} USD</b>"
+                if norm == "bn"
+                else f"🎁 Est. per person: <b>~${est} USD</b>"
+            )
+
+    link_label = "অফিসিয়াল লিংক" if norm == "bn" else "Official Link"
+    link_html = format_official_hyperlink(
+        event.get("official_url"), norm, with_icon=True, label=link_label
+    )
+    risk_short = "⚠️ মূলধন সুরক্ষিত নয়" if norm == "bn" else "⚠️ Principal is NOT protected"
+    group3 = [f"{risk_short} · {link_html}"]
+
+    return "\n\n".join("\n".join(g) for g in (group1, group2, group3) if g)
+
+
+def render_defi_equal_share_update_notification(
+    event: dict[str, Any],
+    detail: dict[str, Any] | None,
+    onchain_stats: dict[str, Any],
+    lang: str,
+    *,
+    now_utc: datetime | None = None,
+) -> str:
+    """Material-change on-chain participant & per-person reward update for Equal-Share DeFi."""
+    norm = normalize_lang(lang)
+    det = detail or {}
+    extra = det.get("extra_json") or {}
+    title = str(det.get("short_title") or det.get("title") or "DeFi Event").strip()
+    uniq = int(onchain_stats.get("unique_participants") or 0)
+    est_raw = onchain_stats.get("estimated_reward_per_person")
+    est_str = format_decimal(est_raw, max_decimals=2) if est_raw is not None else None
+
+    if norm == "bn":
+        hdr = f"⭐ <b>{escape(title)} — সমান ভাগ আপডেট</b>"
+    else:
+        hdr = f"⭐ <b>{escape(title)} — Equal Share Update</b>"
+
+    group1: list[str] = [hdr]
+    status_line = _build_defi_status_line(event, extra, norm, now_utc=now_utc)
+    if status_line:
+        group1.append(status_line)
+
+    group2: list[str] = []
+    if norm == "bn":
+        group2.append(
+            f"👥 অংশগ্রহণকারী: <b>{to_bn_digits(f'{uniq:,}')}</b> ওয়ালেট "
+            f"<i>({escape(t(norm, 'onchain_estimate_label'))})</i>"
+        )
+        if est_str is not None:
+            group2.append(f"🎁 জনপ্রতি আনুমানিক (পুল ÷ অংশগ্রহণকারী): <b>~${est_str} USD</b>")
+    else:
+        group2.append(
+            f"👥 Participants: <b>{uniq:,}</b> wallets "
+            f"<i>({escape(t(norm, 'onchain_estimate_label'))})</i>"
+        )
+        if est_str is not None:
+            group2.append(f"🎁 Est. per person (pool ÷ participants): <b>~${est_str} USD</b>")
+
+    link_label = "অফিসিয়াল লিংক" if norm == "bn" else "Official Link"
+    link_html = format_official_hyperlink(
+        event.get("official_url"), norm, with_icon=True, label=link_label
+    )
+    risk_short = "⚠️ মূলধন সুরক্ষিত নয়" if norm == "bn" else "⚠️ Principal is NOT protected"
+    group3 = [f"{risk_short} · {link_html}"]
+    return "\n\n".join("\n".join(g) for g in (group1, group2, group3) if g)
+
+
+def _format_booster_count(n: int, norm: str) -> str:
+    return f"{n:,}"
 
 
 def render_booster_campaign(
@@ -3369,72 +3934,378 @@ def render_booster_campaign(
     *,
     now_utc: datetime | None = None,
 ) -> str:
-    """§4E Booster Campaign template (consistent emoji + live countdown + bold values + grouping)."""
+    """Owner-locked Booster Campaign template (BN + EN) with live participant counts,
+    optional verified eligible count, optional slots/remaining math, grouped sectors/tasks,
+    honest stale indicator, and zero invented counts/slots.
+    """
+    norm = normalize_lang(lang)
     extra = detail.get("extra_json") or {}
-    unlock_date = extra.get("unlock_date") or t(lang, "booster_unlock_unknown")
     dates_unknown = bool(extra.get("dates_missing"))
     deposit_close = _parse_iso_or_utc_dt(extra.get("deposit_close_at"))
     target_start = None if dates_unknown else event.get("start_at")
     target_end = None if dates_unknown else (deposit_close or event.get("end_at"))
-    countdown_lines = build_event_countdown_lines(
-        str(event.get("status") or "running"),
-        target_start,
-        target_end,
-        lang,
-        now_utc=now_utc,
-        omit_when_unknown=True,
-    )
-    group1: list[str] = [
-        f"🚀 <b>{escape(detail.get('title') or '')}</b>",
-        f"🧩 {t(lang, 'label_project')}: <b>{_val(extra.get('project'), lang)}</b>",
-        f"🪙 {t(lang, 'label_token')}: <b>{_val(extra.get('token') or event.get('prize_token'), lang)}</b>",
-        f"{t(lang, 'label_status')}: <b>{_status_label(event['status'], lang)}</b>",
-        *countdown_lines,
-        f"📍 <b>{t(lang, 'label_campaign_stages')}:</b> {_val(extra.get('stages'), lang)}",
-        f"📅 <b>{t(lang, 'label_period')}:</b>\n"
-        f"  • {t(lang, 'starts_label')}: {escape(format_utc_dhaka(event.get('start_at'), lang))}\n"
-        f"  • {t(lang, 'ends_label')}: {escape(format_utc_dhaka(event.get('end_at'), lang))}",
-    ]
 
-    group2: list[str] = [
-        f"🎯 {t(lang, 'label_alpha_threshold_join')}: <b>{_val(extra.get('alpha_threshold'), lang)}</b>",
-        f"💰 {t(lang, 'label_prize_pool')}: "
-        f"<b>{_val(detail.get('reward_text') or event.get('prize_pool_text'), lang)}</b>",
-    ]
-    quests = extra.get("quests") or []
-    if quests:
-        group2.append(f"✅ <b>{t(lang, 'label_quests')}:</b>")
-        for idx, q in enumerate(quests, start=1):
-            if isinstance(q, dict):
-                action = escape(str(q.get("action", "")))
-                verify = escape(str(q.get("verification", "")))
-                v_part = f" <i>({verify})</i>" if verify else ""
-                group2.append(f"  {idx}. {action}{v_part}")
-            else:
-                group2.append(f"  {idx}. {escape(str(q))}")
+    raw_title = str(detail.get("title") or extra.get("project") or "Booster Campaign").strip()
+    if not raw_title.lower().startswith("booster"):
+        hdr_title = f"Booster Campaign — {raw_title}"
     else:
-        group2.append(f"✅ <b>{t(lang, 'label_quests')}:</b> {escape(t(lang, 'not_published'))}")
+        hdr_title = raw_title
 
-    group3: list[str] = [
-        f"🔒 <b>{t(lang, 'label_vesting')}:</b> {_val(extra.get('vesting'), lang)}",
-        f"🔓 {t(lang, 'label_unlock_date')}: <b>{escape(str(unlock_date))}</b>",
-        f"📅 <b>{t(lang, 'label_tge_date')}:</b> {_val(extra.get('tge_date'), lang)}",
-    ]
+    group1: list[str] = [f"🚀 <b>{escape(hdr_title)}</b>"]
 
-    group4: list[str] = [
-        f"📘 <b>{t(lang, 'label_how_to_claim')}:</b>\n{_val(detail.get('how_to_join'), lang)}",
-        f"\n{t(lang, 'booster_claim_warning')}",
-    ]
-    _append_compact_join_guide(group4, detail, lang)
+    status_line = _build_defi_status_line(event, extra, norm, now_utc=now_utc)
+    if status_line:
+        group1.append(status_line)
 
-    group5: list[str] = [
-        format_official_hyperlink(event.get("official_url"), lang, with_icon=True),
-        f"🕐 <i>{t(lang, 'label_last_updated')}: "
-        f"{escape(format_utc_dhaka(event.get('updated_at'), lang))}</i>",
-    ]
-    return "\n\n".join(
-        "\n".join(g) for g in (group1, group2, group3, group4, group5) if g
+    reward_disp = _clean_defi_prize_display(
+        detail.get("reward_text") or event.get("prize_pool_text"), norm
     )
+    if reward_disp:
+        if norm == "bn":
+            group1.append(f"🎁 মোট reward: <b>{escape(reward_disp)}</b>")
+        else:
+            group1.append(f"🎁 Total reward: <b>{escape(reward_disp)}</b>")
+
+    joined = extra.get("joined_count")
+    data_at = _parse_iso_or_utc_dt(extra.get("booster_data_at"))
+    is_stale = bool(extra.get("booster_stale"))
+    if joined is not None:
+        try:
+            joined_int = int(joined)
+        except (TypeError, ValueError):
+            joined_int = None
+        if joined_int is not None and joined_int >= 0:
+            time_tail = ""
+            if data_at is not None:
+                d_str = escape(format_dhaka_time_short(data_at, norm))
+                time_tail = f" (Binance data {d_str})"
+            if norm == "bn":
+                group1.append(
+                    f"👥 Join করেছে: <b>{joined_int:,} জন</b>{time_tail}"
+                )
+            else:
+                group1.append(
+                    f"👥 Joined: <b>{joined_int:,}</b>{time_tail}"
+                )
+
+    eligible = extra.get("eligible_count")
+    if eligible is not None:
+        try:
+            elig_int = int(eligible)
+        except (TypeError, ValueError):
+            elig_int = None
+        if elig_int is not None and elig_int >= 0:
+            if norm == "bn":
+                group1.append(f"✅ সব task শেষ করে eligible: <b>{elig_int:,} জন</b>")
+            else:
+                group1.append(f"✅ Eligible (all tasks done): <b>{elig_int:,}</b>")
+
+    total_slots = extra.get("total_slots")
+    if total_slots is not None:
+        try:
+            ts_int = int(total_slots)
+        except (TypeError, ValueError):
+            ts_int = 0
+        if ts_int > 0:
+            rem_raw = extra.get("remaining_slots")
+            if rem_raw is None and joined is not None:
+                try:
+                    rem_int: int | None = max(0, ts_int - int(joined))
+                except (TypeError, ValueError):
+                    rem_int = None
+            else:
+                try:
+                    rem_int = max(0, int(rem_raw)) if rem_raw is not None else None
+                except (TypeError, ValueError):
+                    rem_int = None
+            if rem_int is not None:
+                if rem_int == 0:
+                    if norm == "bn":
+                        group1.append(f"🎟️ মোট slot: <b>{ts_int:,}</b> · <b>Slot পূর্ণ!</b>")
+                    else:
+                        group1.append(f"🎟️ Total slots: <b>{ts_int:,}</b> · <b>Slots Full!</b>")
+                else:
+                    if norm == "bn":
+                        group1.append(f"🎟️ মোট slot: <b>{ts_int:,}</b> · বাকি: <b>{rem_int:,}</b>")
+                    else:
+                        group1.append(f"🎟️ Total slots: <b>{ts_int:,}</b> · Remaining: <b>{rem_int:,}</b>")
+            else:
+                if norm == "bn":
+                    group1.append(f"🎟️ মোট slot: <b>{ts_int:,}</b>")
+                else:
+                    group1.append(f"🎟️ Total slots: <b>{ts_int:,}</b>")
+
+    if is_stale:
+        group1.append(
+            "⚠️ <i>ডেটা পুরোনো (সর্বশেষ যাচাই ব্যর্থ, আগের সঠিক সংখ্যা দেখানো হচ্ছে)</i>"
+            if norm == "bn"
+            else "⚠️ <i>Stale data (latest check failed, showing last verified count)</i>"
+        )
+
+    groups: list[list[str]] = [group1]
+
+    # Grouped Sectors / Tasks (or flat quests fallback)
+    sectors = extra.get("booster_sectors")
+    quests = extra.get("quests") or []
+    task_group: list[str] = []
+    if isinstance(sectors, list) and sectors:
+        task_group.append("📋 <b>সেক্টর ও টাস্ক:</b>" if norm == "bn" else "📋 <b>Sectors &amp; Tasks:</b>")
+        for s_idx, sec in enumerate(sectors[:6], start=1):
+            if not isinstance(sec, dict):
+                continue
+            s_name = str(sec.get("name") or f"Sector {s_idx}").strip()
+            s_meta: list[str] = []
+            if sec.get("reward_text"):
+                s_meta.append(f"🎁 {escape(str(sec['reward_text']))}")
+            if sec.get("joined_count") is not None:
+                s_meta.append(f"👥 {int(sec['joined_count']):,}")
+            if sec.get("eligible_count") is not None:
+                elig_lbl = "Eligible" if norm == "en" else "Eligible"
+                s_meta.append(f"✅ {elig_lbl}: {int(sec['eligible_count']):,}")
+            meta_tail = f" ({' · '.join(s_meta)})" if s_meta else ""
+            task_group.append(f"• <b>{escape(s_name)}</b>{meta_tail}")
+            for t_idx, tk in enumerate((sec.get("tasks") or [])[:8], start=1):
+                if not isinstance(tk, dict):
+                    continue
+                t_title = escape(str(tk.get("title") or "").strip())
+                if not t_title:
+                    continue
+                pts_str = f" (+{int(tk['points'])} pts)" if tk.get("points") is not None else ""
+                task_group.append(f"  {t_idx}. {t_title}{pts_str}")
+    elif isinstance(quests, list) and quests:
+        task_group.append("📋 <b>টাস্ক তালিকা:</b>" if norm == "bn" else "📋 <b>Task List:</b>")
+        for idx, q in enumerate(quests[:10], start=1):
+            if isinstance(q, dict):
+                action = escape(str(q.get("action", "")).strip())
+                pts_str = f" (+{int(q['points'])} pts)" if q.get("points") is not None else ""
+                verify = escape(str(q.get("verification", "")).strip())
+                v_part = f" <i>({verify})</i>" if verify else ""
+                task_group.append(f"  {idx}. {action}{pts_str}{v_part}")
+            else:
+                task_group.append(f"  {idx}. {escape(str(q))}")
+    if task_group:
+        groups.append(task_group)
+
+    # Lock / Vesting · Alpha Points requirement/cost · Claim deadline (verified fields only)
+    meta_parts: list[str] = []
+    vesting = str(extra.get("vesting") or "").strip()
+    unlock_date = str(extra.get("unlock_date") or "").strip()
+    if vesting:
+        meta_parts.append(f"🔒 {escape(vesting)}")
+    if unlock_date and unlock_date.lower() not in ("not published", "প্রকাশিত হয়নি"):
+        meta_parts.append(f"🔓 {escape(unlock_date)}")
+
+    alpha_req = str(extra.get("alpha_threshold") or "").strip()
+    if not alpha_req:
+        a_th = extra.get("alpha_points_threshold")
+        a_cost = extra.get("alpha_points_cost")
+        if a_th is not None and a_cost is not None:
+            alpha_req = (
+                f"{a_th}+ Alpha Points (খরচ {a_cost})"
+                if norm == "bn"
+                else f"{a_th}+ Alpha Points (cost {a_cost})"
+            )
+        elif a_th is not None:
+            alpha_req = f"{a_th}+ Alpha Points"
+    if alpha_req and alpha_req.lower() not in ("not published", "প্রকাশিত হয়নি"):
+        meta_parts.append(f"🎯 {escape(alpha_req)}")
+
+    claim_dt = _parse_iso_or_utc_dt(extra.get("claim_deadline_at"))
+    if claim_dt is not None:
+        c_disp = escape(format_dhaka_event_datetime(claim_dt, norm))
+        meta_parts.append(
+            f"⏰ Claim শেষ: {c_disp}" if norm == "bn" else f"⏰ Claim by: {c_disp}"
+        )
+
+    if meta_parts:
+        groups.append([" · ".join(meta_parts)])
+
+    # Compact curated join guide if present
+    guide_group: list[str] = []
+    _append_compact_join_guide(guide_group, detail, norm)
+    if guide_group:
+        groups.append([g.lstrip("\n") for g in guide_group])
+
+    # Honest data disclaimer + official hyperlink footer
+    link_label = "অফিসিয়াল লিংক" if norm == "bn" else "Official Link"
+    link_html = format_official_hyperlink(
+        event.get("official_url"), norm, with_icon=True, label=link_label
+    )
+    if norm == "bn":
+        footer = [
+            "ℹ️ সংখ্যা Binance-এর সর্বশেষ data, আসল সংখ্যা বেশি হতে পারে",
+            f"{link_html} · নিজের progress শুধু Wallet-এ",
+        ]
+    else:
+        footer = [
+            "ℹ️ Counts reflect latest Binance data; actual numbers may be higher",
+            f"{link_html} · Personal progress in Binance Wallet only",
+        ]
+    groups.append(footer)
+
+    return "\n\n".join("\n".join(g) for g in groups if g)
+
+
+def render_pre_tge_event(
+    event: dict[str, Any],
+    detail: dict[str, Any],
+    lang: str,
+    *,
+    now_utc: datetime | None = None,
+) -> str:
+    """Dedicated Web3 Pre-TGE event card (strictly separate from Booster Campaigns)."""
+    norm = normalize_lang(lang)
+    extra = detail.get("extra_json") or {}
+    raw_title = str(detail.get("title") or extra.get("project") or "Pre-TGE").strip()
+    hdr = raw_title if "pre-tge" in raw_title.lower() else f"Pre-TGE — {raw_title}"
+
+    group1: list[str] = [f"🌟 <b>{escape(hdr)}</b>"]
+    status_line = _build_defi_status_line(event, extra, norm, now_utc=now_utc)
+    if status_line:
+        group1.append(status_line)
+    prize_disp = _clean_defi_prize_display(
+        detail.get("reward_text") or event.get("prize_pool_text"), norm
+    )
+    if prize_disp:
+        group1.append(
+            f"🎁 মোট বরাদ্দ: <b>{escape(prize_disp)}</b>"
+            if norm == "bn"
+            else f"🎁 Total allocation: <b>{escape(prize_disp)}</b>"
+        )
+
+    groups: list[list[str]] = [group1]
+    meta_lines: list[str] = []
+    if extra.get("alpha_threshold"):
+        meta_lines.append(
+            f"🎯 {t(norm, 'label_alpha_threshold_join')}: <b>{escape(str(extra['alpha_threshold']))}</b>"
+        )
+    if extra.get("tge_date"):
+        meta_lines.append(f"📅 TGE: <b>{escape(str(extra['tge_date']))}</b>")
+    if extra.get("unlock_date"):
+        meta_lines.append(f"🔓 {t(norm, 'label_unlock_date')}: <b>{escape(str(extra['unlock_date']))}</b>")
+    if extra.get("vesting"):
+        meta_lines.append(f"🔒 {t(norm, 'label_vesting')}: {escape(str(extra['vesting']))}")
+    if meta_lines:
+        groups.append(meta_lines)
+
+    how_raw = str(detail.get("how_to_join") or "").strip()
+    if how_raw and how_raw.lower() not in ("not published", "প্রকাশিত হয়নি"):
+        groups.append([f"📘 <b>{t(norm, 'label_how_to_claim')}:</b>\n{escape(how_raw)}"])
+
+    link_label = "অফিসিয়াল লিংক" if norm == "bn" else "Official Link"
+    groups.append([format_official_hyperlink(event.get("official_url"), norm, with_icon=True, label=link_label)])
+    return "\n\n".join("\n".join(g) for g in groups if g)
+
+
+def render_booster_slots_low_notification(
+    event: dict[str, Any],
+    detail: dict[str, Any] | None,
+    lang: str,
+    *,
+    joined_count: int,
+    total_slots: int,
+    remaining_slots: int,
+    data_at: Any = None,
+    now_utc: datetime | None = None,
+) -> str:
+    """Booster slot-low warning notification (<=10% or <=1,000 slots remaining)."""
+    norm = normalize_lang(lang)
+    det = detail or {}
+    extra = det.get("extra_json") or {}
+    title = str(det.get("short_title") or det.get("title") or "Booster Campaign").strip()
+    d_dt = _parse_iso_or_utc_dt(data_at) or _parse_iso_or_utc_dt(extra.get("booster_data_at"))
+    time_tail = f" (Binance data {escape(format_dhaka_time_short(d_dt, norm))})" if d_dt else ""
+
+    if norm == "bn":
+        hdr = f"⚠️ <b>{escape(title)} — Booster Slot প্রায় শেষ!</b>"
+        stat_lines = [
+            f"🎟️ মোট slot: <b>{total_slots:,}</b> · বাকি: <b>{remaining_slots:,}</b>",
+            f"👥 Join করেছে: <b>{joined_count:,} জন</b>{time_tail}",
+        ]
+    else:
+        hdr = f"⚠️ <b>{escape(title)} — Booster Slots Running Low!</b>"
+        stat_lines = [
+            f"🎟️ Total slots: <b>{total_slots:,}</b> · Remaining: <b>{remaining_slots:,}</b>",
+            f"👥 Joined: <b>{joined_count:,}</b>{time_tail}",
+        ]
+
+    group1 = [hdr]
+    status_line = _build_defi_status_line(event, extra, norm, now_utc=now_utc)
+    if status_line:
+        group1.append(status_line)
+
+    link_label = "অফিসিয়াল লিংক" if norm == "bn" else "Official Link"
+    group3 = [format_official_hyperlink(event.get("official_url"), norm, with_icon=True, label=link_label)]
+    return "\n\n".join("\n".join(g) for g in (group1, stat_lines, group3) if g)
+
+
+def render_booster_slots_full_notification(
+    event: dict[str, Any],
+    detail: dict[str, Any] | None,
+    lang: str,
+    *,
+    joined_count: int,
+    total_slots: int,
+    data_at: Any = None,
+    now_utc: datetime | None = None,
+) -> str:
+    """Booster slots-full alert notification (remaining == 0)."""
+    norm = normalize_lang(lang)
+    det = detail or {}
+    extra = det.get("extra_json") or {}
+    title = str(det.get("short_title") or det.get("title") or "Booster Campaign").strip()
+    d_dt = _parse_iso_or_utc_dt(data_at) or _parse_iso_or_utc_dt(extra.get("booster_data_at"))
+    time_tail = f" (Binance data {escape(format_dhaka_time_short(d_dt, norm))})" if d_dt else ""
+
+    if norm == "bn":
+        hdr = f"🚫 <b>{escape(title)} — Booster Slot পূর্ণ হয়ে গেছে!</b>"
+        stat_lines = [
+            f"🎟️ মোট slot: <b>{total_slots:,}</b> · বাকি: <b>0</b>",
+            f"👥 Join করেছে: <b>{joined_count:,} জন</b>{time_tail}",
+        ]
+    else:
+        hdr = f"🚫 <b>{escape(title)} — Booster Slots Are Full!</b>"
+        stat_lines = [
+            f"🎟️ Total slots: <b>{total_slots:,}</b> · Remaining: <b>0</b>",
+            f"👥 Joined: <b>{joined_count:,}</b>{time_tail}",
+        ]
+
+    link_label = "অফিসিয়াল লিংক" if norm == "bn" else "Official Link"
+    group3 = [format_official_hyperlink(event.get("official_url"), norm, with_icon=True, label=link_label)]
+    return "\n\n".join("\n".join(g) for g in ([hdr], stat_lines, group3) if g)
+
+
+def render_booster_claim_ending_notification(
+    event: dict[str, Any],
+    detail: dict[str, Any] | None,
+    lang: str,
+    *,
+    claim_deadline_at: datetime,
+    now_utc: datetime | None = None,
+) -> str:
+    """Booster reward claim deadline warning (24h before claim expires)."""
+    norm = normalize_lang(lang)
+    det = detail or {}
+    title = str(det.get("short_title") or det.get("title") or "Booster Campaign").strip()
+    now_dt = ensure_utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
+    rem_s = escape(format_countdown_duration(claim_deadline_at - now_dt, norm))
+    c_disp = escape(format_dhaka_event_datetime(claim_deadline_at, norm))
+
+    if norm == "bn":
+        lines = [
+            f"⏰ <b>{escape(title)} — Booster Reward Claim শেষ হতে বাকি {rem_s}!</b>",
+            f"শেষ: {c_disp}",
+            "⚡ Binance Wallet > Booster থেকে সময় শেষ হওয়ার আগেই reward claim করুন।",
+        ]
+    else:
+        lines = [
+            f"⏰ <b>{escape(title)} — Booster Reward Claim Ends in {rem_s}!</b>",
+            f"Deadline: {c_disp}",
+            "⚡ Claim your rewards in Binance Wallet > Booster before the deadline closes.",
+        ]
+    link_label = "অফিসিয়াল লিংক" if norm == "bn" else "Official Link"
+    lines.append(format_official_hyperlink(event.get("official_url"), norm, with_icon=True, label=link_label))
+    return "\n\n".join([lines[0] + "\n" + lines[1], lines[2], lines[3]])
 
 
 def render_event_join_guide_view(
@@ -3589,6 +4460,8 @@ def render_event_detail(
         )
     elif etype == "booster":
         text = render_booster_campaign(event, detail, norm, now_utc=now_utc)
+    elif etype == "pre_tge":
+        text = render_pre_tge_event(event, detail, norm, now_utc=now_utc)
     else:
         text = render_spot_tournament(
             event, detail, snapshot, norm, price_quote=price_quote, now_utc=now_utc

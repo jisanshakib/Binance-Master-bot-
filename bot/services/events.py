@@ -29,6 +29,7 @@ EVENT_TYPE_TO_SUBCATEGORY_KEY = {
     "spot_tournament": "spot_trading_tournament",
     "defi": "defi_event",
     "booster": "booster_campaign",
+    "pre_tge": "pre_tge",
     "alpha_points": "alpha_points_events",
     "alpha_trading": "alpha_trading_competition",
 }
@@ -445,16 +446,65 @@ def validate_event_candidate(
         if extra_en.get("cost_points") is None or str(extra_en.get("cost_points")).strip() == "":
             errors.append("Alpha Points event requires cost in points")
     elif etype == "defi":
-        if not extra_en.get("deposit_token"):
+        if extra_en.get("dates_missing"):
+            if "Start and end timestamps are required" not in errors:
+                errors.append("Start and end timestamps are required")
+        elif (
+            not candidate.is_manual
+            and candidate.start_at is not None
+            and candidate.end_at is not None
+        ):
+            s_d = _ensure_utc(candidate.start_at)
+            e_d = _ensure_utc(candidate.end_at)
+            if s_d is not None and e_d is not None and e_d > s_d:
+                dur_s = (e_d - s_d).total_seconds()
+                if dur_s < 12 * 3600 or (86100 <= dur_s <= 86700) or dur_s > 730 * 86400:
+                    errors.append(
+                        "Implausible DeFi campaign duration — verify start/end dates"
+                    )
+        sessions = extra_en.get("sessions") if isinstance(extra_en.get("sessions"), list) else []
+        valid_sessions = [
+            s
+            for s in sessions
+            if isinstance(s, dict) and (s.get("min_deposit") or s.get("reward_pool"))
+        ]
+        has_dep_tok = bool(
+            extra_en.get("deposit_token")
+            or any(s.get("deposit_token") for s in valid_sessions)
+        )
+        has_min_dep = bool(
+            extra_en.get("min_deposit")
+            or any(s.get("min_deposit") for s in valid_sessions)
+        )
+        if not has_dep_tok:
             errors.append("DeFi event requires deposit_token")
-        if not extra_en.get("min_deposit"):
+        if not has_min_dep:
             errors.append("DeFi event requires min_deposit")
-        if not extra_en.get("lock_period") and not extra_en.get("redemption_rules"):
+        if (
+            not extra_en.get("lock_period")
+            and not extra_en.get("redemption_rules")
+            and not valid_sessions
+        ):
             errors.append("DeFi event requires lock/redemption period")
     elif etype == "booster":
+        if bool(extra_en.get("dates_missing")):
+            errors.append("Booster campaign requires verified start and end timestamps")
+        prize_clean = str(candidate.prize_pool_text or "").strip().lower()
+        if not prize_clean or prize_clean in ("not published", "প্রকাশিত হয়নি"):
+            errors.append("Booster campaign requires a reward pool")
         quests = extra_en.get("quests") or []
-        if not isinstance(quests, list) or len(quests) < 1:
-            errors.append("Booster campaign requires at least 1 quest")
+        sectors = extra_en.get("booster_sectors") or []
+        has_sector_tasks = isinstance(sectors, list) and any(
+            isinstance(s, dict) and bool(s.get("tasks")) for s in sectors
+        )
+        if not ((isinstance(quests, list) and len(quests) >= 1) or has_sector_tasks):
+            errors.append("Booster campaign requires at least 1 quest/task")
+    elif etype == "pre_tge":
+        if bool(extra_en.get("dates_missing")):
+            errors.append("Pre-TGE event requires verified start and end timestamps")
+        prize_clean = str(candidate.prize_pool_text or "").strip().lower()
+        if (not prize_clean or prize_clean in ("not published", "প্রকাশিত হয়নি")) and not extra_en.get("token"):
+            errors.append("Pre-TGE event requires token or allocation details")
     else:
         errors.append(f"Unsupported event_type: {etype}")
 
@@ -646,6 +696,8 @@ class EventService:
             existing = await self.db.get_event_by_official_url(
                 candidate_with_bn.official_url
             )
+        if existing is None and candidate_with_bn.event_type == "defi":
+            existing = await self._find_matching_defi_event(candidate_with_bn)
 
         # Never resurrect or mutate a hidden or deleted event from auto-checkers/scans (§4)
         if (
@@ -759,25 +811,71 @@ class EventService:
                     logger.warning("Admin pending-review notify failed: %s", type(n_exc).__name__)
             return event_row, "needs_review"
 
-        # Dedup check (§0.5)
+        # Dedup, repair & enrichment check (§0.5)
         if existing is not None:
-            if existing.get("source_hash") == core_hash:
+            now_dt = _ensure_utc(now_utc) or datetime.now(timezone.utc)
+            was_needs_review = bool(existing.get("needs_review"))
+            prev_det_en = await self.db.get_event_detail(existing["id"], "en") or {}
+            prev_extra = prev_det_en.get("extra_json") or {}
+            new_extra = candidate_with_bn.detail_en.get("extra_json") or {}
+            prev_sessions_n = len(prev_extra.get("sessions") or [])
+            new_sessions_n = len(new_extra.get("sessions") or [])
+            ex_start_u = _ensure_utc(existing.get("start_at"))
+            ex_end_u = _ensure_utc(existing.get("end_at"))
+            c_end_u = _ensure_utc(candidate_with_bn.end_at)
+            was_broken_ended_defi = bool(
+                candidate_with_bn.event_type == "defi"
+                and (
+                    (
+                        existing.get("status") == "ended"
+                        and c_end_u is not None
+                        and c_end_u > now_dt
+                    )
+                    or self.is_broken_defi_row(existing, prev_det_en)
+                )
+            )
+            prev_has_eq = bool(prev_extra.get("is_equal_share")) or prev_extra.get("equal_share_scope") in ("all", "partial")
+            new_has_eq = bool(new_extra.get("is_equal_share")) or new_extra.get("equal_share_scope") in ("all", "partial")
+            material_defi_enrichment = bool(
+                candidate_with_bn.event_type == "defi"
+                and (
+                    new_sessions_n > prev_sessions_n
+                    or (new_has_eq and not prev_has_eq)
+                    or (
+                        candidate_with_bn.prize_pool_amount is not None
+                        and existing.get("prize_pool_amount") != candidate_with_bn.prize_pool_amount
+                    )
+                    or (
+                        c_end_u is not None
+                        and ex_end_u is not None
+                        and abs((c_end_u - ex_end_u).total_seconds()) >= 86400
+                    )
+                )
+            )
+            if (
+                existing.get("source_hash") == core_hash
+                and not was_needs_review
+                and not was_broken_ended_defi
+                and not material_defi_enrichment
+            ):
                 # Still refresh dynamic non-core extra fields (e.g. current_threshold, apy) if unlocked,
                 # WITHOUT clobbering auto-translated BN text or re-enqueueing Gemini on needs_review drafts!
-                if not existing.get("needs_review"):
-                    changed_det = await self._merge_unlocked_details(
-                        existing,
-                        candidate_with_bn.detail_en,
-                        detail_bn,
-                        bn_is_fallback=bn_is_fallback,
-                    )
-                    if changed_det:
-                        self._invalidate_event_cache(existing["id"], existing.get("subcategory_id"))
+                changed_det = await self._merge_unlocked_details(
+                    existing,
+                    candidate_with_bn.detail_en,
+                    detail_bn,
+                    bn_is_fallback=bn_is_fallback,
+                )
+                if changed_det:
+                    self._invalidate_event_cache(existing["id"], existing.get("subcategory_id"))
                 return existing, "unchanged"
 
             # Merge only UNLOCKED fields (§0.3)
             locked = list(existing.get("locked_fields") or [])
             event_updates: dict[str, Any] = {"source_hash": core_hash}
+            if was_needs_review or was_broken_ended_defi:
+                event_updates["needs_review"] = False
+                event_updates["review_reason"] = None
             if not self._is_locked(locked, "start_at"):
                 event_updates["start_at"] = candidate_with_bn.start_at
             if not self._is_locked(locked, "end_at"):
@@ -810,9 +908,34 @@ class EventService:
                     {**candidate_with_bn.defi_vault, "event_id": updated["id"]}
                 )
 
-            # Silent detail update unless admin marked notify_on_change (§5.3)
-            if notify and self.notifier and updated.get("notify_on_change"):
-                change_dedupe = f"change:{core_hash[:16]}"
+            # Notification policy on update / repair:
+            # - Startup silent repair passes notify=False -> zero spam notifications.
+            # - Live checker repair of a previously broken/ended DeFi row sends at most ONE
+            #   deduplicated correction notification ONLY if no prior 'new_event' was ever sent
+            #   for this event (prevents spamming users who already got an alert).
+            # - Normal pending-review promotion, admin notify_on_change, or material DeFi
+            #   enrichment notifies once per core_hash.
+            should_notify_update = False
+            change_dedupe = f"change:{core_hash[:16]}"
+            if notify and self.notifier and updated.get("status") in ("running", "upcoming"):
+                if was_needs_review:
+                    should_notify_update = True
+                    change_dedupe = "new_event"
+                elif was_broken_ended_defi:
+                    already_notified = (
+                        await self.db.has_notification_been_sent(
+                            str(updated["id"]), "new_event", "new_event"
+                        )
+                        if hasattr(self.db, "has_notification_been_sent")
+                        else False
+                    )
+                    if not already_notified:
+                        should_notify_update = True
+                        change_dedupe = f"repair:{core_hash[:16]}"
+                elif updated.get("notify_on_change") or material_defi_enrichment:
+                    should_notify_update = True
+                    change_dedupe = f"change:{core_hash[:16]}"
+            if should_notify_update:
                 try:
                     await self.notifier.notify_new_event(
                         updated, now_utc=now_utc, dedupe_key=change_dedupe
@@ -1021,6 +1144,26 @@ class EventService:
             "early_bird_multipliers",
             "early_bird_raw_text",
             "early_bird_unparsable",
+            "sessions",
+            "is_equal_share",
+            "equal_share_scope",
+            "reward_mechanic",
+            "campaign_id",
+            "campaign_urls",
+            "dates_missing",
+            "equal_share_last_notified",
+            "airdrop_id",
+            "project_id",
+            "joined_count",
+            "eligible_count",
+            "total_slots",
+            "remaining_slots",
+            "booster_data_at",
+            "booster_stale",
+            "booster_sectors",
+            "alpha_points_threshold",
+            "alpha_points_cost",
+            "booster_last_change_at",
             "rising_trader_multiplier",
             "rising_trader_cap",
             "proportional_pool_amount",
@@ -1086,7 +1229,51 @@ class EventService:
                     if not self._is_locked(locked, f"extra.{k}", lang) and not self._is_locked(
                         locked, k, lang
                     ):
-                        new_extra[k] = v
+                        # Smart enrichment preservation for DeFi multi-source merges
+                        if k == "sessions":
+                            cur_sess = cur_extra.get("sessions") if isinstance(cur_extra.get("sessions"), list) else []
+                            inc_sess = v if isinstance(v, list) else []
+                            if len(inc_sess) >= len(cur_sess) and inc_sess:
+                                new_extra[k] = inc_sess
+                            elif cur_sess:
+                                new_extra[k] = cur_sess
+                        elif k == "is_equal_share":
+                            # Allow per-session correction (e.g. partial scope sets whole-event is_equal_share=False)
+                            if inc_extra.get("equal_share_scope") in ("all", "partial", "none"):
+                                new_extra[k] = bool(v)
+                            elif bool(v) or not bool(cur_extra.get("is_equal_share")):
+                                new_extra[k] = bool(v)
+                        elif k == "equal_share_scope":
+                            if v in ("all", "partial"):
+                                new_extra[k] = v
+                            elif cur_extra.get("equal_share_scope") not in ("all", "partial"):
+                                new_extra[k] = v
+                        elif k == "reward_mechanic":
+                            if v and str(v) != "unknown":
+                                new_extra[k] = v
+                            elif cur_extra.get("reward_mechanic"):
+                                new_extra[k] = cur_extra["reward_mechanic"]
+                        elif k == "campaign_id":
+                            if v:
+                                new_extra[k] = v
+                        elif k == "campaign_urls":
+                            merged_urls: list[str] = []
+                            for u in list(cur_extra.get("campaign_urls") or []) + list(v or []):
+                                us = str(u).strip()
+                                if us and us not in merged_urls:
+                                    merged_urls.append(us)
+                            if merged_urls:
+                                new_extra[k] = merged_urls
+                        elif k == "dates_missing":
+                            if v is False:
+                                new_extra[k] = False
+                            elif cur_extra.get("dates_missing") is not False:
+                                new_extra[k] = bool(v)
+                        elif k == "equal_share_last_notified":
+                            if v is not None:
+                                new_extra[k] = v
+                        else:
+                            new_extra[k] = v
                 merged["extra_json"] = new_extra
 
                 if (
@@ -1101,6 +1288,357 @@ class EventService:
                 await self.db.upsert_event_detail(event["id"], lang, merged)
                 any_changed = True
         return any_changed
+
+    _DEFI_TITLE_STOPWORDS = frozenset(
+        {
+            "binance",
+            "wallet",
+            "web3",
+            "defi",
+            "event",
+            "campaign",
+            "simple",
+            "yield",
+            "plus",
+            "exclusive",
+            "the",
+            "and",
+            "for",
+            "with",
+            "on",
+            "in",
+            "to",
+            "of",
+            "a",
+            "an",
+            "share",
+            "rewards",
+            "reward",
+            "pool",
+            "usdt",
+            "usdc",
+            "bnb",
+            "introducing",
+            "explore",
+            "opportunities",
+            "launching",
+            "launch",
+            "join",
+            "stake",
+            "deposit",
+        }
+    )
+
+    @classmethod
+    def _normalize_defi_title(cls, title: str) -> tuple[str, set[str], set[str]]:
+        clean = re.sub(r"[^a-z0-9]+", " ", str(title or "").lower()).strip()
+        all_toks = {tok for tok in clean.split() if len(tok) >= 2}
+        core_toks = {tok for tok in all_toks if tok not in cls._DEFI_TITLE_STOPWORDS}
+        return clean, all_toks, core_toks
+
+    async def _find_matching_defi_event(
+        self, candidate: EventCandidate
+    ) -> dict[str, Any] | None:
+        """Cross-source DeFi deduplication: match by campaign_id/deep link OR normalized title + date overlap."""
+        extra_en = candidate.detail_en.get("extra_json") or {}
+        cand_cid = str(extra_en.get("campaign_id") or "").strip().lower()
+        cand_src_id = str(candidate.source_event_id or "").strip().lower()
+        cand_cids = {c for c in (cand_cid, cand_src_id) if c and not c.startswith("a0") and len(c) >= 2}
+        if cand_cid:
+            cand_cids.add(cand_cid)
+
+        cand_urls = {
+            str(u).strip().rstrip("/").lower()
+            for u in [candidate.official_url, *(extra_en.get("campaign_urls") or [])]
+            if str(u or "").strip()
+        }
+        cand_title = str(candidate.detail_en.get("title") or "").strip()
+        cand_norm, cand_all, cand_core = self._normalize_defi_title(cand_title)
+        cand_start = _ensure_utc(candidate.start_at)
+        cand_end = _ensure_utc(candidate.end_at)
+        cand_dates_missing = bool(extra_en.get("dates_missing")) or cand_start is None or cand_end is None
+
+        # Collect existing DeFi events across running, upcoming, review, ended (for broken-row repair), and hidden states
+        existing_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        seen_ids: set[str] = set()
+        if hasattr(self.db, "list_events_for_admin"):
+            for st_filter in ("running", "upcoming", "review", "ended", "hidden"):
+                try:
+                    rows = await self.db.list_events_for_admin(st_filter, "en")
+                except Exception:  # noqa: BLE001
+                    rows = []
+                for ev, det in rows:
+                    if ev.get("event_type") != "defi":
+                        continue
+                    eid = str(ev.get("id"))
+                    if eid in seen_ids:
+                        continue
+                    seen_ids.add(eid)
+                    existing_pairs.append((ev, det or {}))
+        elif hasattr(self.db, "list_active_events_by_type"):
+            for ev in await self.db.list_active_events_by_type("defi"):
+                eid = str(ev.get("id"))
+                if eid in seen_ids:
+                    continue
+                seen_ids.add(eid)
+                det = await self.db.get_event_detail(ev["id"], "en") or {}
+                existing_pairs.append((ev, det))
+
+        for ev, det in existing_pairs:
+            ex_extra = det.get("extra_json") or {}
+            ex_cid = str(ex_extra.get("campaign_id") or "").strip().lower()
+            ex_src_id = str(ev.get("source_event_id") or "").strip().lower()
+            ex_urls = {
+                str(u).strip().rstrip("/").lower()
+                for u in [ev.get("official_url"), *(ex_extra.get("campaign_urls") or [])]
+                if str(u or "").strip()
+            }
+
+            # 1. Exact campaign_id or campaign deep-link URL match across CMS & Discover
+            if cand_cid and (cand_cid == ex_cid or cand_cid == ex_src_id):
+                return ev
+            if ex_cid and ex_cid in cand_cids:
+                return ev
+            if cand_urls and ex_urls and (cand_urls & ex_urls):
+                return ev
+
+            # Title-based matching is strictly for cross-source deduplication (e.g. CMS <-> Web3 Discover).
+            # Two distinct items from the SAME source with different source_event_id and URL are distinct events.
+            if str(ev.get("source") or "") == str(candidate.source or ""):
+                continue
+
+            # 2. Normalized title + date overlap/proximity (or review stub) match
+            ex_title = str(det.get("title") or "").strip()
+            ex_norm, ex_all, ex_core = self._normalize_defi_title(ex_title)
+            if not cand_norm or not ex_norm:
+                continue
+
+            title_match = False
+            if cand_norm == ex_norm:
+                title_match = True
+            elif min(len(cand_norm), len(ex_norm)) >= 8 and (
+                cand_norm in ex_norm or ex_norm in cand_norm
+            ):
+                title_match = True
+            elif cand_core and ex_core:
+                inter = cand_core & ex_core
+                union = cand_core | ex_core
+                jaccard = len(inter) / max(1, len(union))
+                min_ratio = len(inter) / max(1, min(len(cand_core), len(ex_core)))
+                if (len(inter) >= 2 and jaccard >= 0.5) or (
+                    len(inter) >= 2 and min_ratio >= 0.8
+                ):
+                    title_match = True
+                # Catch famous multi-word DeFi campaign identifiers like "rwa earn"
+                elif "rwa" in inter and ("earn" in (cand_all & ex_all)):
+                    # Only merge generic "RWA Earn" stub if one side is needs_review/dates_missing or exact same protocol
+                    if bool(ev.get("needs_review")) or bool(ex_extra.get("dates_missing")) or cand_dates_missing:
+                        # Avoid merging single-vault Plume nFXCF into generic RWA Earn umbrella unless same protocol
+                        if not (("plume" in cand_core or "nfxcf" in cand_core) ^ ("plume" in ex_core or "nfxcf" in ex_core)):
+                            title_match = True
+
+            if not title_match:
+                continue
+
+            # Verify date compatibility so unrelated historical campaigns with similar names don't collide
+            ex_start = _ensure_utc(ev.get("start_at"))
+            ex_end = _ensure_utc(ev.get("end_at"))
+            ex_dates_missing = (
+                bool(ex_extra.get("dates_missing"))
+                or bool(ev.get("needs_review"))
+                or self.is_broken_defi_row(ev, det)
+            )
+            if cand_dates_missing or ex_dates_missing or ex_start is None or ex_end is None:
+                return ev
+            overlaps = cand_start <= ex_end and ex_start <= cand_end
+            near_start = abs((cand_start - ex_start).total_seconds()) <= 7 * 86400
+            if overlaps or near_start:
+                return ev
+
+        return None
+
+    @staticmethod
+    def is_broken_defi_row(event: dict[str, Any], detail: dict[str, Any] | None) -> bool:
+        """Return True when a stored DeFi row matches the 1-day/unpublished/corrupted bug signature."""
+        if str(event.get("event_type") or "").lower() != "defi":
+            return False
+        if event.get("is_hidden") or event.get("status") in ("hidden", "deleted"):
+            return False
+        extra = (detail or {}).get("extra_json") or {}
+        if bool(extra.get("dates_missing")):
+            return True
+        s_dt = _ensure_utc(event.get("start_at"))
+        e_dt = _ensure_utc(event.get("end_at"))
+        if s_dt is None or e_dt is None or e_dt <= s_dt:
+            return True
+        dur_s = (e_dt - s_dt).total_seconds()
+        # Classic 1-day placeholder bug (<= 25h)
+        if dur_s <= 25 * 3600:
+            return True
+        prize_low = str(event.get("prize_pool_text") or "").strip().lower()
+        has_sessions = bool(extra.get("sessions"))
+        missing_core = (
+            prize_low in ("", "not published", "প্রকাশিত হয়নি")
+            or (not has_sessions and not extra.get("min_deposit") and not extra.get("deposit_token"))
+        )
+        if event.get("status") == "ended" and missing_core:
+            return True
+        return False
+
+    async def repair_broken_defi_events(
+        self,
+        *,
+        ann_checker: Any | None = None,
+        now_utc: datetime | None = None,
+    ) -> dict[str, int]:
+        """In-place startup/checker repair for broken DeFi rows (e.g. 1-day ended RWA Earn).
+
+        Re-parses the official source announcement and repairs the existing row in place
+        (restoring real dates, running status, per-session details) with zero duplicates
+        and zero spam notifications. If an unrepairable broken row is still published,
+        moves it safely to needs_review so wrong ended/unpublished cards are never shown.
+        """
+        summary = {"checked": 0, "repaired": 0, "flagged_review": 0, "failed": 0}
+        if not hasattr(self.db, "list_events_for_admin"):
+            return summary
+
+        from bot.checkers.announcements import (
+            _extract_body_text,
+            _extract_landing_url,
+            parse_announcement_to_candidate,
+        )
+
+        seen_ids: set[str] = set()
+        candidates_to_check: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        for st_filter in ("ended", "running", "upcoming", "review"):
+            try:
+                rows = await self.db.list_events_for_admin(st_filter, "en")
+            except Exception:  # noqa: BLE001
+                rows = []
+            for ev, det in rows:
+                if ev.get("event_type") != "defi":
+                    continue
+                eid = str(ev.get("id"))
+                if eid in seen_ids:
+                    continue
+                seen_ids.add(eid)
+                if self.is_broken_defi_row(ev, det):
+                    candidates_to_check.append((ev, det or {}))
+
+        for ev, det in candidates_to_check:
+            summary["checked"] += 1
+            src = str(ev.get("source") or "")
+            src_id = str(ev.get("source_event_id") or "").strip()
+            if src == "binance_announcement" and ann_checker is not None and src_id:
+                try:
+                    art_detail = await ann_checker.fetch_article_detail(src_id)
+                    if not art_detail:
+                        raise RuntimeError("empty announcement detail")
+                    body = _extract_body_text(art_detail)
+                    title = str(art_detail.get("title") or det.get("title") or src_id).strip()
+                    landing = _extract_landing_url(art_detail, body)
+                    cand = parse_announcement_to_candidate(
+                        src_id, title, body, landing_url=landing
+                    )
+                    if cand is not None:
+                        _, action = await self.ingest_candidate(
+                            cand, now_utc=now_utc, allow_ended=False, notify=False
+                        )
+                        if action in ("updated", "created"):
+                            summary["repaired"] += 1
+                            logger.info(
+                                "Repaired broken DeFi row in place: event_id=%s source_id=%s",
+                                ev["id"],
+                                src_id,
+                            )
+                            continue
+                except Exception as exc:  # noqa: BLE001
+                    summary["failed"] += 1
+                    logger.warning(
+                        "Failed fetching source for broken DeFi row event_id=%s (%s): %s",
+                        ev["id"],
+                        src_id,
+                        exc,
+                    )
+
+            # Never leave a broken 1-day/unpublished row published publicly
+            if not ev.get("needs_review"):
+                await self.db.update_event_fields(
+                    ev["id"],
+                    {
+                        "needs_review": True,
+                        "review_reason": "Broken DeFi dates/details detected — awaiting verified re-parse",
+                    },
+                )
+                self._invalidate_event_cache(ev["id"], ev.get("subcategory_id"))
+                summary["flagged_review"] += 1
+
+        return summary
+
+    async def migrate_booster_and_pre_tge_rows(
+        self, *, now_utc: datetime | None = None
+    ) -> dict[str, int]:
+        """Idempotent in-place migration separating Booster Campaign (Booster only) and Pre-TGE (Pre-TGE only).
+
+        - Pure Pre-TGE rows (title mentions Pre-TGE without Booster) move in place to `pre_tge` subcategory.
+        - Booster rows remain/move cleanly to `booster_campaign` subcategory.
+        - Zero duplicate rows, ZERO notifications sent on migration.
+        """
+        _ = now_utc
+        summary = {"checked": 0, "migrated_to_pre_tge": 0, "fixed_booster_subcat": 0}
+        if not hasattr(self.db, "list_events_for_admin"):
+            return summary
+
+        booster_sub = await self.db.get_subcategory_by_key("booster_campaign")
+        pre_tge_sub = await self.db.get_subcategory_by_key("pre_tge")
+        if not booster_sub or not pre_tge_sub:
+            return summary
+
+        seen_ids: set[str] = set()
+        for st_filter in ("running", "upcoming", "ended", "review", "hidden"):
+            try:
+                rows = await self.db.list_events_for_admin(st_filter, "en")
+            except Exception:  # noqa: BLE001
+                rows = []
+            for ev, det in rows:
+                etype = str(ev.get("event_type") or "")
+                if etype not in ("booster", "pre_tge"):
+                    continue
+                eid = str(ev.get("id"))
+                if eid in seen_ids:
+                    continue
+                seen_ids.add(eid)
+                summary["checked"] += 1
+
+                title_low = str((det or {}).get("title") or "").lower()
+                is_pure_pre_tge = bool(
+                    re.search(r"\bpre[- ]?tge\b", title_low) and "booster" not in title_low
+                )
+                if is_pure_pre_tge:
+                    if etype != "pre_tge" or int(ev.get("subcategory_id") or 0) != int(pre_tge_sub["id"]):
+                        await self.db.update_event_fields(
+                            ev["id"],
+                            {
+                                "event_type": "pre_tge",
+                                "subcategory_id": int(pre_tge_sub["id"]),
+                            },
+                        )
+                        self._invalidate_event_cache(ev["id"], ev.get("subcategory_id"))
+                        self._invalidate_event_cache(ev["id"], int(pre_tge_sub["id"]))
+                        summary["migrated_to_pre_tge"] += 1
+                else:
+                    if etype != "booster" or int(ev.get("subcategory_id") or 0) != int(booster_sub["id"]):
+                        await self.db.update_event_fields(
+                            ev["id"],
+                            {
+                                "event_type": "booster",
+                                "subcategory_id": int(booster_sub["id"]),
+                            },
+                        )
+                        self._invalidate_event_cache(ev["id"], ev.get("subcategory_id"))
+                        self._invalidate_event_cache(ev["id"], int(booster_sub["id"]))
+                        summary["fixed_booster_subcat"] += 1
+        return summary
 
     async def admin_edit_field(
         self,

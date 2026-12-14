@@ -22,6 +22,7 @@ from bot.formatting import (
     format_official_hyperlink,
     format_usd_amount,
     get_alpha_active_day_number,
+    is_defi_equal_share,
     render_event_button_label,
     render_event_detail,
     render_event_join_guide_view,
@@ -177,6 +178,17 @@ async def show_subcategory(
             await _trigger_subcategory_refresh(context, sub["key"])
 
         events = await db.list_visible_events_for_subcategory(subcat_id, lang)
+        if sub.get("key") == "defi_event":
+            # Pin active equal-share DeFi events at TOP of the DeFi list (ended last)
+            events = sorted(
+                events,
+                key=lambda pair: (
+                    2
+                    if pair[0].get("status") == "ended"
+                    else (0 if is_defi_equal_share(pair[0], pair[1]) else 1),
+                    0 if pair[0].get("status") == "running" else 1,
+                ),
+            )
         raw_pairs = [
             (render_event_button_label(ev, det, lang), str(ev["id"]))
             for ev, det in events

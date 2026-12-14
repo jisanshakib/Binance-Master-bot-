@@ -21,6 +21,7 @@ from bot.formatting import (
     format_official_hyperlink,
     format_utc_dhaka,
     get_alpha_early_bird_segments,
+    is_defi_equal_share,
     render_alpha_claim_deadline_alert,
     render_alpha_multiplier_drop_alert,
     render_alpha_points_details_alert,
@@ -30,6 +31,11 @@ from bot.formatting import (
     render_alpha_round_end_alert,
     render_alpha_round_start_alert,
     render_alpha_trading_notification_short,
+    render_booster_claim_ending_notification,
+    render_booster_slots_full_notification,
+    render_booster_slots_low_notification,
+    render_defi_equal_share_notification,
+    render_defi_equal_share_update_notification,
     render_event_ended_notification,
     render_leaderboard_notification_short,
     render_spot_countdown_alert,
@@ -540,6 +546,26 @@ class NotificationService:
                 return render_alpha_points_details_alert(
                     event, detail, lang, price_quote=price_quote, now_utc=now_utc
                 )
+            if event.get("event_type") == "defi":
+                vault = (
+                    await self.db.get_defi_vault(event_id)
+                    if hasattr(self.db, "get_defi_vault")
+                    else None
+                )
+                if is_defi_equal_share(event, detail, vault):
+                    onchain_stats = (
+                        await self.db.get_defi_onchain_stats(event_id)
+                        if vault and hasattr(self.db, "get_defi_onchain_stats")
+                        else None
+                    )
+                    return render_defi_equal_share_notification(
+                        event,
+                        detail,
+                        lang,
+                        vault=vault,
+                        onchain_stats=onchain_stats,
+                        now_utc=now_utc,
+                    )
             title = (detail or {}).get("title") or "Binance Event"
             cat_label = (
                 f"{subcat['category_name_bn']} / {subcat['name_bn']}"
@@ -581,6 +607,118 @@ class NotificationService:
 
         return await self.broadcast(
             event, "new_event", dedupe_key, _build, subcat=subcat
+        )
+
+    async def notify_defi_equal_share_update(
+        self,
+        event: dict[str, Any],
+        onchain_stats: dict[str, Any],
+        *,
+        dedupe_key: str,
+        now_utc: datetime | None = None,
+    ) -> tuple[int, int]:
+        """Broadcast material participant/per-person change for an Equal-Share DeFi event."""
+        event_id = str(event["id"])
+        subcat = await self.db.get_subcategory(event["subcategory_id"])
+
+        async def _build(lang: str) -> str:
+            detail = await self.db.get_event_detail(event_id, lang) or await self.db.get_event_detail(
+                event_id, "en"
+            )
+            return render_defi_equal_share_update_notification(
+                event, detail, onchain_stats, lang, now_utc=now_utc
+            )
+
+        return await self.broadcast(
+            event, "defi_equal_share_update", dedupe_key, _build, subcat=subcat
+        )
+
+    async def notify_booster_slots_low(
+        self,
+        event: dict[str, Any],
+        *,
+        joined_count: int,
+        total_slots: int,
+        remaining_slots: int,
+        threshold_key: str,
+        data_at: Any = None,
+        now_utc: datetime | None = None,
+    ) -> tuple[int, int]:
+        """Broadcast Booster slot-low alert (<=10% or <=1,000 remaining), once per threshold."""
+        event_id = str(event["id"])
+        subcat = await self.db.get_subcategory(event["subcategory_id"])
+
+        async def _build(lang: str) -> str:
+            detail = await self.db.get_event_detail(event_id, lang) or await self.db.get_event_detail(
+                event_id, "en"
+            )
+            return render_booster_slots_low_notification(
+                event,
+                detail,
+                lang,
+                joined_count=joined_count,
+                total_slots=total_slots,
+                remaining_slots=remaining_slots,
+                data_at=data_at,
+                now_utc=now_utc,
+            )
+
+        return await self.broadcast(
+            event, "booster_slots_low", threshold_key, _build, subcat=subcat
+        )
+
+    async def notify_booster_slots_full(
+        self,
+        event: dict[str, Any],
+        *,
+        joined_count: int,
+        total_slots: int,
+        data_at: Any = None,
+        now_utc: datetime | None = None,
+    ) -> tuple[int, int]:
+        """Broadcast Booster slots-full alert once per campaign."""
+        event_id = str(event["id"])
+        subcat = await self.db.get_subcategory(event["subcategory_id"])
+
+        async def _build(lang: str) -> str:
+            detail = await self.db.get_event_detail(event_id, lang) or await self.db.get_event_detail(
+                event_id, "en"
+            )
+            return render_booster_slots_full_notification(
+                event,
+                detail,
+                lang,
+                joined_count=joined_count,
+                total_slots=total_slots,
+                data_at=data_at,
+                now_utc=now_utc,
+            )
+
+        return await self.broadcast(
+            event, "booster_slots_full", "slots_full", _build, subcat=subcat
+        )
+
+    async def notify_booster_claim_ending(
+        self,
+        event: dict[str, Any],
+        *,
+        claim_deadline_at: datetime,
+        now_utc: datetime | None = None,
+    ) -> tuple[int, int]:
+        """Broadcast Booster claim-deadline warning (24h before claim closes)."""
+        event_id = str(event["id"])
+        subcat = await self.db.get_subcategory(event["subcategory_id"])
+
+        async def _build(lang: str) -> str:
+            detail = await self.db.get_event_detail(event_id, lang) or await self.db.get_event_detail(
+                event_id, "en"
+            )
+            return render_booster_claim_ending_notification(
+                event, detail, lang, claim_deadline_at=claim_deadline_at, now_utc=now_utc
+            )
+
+        return await self.broadcast(
+            event, "booster_claim_ending", "booster_claim_24h", _build, subcat=subcat
         )
 
     async def notify_owner_missing_event_id(self, event: dict[str, Any]) -> bool:
@@ -1349,6 +1487,19 @@ class NotificationService:
                             and (ev_id, "ending_soon", "ending_soon_24h") not in sent_keys
                         ):
                             await self.notify_ending_soon(event, now_utc=now_dt)
+                        if etype == "booster":
+                            det_b = await self.db.get_event_detail(ev_id, "en") or {}
+                            c_dl = _parse_iso_or_utc_dt(
+                                (det_b.get("extra_json") or {}).get("claim_deadline_at")
+                            )
+                            if (
+                                c_dl is not None
+                                and timedelta(0) < (c_dl - now_dt) <= timedelta(hours=24)
+                                and (ev_id, "booster_claim_ending", "booster_claim_24h") not in sent_keys
+                            ):
+                                await self.notify_booster_claim_ending(
+                                    event, claim_deadline_at=c_dl, now_utc=now_dt
+                                )
             except Exception as exc:  # noqa: BLE001
                 logger.exception(
                     "Lifecycle check failed for event_id=%s: %s", event.get("id"), exc

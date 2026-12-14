@@ -19,6 +19,7 @@ from telegram.ext import Application, ApplicationBuilder
 
 from bot.cache import BotCache
 from bot.checkers.announcements import AnnouncementChecker
+from bot.checkers.booster import BoosterChecker, DEFAULT_BOOSTER_POLL_SECONDS
 from bot.checkers.http_client import OfficialBinanceClient
 from bot.checkers.leaderboard import LeaderboardChecker
 from bot.checkers.onchain import OnChainChecker, RpcPool
@@ -373,17 +374,26 @@ def build_application(
             probe_interval_seconds=settings.leaderboard_probe_seconds,
         )
         onchain_checker = OnChainChecker(
-            rpc_pool, db, cache=cache, error_log=error_log
+            rpc_pool, db, cache=cache, error_log=error_log, notifier=notifier
+        )
+        booster_checker = BoosterChecker(
+            http_client,
+            event_service,
+            db,
+            notifier=notifier,
+            cache=cache,
+            error_log=error_log,
+            poll_interval_seconds=DEFAULT_BOOSTER_POLL_SECONDS,
         )
 
-        # Only live-verified official sources run by default in production:
-        # 1. Binance CMS Announcements API (Spot, Alpha Trading, Alpha Points, DeFi, Booster)
+        # Live-verified official sources running in production:
+        # 1. Binance CMS Announcements API (Spot, Alpha Trading, Alpha Points, DeFi, Booster, Pre-TGE)
         # 2. Binance growth-paas Leaderboard API (Spot After-Top-1,000)
-        # 3. Ethereum/BSC JSON-RPC On-Chain Mint Logs (DeFi vaults)
-        # Unverified direct /alpha-trade/airdrop/list and /wallet-direct/*/campaign/list
-        # currently return HTTP 404 live and are NOT polled to avoid noise & degraded health.
+        # 3. Binance Web3 Exclusive Booster / Airdrop Details public JSON APIs (~5 min polite poll)
+        # 4. Ethereum/BSC JSON-RPC On-Chain Mint Logs (DeFi vaults)
         checkers = {
             "announcements": ann_checker,
+            "booster": booster_checker,
             "leaderboard": lb_checker,
             "onchain": onchain_checker,
         }
@@ -428,6 +438,16 @@ def build_application(
             seconds=settings.announcement_poll_seconds,
             jitter=5,
             id="announcements",
+            max_instances=1,
+            coalesce=True,
+        )
+        scheduler.add_job(
+            _bounded,
+            "interval",
+            args=[booster_checker.run_once],
+            seconds=DEFAULT_BOOSTER_POLL_SECONDS,
+            jitter=15,
+            id="booster_live",
             max_instances=1,
             coalesce=True,
         )
@@ -593,6 +613,15 @@ def build_application(
         app.bot_data["startup_probe_task"] = _attach_task_logger(
             asyncio.create_task(_independent_lb_startup(1.5)),
             "startup_probe",
+        )
+        # In-place repair for broken DeFi rows + Booster/Pre-TGE separation migration (silent, zero duplicates)
+        async def _startup_repairs() -> None:
+            await event_service.migrate_booster_and_pre_tge_rows()
+            await event_service.repair_broken_defi_events(ann_checker=ann_checker)
+
+        app.bot_data["startup_defi_repair_task"] = _attach_task_logger(
+            asyncio.create_task(_staggered_startup(2.5, _startup_repairs)),
+            "startup_defi_repair",
         )
         app.bot_data["startup_lifecycle_catchup_task"] = _attach_task_logger(
             asyncio.create_task(_staggered_startup(4.0, notifier.process_lifecycle_notifications)),
