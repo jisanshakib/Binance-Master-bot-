@@ -572,13 +572,12 @@ async def test_single_screen_navigation_bn_en_calculator_admin_wizard_and_edit_i
     bot_screen_ids.append(r_bn_main["message_id"])
     assert isinstance(r_bn_main["reply_markup"], ReplyKeyboardMarkup)
 
-    # Every previous bot screen message was deleted; ONLY the latest screen remains live;
-    # user's own messages were NEVER deleted!
+    # Every previous bot screen message AND user's own nav messages were deleted; ONLY the latest screen remains live!
     deleted_ids = {mid for cid, mid in bot.deleted_messages if cid == uid}
-    assert deleted_ids == set(bot_screen_ids[:-1])
+    assert set(bot_screen_ids[:-1]).issubset(deleted_ids)
     assert bot_screen_ids[-1] not in deleted_ids
     for umid in user_sent_msg_ids:
-        assert umid not in deleted_ids
+        assert umid in deleted_ids
 
     # B. Explicit edit-in-place when ReplyKeyboard is unchanged (prefer_edit=True),
     #    including silent "Message is not modified" and clean fallback when uneditable
@@ -910,10 +909,10 @@ async def test_restart_persistence_rapid_taps_zero_orphans_and_rate_limit_cleanu
 
 
 def test_version_1110_and_single_schema_sql_retention_and_screen_columns() -> None:
-    assert BOT_VERSION == "1.11.2"
-    assert HealthState().build_payload()["version"] == "1.11.2"
+    assert BOT_VERSION == "1.14.0"
+    assert HealthState().build_payload()["version"] == "1.14.0"
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 1.11.2" in raw_sql[:400]
+    assert "Schema Version : 1.14.0" in raw_sql[:400]
     assert "CREATE TABLE IF NOT EXISTS public.event_retention_tombstones" in raw_sql
     assert "screen_message_id bigint" in raw_sql
     assert "screen_message_sent_at timestamptz" in raw_sql

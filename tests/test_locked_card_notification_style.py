@@ -148,11 +148,15 @@ def test_exact_locked_spot_card_style1_bn_and_en() -> None:
     snap = _season15_snapshot()
     quote = _sent_price_quote(is_stale=False)
 
-    bn_html = render_event_detail(ev, det_bn, "bn", snapshot=snap, price_quote=quote)
+    now_ref = datetime(2026, 12, 13, 5, 38, tzinfo=timezone.utc)
+    bn_html = render_event_detail(
+        ev, det_bn, "bn", snapshot=snap, price_quote=quote, now_utc=now_ref
+    )
     expected_bn = (
         "🏆 <b>Spot Season 15</b>\n"
         "💰 Prize: 8,000,000 SENT\n"
-        "🟢 চলছে · শেষ 16 Dec, বিকাল ৪:০০\n"
+        "🟢 চলছে · শেষ হতে বাকি ৩ দিন ৪ ঘণ্টা ২২ মিনিট\n"
+        "শেষ: ১৬ ডিসেম্বর বিকাল ৪:০০ Dhaka\n"
         "\n"
         "📊 Pair: ALGO/USDC · SENT/USDT · STRK/USDT\n"
         "🎯 সর্বনিম্ন volume: 500 USD\n"
@@ -162,16 +166,20 @@ def test_exact_locked_spot_card_style1_bn_and_en() -> None:
         "🎁 প্রতি 1,000 volume-এ: <b>~5,040 SENT ≈ $133.71</b>\n"
         "🔒 Cap: 2,000 SENT ≈ $53.06\n"
         "\n"
-        "🕐 লিডারবোর্ড: সকাল ৯:৫৯ · দাম: সকাল ১১:৩৮\n"
+        "🕐 Binance data: 09:59 Dhaka · Update পেয়েছি 09:59-এ\n"
+        "💱 দাম: সকাল ১১:৩৮\n"
         f'📢 <a href="{S15_URL}">অফিসিয়াল Binance লিংক</a>'
     )
     assert bn_html == expected_bn
 
-    en_html = render_event_detail(ev, det_en, "en", snapshot=snap, price_quote=quote)
+    en_html = render_event_detail(
+        ev, det_en, "en", snapshot=snap, price_quote=quote, now_utc=now_ref
+    )
     expected_en = (
         "🏆 <b>Spot Season 15</b>\n"
         "💰 Prize: 8,000,000 SENT\n"
-        "🟢 Running · Ends 16 Dec, 16:00 Dhaka\n"
+        "🟢 Running · Ends in 3d 4h 22m\n"
+        "Ends: 16 Dec 16:00 Dhaka\n"
         "\n"
         "📊 Pairs: ALGO/USDC · SENT/USDT · STRK/USDT\n"
         "🎯 Minimum volume: 500 USD\n"
@@ -181,7 +189,8 @@ def test_exact_locked_spot_card_style1_bn_and_en() -> None:
         "🎁 Per 1,000 volume: <b>~5,040 SENT ≈ $133.71</b>\n"
         "🔒 Cap: 2,000 SENT ≈ $53.06\n"
         "\n"
-        "🕐 Leaderboard: 09:59 · Price: 11:38 Dhaka\n"
+        "🕐 Binance data: 09:59 Dhaka · Received 09:59\n"
+        "💱 Price: 11:38 Dhaka\n"
         f'📢 <a href="{S15_URL}">Official Binance Link</a>'
     )
     assert en_html == expected_en
@@ -200,8 +209,9 @@ def test_exact_locked_leaderboard_notification_style_a_bn_and_en() -> None:
     snap = _season15_snapshot()
     quote = _sent_price_quote(is_stale=False)
 
+    now_ref = datetime(2026, 12, 13, 5, 38, tzinfo=timezone.utc)
     bn_notif = render_leaderboard_notification_short(
-        ev, det_bn, "bn", snapshot=snap, price_quote=quote
+        ev, det_bn, "bn", snapshot=snap, price_quote=quote, now_utc=now_ref
     )
     expected_bn = (
         "🏆 <b>Season 15 লিডারবোর্ড আপডেট</b>\n"
@@ -211,12 +221,13 @@ def test_exact_locked_leaderboard_notification_style_a_bn_and_en() -> None:
         "🎁 প্রতি 1,000 volume-এ: <b>~5,040 SENT ≈ $133.71</b>\n"
         "🔒 Cap: 2,000 SENT ≈ $53.06\n"
         "\n"
-        f'🕐 সকাল ৯:৫৯ Dhaka · 📢 <a href="{S15_URL}">অফিসিয়াল লিংক</a>'
+        "🕐 Binance data: 09:59 Dhaka · Update পেয়েছি 09:59-এ\n"
+        f'📢 <a href="{S15_URL}">অফিসিয়াল লিংক</a>'
     )
     assert bn_notif == expected_bn
 
     en_notif = render_leaderboard_notification_short(
-        ev, det_en, "en", snapshot=snap, price_quote=quote
+        ev, det_en, "en", snapshot=snap, price_quote=quote, now_utc=now_ref
     )
     expected_en = (
         "🏆 <b>Season 15 Leaderboard Updated</b>\n"
@@ -226,7 +237,8 @@ def test_exact_locked_leaderboard_notification_style_a_bn_and_en() -> None:
         "🎁 Per 1,000 volume: <b>~5,040 SENT ≈ $133.71</b>\n"
         "🔒 Cap: 2,000 SENT ≈ $53.06\n"
         "\n"
-        f'🕐 09:59 Dhaka · 📢 <a href="{S15_URL}">Official Link</a>'
+        "🕐 Binance data: 09:59 Dhaka · Received 09:59\n"
+        f'📢 <a href="{S15_URL}">Official Link</a>'
     )
     assert en_notif == expected_en
     assert not RAW_URL_RE.search(strip_html_to_plain_text(bn_notif))
@@ -236,15 +248,17 @@ def test_exact_locked_leaderboard_notification_style_a_bn_and_en() -> None:
 def test_status_variants_running_upcoming_ended_bn_and_en() -> None:
     """Status emoji & label reflect exact event state: 🟢 running, 🟡 upcoming, ⚪ ended."""
     clear_after_1000_cache()
+    now_running = datetime(2026, 12, 13, 5, 38, tzinfo=timezone.utc)
+    now_upcoming = datetime(2026, 12, 8, 5, 0, tzinfo=timezone.utc)
     cases = [
-        ("running", "🟢 Running · Ends 16 Dec, 16:00 Dhaka", "🟢 চলছে · শেষ 16 Dec, বিকাল ৪:০০"),
-        ("upcoming", "🟡 Upcoming · Ends 16 Dec, 16:00 Dhaka", "🟡 আসন্ন · শেষ 16 Dec, বিকাল ৪:০০"),
-        ("ended", "⚪ Ended · Ends 16 Dec, 16:00 Dhaka", "⚪ শেষ · শেষ 16 Dec, বিকাল ৪:০০"),
+        ("running", now_running, "🟢 Running · Ends in 3d 4h 22m\nEnds: 16 Dec 16:00 Dhaka", "🟢 চলছে · শেষ হতে বাকি ৩ দিন ৪ ঘণ্টা ২২ মিনিট\nশেষ: ১৬ ডিসেম্বর বিকাল ৪:০০ Dhaka"),
+        ("upcoming", now_upcoming, "🟡 Upcoming · Starts in 1d 5h 0m\nStarts: 9 Dec 16:00 Dhaka", "🟡 আসন্ন · শুরু হতে বাকি ১ দিন ৫ ঘণ্টা ০ মিনিট\nশুরু: ৯ ডিসেম্বর বিকাল ৪:০০ Dhaka"),
+        ("ended", now_running, "⚪ Ended\nEnds: 16 Dec 16:00 Dhaka", "⚪ শেষ হয়ে গেছে\nশেষ: ১৬ ডিসেম্বর বিকাল ৪:০০ Dhaka"),
     ]
-    for status, exp_en, exp_bn in cases:
+    for status, now_dt, exp_en, exp_bn in cases:
         ev, det_en, det_bn = _season15_fixture(status=status)
-        en_card = render_event_detail(ev, det_en, "en", snapshot=None)
-        bn_card = render_event_detail(ev, det_bn, "bn", snapshot=None)
+        en_card = render_event_detail(ev, det_en, "en", snapshot=None, now_utc=now_dt)
+        bn_card = render_event_detail(ev, det_bn, "bn", snapshot=None, now_utc=now_dt)
         assert exp_en in en_card
         assert exp_bn in bn_card
 
@@ -255,21 +269,22 @@ def test_stale_price_hides_usd_and_drops_price_time_in_card_and_notification() -
     ev, det_en, det_bn = _season15_fixture()
     snap = _season15_snapshot()
 
+    now_ref = datetime(2026, 12, 13, 5, 38, tzinfo=timezone.utc)
     for pq in (_sent_price_quote(is_stale=True), None):
-        en_card = render_event_detail(ev, det_en, "en", snapshot=snap, price_quote=pq)
-        bn_card = render_event_detail(ev, det_bn, "bn", snapshot=snap, price_quote=pq)
+        en_card = render_event_detail(ev, det_en, "en", snapshot=snap, price_quote=pq, now_utc=now_ref)
+        bn_card = render_event_detail(ev, det_bn, "bn", snapshot=snap, price_quote=pq, now_utc=now_ref)
 
         assert "🎁 Per 1,000 volume: <b>~5,040 SENT</b>" in en_card
         assert "🔒 Cap: 2,000 SENT\n" in en_card
         assert "≈ $" not in en_card
         assert "Price:" not in en_card
-        assert "🕐 Leaderboard: 09:59 Dhaka\n" in en_card
+        assert "🕐 Binance data: 09:59 Dhaka · Received 09:59\n" in en_card
 
         assert "🎁 প্রতি 1,000 volume-এ: <b>~5,040 SENT</b>" in bn_card
         assert "🔒 Cap: 2,000 SENT\n" in bn_card
         assert "≈ $" not in bn_card
         assert "দাম:" not in bn_card
-        assert "🕐 লিডারবোর্ড: সকাল ৯:৫৯\n" in bn_card
+        assert "🕐 Binance data: 09:59 Dhaka · Update পেয়েছি 09:59-এ\n" in bn_card
 
         en_notif = render_leaderboard_notification_short(ev, det_en, "en", snapshot=snap, price_quote=pq)
         bn_notif = render_leaderboard_notification_short(ev, det_bn, "bn", snapshot=snap, price_quote=pq)
@@ -301,13 +316,14 @@ def test_stablecoin_and_unavailable_variants_bn_and_en() -> None:
     }
     usdc_q = TokenPriceService(http_client=None).get_cached_quote("USDC")
 
-    en_st = render_event_detail(ev_st, det_en_st, "en", snapshot=snap_st, price_quote=usdc_q)
-    bn_st = render_event_detail(ev_st, det_bn_st, "bn", snapshot=snap_st, price_quote=usdc_q)
+    now_ref = datetime(2026, 12, 13, 5, 38, tzinfo=timezone.utc)
+    en_st = render_event_detail(ev_st, det_en_st, "en", snapshot=snap_st, price_quote=usdc_q, now_utc=now_ref)
+    bn_st = render_event_detail(ev_st, det_bn_st, "bn", snapshot=snap_st, price_quote=usdc_q, now_utc=now_ref)
     assert "📊 Pairs: ETH/USDC · BTC/USDC" in en_st
     assert "🎁 Per 1,000 volume: <b>~$5.20</b>" in en_st
     assert "🔒 Cap: $500\n" in en_st
     assert "≈" not in en_st and "Price:" not in en_st
-    assert "🕐 Leaderboard: 09:59 Dhaka\n" in en_st
+    assert "🕐 Binance data: 09:59 Dhaka · Received 09:59\n" in en_st
 
     assert "📊 Pair: ETH/USDC · BTC/USDC" in bn_st
     assert "🎁 প্রতি 1,000 volume-এ: <b>~$5.20</b>" in bn_st
@@ -341,7 +357,7 @@ async def test_escaping_fallback_and_admin_preview_matches_user_view_with_price(
     await db.upsert_user(USER_BN, "u_bn")
     await db.set_user_language(USER_BN, "bn")
 
-    price_svc = TokenPriceService(http_client=None, ttl_seconds=86400, max_stale_seconds=86400)
+    price_svc = TokenPriceService(http_client=None, ttl_seconds=7 * 86400, max_stale_seconds=7 * 86400)
     price_svc.set_quote(
         "SENT",
         Decimal("0.02653"),
@@ -448,8 +464,8 @@ async def test_escaping_fallback_and_admin_preview_matches_user_view_with_price(
 
 def test_other_four_event_templates_share_consistent_visual_language_and_version_145() -> None:
     """Alpha Trading, Alpha Points, DeFi, and Booster templates use consistent emoji + bold values + grouping."""
-    assert BOT_VERSION == "1.11.2"
-    assert HealthState().build_payload()["version"] == "1.11.2"
+    assert BOT_VERSION == "1.14.0"
+    assert HealthState().build_payload()["version"] == "1.14.0"
 
     now = datetime(2026, 12, 13, 6, 0, tzinfo=timezone.utc)
     base = {
@@ -481,7 +497,8 @@ def test_other_four_event_templates_share_consistent_visual_language_and_version
     assert "🔺 <b>Alpha Trading — STRN</b>" in at_text
     assert "💰 Prize: 1,000,000 STRN · 500 STRN each" in at_text
     assert "🟢 Running · Ends" in at_text
-    assert "⚖️ Volume count: day 1 <b>2x</b>" in at_text
+    assert "⚖️ Volume count multiplier:" in at_text
+    assert "Day 1: 2.0x" in at_text or "Day 1: <b>2.0x</b>" in at_text
     assert "🏆 Finish in Top 2,000 to win" in at_text
 
     # Alpha Points

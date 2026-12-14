@@ -222,7 +222,7 @@ async def test_missing_page_aborts_whole_snapshot_and_keeps_last_good_data() -> 
     en_card = render_event_detail(ev, det_en, "en", snapshot=after_fail_snap)
     assert "👥 After Top 1,000: <b>545 users</b>" in en_card
     assert "📈 Total volume: <b>$286,247</b>" in en_card
-    assert "🕐 Leaderboard: 18:00 Dhaka" in en_card
+    assert "🕐 Binance data:" in en_card and "18:00 Dhaka" in en_card and "Received" in en_card
     assert "0 users" not in en_card
     assert "$0" not in en_card
 
@@ -400,12 +400,12 @@ async def test_hash_change_notifies_once_and_persists_across_worker_restart() ->
         assert "📈 Total volume: <b>$26,000</b>" in en_card
         assert "🎁 Per 1,000 volume: <b>~61,538 SENT</b>" in en_card
         assert "🔒 Cap: 2,000 SENT" in en_card
-        assert "🕐 Leaderboard: 23:59 Dhaka" in en_card
+        assert "🕐 Binance data:" in en_card and "23:59 Dhaka" in en_card and "Received" in en_card
         assert "👥 Top 1,000-এর পরে: <b>৫০ জন</b>" in bn_card
         assert "📈 মোট volume: <b>$26,000</b>" in bn_card
         assert "🎁 প্রতি 1,000 volume-এ: <b>~61,538 SENT</b>" in bn_card
         assert "🔒 Cap: 2,000 SENT" in bn_card
-        assert "🕐 লিডারবোর্ড: রাত ১১:৫৯" in bn_card
+        assert "🕐 Binance data:" in bn_card and "23:59 Dhaka" in bn_card and "Update পেয়েছি" in bn_card
         assert not SCI_NOTATION_RE.search(en_card)
         assert not SCI_NOTATION_RE.search(bn_card)
 

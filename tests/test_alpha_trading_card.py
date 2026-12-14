@@ -108,13 +108,19 @@ async def test_exact_locked_bn_and_en_card_shape_with_fresh_price() -> None:
     expected_bn = (
         "🔺 <b>Alpha Trading — BILL</b>\n"
         "💰 Prize: 25,000,000 BILL · প্রতি জনে 12,500 BILL ≈ $50.00\n"
-        "🟢 Round 1 চলছে · শেষ 15 Dec সন্ধ্যা ৭:০০\n"
+        "🟢 Round 1 চলছে · শেষ হতে বাকি ৪ দিন ৩ ঘণ্টা ০ মিনিট\n"
+        "শেষ: ১৫ ডিসেম্বর সন্ধ্যা ৭:০০ Dhaka\n"
         "🔄 Round 2: 15–22 Dec\n"
         "\n"
         "1️⃣ আগে Join চাপো\n"
         "2️⃣ Binance Alpha/Wallet থেকে BILL কেনো\n"
         "📊 শুধু কেনা count, বেচা বাদ\n"
-        "⚖️ Volume count: দিন ১–২ <b>2x</b>, তারপর কমে 1x\n"
+        "⚖️ Volume count multiplier:\n"
+        "দিন ১–২: 2.0x (৮–১০ ডিসেম্বর সন্ধ্যা ৭:০০ Dhaka)\n"
+        "👉 দিন ৩–৪: <b>1.8x</b> (১০–১২ ডিসেম্বর সন্ধ্যা ৭:০০ Dhaka)\n"
+        "দিন ৫: 1.5x (১২–১৩ ডিসেম্বর সন্ধ্যা ৭:০০ Dhaka)\n"
+        "দিন ৬: 1.3x (১৩–১৪ ডিসেম্বর সন্ধ্যা ৭:০০ Dhaka)\n"
+        "দিন ৭: 1.0x (১৪–১৫ ডিসেম্বর সন্ধ্যা ৭:০০ Dhaka)\n"
         "🌟 Rising Trader হলে আরো <b>1.2x</b> boost\n"
         "🏆 Top 2,000-এ থাকলেই reward\n"
         "⏰ Reward claim শেষ: 5 Jan\n"
@@ -124,13 +130,19 @@ async def test_exact_locked_bn_and_en_card_shape_with_fresh_price() -> None:
     expected_en = (
         "🔺 <b>Alpha Trading — BILL</b>\n"
         "💰 Prize: 25,000,000 BILL · 12,500 BILL each ≈ $50.00\n"
-        "🟢 Round 1 running · Ends 15 Dec 19:00 Dhaka\n"
+        "🟢 Round 1 running · Ends in 4d 3h 0m\n"
+        "Ends: 15 Dec 19:00 Dhaka\n"
         "🔄 Round 2: 15–22 Dec\n"
         "\n"
         "1️⃣ Tap Join first\n"
         "2️⃣ Buy BILL on Binance Alpha/Wallet\n"
         "📊 Purchases only count, sells excluded\n"
-        "⚖️ Volume count: days 1–2 <b>2x</b>, then down to 1x\n"
+        "⚖️ Volume count multiplier:\n"
+        "Days 1–2: 2.0x (8–10 Dec 19:00 Dhaka)\n"
+        "👉 Days 3–4: <b>1.8x</b> (10–12 Dec 19:00 Dhaka)\n"
+        "Day 5: 1.5x (12–13 Dec 19:00 Dhaka)\n"
+        "Day 6: 1.3x (13–14 Dec 19:00 Dhaka)\n"
+        "Day 7: 1.0x (14–15 Dec 19:00 Dhaka)\n"
         "🌟 Rising Traders get extra <b>1.2x</b> boost\n"
         "🏆 Finish in Top 2,000 to win\n"
         "⏰ Reward claim by: 5 Jan\n"
@@ -157,26 +169,34 @@ def test_multiplier_schedule_compression_from_fixture_tables() -> None:
         {"day": "Day 6", "multiplier": "1.3x"},
         {"day": "Day 7", "multiplier": "1.0x"},
     ]
-    assert compress_alpha_early_bird_schedule(rows_7, "en") == "days 1–2 <b>2x</b>, then down to 1x"
-    assert compress_alpha_early_bird_schedule(rows_7, "bn") == "দিন ১–২ <b>2x</b>, তারপর কমে 1x"
+    assert compress_alpha_early_bird_schedule(rows_7, "en") == (
+        "Days 1–2: 2.0x\nDays 3–4: 1.8x\nDay 5: 1.5x\nDay 6: 1.3x\nDay 7: 1.0x"
+    )
+    assert compress_alpha_early_bird_schedule(rows_7, "bn") == (
+        "দিন ১–২: 2.0x\nদিন ৩–৪: 1.8x\nদিন ৫: 1.5x\nদিন ৬: 1.3x\nদিন ৭: 1.0x"
+    )
 
-    # 2. Different descending schedule: Day 1: 3x, Day 2-3: 2x, Day 4-5: 1.5x, Day 6-7: 1x
+    # 2. Different descending schedule: Day 1: 3.0x, Day 2-3: 2.0x, Day 4-5: 1.5x, Day 6-7: 1.0x (ALL steps shown)
     rows_3x = [
         {"day": "Day 1", "multiplier": "3.0x"},
         {"day": "Day 2-3", "multiplier": "2.0x"},
         {"day": "Day 4-5", "multiplier": "1.5x"},
         {"day": "Day 6-7", "multiplier": "1.0x"},
     ]
-    assert compress_alpha_early_bird_schedule(rows_3x, "en") == "day 1 <b>3x</b>, then down to 1x"
-    assert compress_alpha_early_bird_schedule(rows_3x, "bn") == "দিন ১ <b>3x</b>, তারপর কমে 1x"
+    assert compress_alpha_early_bird_schedule(rows_3x, "en") == (
+        "Day 1: 3.0x\nDays 2–3: 2.0x\nDays 4–5: 1.5x\nDays 6–7: 1.0x"
+    )
+    assert compress_alpha_early_bird_schedule(rows_3x, "bn") == (
+        "দিন ১: 3.0x\nদিন ২–৩: 2.0x\nদিন ৪–৫: 1.5x\nদিন ৬–৭: 1.0x"
+    )
 
     # 3. 2-step schedule -> reflects both actual spans
     rows_2step = [
         {"day": "Day 1-3", "multiplier": "3.0x"},
         {"day": "Day 4-7", "multiplier": "1.0x"},
     ]
-    assert compress_alpha_early_bird_schedule(rows_2step, "en") == "days 1–3 <b>3x</b>, days 4–7 1x"
-    assert compress_alpha_early_bird_schedule(rows_2step, "bn") == "দিন ১–৩ <b>3x</b>, দিন ৪–৭ 1x"
+    assert compress_alpha_early_bird_schedule(rows_2step, "en") == "Days 1–3: 3.0x\nDays 4–7: 1.0x"
+    assert compress_alpha_early_bird_schedule(rows_2step, "bn") == "দিন ১–৩: 3.0x\nদিন ৪–৭: 1.0x"
 
     # 4. Non-monotonic schedule -> reflects actual segments faithfully (never lies "down to")
     rows_non_mono = [
@@ -186,15 +206,15 @@ def test_multiplier_schedule_compression_from_fixture_tables() -> None:
     ]
     assert (
         compress_alpha_early_bird_schedule(rows_non_mono, "en")
-        == "days 1–2 <b>2x</b>, days 3–4 1x, day 5 <b>3x</b>"
+        == "Days 1–2: 2.0x\nDays 3–4: 1.0x\nDay 5: 3.0x"
     )
     assert (
         compress_alpha_early_bird_schedule(rows_non_mono, "bn")
-        == "দিন ১–২ <b>2x</b>, দিন ৩–৪ 1x, দিন ৫ <b>3x</b>"
+        == "দিন ১–২: 2.0x\nদিন ৩–৪: 1.0x\nদিন ৫: 3.0x"
     )
 
     # 5. Single flat schedule
-    assert compress_alpha_early_bird_schedule([{"day": "Day 1-7", "multiplier": "4.0x"}], "en") == "days 1–7 <b>4x</b>"
+    assert compress_alpha_early_bird_schedule([{"day": "Day 1-7", "multiplier": "4.0x"}], "en") == "Days 1–7: 4.0x"
     assert compress_alpha_early_bird_schedule([], "en") is None
 
 
@@ -327,15 +347,18 @@ def test_round_and_status_variants_upcoming_running_between_ended() -> None:
     up_bn = render_alpha_trading(
         ev_up, det, None, "bn", now_utc=datetime(2026, 12, 7, 10, 0, tzinfo=timezone.utc)
     )
-    assert "🟡 Round 1 upcoming · Starts 8 Dec 19:00 Dhaka" in up_en
+    assert "🟡 Round 1 upcoming · Starts in 1d 3h 0m" in up_en
+    assert "Starts: 8 Dec 19:00 Dhaka" in up_en
     assert "🔄 Round 2: 16–23 Dec" in up_en
-    assert "🟡 Round 1 আসছে · শুরু 8 Dec সন্ধ্যা ৭:০০" in up_bn
+    assert "🟡 Round 1 আসছে · শুরু হতে বাকি ১ দিন ৩ ঘণ্টা ০ মিনিট" in up_bn
+    assert "শুরু: ৮ ডিসেম্বর সন্ধ্যা ৭:০০ Dhaka" in up_bn
 
     # 2. Running Round 2 (Round 1 already over; no Round 2 follow-up line)
     r2_en = render_alpha_trading(
         ev_base, det, None, "en", now_utc=datetime(2026, 12, 18, 10, 0, tzinfo=timezone.utc)
     )
-    assert "🟢 Round 2 running · Ends 23 Dec 19:00 Dhaka" in r2_en
+    assert "🟢 Round 2 running · Ends in 5d 3h 0m" in r2_en
+    assert "Ends: 23 Dec 19:00 Dhaka" in r2_en
     assert "🔄 Round 2" not in r2_en
 
     # 3. Between Rounds (Dec 15 15:00 UTC -> after R1 end, before R2 start)
@@ -345,8 +368,10 @@ def test_round_and_status_variants_upcoming_running_between_ended() -> None:
     mid_bn = render_alpha_trading(
         ev_base, det, None, "bn", now_utc=datetime(2026, 12, 15, 15, 0, tzinfo=timezone.utc)
     )
-    assert "⏸️ Round 1 ended · Round 2 starts 16 Dec 19:00 Dhaka" in mid_en
-    assert "⏸️ Round 1 শেষ · Round 2 শুরু 16 Dec সন্ধ্যা ৭:০০" in mid_bn
+    assert "⏸️ Round 1 ended · Round 2 starts in 22h 0m" in mid_en
+    assert "Starts: 16 Dec 19:00 Dhaka" in mid_en
+    assert "⏸️ Round 1 শেষ · Round 2 শুরু হতে বাকি ২২ ঘণ্টা ০ মিনিট" in mid_bn
+    assert "শুরু: ১৬ ডিসেম্বর সন্ধ্যা ৭:০০ Dhaka" in mid_bn
 
     # 4. Ended -> claim deadline prominent in Group 1 (right below Ended, NOT duplicated in Group 2!)
     ev_end = {**ev_base, "status": "ended"}
@@ -357,12 +382,14 @@ def test_round_and_status_variants_upcoming_running_between_ended() -> None:
         ev_end, det, None, "bn", now_utc=datetime(2026, 12, 25, 10, 0, tzinfo=timezone.utc)
     )
     group1_en = end_en.split("\n\n")[0]
-    assert "⚪ Ended · 23 Dec 19:00 Dhaka" in group1_en
+    assert "⚪ Ended" in group1_en
+    assert "Ends: 23 Dec 19:00 Dhaka" in group1_en
     assert "⏰ Reward claim by: 5 Jan" in group1_en
     assert end_en.count("⏰ Reward claim by:") == 1
 
     group1_bn = end_bn.split("\n\n")[0]
-    assert "⚪ শেষ হয়েছে · 23 Dec সন্ধ্যা ৭:০০" in group1_bn
+    assert "⚪ শেষ হয়ে গেছে" in group1_bn
+    assert "শেষ: ২৩ ডিসেম্বর সন্ধ্যা ৭:০০ Dhaka" in group1_bn
     assert "⏰ Reward claim শেষ: 5 Jan" in group1_bn
     assert end_bn.count("⏰ Reward claim শেষ:") == 1
 
@@ -524,7 +551,8 @@ async def test_admin_preview_parity_and_alpha_short_notifications_preserve_spot_
     bn_notif = next(m["text"] for m in bot.sent_messages if m["chat_id"] == USER_BN_ID)
     assert "🔺 <b>New Alpha Trading — BILL</b>" in en_notif
     assert "💰 Prize: 25,000,000 BILL · 12,500 BILL each ≈ $50.00" in en_notif
-    assert "⚖️ Volume count: days 1–2 <b>2x</b>, then down to 1x" in en_notif
+    assert "⚖️ Volume count multiplier:" in en_notif
+    assert "Days 1–2: 2.0x" in en_notif and "Days 3–4: <b>1.8x</b>" in en_notif and "Day 7: 1.0x" in en_notif
     assert "🏆 Finish in Top 2,000 to win" in en_notif
     assert "🔺 <b>নতুন Alpha Trading — BILL</b>" in bn_notif
     assert "💰 Prize: 25,000,000 BILL · প্রতি জনে 12,500 BILL ≈ $50.00" in bn_notif
@@ -599,5 +627,5 @@ async def test_admin_preview_parity_and_alpha_short_notifications_preserve_spot_
     assert "👥 Top 1,000-এর পরে: <b>৫৯৮ জন</b>" in spot_style_a
 
     # 4. Version bump check
-    assert BOT_VERSION == "1.11.2"
-    assert HealthState().build_payload()["version"] == "1.11.2"
+    assert BOT_VERSION == "1.14.0"
+    assert HealthState().build_payload()["version"] == "1.14.0"

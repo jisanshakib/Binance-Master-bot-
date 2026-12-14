@@ -439,7 +439,7 @@ class InMemoryDatabase:
             elif status_filter == "deleted":
                 ok = ev["status"] == "deleted"
             elif status_filter == "review":
-                ok = ev["needs_review"] and ev["status"] != "deleted"
+                ok = ev["needs_review"] and ev["status"] != "deleted" and not ev["is_hidden"]
             if ok:
                 det = await self.get_event_detail(ev["id"], language) or await self.get_event_detail(
                     ev["id"], "en"
@@ -455,9 +455,51 @@ class InMemoryDatabase:
                 1 for e in evs if e["status"] == "running" and not e["is_hidden"] and not e["needs_review"]
             ),
             "review_events": sum(
-                1 for e in evs if e["needs_review"] and e["status"] != "deleted"
+                1 for e in evs if e["needs_review"] and e["status"] != "deleted" and not e["is_hidden"]
             ),
         }
+
+    async def count_pending_review_by_category(self) -> dict[str, int]:
+        counts = {c["key"]: 0 for c in sorted(self.store.categories, key=lambda x: x["sort_order"])}
+        sub_to_cat = {s["id"]: s["category_id"] for s in self.store.subcategories}
+        cat_id_to_key = {c["id"]: c["key"] for c in self.store.categories}
+        for ev in self.store.events.values():
+            if not ev.get("needs_review") or ev.get("status") == "deleted" or ev.get("is_hidden"):
+                continue
+            cid = sub_to_cat.get(ev.get("subcategory_id"))
+            ckey = cat_id_to_key.get(cid)
+            if ckey in counts:
+                counts[ckey] += 1
+        return counts
+
+    async def list_pending_review_events_by_category(
+        self, category_key: str, language: str = "en"
+    ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+        cat = await self.get_category_by_key(category_key)
+        if not cat:
+            return []
+        sub_ids = {s["id"] for s in self.store.subcategories if s["category_id"] == cat["id"]}
+        matched: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        for ev in self.store.events.values():
+            if ev.get("subcategory_id") not in sub_ids:
+                continue
+            if not ev.get("needs_review") or ev.get("status") == "deleted" or ev.get("is_hidden"):
+                continue
+            det = await self.get_event_detail(ev["id"], language) or await self.get_event_detail(ev["id"], "en")
+            if det:
+                ev_copy = copy.deepcopy(ev)
+                ev_copy["category_key"] = cat["key"]
+                ev_copy["category_name_bn"] = cat["name_bn"]
+                ev_copy["category_name_en"] = cat["name_en"]
+                matched.append((ev_copy, det))
+        matched.sort(
+            key=lambda p: (
+                p[0].get("created_at") or datetime.min.replace(tzinfo=timezone.utc),
+                str(p[0].get("id") or ""),
+            ),
+            reverse=True,
+        )
+        return matched
 
     async def list_active_events_by_type(self, event_type: str) -> list[dict[str, Any]]:
         return [
@@ -691,7 +733,17 @@ class InMemoryDatabase:
         top_10: list[dict[str, Any]],
         total_participants: int | None,
         total_volume: Decimal | None,
+        fetched_at: datetime | None = None,
     ) -> dict[str, Any]:
+        eff_fetched = (
+            fetched_at.astimezone(timezone.utc)
+            if isinstance(fetched_at, datetime) and fetched_at.tzinfo is not None
+            else (
+                fetched_at.replace(tzinfo=timezone.utc)
+                if isinstance(fetched_at, datetime)
+                else datetime.now(timezone.utc)
+            )
+        )
         row = {
             "id": len(self.store.leaderboard_snapshots) + 1,
             "event_id": str(event_id),
@@ -699,7 +751,7 @@ class InMemoryDatabase:
             "top_10_json": copy.deepcopy(top_10),
             "total_participants": total_participants,
             "total_volume": total_volume,
-            "fetched_at": datetime.now(timezone.utc),
+            "fetched_at": eff_fetched,
         }
         self.store.leaderboard_snapshots.append(row)
         return copy.deepcopy(row)
@@ -1454,9 +1506,15 @@ class FakeSentMessage:
 
 
 class FakeMessage:
-    def __init__(self, text: str = "", chat_id: int | None = None) -> None:
+    def __init__(
+        self,
+        text: str = "",
+        chat_id: int | None = None,
+        date: datetime | None = None,
+    ) -> None:
         self.text = text
         self.chat_id = chat_id
+        self.date = date or datetime.now(timezone.utc)
         self.message_id: int = _alloc_fake_msg_id()
         self.replies: list[dict[str, Any]] = []
 
@@ -1487,13 +1545,15 @@ class FakeUpdate:
         username: str | None = None,
         text: str | None = None,
         callback_data: str | None = None,
+        chat_type: str = "private",
+        message_date: datetime | None = None,
     ) -> None:
         self.effective_user = FakeUser(id=user_id, username=username)
-        self.effective_chat = FakeChat(id=user_id)
+        self.effective_chat = FakeChat(id=user_id, type=chat_type)
         self.effective_message = (
-            FakeMessage(text or "", chat_id=user_id)
+            FakeMessage(text or "", chat_id=user_id, date=message_date)
             if text is not None
-            else FakeMessage("", chat_id=user_id)
+            else FakeMessage("", chat_id=user_id, date=message_date)
         )
         self.callback_query = FakeCallbackQuery(callback_data) if callback_data else None
 

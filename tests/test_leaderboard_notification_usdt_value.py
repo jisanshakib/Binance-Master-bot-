@@ -127,8 +127,8 @@ def _make_spot_event_and_details(
 @pytest.mark.asyncio
 async def test_locked_style_a_usdt_value_bn_en_regular_final_countdown_and_ended_with_bn_translation() -> None:
     """Verify BN & EN fixtures for leaderboard update, final update, countdown, and ended summary — including translated BN rank table!"""
-    assert BOT_VERSION == "1.11.2"
-    assert HealthState().build_payload()["version"] == "1.11.2"
+    assert BOT_VERSION == "1.14.0"
+    assert HealthState().build_payload()["version"] == "1.14.0"
 
     db = InMemoryDatabase()
     cache = BotCache()
@@ -169,7 +169,8 @@ async def test_locked_style_a_usdt_value_bn_en_regular_final_countdown_and_ended
     assert "📈 মোট volume: <b>$487,976</b>" in bn_reg
     assert "🎁 প্রতি 1,000 volume-এ: <b>~0.1639 BNB ≈ $148.00</b>" in bn_reg
     assert "🔒 Cap: 0.1 BNB ≈ $90.28" in bn_reg
-    assert "🕐 রাত ১০:৫৯ Dhaka · 📢" in bn_reg
+    assert "🕐 Binance data:" in bn_reg and "22:59 Dhaka" in bn_reg and "Update পেয়েছি" in bn_reg
+    assert "📢" in bn_reg
     assert "https://" not in strip_html_to_plain_text(bn_reg)
 
     assert "🏆 <b>Season 16 Leaderboard Updated</b>" in en_reg
@@ -177,7 +178,8 @@ async def test_locked_style_a_usdt_value_bn_en_regular_final_countdown_and_ended
     assert "📈 Total volume: <b>$487,976</b>" in en_reg
     assert "🎁 Per 1,000 volume: <b>~0.1639 BNB ≈ $148.00</b>" in en_reg
     assert "🔒 Cap: 0.1 BNB ≈ $90.28" in en_reg
-    assert "🕐 22:59 Dhaka · 📢" in en_reg
+    assert "🕐 Binance data:" in en_reg and "22:59 Dhaka" in en_reg and "Received" in en_reg
+    assert "📢" in en_reg
 
     # 2. Final Leaderboard Update (BN + EN)
     bot.sent_messages.clear()

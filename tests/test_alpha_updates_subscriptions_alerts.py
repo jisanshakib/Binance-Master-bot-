@@ -173,10 +173,10 @@ async def test_alpha_round_start_mult_drop_round_end_and_claim_deadline_alerts_w
     r1_bn = next(m["text"] for m in bot.sent_messages if m["chat_id"] == USER_BN)
     assert "Round 1 Started!" in r1_en
     assert "12,500 BILL each" in r1_en
-    assert "days 1–2 <b>2x</b>" in r1_en
+    assert "days 1–2 <b>2.0x</b>" in r1_en
     assert "Join first" in r1_en
     assert "Round 1 শুরু হয়েছে!" in r1_bn
-    assert "দিন ১–২ <b>2x</b>" in r1_bn
+    assert "দিন ১–২ <b>2.0x</b>" in r1_bn
     assert "Join চাপো" in r1_bn
 
     # Dedupe across restart: fresh DB handle & NotificationService at same time -> ZERO duplicate!
@@ -195,8 +195,8 @@ async def test_alpha_round_start_mult_drop_round_end_and_claim_deadline_alerts_w
     )
     drop_en = next(m["text"] for m in bot.sent_messages if m["chat_id"] == USER_EN)
     drop_bn = next(m["text"] for m in bot.sent_messages if m["chat_id"] == USER_BN)
-    assert "<b>2x → 1.8x</b>" in drop_en and "10 Dec 19:00 Dhaka" in drop_en
-    assert "<b>2x → 1.8x</b>" in drop_bn and "10 Dec সন্ধ্যা ৭:০০" in drop_bn
+    assert "<b>2.0x → 1.8x</b>" in drop_en and "10 Dec 19:00 Dhaka" in drop_en
+    assert "<b>2.0x → 1.8x</b>" in drop_bn and "10 Dec সন্ধ্যা ৭:০০" in drop_bn
 
     # Re-run 1h later -> deduped!
     bot.sent_messages.clear()
@@ -356,7 +356,7 @@ async def test_alpha_effective_volume_calculator_math_cap_unknown_and_reply_keyb
     assert "আসল কেনার" in r_prompt["text"]
     r_days = await tap_button(USER_BN, "১,০০০", ctx)
     day_btns = extract_button_texts(r_days["reply_markup"])
-    d12_btn = next(b for b in day_btns if "2x" in b)
+    d12_btn = next(b for b in day_btns if "2.0x" in b)
     r_rising = await tap_button(USER_BN, d12_btn, ctx)
     assert "Rising Trader" in r_rising["text"]
     r_res = await tap_button(USER_BN, "✅ হ্যাঁ — Rising Trader", ctx)
@@ -528,10 +528,10 @@ async def test_spot_countdown_4_exact_alerts_template_price_stale_and_no_snapsho
         assert "🎁 প্রতি 1,000 volume-এ এখন <b>~0.3145 BNB ≈ $142.99</b>" in bn_msg
         assert "🔒 Cap: 0.1 BNB ≈ $45.47" in bn_msg
         assert "👥 Top 1,000-এর পরে: ৪৭৪ জন · $254,394 volume" in bn_msg
-        assert "🟢 শেষ: আজ বিকাল ৪:০০ Dhaka" in bn_msg
+        assert "শেষ: ১৬ ডিসেম্বর বিকাল ৪:০০ Dhaka" in bn_msg
         assert "⚡ দ্রুত Join করে volume বাড়াও, সময় শেষ হলেই হিসাব বন্ধ!" in bn_msg
         assert f"⏰ <b>Only {en_rem} left until Season 16 ends!</b>" in en_msg
-        assert "🟢 Ends: Today 16:00 Dhaka" in en_msg
+        assert "Ends: 16 Dec 16:00 Dhaka" in en_msg
         assert "https://" not in strip_html_to_plain_text(bn_msg)
 
         # Re-tick 5 minutes later in same bucket -> deduped (ZERO duplicate)!
@@ -562,7 +562,8 @@ async def test_spot_countdown_4_exact_alerts_template_price_stale_and_no_snapsho
     )
     assert "Top 1,000-এর পরে" not in no_snap_card
     assert "প্রতি 1,000 volume" not in no_snap_card
-    assert "🟢 শেষ: আজ বিকাল ৪:০০ Dhaka" in no_snap_card
+    assert "🟢 চলছে · শেষ হতে বাকি ১ ঘণ্টা ০ মিনিট" in no_snap_card
+    assert "শেষ: ১৬ ডিসেম্বর বিকাল ৪:০০ Dhaka" in no_snap_card
 
 
 @pytest.mark.asyncio
@@ -659,17 +660,17 @@ async def test_event_ended_immediate_and_post_end_spot_probing_final_notificatio
     final_en = next(m["text"] for m in bot.sent_messages if m["chat_id"] == USER_EN)
     assert "🏆 <b>Season 16 Final Leaderboard Update</b>" in final_bn
     assert "👥 Top 1,000-এর পরে: <b>৫১০ জন</b>" in final_bn
-    assert "🕐 Final update:" in final_bn
+    assert "🕐 Binance data:" in final_bn and "Update পেয়েছি" in final_bn
     assert "🏆 <b>Season 16 Final Leaderboard Update</b>" in final_en
     assert "👥 After Top 1,000: <b>510 users</b>" in final_en
-    assert "🕐 Final update:" in final_en
+    assert "🕐 Binance data:" in final_en and "Received" in final_en
 
-    # Ended Spot card now shows ended status + final snapshot + Final leaderboard label
+    # Ended Spot card now shows ended status + final snapshot + time clarity
     det_en_after = await db.get_event_detail(ev["id"], "en")
     ended_card_en = render_event_detail(ev_ended, det_en_after, "en")
     assert "⚪ Ended" in ended_card_en
     assert "510 users" in ended_card_en
-    assert "🕐 Final leaderboard:" in ended_card_en
+    assert "🕐 Binance data:" in ended_card_en and "Received" in ended_card_en
 
     # Detail calculator still works on ended event and labels output as Final snapshot
     await browse_handlers.start_spot_reward_calculator(
@@ -708,11 +709,11 @@ async def test_event_ended_immediate_and_post_end_spot_probing_final_notificatio
 
 def test_schema_sql_v180_subscriptions_and_alert_kinds_idempotent() -> None:
     """Verify db/schema.sql has idempotent subscription columns, expanded notification kinds, and version 1.8.0."""
-    assert BOT_VERSION == "1.11.2"
-    assert HealthState().build_payload()["version"] == "1.11.2"
+    assert BOT_VERSION == "1.14.0"
+    assert HealthState().build_payload()["version"] == "1.14.0"
 
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 1.11.2" in raw_sql
+    assert "Schema Version : 1.14.0" in raw_sql
     for col in ("sub_binance_internal", "sub_binance_web3", "sub_binance_alpha"):
         assert re.search(
             rf"ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+{col}\s+boolean\s+NOT\s+NULL\s+DEFAULT\s+true",

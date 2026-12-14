@@ -713,9 +713,9 @@ async def test_optimizations_cache_lru_http_bypass_cache_health_and_schema_v1101
     assert hs.build_payload()["status"] == "ok"
 
     # 4. Version bump 1.10.1 + clean single db/schema.sql (no duplicate is_visible ALTERs + new hot indexes)
-    assert BOT_VERSION == "1.11.2"
+    assert BOT_VERSION == "1.14.0"
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "1.11.2" in raw_sql[:400]
+    assert "1.14.0" in raw_sql[:400]
     is_vis_alters = re.findall(
         r"ALTER\s+TABLE\s+public\.categories\s+ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+is_visible",
         raw_sql,

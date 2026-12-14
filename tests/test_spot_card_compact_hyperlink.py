@@ -76,7 +76,7 @@ async def _seed_season_16_with_stats(
     snap = None
     if with_stats:
         lb = LeaderboardChecker(http_client=None, db=db, notifier=None)
-        # 2026-12-13 00:59 UTC == 2026-12-13 06:59 Asia/Dhaka (সকাল ৬:৫৯ Dhaka)
+        # 2026-12-13 00:59 UTC == 2026-12-13 06:59 Asia/Dhaka
         lb_ts = datetime(2026, 12, 13, 0, 59, tzinfo=timezone.utc)
         await lb.process_snapshot(
             ev,
@@ -87,6 +87,7 @@ async def _seed_season_16_with_stats(
             after_1000_count=474,
             after_1000_total_volume=Decimal("254394.72"),
             binance_updated_at=lb_ts,
+            received_at=lb_ts,
         )
         snap = await db.get_latest_leaderboard(ev["id"])
     return ev, snap
@@ -100,8 +101,9 @@ async def test_exact_compact_spot_card_en_and_bn_shape_and_removed_fields() -> N
     det_en = await db.get_event_detail(ev["id"], "en")
     det_bn = await db.get_event_detail(ev["id"], "bn")
 
-    en_html = render_event_detail(ev, det_en, "en", snapshot=snap)
-    bn_html = render_event_detail(ev, det_bn, "bn", snapshot=snap)
+    now_ref = datetime(2026, 12, 13, 1, 0, tzinfo=timezone.utc)
+    en_html = render_event_detail(ev, det_en, "en", snapshot=snap, now_utc=now_ref)
+    bn_html = render_event_detail(ev, det_bn, "bn", snapshot=snap, now_utc=now_ref)
 
     en_raw_lines = en_html.split("\n")
     bn_raw_lines = bn_html.split("\n")
@@ -111,7 +113,8 @@ async def test_exact_compact_spot_card_en_and_bn_shape_and_removed_fields() -> N
     assert en_visible_lines == [
         "🏆 Spot Season 16",
         "💰 Prize: 400 BNB",
-        "🟢 Running · Ends 17 Dec, 16:00 Dhaka",
+        "🟢 Running · Ends in 4d 9h 0m",
+        "Ends: 17 Dec 16:00 Dhaka",
         "",
         "📊 Pairs: ETH/USDC · SIGN/USDT",
         "🎯 Minimum volume: 500 USD",
@@ -121,13 +124,14 @@ async def test_exact_compact_spot_card_en_and_bn_shape_and_removed_fields() -> N
         "🎁 Per 1,000 volume: ~0.3145 BNB",
         "🔒 Cap: 0.1 BNB",
         "",
-        "🕐 Leaderboard: 06:59 Dhaka",
+        "🕐 Binance data: 06:59 Dhaka · Received 06:59",
         "📢 Official Binance Link",
     ]
     assert bn_visible_lines == [
         "🏆 Spot Season 16",
         "💰 Prize: 400 BNB",
-        "🟢 চলছে · শেষ 17 Dec, বিকাল ৪:০০",
+        "🟢 চলছে · শেষ হতে বাকি ৪ দিন ৯ ঘণ্টা ০ মিনিট",
+        "শেষ: ১৭ ডিসেম্বর বিকাল ৪:০০ Dhaka",
         "",
         "📊 Pair: ETH/USDC · SIGN/USDT",
         "🎯 সর্বনিম্ন volume: 500 USD",
@@ -137,7 +141,7 @@ async def test_exact_compact_spot_card_en_and_bn_shape_and_removed_fields() -> N
         "🎁 প্রতি 1,000 volume-এ: ~0.3145 BNB",
         "🔒 Cap: 0.1 BNB",
         "",
-        "🕐 লিডারবোর্ড: সকাল ৬:৫৯",
+        "🕐 Binance data: 06:59 Dhaka · Update পেয়েছি 06:59-এ",
         "📢 অফিসিয়াল Binance লিংক",
     ]
 
@@ -176,8 +180,9 @@ async def test_unavailable_after_1000_shows_one_short_honest_line() -> None:
     det_en = await db.get_event_detail(ev["id"], "en")
     det_bn = await db.get_event_detail(ev["id"], "bn")
 
-    en_html = render_event_detail(ev, det_en, "en", snapshot=None)
-    bn_html = render_event_detail(ev, det_bn, "bn", snapshot=None)
+    now_ref = datetime(2026, 12, 13, 1, 0, tzinfo=timezone.utc)
+    en_html = render_event_detail(ev, det_en, "en", snapshot=None, now_utc=now_ref)
+    bn_html = render_event_detail(ev, det_bn, "bn", snapshot=None, now_utc=now_ref)
 
     en_lines = [strip_html_to_plain_text(x) for x in en_html.split("\n")]
     bn_lines = [strip_html_to_plain_text(x) for x in bn_html.split("\n")]
@@ -185,7 +190,8 @@ async def test_unavailable_after_1000_shows_one_short_honest_line() -> None:
     assert en_lines == [
         "🏆 Spot Season 16",
         "💰 Prize: 400 BNB",
-        "🟢 Running · Ends 17 Dec, 16:00 Dhaka",
+        "🟢 Running · Ends in 4d 9h 0m",
+        "Ends: 17 Dec 16:00 Dhaka",
         "",
         "📊 Pairs: ETH/USDC · SIGN/USDT",
         "🎯 Minimum volume: 500 USD",
@@ -197,7 +203,8 @@ async def test_unavailable_after_1000_shows_one_short_honest_line() -> None:
     assert bn_lines == [
         "🏆 Spot Season 16",
         "💰 Prize: 400 BNB",
-        "🟢 চলছে · শেষ 17 Dec, বিকাল ৪:০০",
+        "🟢 চলছে · শেষ হতে বাকি ৪ দিন ৯ ঘণ্টা ০ মিনিট",
+        "শেষ: ১৭ ডিসেম্বর বিকাল ৪:০০ Dhaka",
         "",
         "📊 Pair: ETH/USDC · SIGN/USDT",
         "🎯 সর্বনিম্ন volume: 500 USD",
@@ -395,9 +402,9 @@ async def test_html_escaping_and_entity_error_plain_fallback_without_raw_url() -
 
 def test_version_bumped_and_dhaka_compact_time_formatting() -> None:
     """Verify BOT_VERSION bumped to 1.4.5 for deploy verification and exact BN/EN Dhaka formatting."""
-    assert BOT_VERSION == "1.11.2"
+    assert BOT_VERSION == "1.14.0"
     hs = HealthState()
-    assert hs.build_payload()["version"] == "1.11.2"
+    assert hs.build_payload()["version"] == "1.14.0"
 
     dt_afternoon = datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc)
     dt_morning = datetime(2026, 12, 13, 0, 59, tzinfo=timezone.utc)

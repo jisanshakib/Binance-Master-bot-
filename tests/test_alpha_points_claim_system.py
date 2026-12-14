@@ -249,7 +249,7 @@ async def test_alpha_points_two_stage_live_catchup_dedupe_phase_and_ending_alert
     await db.set_user_language(USER_BN, "bn")
 
     price_svc = TokenPriceService(http_client=None, cache=cache)
-    price_svc.set_quote("XYZ", Decimal("0.084"), fetched_at=datetime(2026, 12, 14, 7, 55, tzinfo=timezone.utc))
+    price_svc.set_quote("XYZ", Decimal("0.084"), fetched_at=datetime(2026, 12, 14, 7, 56, tzinfo=timezone.utc))
 
     notifier = NotificationService(db=db, bot=bot, cache=cache, price_service=price_svc)
     svc = EventService(db=db, notifier=notifier, cache=cache)
@@ -271,7 +271,8 @@ async def test_alpha_points_two_stage_live_catchup_dedupe_phase_and_ending_alert
     assert "নতুন Alpha Claim আসছে — XYZ" in bn_s1
     assert "🎁 পাবে: 500 XYZ ≈ $42" in bn_s1
     assert "🎯 লাগবে: <b>250+ points</b> · খরচ 15 points" in bn_s1
-    assert "⏰ Live সময়: আজ বিকাল ৪:০০ Dhaka" in bn_s1
+    assert "🟡 আসছে · শুরু হতে বাকি ২ ঘণ্টা ০ মিনিট" in bn_s1
+    assert "শুরু: ১৪ ডিসেম্বর বিকাল ৪:০০ Dhaka" in bn_s1
     assert "New Alpha Claim Coming — XYZ" in en_s1
     assert "🎁 You get: 500 XYZ ≈ $42" in en_s1
     assert "https://" not in strip_html_to_plain_text(bn_s1)
@@ -290,10 +291,12 @@ async def test_alpha_points_two_stage_live_catchup_dedupe_phase_and_ending_alert
     en_s2 = next(m["text"] for m in bot.sent_messages if m["chat_id"] == USER_EN)
     assert "Claim এখন live, দ্রুত করো, slot সীমিত" in bn_s2
     assert "🎯 লাগবে: <b>250+ points</b> · খরচ 15 points" in bn_s2
-    assert "⏳ Phase 1 শেষ: আজ রাত ৯:০০ Dhaka" in bn_s2
+    assert "🟢 Phase 1 চলছে · শেষ হতে বাকি ৫ ঘণ্টা ০ মিনিট" in bn_s2
+    assert "শেষ: ১৪ ডিসেম্বর রাত ৯:০০ Dhaka" in bn_s2
     assert "শুরু হয়েছে:" not in bn_s2
     assert "Claim is LIVE now, act fast, slots are limited" in en_s2
-    assert "⏳ Phase 1 ends: Today 21:00 Dhaka" in en_s2
+    assert "🟢 Phase 1 live · Ends in 5h 0m" in en_s2
+    assert "Ends: 14 Dec 21:00 Dhaka" in en_s2
 
     # Simulated bot restart (fresh DB/Notifier wrapper over same persisted store) -> deduped (0 duplicates!)
     db_restarted = InMemoryDatabase(store=store)
@@ -426,7 +429,8 @@ async def test_alpha_points_locked_card_bn_en_and_price_absent_to_listed_no_spam
         source="binance_gcp",
     )
     bn_locked = render_event_detail(ev, det_bn, "bn", price_quote=fresh_q, now_utc=now_p1)
-    assert "🟢 Phase 1 চলছে · শেষ আজ রাত ৯:০০" in bn_locked
+    assert "🟢 Phase 1 চলছে · শেষ হতে বাকি ৪ ঘণ্টা ০ মিনিট" in bn_locked
+    assert "শেষ: ১৪ ডিসেম্বর রাত ৯:০০ Dhaka" in bn_locked
     assert "🔄 Phase 2: রাত ৯:০০ থেকে, threshold 220+ points" in bn_locked
 
     stale_q = TokenPriceQuote(
@@ -637,11 +641,11 @@ def test_alpha_points_join_guide_covers_all_verified_rules_bn_and_en() -> None:
 
 def test_schema_sql_v190_alpha_claim_sub_and_alert_kinds_idempotent() -> None:
     """Verify db/schema.sql v1.9.0 adds sub_alpha_claim and Alpha Claim notification kinds idempotently."""
-    assert BOT_VERSION == "1.11.2"
-    assert HealthState().build_payload()["version"] == "1.11.2"
+    assert BOT_VERSION == "1.14.0"
+    assert HealthState().build_payload()["version"] == "1.14.0"
 
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 1.11.2" in raw_sql
+    assert "Schema Version : 1.14.0" in raw_sql
     assert re.search(
         r"ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+sub_alpha_claim\s+boolean\s+NOT\s+NULL\s+DEFAULT\s+true",
         raw_sql,

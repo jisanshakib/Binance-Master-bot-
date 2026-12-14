@@ -280,10 +280,10 @@ async def test_probe_signal_changed_runs_full_fetch_aggregates_saves_and_notifie
     bn_msg = next(m["text"] for m in bot.sent_messages if m["chat_id"] == USER_BN)
     assert "👥 After Top 1,000: <b>250 users</b>" in en_msg
     assert "📈 Total volume: <b>$200,000</b>" in en_msg
-    assert "🕐 11:59 Dhaka" in en_msg
+    assert "🕐 Binance data:" in en_msg and "11:59 Dhaka" in en_msg and "Received" in en_msg
     assert "👥 Top 1,000-এর পরে: <b>২৫০ জন</b>" in bn_msg
     assert "📈 মোট volume: <b>$200,000</b>" in bn_msg
-    assert "🕐 সকাল ১১:৫৯ Dhaka" in bn_msg
+    assert "🕐 Binance data:" in bn_msg and "11:59 Dhaka" in bn_msg and "Update পেয়েছি" in bn_msg
 
     # Card reflects latest After-1,000 numbers
     det_en = await db.get_event_detail(ev["id"], "en")

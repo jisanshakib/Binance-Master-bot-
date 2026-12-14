@@ -299,7 +299,8 @@ async def test_acceptance_04_spot_season_16_and_rank_reconciliation() -> None:
     assert "💰 Prize: 400 BNB" in rendered
     assert "ETH/USDC · SIGN/USDT" in rendered
     assert "Minimum volume: 500 USD" in rendered
-    assert "🟢 Running · Ends 17 Dec, 16:00 Dhaka" in rendered
+    assert "🟢 Running · Ends in " in rendered
+    assert "Ends: 17 Dec 16:00 Dhaka" in rendered
     assert "👥 After Top 1,000: not published yet" in rendered
     assert "Main Rank Table" not in rendered
     assert "Sprint Rounds" not in rendered
@@ -380,7 +381,8 @@ async def test_acceptance_05_alpha_trading_strn() -> None:
     assert "🔺 <b>Alpha Trading — STRN</b>" in rendered
     assert "1,000,000 STRN" in rendered
     assert "500 STRN each" in rendered
-    assert "days 1–2 <b>2x</b>, then down to 1x" in rendered
+    assert "⚖️ Volume count multiplier:" in rendered
+    assert "2.0x" in rendered and "1.0x" in rendered
     assert "Finish in Top 2,000 to win" in rendered
     assert "cutoff" not in rendered.lower()
 
@@ -568,9 +570,9 @@ async def test_acceptance_07_leaderboard_change_notifies_once_per_hash() -> None
     assert await lb_checker.process_snapshot(ev, snap_v1, total_participants=412) is True
     assert len(bot.sent_messages) == 2
     assert all(isinstance(m["reply_markup"], ReplyKeyboardMarkup) for m in bot.sent_messages)
-    # Revised short card: NO Top 1 name, <=5 lines, short season name + official hyperlink
+    # Revised short card: NO Top 1 name, concise (<=7 lines with time clarity + link), short season name + official hyperlink
     assert all("al***1" not in m["text"] for m in bot.sent_messages)
-    assert all(len(m["text"].splitlines()) <= 5 for m in bot.sent_messages)
+    assert all(len(m["text"].splitlines()) <= 7 for m in bot.sent_messages)
 
     snap_count_before = len(db.store.leaderboard_snapshots)
     assert await lb_checker.process_snapshot(ev, snap_v1, total_participants=412) is False

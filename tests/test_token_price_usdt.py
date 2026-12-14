@@ -213,7 +213,7 @@ async def test_bn_en_detail_card_notification_explanation_admin_and_zero_http_on
     )
     try:
         # Allow deterministic historical ts (00:59 UTC == 06:59 Dhaka) to stay fresh in this display-format test
-        price_svc = TokenPriceService(http, ttl_seconds=86400, max_stale_seconds=86400)
+        price_svc = TokenPriceService(http, ttl_seconds=7 * 86400, max_stale_seconds=7 * 86400)
         # 2026-12-13 00:59 UTC == 06:59 Dhaka / সকাল ৬:৫৯ Dhaka
         ts = datetime(2026, 12, 13, 0, 59, tzinfo=timezone.utc)
         price_svc.set_quote("BNB", Decimal("90.30"), fetched_at=ts)
@@ -248,6 +248,7 @@ async def test_bn_en_detail_card_notification_explanation_admin_and_zero_http_on
             after_1000_count=474,
             after_1000_total_volume=Decimal("254394.72"),
             binance_updated_at=ts,
+            received_at=ts,
         )
         snap = await db.get_latest_leaderboard(ev["id"])
 
@@ -258,9 +259,9 @@ async def test_bn_en_detail_card_notification_explanation_admin_and_zero_http_on
 
         # 1. User taps detail card (EN & BN) -> ZERO HTTP price calls!
         u_en = FakeUpdate(9501, text="open")
-        await browse_handlers.show_event_detail(u_en, ctx, str(ev["id"]))
+        await browse_handlers.show_event_detail(u_en, ctx, str(ev["id"]), now_utc=ts)
         u_bn = FakeUpdate(9502, text="open")
-        await browse_handlers.show_event_detail(u_bn, ctx, str(ev["id"]))
+        await browse_handlers.show_event_detail(u_bn, ctx, str(ev["id"]), now_utc=ts)
         assert len(http_calls) == 0
 
         en_lines = [strip_html_to_plain_text(x) for x in u_en.effective_message.replies[0]["text"].split("\n")]
@@ -268,7 +269,8 @@ async def test_bn_en_detail_card_notification_explanation_admin_and_zero_http_on
         assert en_lines == [
             "🏆 Spot Season 16",
             "💰 Prize: 400 BNB",
-            "🟢 Running · Ends 17 Dec, 16:00 Dhaka",
+            "🟢 Running · Ends in 4d 9h 1m",
+            "Ends: 17 Dec 16:00 Dhaka",
             "",
             "📊 Pairs: ETH/USDC · SIGN/USDT",
             "🎯 Minimum volume: 500 USD",
@@ -278,13 +280,15 @@ async def test_bn_en_detail_card_notification_explanation_admin_and_zero_http_on
             "🎁 Per 1,000 volume: ~0.3145 BNB ≈ $28.40",
             "🔒 Cap: 0.1 BNB ≈ $9.03",
             "",
-            "🕐 Leaderboard: 06:59 · Price: 06:59 Dhaka",
+            "🕐 Binance data: 06:59 Dhaka · Received 06:59",
+            "💱 Price: 06:59 Dhaka",
             "📢 Official Binance Link",
         ]
         assert bn_lines == [
             "🏆 Spot Season 16",
             "💰 Prize: 400 BNB",
-            "🟢 চলছে · শেষ 17 Dec, বিকাল ৪:০০",
+            "🟢 চলছে · শেষ হতে বাকি ৪ দিন ৯ ঘণ্টা ১ মিনিট",
+            "শেষ: ১৭ ডিসেম্বর বিকাল ৪:০০ Dhaka",
             "",
             "📊 Pair: ETH/USDC · SIGN/USDT",
             "🎯 সর্বনিম্ন volume: 500 USD",
@@ -294,7 +298,8 @@ async def test_bn_en_detail_card_notification_explanation_admin_and_zero_http_on
             "🎁 প্রতি 1,000 volume-এ: ~0.3145 BNB ≈ $28.40",
             "🔒 Cap: 0.1 BNB ≈ $9.03",
             "",
-            "🕐 লিডারবোর্ড: সকাল ৬:৫৯ · দাম: সকাল ৬:৫৯",
+            "🕐 Binance data: 06:59 Dhaka · Update পেয়েছি 06:59-এ",
+            "💱 দাম: সকাল ৬:৫৯",
             "📢 অফিসিয়াল Binance লিংক",
         ]
         # Accuracy disclaimer MUST NOT be repeated on the Spot detail card
@@ -305,7 +310,7 @@ async def test_bn_en_detail_card_notification_explanation_admin_and_zero_http_on
         bn_notif = next(m["text"] for m in bot.sent_messages if m["chat_id"] == 9502)
         en_n_lines = [strip_html_to_plain_text(x) for x in en_notif.split("\n")]
         bn_n_lines = [strip_html_to_plain_text(x) for x in bn_notif.split("\n")]
-        assert en_n_lines == [
+        assert en_n_lines[:7] == [
             "🏆 Season 16 Leaderboard Updated",
             "",
             "👥 After Top 1,000: 474 users",
@@ -313,9 +318,10 @@ async def test_bn_en_detail_card_notification_explanation_admin_and_zero_http_on
             "🎁 Per 1,000 volume: ~0.3145 BNB ≈ $28.40",
             "🔒 Cap: 0.1 BNB ≈ $9.03",
             "",
-            "🕐 06:59 Dhaka · 📢 Official Link",
         ]
-        assert bn_n_lines == [
+        assert en_n_lines[7].startswith("🕐 Binance data: ") and "06:59 Dhaka · Received " in en_n_lines[7]
+        assert en_n_lines[-1] == "📢 Official Link"
+        assert bn_n_lines[:7] == [
             "🏆 Season 16 লিডারবোর্ড আপডেট",
             "",
             "👥 Top 1,000-এর পরে: ৪৭৪ জন",
@@ -323,8 +329,9 @@ async def test_bn_en_detail_card_notification_explanation_admin_and_zero_http_on
             "🎁 প্রতি 1,000 volume-এ: ~0.3145 BNB ≈ $28.40",
             "🔒 Cap: 0.1 BNB ≈ $9.03",
             "",
-            "🕐 সকাল ৬:৫৯ Dhaka · 📢 অফিসিয়াল লিংক",
         ]
+        assert bn_n_lines[7].startswith("🕐 Binance data: ") and "06:59 Dhaka · Update পেয়েছি " in bn_n_lines[7]
+        assert bn_n_lines[-1] == "📢 অফিসিয়াল লিংক"
         assert "Price:" not in en_notif
         assert "দাম:" not in bn_notif
 

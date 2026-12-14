@@ -216,9 +216,9 @@ def test_ptb_defaults_wiring_backoff_cap_http_status_and_version_1112() -> None:
     assert "api.telegram.org" not in safe
 
     # Version 1.11.2
-    assert BOT_VERSION == "1.11.2"
-    assert HealthState().build_payload()["version"] == "1.11.2"
-    assert "Schema Version : 1.11.2" in (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")[:400]
+    assert BOT_VERSION == "1.14.0"
+    assert HealthState().build_payload()["version"] == "1.14.0"
+    assert "Schema Version : 1.14.0" in (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")[:400]
 
 
 # ---------------------------------------------------------------------------

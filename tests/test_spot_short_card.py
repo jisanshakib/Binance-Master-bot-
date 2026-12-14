@@ -114,7 +114,8 @@ async def test_short_spot_card_bn_and_en_no_leaderboard_shows_only_7_fields_and_
     en_card = render_event_detail(ev, det_en, "en", snapshot=None)
     assert "🏆 <b>Spot Season 15</b>" in en_card
     assert "💰 Prize: 8,000,000 SENT" in en_card
-    assert "🟢 Running · Ends 16 Dec, 16:00 Dhaka" in en_card
+    assert "🟢 Running · Ends in " in en_card
+    assert "Ends: 16 Dec 16:00 Dhaka" in en_card
     assert "📊 Pairs: ALGO/USDC · SENT/USDT · STRK/USDC" in en_card
     assert "🎯 Minimum volume: 500 USD" in en_card
     assert "👥 After Top 1,000: not published yet" in en_card
@@ -136,7 +137,8 @@ async def test_short_spot_card_bn_and_en_no_leaderboard_shows_only_7_fields_and_
     bn_card = render_event_detail(ev, det_bn, "bn", snapshot=None)
     assert "🏆 <b>Spot Season 15</b>" in bn_card
     assert "💰 Prize: 8,000,000 SENT" in bn_card
-    assert "🟢 চলছে · শেষ 16 Dec, বিকাল ৪:০০" in bn_card
+    assert "🟢 চলছে · শেষ হতে বাকি " in bn_card
+    assert "শেষ: ১৬ ডিসেম্বর বিকাল ৪:০০ Dhaka" in bn_card
     assert "📊 Pair: ALGO/USDC · SENT/USDT · STRK/USDC" in bn_card
     assert "🎯 সর্বনিম্ন volume: 500 USD" in bn_card
     assert "👥 Top 1,000-এর পরে: এখনো প্রকাশিত হয়নি" in bn_card
@@ -210,7 +212,7 @@ async def test_short_spot_card_with_mock_after_1000_data_exact_decimal_math_and_
     assert "📈 Total volume: <b>$267,000</b>" in en_card
     assert "🎁 Per 1,000 volume: <b>~5,993 SENT</b>" in en_card
     assert "🔒 Cap: 2,000 SENT" in en_card
-    assert "🕐 Leaderboard: 20:00 Dhaka" in en_card
+    assert "🕐 Binance data:" in en_card and "20:00 Dhaka" in en_card and "Received" in en_card
     # Top 10 username MUST NOT appear in compact Spot card
     assert "wh***1" not in en_card
     assert not SCI_NOTATION_RE.search(en_card)
@@ -221,7 +223,7 @@ async def test_short_spot_card_with_mock_after_1000_data_exact_decimal_math_and_
     assert "📈 মোট volume: <b>$267,000</b>" in bn_card
     assert "🎁 প্রতি 1,000 volume-এ: <b>~5,993 SENT</b>" in bn_card
     assert "🔒 Cap: 2,000 SENT" in bn_card
-    assert "🕐 লিডারবোর্ড: রাত ৮:০০" in bn_card
+    assert "🕐 Binance data:" in bn_card and "20:00 Dhaka" in bn_card and "Update পেয়েছি" in bn_card
     assert "wh***1" not in bn_card
 
     # Verify per-snapshot-hash caching (cache key exists and hits without recomputing)
@@ -307,7 +309,8 @@ async def test_other_templates_alpha_defi_booster_unchanged() -> None:
         strn_ev, await db.get_event_detail(strn_ev["id"], "en"), "en", now_utc=NOW_REF
     )
     assert "🔺 <b>Alpha Trading — STRN</b>" in strn_card
-    assert "days 1–2 <b>2x</b>, then down to 1x" in strn_card
+    assert "⚖️ Volume count multiplier:" in strn_card
+    assert "2.0x" in strn_card and "1.0x" in strn_card
     assert "Finish in Top 2,000 to win" in strn_card
 
     # 2. Alpha Points

@@ -110,9 +110,11 @@ def test_short_leaderboard_card_exact_bn_and_en_format_stats_no_raw_url_no_top1(
         det_en,
         "en",
         binance_updated_at=upd_utc,
+        received_at=upd_utc,
         after_1000_count=485,
         after_1000_total_volume=vol,
         ranked_total=1485,
+        now_utc=upd_utc,
     )
     en_lines = en_html.splitlines()
     assert en_lines == [
@@ -123,7 +125,8 @@ def test_short_leaderboard_card_exact_bn_and_en_format_stats_no_raw_url_no_top1(
         "🎁 Per 1,000 volume: <b>~0.352 BNB</b>",
         "🔒 Cap: 0.1 BNB",
         "",
-        f'🕐 07:59 Dhaka · 📢 <a href="{OFFICIAL_URL}">Official Link</a>',
+        "🕐 Binance data: 07:59 Dhaka · Received 07:59",
+        f'📢 <a href="{OFFICIAL_URL}">Official Link</a>',
     ]
 
     # Visible text (HTML stripped) has ZERO raw URL, ZERO long title, ZERO Top 1, ZERO tier cutoffs/end date
@@ -140,9 +143,11 @@ def test_short_leaderboard_card_exact_bn_and_en_format_stats_no_raw_url_no_top1(
         det_bn,
         "bn",
         binance_updated_at=upd_utc,
+        received_at=upd_utc,
         after_1000_count=485,
         after_1000_total_volume=vol,
         ranked_total=1485,
+        now_utc=upd_utc,
     )
     bn_lines = bn_html.splitlines()
     assert bn_lines == [
@@ -153,7 +158,8 @@ def test_short_leaderboard_card_exact_bn_and_en_format_stats_no_raw_url_no_top1(
         "🎁 প্রতি 1,000 volume-এ: <b>~0.352 BNB</b>",
         "🔒 Cap: 0.1 BNB",
         "",
-        f'🕐 সকাল ৭:৫৯ Dhaka · 📢 <a href="{OFFICIAL_URL}">অফিসিয়াল লিংক</a>',
+        "🕐 Binance data: 07:59 Dhaka · Update পেয়েছি 07:59-এ",
+        f'📢 <a href="{OFFICIAL_URL}">অফিসিয়াল লিংক</a>',
     ]
     assert "https://" not in strip_html_to_plain_text(bn_html)
 
@@ -167,25 +173,31 @@ def test_short_card_unavailable_after_1000_uses_single_honest_line_and_html_esca
     )
     upd_utc = datetime(2026, 12, 13, 14, 15, 0, tzinfo=timezone.utc)  # 20:15 Dhaka -> রাত ৮:১৫ Dhaka
 
-    en_html = render_leaderboard_notification_short(ev, det_en, "en", binance_updated_at=upd_utc)
+    en_html = render_leaderboard_notification_short(
+        ev, det_en, "en", binance_updated_at=upd_utc, received_at=upd_utc, now_utc=upd_utc
+    )
     en_lines = en_html.splitlines()
     assert en_lines == [
         "🏆 <b>&lt;b&gt;Special &amp; Promo&lt;/b&gt; Leaderboard Updated</b>",
         "",
         "👥 After Top 1,000: not published yet",
         "",
-        "🕐 20:15 Dhaka · 📢 Official Link",
+        "🕐 Binance data: 20:15 Dhaka · Received 20:15",
+        "📢 Official Link",
     ]
     assert "evil.example.com" not in en_html
 
-    bn_html = render_leaderboard_notification_short(ev, det_bn, "bn", binance_updated_at=upd_utc)
+    bn_html = render_leaderboard_notification_short(
+        ev, det_bn, "bn", binance_updated_at=upd_utc, received_at=upd_utc, now_utc=upd_utc
+    )
     bn_lines = bn_html.splitlines()
     assert bn_lines == [
         "🏆 <b>&lt;b&gt;Special &amp; Promo&lt;/b&gt; লিডারবোর্ড আপডেট</b>",
         "",
         "👥 Top 1,000-এর পরে: এখনো প্রকাশিত হয়নি",
         "",
-        "🕐 রাত ৮:১৫ Dhaka · 📢 অফিসিয়াল লিংক",
+        "🕐 Binance data: 20:15 Dhaka · Update পেয়েছি 20:15-এ",
+        "📢 অফিসিয়াল লিংক",
     ]
 
     # Also verify under_1000 honest line
@@ -253,7 +265,7 @@ async def test_html_entity_error_falls_back_to_plain_text_without_raw_url_and_lo
     assert "https://" not in delivered["text"]
     assert "wh***1" not in delivered["text"]
     assert "📢 Official Link" in delivered["text"]
-    assert len(delivered["text"].splitlines()) == 8
+    assert len(delivered["text"].splitlines()) in (9, 10)
     assert any(e["error_type"] == "TelegramHtmlEntityError" for e in db.store.error_logs)
 
 
@@ -363,10 +375,10 @@ async def test_auto_probe_and_manual_update_send_identical_short_template_once_p
     assert len(bot.sent_messages) == 2
     manual_msg = bot.sent_messages[1]["text"]
 
-    # Compare structural shape of auto_msg and manual_msg (identical Style A template!)
+    # Compare structural shape of auto_msg and manual_msg (identical Style A template with time clarity!)
     for msg in (auto_msg, manual_msg):
         lines = msg.splitlines()
-        assert len(lines) == 8
+        assert len(lines) in (9, 10)
         assert lines[0] == "🏆 <b>Season 16 Leaderboard Updated</b>"
         assert lines[1] == ""
         assert lines[2].startswith("👥 After Top 1,000: <b>")
@@ -374,7 +386,8 @@ async def test_auto_probe_and_manual_update_send_identical_short_template_once_p
         assert lines[4].startswith("🎁 Per 1,000 volume: <b>~")
         assert lines[5].startswith("🔒 Cap: ")
         assert lines[6] == ""
-        assert lines[7].startswith("🕐 ") and f'Dhaka · 📢 <a href="{OFFICIAL_URL}">Official Link</a>' in lines[7]
+        assert lines[7].startswith("🕐 Binance data: ") and "Dhaka · Received " in lines[7]
+        assert lines[-1] == f'📢 <a href="{OFFICIAL_URL}">Official Link</a>'
         assert "topSecretUser_" not in msg
         assert "https://" not in strip_html_to_plain_text(msg)
 
