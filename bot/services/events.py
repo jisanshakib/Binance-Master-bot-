@@ -446,8 +446,11 @@ def validate_event_candidate(
         if extra_en.get("cost_points") is None or str(extra_en.get("cost_points")).strip() == "":
             errors.append("Alpha Points event requires cost in points")
     elif etype == "defi":
+        from bot.checkers.announcements import _is_garbage_redemption_or_lock
+
+        has_ts_err = any("start and end timestamps" in e.lower() for e in errors)
         if extra_en.get("dates_missing"):
-            if "Start and end timestamps are required" not in errors:
+            if not has_ts_err:
                 errors.append("Start and end timestamps are required")
         elif (
             not candidate.is_manual
@@ -462,32 +465,59 @@ def validate_event_candidate(
                     errors.append(
                         "Implausible DeFi campaign duration — verify start/end dates"
                     )
-        sessions = extra_en.get("sessions") if isinstance(extra_en.get("sessions"), list) else []
-        valid_sessions = [
-            s
-            for s in sessions
-            if isinstance(s, dict) and (s.get("min_deposit") or s.get("reward_pool"))
-        ]
-        has_dep_tok = bool(
-            extra_en.get("deposit_token")
-            or any(s.get("deposit_token") for s in valid_sessions)
-        )
-        has_min_dep = bool(
-            extra_en.get("min_deposit")
-            or any(s.get("min_deposit") for s in valid_sessions)
-        )
-        if not has_dep_tok:
-            errors.append("DeFi event requires deposit_token")
-        if not has_min_dep:
-            errors.append("DeFi event requires min_deposit")
-        if (
-            not extra_en.get("lock_period")
-            and not extra_en.get("redemption_rules")
-            and not valid_sessions
-        ):
-            errors.append("DeFi event requires lock/redemption period")
+        raw_sessions = extra_en.get("sessions") if isinstance(extra_en.get("sessions"), list) else []
+        sessions = [s for s in raw_sessions if isinstance(s, dict)]
+        if len(sessions) >= 2:
+            # Multi-session DeFi: passes publish when EVERY session has deposit_token + min_deposit
+            # (does NOT require a global deposit_token, min_deposit, or global lock_period).
+            missing_tok = [
+                str(s.get("name") or f"Session {i}")
+                for i, s in enumerate(sessions, start=1)
+                if not str(s.get("deposit_token") or "").strip()
+            ]
+            missing_min = [
+                str(s.get("name") or f"Session {i}")
+                for i, s in enumerate(sessions, start=1)
+                if not str(s.get("min_deposit") or "").strip()
+            ]
+            if missing_tok:
+                errors.append(
+                    f"DeFi multi-session requires deposit_token in every session (missing: {', '.join(missing_tok)})"
+                )
+            if missing_min:
+                errors.append(
+                    f"DeFi multi-session requires min_deposit in every session (missing: {', '.join(missing_min)})"
+                )
+        else:
+            valid_sessions = [
+                s
+                for s in sessions
+                if (s.get("min_deposit") or s.get("reward_pool"))
+            ]
+            has_dep_tok = bool(
+                str(extra_en.get("deposit_token") or "").strip()
+                or any(str(s.get("deposit_token") or "").strip() for s in valid_sessions)
+            )
+            has_min_dep = bool(
+                str(extra_en.get("min_deposit") or "").strip()
+                or any(str(s.get("min_deposit") or "").strip() for s in valid_sessions)
+            )
+            if not has_dep_tok:
+                errors.append("DeFi event requires deposit_token")
+            if not has_min_dep:
+                errors.append("DeFi event requires min_deposit")
+            raw_lock = str(extra_en.get("lock_period") or "").strip()
+            raw_red = str(extra_en.get("redemption_rules") or "").strip()
+            has_real_lock_or_red = bool(
+                (raw_lock and not _is_garbage_redemption_or_lock(raw_lock))
+                or (raw_red and not _is_garbage_redemption_or_lock(raw_red))
+            )
+            if not has_real_lock_or_red and not valid_sessions:
+                errors.append("DeFi event requires lock/redemption period")
     elif etype == "booster":
-        if bool(extra_en.get("dates_missing")):
+        if bool(extra_en.get("dates_missing")) and not any(
+            "start and end timestamps" in e.lower() for e in errors
+        ):
             errors.append("Booster campaign requires verified start and end timestamps")
         prize_clean = str(candidate.prize_pool_text or "").strip().lower()
         if not prize_clean or prize_clean in ("not published", "প্রকাশিত হয়নি"):
@@ -500,7 +530,9 @@ def validate_event_candidate(
         if not ((isinstance(quests, list) and len(quests) >= 1) or has_sector_tasks):
             errors.append("Booster campaign requires at least 1 quest/task")
     elif etype == "pre_tge":
-        if bool(extra_en.get("dates_missing")):
+        if bool(extra_en.get("dates_missing")) and not any(
+            "start and end timestamps" in e.lower() for e in errors
+        ):
             errors.append("Pre-TGE event requires verified start and end timestamps")
         prize_clean = str(candidate.prize_pool_text or "").strip().lower()
         if (not prize_clean or prize_clean in ("not published", "প্রকাশিত হয়নি")) and not extra_en.get("token"):
@@ -508,7 +540,8 @@ def validate_event_candidate(
     else:
         errors.append(f"Unsupported event_type: {etype}")
 
-    return ValidationResult(ok=len(errors) == 0, errors=errors)
+    deduped_errors = list(dict.fromkeys(errors))
+    return ValidationResult(ok=len(deduped_errors) == 0, errors=deduped_errors)
 
 
 class EventService:
@@ -746,13 +779,19 @@ class EventService:
                 )
             if existing is not None:
                 if existing.get("needs_review"):
+                    if candidate_with_bn.event_type == "defi":
+                        await self._scrub_garbage_defi_fields(existing["id"])
                     old_reason = str(existing.get("review_reason") or "").strip()
                     if old_reason != reason.strip():
                         updated_rev = await self.db.update_event_fields(
                             existing["id"], {"review_reason": reason}
                         )
                         self._invalidate_event_cache(existing["id"], existing.get("subcategory_id"))
-                        if self.notifier is not None and hasattr(self.notifier, "notify_admins_pending_review"):
+                        if (
+                            notify
+                            and self.notifier is not None
+                            and hasattr(self.notifier, "notify_admins_pending_review")
+                        ):
                             try:
                                 await self.notifier.notify_admins_pending_review(updated_rev)
                             except Exception as n_exc:  # noqa: BLE001
@@ -1218,6 +1257,8 @@ class EventService:
                     )
 
                 new_extra = dict(cur_extra)
+                from bot.checkers.announcements import _is_garbage_redemption_or_lock
+
                 for k, v in inc_extra.items():
                     if k in ("bn_translation_pending", "bn_translation_meta", "join_guide_text", "join_guide_meta"):
                         if preserve_existing_bn_text:
@@ -1225,6 +1266,9 @@ class EventService:
                         if lang == "en" and k in ("join_guide_text", "join_guide_meta") and k in cur_extra:
                             continue
                     if preserve_existing_bn_text and k not in self._NON_TRANSLATABLE_EXTRA_KEYS:
+                        # Always allow scrubbing garbage lock/redemption prose on BN details too
+                        if k in ("redemption_rules", "lock_period") and cur_extra.get(k) and _is_garbage_redemption_or_lock(str(cur_extra.get(k))):
+                            new_extra[k] = v
                         continue
                     if not self._is_locked(locked, f"extra.{k}", lang) and not self._is_locked(
                         locked, k, lang
@@ -1457,16 +1501,48 @@ class EventService:
 
         return None
 
+    async def _scrub_garbage_defi_fields(self, event_id: str) -> bool:
+        """Remove generic disclaimer fragments (e.g. 'redemption rules, and risk disclosures.') from stored DeFi details."""
+        from bot.checkers.announcements import _is_garbage_redemption_or_lock
+
+        changed = False
+        async with get_shared_event_detail_lock(str(event_id)):
+            for lang in ("en", "bn"):
+                det = await self.db.get_event_detail(event_id, lang)
+                if not det:
+                    continue
+                extra = dict(det.get("extra_json") or {})
+                local_changed = False
+                for key in ("redemption_rules", "lock_period"):
+                    val = extra.get(key)
+                    if val and _is_garbage_redemption_or_lock(str(val)):
+                        extra[key] = None
+                        local_changed = True
+                if local_changed:
+                    upd = dict(det)
+                    upd["extra_json"] = extra
+                    await self.db.upsert_event_detail(event_id, lang, upd)
+                    changed = True
+        return changed
+
     @staticmethod
     def is_broken_defi_row(event: dict[str, Any], detail: dict[str, Any] | None) -> bool:
-        """Return True when a stored DeFi row matches the 1-day/unpublished/corrupted bug signature."""
+        """Return True when a stored DeFi row is pending review or matches a broken/corrupted bug signature."""
+        from bot.checkers.announcements import _is_garbage_redemption_or_lock
+
         if str(event.get("event_type") or "").lower() != "defi":
             return False
         if event.get("is_hidden") or event.get("status") in ("hidden", "deleted"):
             return False
+        if bool(event.get("needs_review")):
+            return True
         extra = (detail or {}).get("extra_json") or {}
         if bool(extra.get("dates_missing")):
             return True
+        for key in ("redemption_rules", "lock_period"):
+            val = extra.get(key)
+            if val and _is_garbage_redemption_or_lock(str(val)):
+                return True
         s_dt = _ensure_utc(event.get("start_at"))
         e_dt = _ensure_utc(event.get("end_at"))
         if s_dt is None or e_dt is None or e_dt <= s_dt:
@@ -1491,12 +1567,13 @@ class EventService:
         ann_checker: Any | None = None,
         now_utc: datetime | None = None,
     ) -> dict[str, int]:
-        """In-place startup/checker repair for broken DeFi rows (e.g. 1-day ended RWA Earn).
+        """In-place startup/checker repair for broken or pending DeFi rows (e.g. RWA Earn).
 
-        Re-parses the official source announcement and repairs the existing row in place
-        (restoring real dates, running status, per-session details) with zero duplicates
-        and zero spam notifications. If an unrepairable broken row is still published,
-        moves it safely to needs_review so wrong ended/unpublished cards are never shown.
+        Re-parses the official source announcement (and linked official campaign page when available)
+        and repairs the existing row in place (same event_id, restoring real dates, running status,
+        per-session details, scrubbing garbage lock/redemption text) with zero duplicates and zero
+        spam notifications. If an unrepairable broken row is still published, moves it safely to
+        needs_review so wrong ended/unpublished cards are never shown.
         """
         summary = {"checked": 0, "repaired": 0, "flagged_review": 0, "failed": 0}
         if not hasattr(self.db, "list_events_for_admin"):
@@ -1536,10 +1613,27 @@ class EventService:
                         raise RuntimeError("empty announcement detail")
                     body = _extract_body_text(art_detail)
                     title = str(art_detail.get("title") or det.get("title") or src_id).strip()
-                    landing = _extract_landing_url(art_detail, body)
+                    landing = _extract_landing_url(art_detail, body) or (det.get("extra_json") or {}).get("landing_url")
                     cand = parse_announcement_to_candidate(
                         src_id, title, body, landing_url=landing
                     )
+                    if cand is not None and landing:
+                        if hasattr(ann_checker, "_enrich_defi_candidate_from_landing"):
+                            cand = await ann_checker._enrich_defi_candidate_from_landing(
+                                src_id, title, body, landing, cand, bypass_cache=False
+                            )
+                        elif hasattr(ann_checker, "fetch_linked_campaign_text"):
+                            ex_c = cand.detail_en.get("extra_json") or {}
+                            if ex_c.get("dates_missing") or not ex_c.get("sessions"):
+                                linked_txt = await ann_checker.fetch_linked_campaign_text(landing)
+                                if linked_txt:
+                                    cand = parse_announcement_to_candidate(
+                                        src_id,
+                                        title,
+                                        f"{body}\n\n{linked_txt}",
+                                        official_url=cand.official_url,
+                                        landing_url=landing,
+                                    ) or cand
                     if cand is not None:
                         _, action = await self.ingest_candidate(
                             cand, now_utc=now_utc, allow_ended=False, notify=False
@@ -1547,7 +1641,7 @@ class EventService:
                         if action in ("updated", "created"):
                             summary["repaired"] += 1
                             logger.info(
-                                "Repaired broken DeFi row in place: event_id=%s source_id=%s",
+                                "Repaired broken/pending DeFi row in place: event_id=%s source_id=%s",
                                 ev["id"],
                                 src_id,
                             )
@@ -1560,6 +1654,9 @@ class EventService:
                         src_id,
                         exc,
                     )
+
+            # Always scrub garbage lock/redemption text even if row remains pending review
+            await self._scrub_garbage_defi_fields(ev["id"])
 
             # Never leave a broken 1-day/unpublished row published publicly
             if not ev.get("needs_review"):

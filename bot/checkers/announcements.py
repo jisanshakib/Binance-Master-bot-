@@ -36,9 +36,9 @@ ANNOUNCEMENT_BASE_URL = "https://www.binance.com/en/support/announcement/detail/
 # 48 = New Cryptocurrency Listing
 CATALOG_IDS = (93, 49, 48)
 CATALOG_PAGES: tuple[tuple[int, int], ...] = (
-    (93, 3),  # 45 latest activities
-    (49, 3),  # 45 latest news (includes RWA Earn / Binance Wallet DeFi launches)
-    (48, 1),  # 15 latest listings
+    (93, 5),  # up to 100 latest activities (pageSize=20 max on Binance CMS)
+    (49, 4),  # up to 80 latest news (includes RWA Earn / Binance Wallet DeFi launches)
+    (48, 2),  # up to 40 latest listings
 )
 
 # Date patterns commonly found in official Binance announcements
@@ -140,6 +140,13 @@ _INVALID_POOL_TOKENS = frozenset(
         "EACH",
         "FOR",
         "SHARE",
+        "TOTAL",
+        "DAILY",
+        "WEEKLY",
+        "MONTHLY",
+        "ANNUAL",
+        "BOOSTED",
+        "PROPORTIONAL",
     }
 )
 SEASON_RE = re.compile(r"Season\s+(\d+)", re.IGNORECASE)
@@ -285,34 +292,119 @@ def _extract_defi_date_ranges(body: str) -> list[tuple[datetime, datetime]]:
 
 
 def detect_defi_reward_mechanic(text: str) -> tuple[bool, str]:
-    """Detect DeFi reward distribution mechanic strictly from announcement terms (never assume equal-share)."""
+    """Detect DeFi reward distribution mechanic strictly from announcement terms (never assume equal-share).
+
+    Precedence:
+      1. equal_share (explicit equal split wording only)
+      2. apr_boost (explicit boosted APR / APY — even if daily pool is distributed proportionally)
+      3. proportional (explicit pro-rata / proportional wording)
+      4. unknown
+    """
     if not text:
         return False, "unknown"
     if _DEFI_EQUAL_SHARE_RE.search(text):
         return True, "equal_share"
-    if _DEFI_PROPORTIONAL_RE.search(text):
-        return False, "proportional"
     if _DEFI_APR_BOOST_RE.search(text):
         return False, "apr_boost"
+    if _DEFI_PROPORTIONAL_RE.search(text):
+        return False, "proportional"
     return False, "unknown"
 
 
+_GARBAGE_REDEMPTION_LOCK_RE = re.compile(
+    r"(?:"
+    r"redemption\s+rules\s*,?\s*and\s+risk\s+disclosures"
+    r"|fees\s*,\s*(?:risks\s*,\s*and\s+redemption\s+rules|redemption\s+rules)"
+    r"|according\s+to\s+each\s+pool'?s\s+terms"
+    r"|subject\s+to\s+(?:the\s+)?terms\s+of\s+each\s+pool"
+    r"|subject\s+to\s+each\s+pool'?s\s+terms"
+    r"|underlying\s+assets\s*,\s*(?:expected\s+apy|yield\s+sources)"
+    r"|may\s+still\s+have\s+redemption\s+processing\s+periods"
+    r")",
+    re.IGNORECASE,
+)
+_CONCRETE_DURATION_OR_RULE_RE = re.compile(
+    r"(?:"
+    r"\b\d+(?:\s*[-–—]\s*\d+)?[\s-]*(?:hours?|hrs?|days?|weeks?|months?)\b"
+    r"|\bT\+\d+\b"
+    r"|\b(?:instant|anytime|at\s+any\s+time|no\s+lock(?:-?up)?|flexible(?:\s+redemption)?)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _is_garbage_redemption_or_lock(raw: str | None) -> bool:
+    """Return True if a candidate lock/redemption string is generic intro/disclaimer prose."""
+    if not raw:
+        return True
+    cleaned = re.sub(r"\s+", " ", str(raw)).strip(" .,;:")
+    if len(cleaned) < 4:
+        return True
+    if _GARBAGE_REDEMPTION_LOCK_RE.search(cleaned):
+        return True
+    if not _CONCRETE_DURATION_OR_RULE_RE.search(cleaned):
+        return True
+    return False
+
+
+def _extract_real_lock_period(text: str) -> str | None:
+    """Extract a concrete lock/hold period (must specify duration or concrete hold rule, never disclaimer prose)."""
+    if not text:
+        return None
+    patterns = (
+        r"(?:lock(?:-?up)?\s+period|hold\s+period)\s*[:\-]?\s*([^\n.;]{3,100})",
+        r"(\b\d+(?:\s*[-–—]\s*\d+)?[- ]?(?:hour|day|week|month)s?\s+(?:lock(?:-?up)?|hold(?:\s+period)?))",
+        r"(hold\s+(?:the\s+)?receipt\s+tokens?\s+(?:for\s+)?(?:at\s+least\s+)?[^\n.;]{3,80})",
+        r"(?:max(?:imum)?\s+duration)\s*[:\-]?\s*(\d+\s*(?:hours?|days?|weeks?|months?))",
+    )
+    for pat in patterns:
+        for m in re.finditer(pat, text, re.IGNORECASE):
+            cand = (m.group(1) if m.lastindex else m.group(0)).strip(" .,;:")
+            if not _is_garbage_redemption_or_lock(cand):
+                return cand
+    return None
+
+
+def _extract_real_redemption_rules(text: str) -> str | None:
+    """Extract concrete redemption processing/waiting rules (never intro fragments like 'redemption rules, and risk disclosures.')."""
+    if not text:
+        return None
+    patterns = (
+        r"(?:redemption(?:\s+rules|\s+period|\s+time|\s+waiting\s+period)?|redeem(?:ed|ing)?)\s*[:\-]?\s*([^\n.]{4,140})",
+        r"(settlement\s*[:\-]?\s*T\+\d+(?:\s*/\s*T\+\d+)*[^\n.]{0,60})",
+    )
+    for pat in patterns:
+        for m in re.finditer(pat, text, re.IGNORECASE):
+            full_s = m.group(0).strip(" .,;:")
+            inner_s = (m.group(1) if m.lastindex else full_s).strip(" .,;:")
+            if _GARBAGE_REDEMPTION_LOCK_RE.search(full_s):
+                continue
+            cand = inner_s if _CONCRETE_DURATION_OR_RULE_RE.search(inner_s) else full_s
+            if not _is_garbage_redemption_or_lock(cand):
+                return cand
+    return None
+
+
 _SESSION_HDR_RE = re.compile(
-    r"^\s*(?:[-•*]\s*)?(?:(Session|Vault|Pool|Phase|Strategy)\s*(\d+)?\s*[:\-–—]\s*(.+?))$",
+    r"^\s*(?:[-•*]\s*)?(?:(Session|Promotion|Vault|Pool|Phase|Strategy)\s*([A-Z]\b|\d+\b)?\s*[:\-–—]\s*(.+?))$",
     re.IGNORECASE,
 )
 _SESSION_INLINE_MIN_RE = re.compile(
-    r"(?:>=|≥|min(?:imum)?(?:\s+deposit|\s+subscription)?(?:\s+of)?|at\s+least|subscribe|deposit)\s*"
-    r"\$?([0-9][0-9,]*(?:\.[0-9]+)?\s*(?:USDC|USDT|BNB|ETH|BTC|FDUSD|USD1))\b",
+    r"(?:>=|≥|min(?:imum)?(?:\s+deposit|\s+subscription)?(?:\s+of)?\s*[:\-]?|at\s+least|subscribe|deposit\s*[:\-]?)\s*"
+    r"(?:>=|≥|at\s+least\s+)?\$?([0-9][0-9,]*(?:\.[0-9]+)?\s*(?:USDC|USDT|BNB|ETH|BTC|FDUSD|USD1|XAUT))\b",
     re.IGNORECASE,
 )
 _SESSION_REWARD_RE = re.compile(
     r"(?:"
     r"(\$[0-9][0-9,]*(?:\.[0-9]+)?\s*(?:in\s+)?(?:USDC|USDT|BNB|ETH|BTC|USD|FDUSD|[A-Z]{2,8}))\b"
     r"|(?:reward(?:s|\s+pool)?|pool|share(?:\s+of)?|prize)\s*(?:of|:)?\s*(\$?[0-9][0-9,]*(?:\.[0-9]+)?\s*(?:in\s+)?(?:USDC|USDT|BNB|ETH|BTC|USD|FDUSD|[A-Z]{2,8}))\b"
-    r"|(\$?[0-9][0-9,]*(?:\.[0-9]+)?\s*(?:in\s+)?(?:USDC|USDT|BNB|ETH|BTC|USD|FDUSD|[A-Z]{2,8}))\s+(?:reward(?:\s+pool)?|pool|prize|bonus)\b"
+    r"|(\$?[0-9][0-9,]*(?:\.[0-9]+)?\s*(?:in\s+)?(?:USDC|USDT|BNB|ETH|BTC|USD|FDUSD|[A-Z]{2,8}))\s+(?:total\s+)?(?:reward(?:\s+pool)?|pool|prize|bonus)\b"
     r"|(?:/|\|)\s*(\$?[0-9][0-9,]*(?:\.[0-9]+)?\s*(?:in\s+)?(?:USDC|USDT|BNB|ETH|BTC|USD|FDUSD|[A-Z]{2,8}))\b"
     r")",
+    re.IGNORECASE,
+)
+_SESSION_CAP_PREFIX_RE = re.compile(
+    r"(?:cap|limit|max(?:imum)?\s*(?:deposit|subscription|cap)?)\s*(?:of|:)?\s*$",
     re.IGNORECASE,
 )
 
@@ -334,6 +426,9 @@ def _parse_single_defi_session_block(name: str, block_text: str) -> dict[str, An
         cand_r = rm.group(1) or rm.group(2) or rm.group(3) or rm.group(4)
         if not cand_r:
             continue
+        prefix_ctx = block_text[max(0, rm.start() - 28) : rm.start()]
+        if _SESSION_CAP_PREFIX_RE.search(prefix_ctx):
+            continue
         cleaned_r = _clean_reward_pool_str(cand_r)
         # Skip if it's literally the minimum deposit amount (e.g. "100 USDC")
         if min_deposit and cleaned_r.lstrip("$").lower() == min_deposit.lower():
@@ -344,19 +439,15 @@ def _parse_single_defi_session_block(name: str, block_text: str) -> dict[str, An
             break
 
     apy_m = re.search(r"(~?\d+(?:\.\d+)?%\s*(?:APY|APR))", block_text, re.IGNORECASE)
-    lock_m = re.search(
-        r"(?:lock(?:-?up)?\s+period|hold\s+period|\d+[- ](?:day|month)\s+lock|hold\s+[^\n.]{0,60})[^\n.]{0,80}",
-        block_text,
-        re.IGNORECASE,
-    )
-    red_m = re.search(r"(?:redemption|redeem)[^\n.]{0,140}", block_text, re.IGNORECASE)
-    receipt_m = re.search(r"\b(nFXCF|nOPAL|ctDefi[A-Z]+|sUSDe|st[A-Z]{2,6})\b", block_text)
+    lock_period = _extract_real_lock_period(block_text)
+    redemption_rules = _extract_real_redemption_rules(block_text)
+    receipt_m = re.search(r"\b(nFXCF|nOPAL|PPLUS|XGLD|bAI|ctDefi[A-Z]+|sUSDe|st[A-Z]{2,6})\b", block_text)
     s_ranges = _extract_defi_date_ranges(block_text)
     is_eq, mech = detect_defi_reward_mechanic(block_text)
 
     protos = [
         p
-        for p in ("Ember", "Bitwise", "Plume", "BlackOpal", "FALX", "NestVault", "Concrete", "Pharos", "Unitas", "Venus", "Lista", "Pendle", "Morpho")
+        for p in ("Ember", "Bitwise", "Plume", "BlackOpal", "FALX", "NestVault", "Concrete", "Pharos", "Unitas", "RWAlpha", "Venus", "Lista", "Pendle", "Morpho")
         if re.search(rf"\b{p}\b", f"{name} {block_text}", re.IGNORECASE)
     ]
 
@@ -367,8 +458,8 @@ def _parse_single_defi_session_block(name: str, block_text: str) -> dict[str, An
         "min_deposit": min_deposit,
         "reward_pool": reward_pool,
         "apy": apy_m.group(1).strip() if apy_m else None,
-        "lock_period": lock_m.group(0).strip() if lock_m else None,
-        "redemption_rules": red_m.group(0).strip() if red_m else None,
+        "lock_period": lock_period,
+        "redemption_rules": redemption_rules,
         "receipt_token_symbol": receipt_m.group(1) if receipt_m else None,
         "is_equal_share": is_eq,
         "reward_mechanic": mech,
@@ -402,6 +493,11 @@ def _parse_defi_sessions(title: str, body: str) -> list[dict[str, Any]]:
             kind_lbl = hm.group(1).capitalize()
             num_lbl = hm.group(2)
             rest = hm.group(3).strip()
+            # Never treat "Promotion Period: ..." / "Promotion Rules: ..." as a DeFi session block
+            if kind_lbl == "Promotion" and not num_lbl:
+                if cur_name is not None:
+                    cur_lines.append(ln)
+                continue
             # Split inline details after first comma/semicolon/pipe/colon if present on same line
             hdr_part = rest
             tail_part = ""
@@ -460,6 +556,8 @@ _NON_DEFI_TITLE_EXCLUSIONS = (
     "quiz to earn",
     "agentic wallet experience",
     "on-chain trade & win",
+    "legends assemble",
+    "predict lol",
 )
 
 _DEFI_STRONG_SIGNALS = (
@@ -1021,7 +1119,9 @@ def _extract_alpha_round_ranges(body: str) -> list[tuple[datetime, datetime]]:
 
 
 _LANDING_URL_RE = re.compile(
-    r"https://(?:www\.)?binance\.com/[a-zA-Z0-9_-]+/activity/trading-competition/[A-Za-z0-9._-]+(?:\?[^\s\"'<>)]*)?",
+    r"https://(?:www\.|web3\.)?binance\.com/[a-zA-Z0-9_-]+/"
+    r"(?:activity/trading-competition/[A-Za-z0-9._-]+|events/[A-Za-z0-9._-]+|earn/[A-Za-z0-9._-]+)"
+    r"(?:\?[^\s\"'<>)]*)?",
     re.IGNORECASE,
 )
 
@@ -1081,6 +1181,12 @@ def _extract_landing_url(detail_payload: dict[str, Any], body_text: str = "") ->
         norm = cand.strip().rstrip(".,;)")
         if "/activity/trading-competition/" in norm.lower() and is_official_binance_url(norm):
             return norm
+    for cand in links:
+        norm = cand.strip().rstrip(".,;)")
+        low = norm.lower()
+        if ("/events/" in low or "/earn/" in low) and is_official_binance_url(norm):
+            if not any(skip in low for skip in ("/support/", "/about", "/terms", "/faq")):
+                return norm
     return None
 
 
@@ -1475,7 +1581,7 @@ def parse_announcement_to_candidate(
     prize_pool_text, prize_amount, prize_token = _extract_prize_pool(title, body)
 
     resolved_landing = landing_url
-    if not resolved_landing and event_type == "spot_tournament":
+    if not resolved_landing and event_type in ("spot_tournament", "defi"):
         m_land = _LANDING_URL_RE.search(_clean_cms_text(body))
         if m_land and is_official_binance_url(m_land.group(0)):
             resolved_landing = m_land.group(0)
@@ -1748,32 +1854,26 @@ def parse_announcement_to_candidate(
     elif event_type == "defi":
         sessions = _parse_defi_sessions(title, body)
         dep_m = re.search(
-            r"(?:deposit|subscribe|minimum(?:\s+deposit|\s+subscription)?(?:\s+of)?|>=|≥)\s*(?:at\s+least\s+)?\$?([0-9][0-9,]*(?:\.[0-9]+)?\s*(?:USDC|USDT|BNB|ETH|BTC))\b",
+            r"(?:deposit\s*[:\-]?|subscribe|minimum(?:\s+deposit|\s+subscription)?(?:\s+of)?\s*[:\-]?|min(?:\s+deposit|\s+subscription)?\s*[:\-]|>=|≥)\s*(?:at\s+least\s+)?\$?([0-9][0-9,]*(?:\.[0-9]+)?\s*(?:USDC|USDT|BNB|ETH|BTC|XAUT))\b",
             body,
             re.IGNORECASE,
         )
         apy_m = re.search(r"(~?\d+(?:\.\d+)?%\s*(?:APY|APR))", body, re.IGNORECASE)
-        lock_m = re.search(
-            r"(?:lock(?:-?up)?\s+period|hold\s+period|\d+[- ](?:day|month)\s+lock|hold\s+the\s+receipt[^\n.]{0,100})[^\n.]{0,120}",
-            body,
-            re.IGNORECASE,
-        )
-        red_m = re.search(
-            r"(?:redemption|redeem)[^\n]{0,220}", body, re.IGNORECASE
-        )
-        receipt_m = re.search(r"\b(nFXCF|nOPAL|ctDefi[A-Z]+|sUSDe|st[A-Z]{2,6})\b", body)
+        lock_period = _extract_real_lock_period(body)
+        redemption_rules = _extract_real_redemption_rules(body)
+        receipt_m = re.search(r"\b(nFXCF|nOPAL|PPLUS|XGLD|bAI|ctDefi[A-Z]+|sUSDe|st[A-Z]{2,6})\b", body)
         proto_matches = [
             p
-            for p in ("Plume", "NestVault", "Ember", "Bitwise", "Concrete", "Pharos", "Unitas")
+            for p in ("Plume", "BlackOpal", "FALX", "NestVault", "Ember", "Bitwise", "Concrete", "Pharos", "Unitas", "RWAlpha")
             if re.search(rf"\b{p}\b", f"{title} {body}", re.IGNORECASE)
         ]
         protocol_name = ", ".join(proto_matches) if proto_matches else "Binance Wallet DeFi"
 
-        # For multi-session DeFi campaigns (e.g. RWA Earn "$1,000,000 total reward pool" across sessions),
+        # For multi-session DeFi campaigns (e.g. RWA Earn "$1,000,000 total worth of rewards" across sessions),
         # prefer explicit campaign-level total USD reward pool over a single sub-session's pool.
         usd_rew_m = re.search(
             r"(?:total\s+of\s+|pool\s+of\s+|share\s+(?:up\s+to\s+)?|rewards?\s+(?:pool\s+)?of\s+)?\$"
-            r"([0-9][0-9,]*(?:\.[0-9]+)?)\s*(?:in\s+([A-Z0-9]{2,10})\b|(?:worth\s+of\s+rewards|total(?:\s+rewards?)?(?:\s+pool)?|in\s+rewards))",
+            r"([0-9][0-9,]*(?:\.[0-9]+)?)\s*(?:in\s+([A-Z0-9]{2,10})\b|(?:(?:total\s+)?worth\s+of\s+rewards|total(?:\s+rewards?)?(?:\s+pool)?|in\s+rewards))",
             f"{title}\n{body}",
             re.IGNORECASE,
         )
@@ -1792,16 +1892,26 @@ def parse_announcement_to_candidate(
                     prize_pool_text = cand_text
                     prize_amount, prize_token = cand_amt, cand_tok
 
-        min_dep_text = dep_m.group(1).strip() if dep_m else None
-        _, dep_tok = parse_money_amount_and_token(min_dep_text) if min_dep_text else (None, None)
-        if not min_dep_text and sessions:
-            first_min = next((s["min_deposit"] for s in sessions if s.get("min_deposit")), None)
-            if first_min:
-                min_dep_text = first_min
-                _, dep_tok = parse_money_amount_and_token(min_dep_text)
-        if not dep_tok:
-            tok_hint_m = re.search(r"\b(USDC|USDT|BNB|ETH)\b", body)
-            dep_tok = tok_hint_m.group(1).upper() if tok_hint_m else None
+        if len(sessions) >= 2:
+            # Multi-session DeFi: each session carries its own deposit_token & min_deposit.
+            sess_tokens = {
+                str(s.get("deposit_token") or "").strip().upper()
+                for s in sessions
+                if s.get("deposit_token")
+            }
+            dep_tok = next(iter(sess_tokens)) if len(sess_tokens) == 1 else None
+            min_dep_text = None
+        else:
+            min_dep_text = dep_m.group(1).strip() if dep_m else None
+            _, dep_tok = parse_money_amount_and_token(min_dep_text) if min_dep_text else (None, None)
+            if not min_dep_text and sessions:
+                first_min = next((s["min_deposit"] for s in sessions if s.get("min_deposit")), None)
+                if first_min:
+                    min_dep_text = first_min
+                    _, dep_tok = parse_money_amount_and_token(min_dep_text)
+            if not dep_tok:
+                tok_hint_m = re.search(r"\b(USDC|USDT|BNB|ETH|XAUT)\b", body)
+                dep_tok = tok_hint_m.group(1).upper() if tok_hint_m else None
 
         if sessions:
             eq_sessions_n = sum(
@@ -1842,6 +1952,9 @@ def parse_announcement_to_candidate(
                 campaign_urls.append(c_url)
                 if campaign_id is None:
                     campaign_id = cm.group(1)
+        if resolved_landing and is_official_binance_url(resolved_landing):
+            if resolved_landing not in campaign_urls:
+                campaign_urls.append(resolved_landing)
 
         extra_en = {
             "vault_name": title,
@@ -1849,8 +1962,8 @@ def parse_announcement_to_candidate(
             "deposit_token": dep_tok,
             "min_deposit": min_dep_text,
             "apy": apy_m.group(1) if apy_m else None,
-            "lock_period": lock_m.group(0).strip() if lock_m else None,
-            "redemption_rules": red_m.group(0).strip() if red_m else None,
+            "lock_period": lock_period,
+            "redemption_rules": redemption_rules,
             "receipt_token_symbol": receipt_m.group(1) if receipt_m else None,
             "dates_missing": start_at is None or end_at is None,
             "sessions": sessions,
@@ -1859,6 +1972,7 @@ def parse_announcement_to_candidate(
             "reward_mechanic": reward_mechanic,
             "campaign_id": campaign_id,
             "campaign_urls": campaign_urls,
+            "landing_url": resolved_landing,
         }
         detail_en = {
             "title": title,
@@ -1976,6 +2090,8 @@ class AnnouncementChecker:
         self._seen_non_event_codes: OrderedDict[str, None] = OrderedDict()
         self._gemini_seen_codes: OrderedDict[str, None] = OrderedDict()
         self._max_seen_codes = 2000
+        # Honest per-source status map (reported in FullScanService; failed != 0)
+        self.last_source_status: dict[str, dict[str, Any]] = {}
 
     def _mark_seen(self, store: OrderedDict[str, None], code: str) -> None:
         store[code] = None
@@ -2119,7 +2235,7 @@ class AnnouncementChecker:
 
     async def fetch_recent_articles(
         self,
-        page_size: int = 15,
+        page_size: int = 20,
         *,
         bypass_cache: bool = False,
         raise_on_error: bool = False,
@@ -2164,6 +2280,20 @@ class AnnouncementChecker:
                             articles.append(art)
                 if page_count < page_size:
                     break
+        if succeeded_any:
+            self.last_source_status["binance_cms"] = {
+                "ok": True,
+                "status": "ok",
+                "count": len(articles),
+                "error": None,
+            }
+        elif last_err is not None:
+            self.last_source_status["binance_cms"] = {
+                "ok": False,
+                "status": "failed",
+                "count": 0,
+                "error": str(last_err)[:180],
+            }
         if raise_on_error and not succeeded_any and last_err is not None:
             raise last_err
         return articles
@@ -2184,6 +2314,141 @@ class AnnouncementChecker:
         if payload and isinstance(payload.get("data"), dict):
             return payload["data"]
         return None
+
+    async def fetch_linked_campaign_text(
+        self,
+        landing_url: str,
+        *,
+        bypass_cache: bool = False,
+    ) -> str | None:
+        """Polite read-only fetch for an official Binance campaign page linked from an announcement.
+
+        NEVER bypasses WAF/CAPTCHA. If the page returns HTTP 202 (AWS WAF challenge), 403, or 404,
+        records an honest failure in `self.last_source_status` and returns None.
+        """
+        if not landing_url or not is_official_binance_url(landing_url):
+            return None
+        from urllib.parse import urlparse
+        from bot.checkers.http_client import FetchError
+
+        path_label = urlparse(landing_url).path or landing_url
+        src_key = f"official_campaign_page:{path_label}"
+        if not hasattr(self.http, "get_text_with_status"):
+            return None
+        try:
+            res = await self.http.get_text_with_status(
+                landing_url, bypass_cache=bypass_cache, raise_on_error=True
+            )
+            if not res:
+                self.last_source_status[src_key] = {
+                    "ok": False,
+                    "status": "failed",
+                    "http_status": None,
+                    "error": f"Empty response from {path_label}",
+                }
+                return None
+            status_code, raw_html = res
+            if status_code != 200:
+                reason = (
+                    f"HTTP {status_code} WAF challenge on {path_label} (not bypassed)"
+                    if status_code == 202
+                    else f"HTTP {status_code} on {path_label}"
+                )
+                self.last_source_status[src_key] = {
+                    "ok": False,
+                    "status": "failed",
+                    "http_status": status_code,
+                    "error": reason,
+                }
+                return None
+            low_html = raw_html[:2000].lower()
+            if "awswaf" in low_html or "challenge.js" in low_html or "captcha" in low_html:
+                self.last_source_status[src_key] = {
+                    "ok": False,
+                    "status": "failed",
+                    "http_status": 202,
+                    "error": f"WAF/bot challenge page on {path_label} (not bypassed)",
+                }
+                return None
+            # Remove script/style blocks before stripping tags so clean SSR text remains
+            cleaned_html = re.sub(
+                r"<(?:script|style|noscript)[^>]*>.*?</(?:script|style|noscript)>",
+                " ",
+                raw_html,
+                flags=re.IGNORECASE | re.DOTALL,
+            )
+            stripped = _strip_html(cleaned_html)
+            if len(stripped) < 60:
+                self.last_source_status[src_key] = {
+                    "ok": False,
+                    "status": "failed",
+                    "http_status": 200,
+                    "error": f"Empty/JS-only shell on {path_label} (no static SSR campaign text)",
+                }
+                return None
+            self.last_source_status[src_key] = {
+                "ok": True,
+                "status": "ok",
+                "http_status": 200,
+                "error": None,
+            }
+            return stripped
+        except FetchError as exc:
+            sc = getattr(exc, "status_code", None)
+            reason = (
+                f"HTTP 202 AWS WAF challenge on {path_label} (not bypassed)"
+                if sc == 202
+                else f"HTTP {sc or 'error'} on {path_label}: {exc}"
+            )
+            self.last_source_status[src_key] = {
+                "ok": False,
+                "status": "failed",
+                "http_status": sc,
+                "error": reason[:180],
+            }
+            logger.info("Linked official campaign page unavailable (%s): %s", path_label, reason)
+            return None
+        except Exception as exc:  # noqa: BLE001
+            self.last_source_status[src_key] = {
+                "ok": False,
+                "status": "failed",
+                "http_status": None,
+                "error": f"{type(exc).__name__} on {path_label}: {exc}"[:180],
+            }
+            return None
+
+    async def _enrich_defi_candidate_from_landing(
+        self,
+        code: str,
+        title: str,
+        body: str,
+        landing_url: str | None,
+        cand: EventCandidate | None,
+        *,
+        bypass_cache: bool = False,
+    ) -> EventCandidate | None:
+        """If a DeFi announcement links to an official /events/ or /earn/ page and lacks dates/sessions,
+        attempt one polite read-only fetch of that official page and re-parse combined text.
+        """
+        if cand is None or cand.event_type != "defi" or not landing_url:
+            return cand
+        extra = cand.detail_en.get("extra_json") or {}
+        if not extra.get("dates_missing") and extra.get("sessions"):
+            return cand
+        linked_text = await self.fetch_linked_campaign_text(
+            landing_url, bypass_cache=bypass_cache
+        )
+        if not linked_text:
+            return cand
+        combined = f"{body}\n\n{linked_text}"
+        enriched = parse_announcement_to_candidate(
+            code,
+            title,
+            combined,
+            official_url=cand.official_url,
+            landing_url=landing_url,
+        )
+        return enriched or cand
 
     async def discover_candidates(
         self, *, bypass_cache: bool = False, now_utc: datetime | None = None
@@ -2218,6 +2483,9 @@ class AnnouncementChecker:
                 continue
             landing_url = _extract_landing_url(detail, body)
             cand = parse_announcement_to_candidate(code, title, body, landing_url=landing_url)
+            cand = await self._enrich_defi_candidate_from_landing(
+                code, title, body, landing_url, cand, bypass_cache=bypass_cache
+            )
             if cand is not None:
                 if is_past_retention_window(cand.end_at, now_utc=now_utc):
                     self._mark_seen(self._seen_non_event_codes, code)
@@ -2324,6 +2592,9 @@ class AnnouncementChecker:
                     landing_url = _extract_landing_url(detail, body)
                     candidate = parse_announcement_to_candidate(
                         code, title, body, landing_url=landing_url
+                    )
+                    candidate = await self._enrich_defi_candidate_from_landing(
+                        code, title, body, landing_url, candidate, bypass_cache=False
                     )
                     if candidate is None:
                         logger.warning(

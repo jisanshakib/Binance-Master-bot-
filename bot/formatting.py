@@ -1320,7 +1320,12 @@ def is_defi_equal_share(
 
 def _clean_session_short_name(session: dict[str, Any], fallback_idx: int = 1) -> str:
     raw = str(session.get("name") or session.get("title") or f"Session {fallback_idx}").strip()
-    cleaned = re.sub(r"^(?:Session|Vault|Pool|Phase)\s*\d+\s*[:\-–—]\s*", "", raw, flags=re.IGNORECASE).strip()
+    cleaned = re.sub(
+        r"^(?:Session|Promotion|Vault|Pool|Phase|Strategy)\s*[A-Z0-9]+\s*[:\-–—]\s*",
+        "",
+        raw,
+        flags=re.IGNORECASE,
+    ).strip()
     return cleaned or raw
 
 
@@ -3522,7 +3527,7 @@ def _format_defi_session_section(
 ) -> list[str]:
     """Render one DeFi vault/session section cleanly (⭐ ONLY on verified equal-share sessions)."""
     raw_name = str(session.get("name") or session.get("title") or f"Session {idx}").strip()
-    if not re.match(r"^(?:Session|Vault|Pool|Phase)\s+\d+\b", raw_name, re.IGNORECASE):
+    if not re.match(r"^(?:Session|Promotion|Vault|Pool|Phase|Strategy)\s+[A-Z0-9]+\b", raw_name, re.IGNORECASE):
         heading = f"Session {idx}: {raw_name}"
     else:
         heading = raw_name
@@ -3566,8 +3571,11 @@ def _format_defi_session_section(
 
     meta_parts: list[str] = []
     apy = str(session.get("apy") or "").strip()
+    s_mech = str(session.get("reward_mechanic") or "").strip().lower()
     if apy:
         meta_parts.append(f"📈 APY: <b>{escape(apy)}</b>")
+    elif s_mech == "apr_boost":
+        meta_parts.append("📈 Boosted APR")
     lock_p = str(session.get("lock_period") or "").strip()
     if lock_p:
         meta_parts.append(

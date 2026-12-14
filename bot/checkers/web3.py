@@ -64,10 +64,25 @@ class Web3Checker:
     async def discover_defi_candidates(
         self, *, bypass_cache: bool = False, now_utc: datetime | None = None
     ) -> list[EventCandidate]:
-        payload = await self.http.get_json(
-            WEB3_DEFI_API, bypass_cache=bypass_cache, raise_on_error=True
-        )
+        try:
+            payload = await self.http.get_json(
+                WEB3_DEFI_API, bypass_cache=bypass_cache, raise_on_error=True
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.last_source_status["web3_defi"] = {
+                "ok": False,
+                "status": "failed",
+                "count": 0,
+                "error": str(exc)[:180],
+            }
+            raise
         if not payload or not isinstance(payload.get("data"), (list, dict)):
+            self.last_source_status["web3_defi"] = {
+                "ok": True,
+                "status": "ok",
+                "count": 0,
+                "error": None,
+            }
             return []
         items = (
             payload["data"]
@@ -266,10 +281,25 @@ class Web3Checker:
     async def discover_booster_candidates(
         self, *, bypass_cache: bool = False, now_utc: datetime | None = None
     ) -> list[EventCandidate]:
-        payload = await self.http.get_json(
-            WEB3_BOOSTER_API, bypass_cache=bypass_cache, raise_on_error=True
-        )
+        try:
+            payload = await self.http.get_json(
+                WEB3_BOOSTER_API, bypass_cache=bypass_cache, raise_on_error=True
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.last_source_status["web3_booster"] = {
+                "ok": False,
+                "status": "failed",
+                "count": 0,
+                "error": str(exc)[:180],
+            }
+            raise
         if not payload or not isinstance(payload.get("data"), (list, dict)):
+            self.last_source_status["web3_booster"] = {
+                "ok": True,
+                "status": "ok",
+                "count": 0,
+                "error": None,
+            }
             return []
         items = (
             payload["data"]
