@@ -33,7 +33,6 @@ MAX_SUB_MONTHS = 12
 MIN_SUB_DAYS = 30
 MAX_SUB_DAYS = 365
 DAYS_PER_MONTH = 30
-DEFAULT_MONTHLY_FEE_USDT = Decimal("5")
 MIN_CHANNEL_ADMIN_SUBS = 5000
 
 # Payment verification window (~2 minutes + small block-time tolerance) & per-user rate limit
@@ -193,15 +192,17 @@ class SubscriptionService:
             if now - ts < self._cache_ttl:
                 return dict(data)
         raw = await self.db.get_all_premium_settings() if hasattr(self.db, "get_all_premium_settings") else {}
-        fee_raw = raw.get("monthly_fee_usdt", str(DEFAULT_MONTHLY_FEE_USDT))
-        try:
-            fee_dec = Decimal(str(fee_raw))
-            if fee_dec <= 0:
-                fee_dec = DEFAULT_MONTHLY_FEE_USDT
-        except (InvalidOperation, TypeError, ValueError):
-            fee_dec = DEFAULT_MONTHLY_FEE_USDT
+        fee_raw = raw.get("monthly_fee_usdt", "")
+        fee_dec: Decimal | None = None
+        if str(fee_raw or "").strip():
+            try:
+                parsed_fee = Decimal(str(fee_raw).strip())
+                if parsed_fee > 0:
+                    fee_dec = parsed_fee
+            except (InvalidOperation, TypeError, ValueError):
+                fee_dec = None
         out = {
-            "monthly_fee_usdt": format_usdt_decimal(fee_dec),
+            "monthly_fee_usdt": format_usdt_decimal(fee_dec) if fee_dec is not None else "",
             "monthly_fee_decimal": fee_dec,
             "payment_wallet": str(raw.get("payment_wallet") or "").strip(),
             "support_usernames": normalize_support_usernames(raw.get("support_usernames") or []),
@@ -306,7 +307,9 @@ class SubscriptionService:
     ) -> dict[str, Any]:
         """Compute exact required USDT amount (fee x duration, zero hidden charges)."""
         cfg = await self.get_settings()
-        monthly_fee: Decimal = cfg["monthly_fee_decimal"]
+        monthly_fee: Decimal | None = cfg["monthly_fee_decimal"]
+        if monthly_fee is None:
+            raise ValueError("fee_not_configured")
 
         if days is not None:
             d = int(days)
@@ -876,6 +879,13 @@ class PaymentVerifyService:
         try:
             quote = await self.subs.quote_subscription(months=months, days=days)
         except ValueError as exc:
+            if "fee_not_configured" in str(exc):
+                return PaymentVerifyOutcome(
+                    ok=False,
+                    code="fee_not_configured",
+                    message_en="Monthly subscription fee has not been set by the owner yet. Please check back shortly.",
+                    message_bn="ওনার এখনো মাসিক সাবস্ক্রিপশন ফি সেট করেননি। অনুগ্রহ করে একটু পরে আবার চেষ্টা করুন।",
+                )
             return PaymentVerifyOutcome(
                 ok=False,
                 code="invalid_duration",

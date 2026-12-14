@@ -10,8 +10,9 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, unquote
 
+from bot.config import BOT_VERSION, WEBAPP_BUILD_DATE
 from bot.formatting import ensure_utc, format_dhaka_event_datetime
 from bot.i18n import normalize_lang
 from bot.services.subscription import (
@@ -30,6 +31,27 @@ DEFAULT_INIT_DATA_MAX_AGE_SECONDS = 86_400  # 24 hours
 MAX_WEBAPP_BODY_BYTES = 32_768
 
 
+def _best_effort_diag_user_id(init_data: str) -> int | None:
+    """Extract numeric Telegram user_id strictly for safe diagnostic logging (never trusted)."""
+    try:
+        raw = (init_data or "").strip().lstrip("?#")
+        if not raw:
+            return None
+        if "user=" not in raw and ("%3d" in raw.lower() or "%26" in raw.lower()):
+            raw = unquote(raw)
+        for k, v in parse_qsl(raw, keep_blank_values=True):
+            if k == "user" and v:
+                obj = json.loads(v)
+                if isinstance(obj, dict):
+                    uid = obj.get("id")
+                    if isinstance(uid, int) and not isinstance(uid, bool) and uid > 0:
+                        return int(uid)
+                break
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
 def validate_telegram_init_data(
     init_data: str,
     bot_token: str,
@@ -39,27 +61,34 @@ def validate_telegram_init_data(
 ) -> dict[str, Any]:
     """Validate Telegram Web App initData using official HMAC-SHA256 verification.
 
-    Never trusts client-supplied user_id or role; raises ValueError on any tampering or expiry.
+    Never trusts client-supplied user_id or role; raises ValueError(reason_code) on any
+    tampering or expiry using structured reason codes:
+      no_init_data | bad_hash | expired_auth_date | bad_user_json | missing_user_id.
+    Never logs bot_token, raw initData, or signature hashes.
     """
-    raw = (init_data or "").strip()
+    raw = (init_data or "").strip().lstrip("?#")
     token = (bot_token or "").strip()
     if not raw or not token:
-        raise ValueError("missing_init_data")
+        raise ValueError("no_init_data")
+
+    # Handle once-encoded initData (e.g. extracted from #tgWebAppData=... URL hash)
+    if "hash=" not in raw and ("%3d" in raw.lower() or "%26" in raw.lower()):
+        raw = unquote(raw)
 
     pairs = parse_qsl(raw, keep_blank_values=True)
     if not pairs:
-        raise ValueError("empty_init_data")
+        raise ValueError("no_init_data")
 
     data_map: dict[str, str] = {}
     received_hash = ""
     for k, v in pairs:
         if k == "hash":
-            received_hash = v
+            received_hash = v.strip()
         else:
             data_map[k] = v
 
     if not received_hash or len(received_hash) != 64:
-        raise ValueError("missing_hash")
+        raise ValueError("bad_hash")
 
     # Official Telegram WebApp HMAC: secret_key = HMAC_SHA256("WebAppData", bot_token)
     data_check_string = "\n".join(f"{k}={data_map[k]}" for k in sorted(data_map.keys()))
@@ -69,31 +98,34 @@ def validate_telegram_init_data(
     ).hexdigest()
 
     if not hmac.compare_digest(expected_hash.lower(), received_hash.lower()):
-        raise ValueError("invalid_hash")
+        raise ValueError("bad_hash")
 
-    # Freshness check on auth_date
+    # Freshness check on auth_date (24h window + 300s clock-skew tolerance)
     auth_date_raw = data_map.get("auth_date")
     if not auth_date_raw or not auth_date_raw.isdigit():
-        raise ValueError("invalid_auth_date")
+        raise ValueError("expired_auth_date")
     auth_ts = int(auth_date_raw)
     cur_ts = float(now_ts) if now_ts is not None else time.time()
     if max_age_seconds > 0 and (cur_ts - auth_ts) > max_age_seconds:
-        raise ValueError("expired_init_data")
+        raise ValueError("expired_auth_date")
     if (auth_ts - cur_ts) > 300:
-        raise ValueError("future_auth_date")
+        raise ValueError("expired_auth_date")
 
     user_raw = data_map.get("user")
     if not user_raw:
-        raise ValueError("missing_user")
+        raise ValueError("bad_user_json")
     try:
         user_obj = json.loads(user_raw)
     except json.JSONDecodeError as exc:
-        raise ValueError("invalid_user_json") from exc
-    if not isinstance(user_obj, dict) or not isinstance(user_obj.get("id"), int) or user_obj["id"] <= 0:
-        raise ValueError("invalid_user_id")
+        raise ValueError("bad_user_json") from exc
+    if not isinstance(user_obj, dict):
+        raise ValueError("bad_user_json")
+    raw_uid = user_obj.get("id")
+    if isinstance(raw_uid, bool) or not isinstance(raw_uid, int) or raw_uid <= 0:
+        raise ValueError("missing_user_id")
 
     return {
-        "user_id": int(user_obj["id"]),
+        "user_id": int(raw_uid),
         "username": str(user_obj.get("username") or "").strip() or None,
         "first_name": str(user_obj.get("first_name") or "").strip(),
         "language_code": str(user_obj.get("language_code") or "").strip().lower(),
@@ -225,29 +257,31 @@ class WebAppRouter:
                 "id": "monthly",
                 "months": 1,
                 "days": 30,
-                "amount_usdt": format_usdt_decimal(fee_dec),
+                "amount_usdt": format_usdt_decimal(fee_dec) if fee_dec is not None else None,
             },
             {
                 "id": "quarterly",
                 "months": 3,
                 "days": 90,
-                "amount_usdt": format_usdt_decimal(fee_dec * 3),
+                "amount_usdt": format_usdt_decimal(fee_dec * 3) if fee_dec is not None else None,
             },
             {
                 "id": "biannual",
                 "months": 6,
                 "days": 180,
-                "amount_usdt": format_usdt_decimal(fee_dec * 6),
+                "amount_usdt": format_usdt_decimal(fee_dec * 6) if fee_dec is not None else None,
             },
             {
                 "id": "yearly",
                 "months": 12,
                 "days": 365,
-                "amount_usdt": format_usdt_decimal(fee_dec * 12),
+                "amount_usdt": format_usdt_decimal(fee_dec * 12) if fee_dec is not None else None,
             },
         ]
         return {
             "ok": True,
+            "version": BOT_VERSION,
+            "build_date": WEBAPP_BUILD_DATE,
             "user": {
                 "user_id": uid,
                 "username": tg_auth.get("username") or (u_row or {}).get("username"),
@@ -310,7 +344,9 @@ class WebAppRouter:
                 "text/html; charset=utf-8",
                 data,
                 {
-                    "Cache-Control": "no-cache",
+                    "Cache-Control": "no-cache, no-store, must-revalidate",
+                    "Pragma": "no-cache",
+                    "Expires": "0",
                     "X-Content-Type-Options": "nosniff",
                     "Referrer-Policy": "no-referrer",
                 },
@@ -329,12 +365,14 @@ class WebAppRouter:
                 "image/png",
                 data,
                 {
-                    "Cache-Control": "public, max-age=86400",
+                    "Cache-Control": "no-cache, no-store, must-revalidate",
+                    "Pragma": "no-cache",
+                    "Expires": "0",
                     "X-Content-Type-Options": "nosniff",
                 },
             )
 
-        if not clean_path.startswith("/api/webapp"):
+        if not (clean_path == "/api/me" or clean_path.startswith("/api/webapp")):
             return _json_response(404, "Not Found", {"error": "not_found"})
 
         payload: dict[str, Any] = {}
@@ -346,19 +384,49 @@ class WebAppRouter:
             except (UnicodeDecodeError, json.JSONDecodeError):
                 return _json_response(400, "Bad Request", {"ok": False, "error": "invalid_json"})
 
-        # Authenticate EVERY /api/webapp/* endpoint via Telegram initData HMAC-SHA256
+        # Authenticate EVERY /api/me & /api/webapp/* endpoint via Telegram initData HMAC-SHA256
+        raw_init_for_diag = headers.get("x-telegram-init-data") or str(
+            payload.get("init_data") or payload.get("initData") or ""
+        )
         try:
             tg_auth, role = await self._authenticate(headers, payload)
         except ValueError as exc:
-            return _json_response(401, "Unauthorized", {"ok": False, "error": str(exc)})
+            reason_code = str(exc) or "bad_hash"
+            diag_uid = _best_effort_diag_user_id(raw_init_for_diag)
+            # Structured auth log — NEVER logs BOT_TOKEN, raw initData, or signature hash!
+            logger.warning(
+                "WebApp auth reason=%s user_id=%s role=none path=%s",
+                reason_code,
+                diag_uid,
+                clean_path,
+            )
+            return _json_response(
+                401,
+                "Unauthorized",
+                {"ok": False, "error": reason_code, "reason": reason_code},
+            )
 
         uid = tg_auth["user_id"]
+        logger.info(
+            "WebApp auth reason=ok user_id=%s role=%s path=%s",
+            uid,
+            role,
+            clean_path,
+        )
 
-        # 2. Public authenticated user endpoints
-        if clean_path in ("/api/webapp/auth", "/api/webapp/status"):
+        # 2. Public authenticated user endpoints (/api/me, /api/webapp/me, /api/webapp/auth, /api/webapp/status)
+        if clean_path in ("/api/me", "/api/webapp/me", "/api/webapp/auth", "/api/webapp/status"):
             if m not in ("GET", "POST"):
                 return _json_response(405, "Method Not Allowed", {"ok": False, "error": "method_not_allowed"})
-            return _json_response(200, "OK", await self._build_user_bootstrap(tg_auth, role))
+            try:
+                return _json_response(200, "OK", await self._build_user_bootstrap(tg_auth, role))
+            except Exception as exc:  # noqa: BLE001
+                err_low = str(exc).lower()
+                if "does not exist" in err_low or "undefinedtable" in type(exc).__name__.lower():
+                    logger.error("WebApp bootstrap failed: premium DB tables missing (re-run db/schema.sql)")
+                    return _json_response(503, "Service Unavailable", {"ok": False, "error": "schema_not_migrated"})
+                logger.warning("WebApp bootstrap error: %s", type(exc).__name__)
+                return _json_response(500, "Internal Server Error", {"ok": False, "error": "bootstrap_error"})
 
         if clean_path == "/api/webapp/quote" and m == "POST":
             try:
@@ -477,6 +545,8 @@ class WebAppRouter:
                     {
                         "ok": True,
                         "role": role,
+                        "version": BOT_VERSION,
+                        "build_date": WEBAPP_BUILD_DATE,
                         "stats": {
                             "total_premium_users": len(subs_list),
                             "active_count": len(active_rows),

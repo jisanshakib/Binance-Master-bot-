@@ -21,6 +21,7 @@ HEALTH_PATHS = frozenset({"/healthz", "/health", "/"})
 DEFAULT_HEALTH_CACHE_TTL = 30.0
 DB_REFRESH_TIMEOUT_SECONDS = 3.0
 MAX_REQUEST_BYTES = 4096
+MAX_WEBAPP_HEADER_BYTES = 16_384
 MAX_CONCURRENT_CONNECTIONS = 32
 READ_TIMEOUT_SECONDS = 5.0
 
@@ -208,7 +209,7 @@ class HealthServer:
             self._handle_connection,
             host=self.host,
             port=self.port,
-            limit=MAX_REQUEST_BYTES,
+            limit=MAX_WEBAPP_HEADER_BYTES,
         )
         sockets = self._server.sockets or []
         self.bound_port = sockets[0].getsockname()[1] if sockets else self.port
@@ -241,7 +242,12 @@ class HealthServer:
                         reader.readuntil(b"\r\n\r\n"),
                         timeout=READ_TIMEOUT_SECONDS,
                     )
-                    if len(raw) > MAX_REQUEST_BYTES:
+                    header_cap = (
+                        MAX_WEBAPP_HEADER_BYTES
+                        if self.webapp_router is not None
+                        else MAX_REQUEST_BYTES
+                    )
+                    if len(raw) > header_cap:
                         await self._write_response(
                             writer, 413, "Payload Too Large", b'{"error":"payload_too_large"}', head=False
                         )
@@ -269,10 +275,11 @@ class HealthServer:
                 else:
                     path, query = target, ""
 
-                # Route /webapp and /api/webapp/* to pluggable WebAppRouter when attached
+                # Route /webapp, /api/me, and /api/webapp/* to pluggable WebAppRouter when attached
                 if self.webapp_router is not None and (
                     path == "/webapp"
                     or path.startswith("/webapp/")
+                    or path == "/api/me"
                     or path.startswith("/api/webapp")
                 ):
                     req_headers: dict[str, str] = {}

@@ -1,7 +1,7 @@
 -- ============================================================================
 -- Binance Events Telegram Bot — ONE Complete Database SQL File (db/schema.sql)
 -- ============================================================================
--- Schema Version : 2.0.0
+-- Schema Version : 2.0.1
 -- Last Updated   : 2026-12-14 (baseline 2026-12-13)
 --
 -- WHAT THIS FILE IS (Simple Guide):
@@ -575,11 +575,13 @@ WHERE s_pre.key = 'pre_tge'
   AND lower(d_en.title) NOT LIKE '%booster%';
 
 -- ============================================================================
--- SECTION 5: BME PREMIUM SUBSCRIPTION SYSTEM (v2.0.0 — Idempotent)
+-- SECTION 5: BME PREMIUM SUBSCRIPTION SYSTEM (v2.0.1 — Idempotent & Live-Safe)
+-- Creates/alters tables BEFORE attaching FKs guarded via information_schema +
+-- pg_constraint DO blocks so both fresh DBs and existing live DBs run cleanly.
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS public.subscriptions (
-    user_id                 BIGINT PRIMARY KEY REFERENCES public.users(user_id) ON DELETE CASCADE,
+    user_id                 BIGINT PRIMARY KEY,
     plan                    TEXT NOT NULL DEFAULT 'monthly',
     starts_at               TIMESTAMPTZ NOT NULL DEFAULT now(),
     expires_at              TIMESTAMPTZ,
@@ -598,7 +600,7 @@ CREATE TABLE IF NOT EXISTS public.subscriptions (
 CREATE TABLE IF NOT EXISTS public.payments (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     tx_hash         TEXT NOT NULL UNIQUE,
-    user_id         BIGINT NOT NULL REFERENCES public.users(user_id) ON DELETE CASCADE,
+    user_id         BIGINT NOT NULL,
     plan_months     INTEGER NOT NULL DEFAULT 1,
     days_granted    INTEGER NOT NULL DEFAULT 30,
     required_amount NUMERIC(20, 6) NOT NULL,
@@ -615,7 +617,7 @@ CREATE TABLE IF NOT EXISTS public.payments (
 
 CREATE TABLE IF NOT EXISTS public.channel_admin_applications (
     id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    user_id      BIGINT NOT NULL REFERENCES public.users(user_id) ON DELETE CASCADE,
+    user_id      BIGINT NOT NULL,
     username     TEXT NOT NULL,
     channel_link TEXT NOT NULL,
     subs         INTEGER NOT NULL DEFAULT 0 CHECK (subs >= 0),
@@ -641,6 +643,56 @@ CREATE TABLE IF NOT EXISTS public.feature_flags (
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- Guarded idempotent FK attachment (verifies referenced public.users column exists first)
+DO $$
+DECLARE
+    users_pk_col TEXT;
+BEGIN
+    SELECT c.column_name
+    INTO users_pk_col
+    FROM information_schema.columns c
+    WHERE c.table_schema = 'public'
+      AND c.table_name = 'users'
+      AND c.column_name IN ('id', 'user_id')
+    ORDER BY CASE c.column_name WHEN 'id' THEN 0 ELSE 1 END
+    LIMIT 1;
+
+    IF users_pk_col IS NOT NULL THEN
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conrelid = 'public.subscriptions'::regclass
+              AND contype = 'f'
+        ) THEN
+            EXECUTE format(
+                'ALTER TABLE public.subscriptions ADD CONSTRAINT subscriptions_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(%I) ON DELETE CASCADE',
+                users_pk_col
+            );
+        END IF;
+
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conrelid = 'public.payments'::regclass
+              AND contype = 'f'
+        ) THEN
+            EXECUTE format(
+                'ALTER TABLE public.payments ADD CONSTRAINT payments_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(%I) ON DELETE CASCADE',
+                users_pk_col
+            );
+        END IF;
+
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conrelid = 'public.channel_admin_applications'::regclass
+              AND contype = 'f'
+        ) THEN
+            EXECUTE format(
+                'ALTER TABLE public.channel_admin_applications ADD CONSTRAINT channel_admin_applications_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(%I) ON DELETE CASCADE',
+                users_pk_col
+            );
+        END IF;
+    END IF;
+END $$;
+
 CREATE INDEX IF NOT EXISTS idx_subscriptions_status_expires
     ON public.subscriptions (status, expires_at)
     WHERE unlimited = false;
@@ -654,15 +706,22 @@ CREATE INDEX IF NOT EXISTS idx_channel_apps_status_created
 CREATE INDEX IF NOT EXISTS idx_channel_apps_user_created
     ON public.channel_admin_applications (user_id, created_at DESC);
 
--- Idempotent default premium settings (never overwrites owner-configured values)
+-- Idempotent default premium settings (monthly_fee_usdt stays empty until owner sets it!)
 INSERT INTO public.premium_settings (key, value_json) VALUES
-    ('monthly_fee_usdt', '{"value": "5"}'::jsonb),
+    ('monthly_fee_usdt', '{"value": ""}'::jsonb),
     ('payment_wallet',   '{"value": ""}'::jsonb),
     ('support_usernames','{"value": []}'::jsonb),
     ('min_months',       '{"value": 1}'::jsonb),
     ('max_months',       '{"value": 12}'::jsonb),
     ('min_channel_subs', '{"value": 5000}'::jsonb)
 ON CONFLICT (key) DO NOTHING;
+
+-- Clear legacy v2.0.0 auto-seeded '5' ONLY if never explicitly set by an owner/admin
+UPDATE public.premium_settings
+SET value_json = '{"value": ""}'::jsonb
+WHERE key = 'monthly_fee_usdt'
+  AND updated_by IS NULL
+  AND value_json = '{"value": "5"}'::jsonb;
 
 -- Idempotent default feature flags (owner alone can flip free vs premium anytime)
 INSERT INTO public.feature_flags (feature, is_free) VALUES

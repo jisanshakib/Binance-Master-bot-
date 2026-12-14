@@ -3159,9 +3159,9 @@ class Database:
             # Ensure user row exists for FK integrity (e.g. admin adding user by Telegram ID before /start)
             await conn.execute(
                 """
-                INSERT INTO users (user_id, username)
+                INSERT INTO users (id, username)
                 VALUES (%s, NULL)
-                ON CONFLICT (user_id) DO NOTHING
+                ON CONFLICT (id) DO NOTHING
                 """,
                 (uid,),
             )
@@ -3250,7 +3250,7 @@ class Database:
                 """
                 SELECT s.*, u.username, u.language
                 FROM subscriptions s
-                LEFT JOIN users u ON u.user_id = s.user_id
+                LEFT JOIN users u ON u.id = s.user_id
                 ORDER BY
                     CASE s.status WHEN 'active' THEN 0 ELSE 1 END,
                     s.unlimited DESC,
@@ -3272,7 +3272,7 @@ class Database:
                 """
                 SELECT s.*, u.username, u.language
                 FROM subscriptions s
-                LEFT JOIN users u ON u.user_id = s.user_id
+                LEFT JOIN users u ON u.id = s.user_id
                 WHERE s.status = 'active'
                   AND s.unlimited = false
                   AND s.expires_at IS NOT NULL
@@ -3291,7 +3291,7 @@ class Database:
                 """
                 SELECT s.*, u.username, u.language
                 FROM subscriptions s
-                LEFT JOIN users u ON u.user_id = s.user_id
+                LEFT JOIN users u ON u.id = s.user_id
                 WHERE s.status = 'active'
                   AND s.unlimited = false
                   AND s.expires_at IS NOT NULL
@@ -3336,7 +3336,7 @@ class Database:
         uid = int(user_id)
         async with self._tx() as conn:
             await conn.execute(
-                "INSERT INTO users (user_id, username) VALUES (%s, NULL) ON CONFLICT (user_id) DO NOTHING",
+                "INSERT INTO users (id, username) VALUES (%s, NULL) ON CONFLICT (id) DO NOTHING",
                 (uid,),
             )
             cur_p = await conn.execute(
@@ -3400,7 +3400,7 @@ class Database:
                 """
                 SELECT p.*, u.username
                 FROM payments p
-                LEFT JOIN users u ON u.user_id = p.user_id
+                LEFT JOIN users u ON u.id = p.user_id
                 ORDER BY p.verified_at DESC
                 LIMIT %s
                 """,
@@ -3420,7 +3420,7 @@ class Database:
         uid = int(user_id)
         async with self._tx() as conn:
             await conn.execute(
-                "INSERT INTO users (user_id, username) VALUES (%s, %s) ON CONFLICT (user_id) DO NOTHING",
+                "INSERT INTO users (id, username) VALUES (%s, %s) ON CONFLICT (id) DO NOTHING",
                 (uid, username.lstrip("@") or None),
             )
             cur = await conn.execute(

@@ -120,7 +120,7 @@ class InMemoryStore:
         self.payments: dict[str, dict[str, Any]] = {}
         self.channel_admin_applications: dict[str, dict[str, Any]] = {}
         self.premium_settings: dict[str, Any] = {
-            "monthly_fee_usdt": "5",
+            "monthly_fee_usdt": "",
             "payment_wallet": "",
             "support_usernames": [],
             "min_months": 1,

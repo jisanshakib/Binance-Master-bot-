@@ -12,7 +12,8 @@ from urllib.parse import parse_qs, unquote, urlparse
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-BOT_VERSION = "2.0.0"
+BOT_VERSION = "2.0.1"
+WEBAPP_BUILD_DATE = "2026-12-15"
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_LEADERBOARD_PROBE_SECONDS = 300
 MIN_LEADERBOARD_PROBE_SECONDS = 120

@@ -390,9 +390,9 @@ async def test_v200_permissions_unlimited_owner_only_channel_admin_flow_and_live
     old_init = _make_init_data(OWNER_ID, auth_date=int(time.time()) - 90_000)
 
     assert validate_telegram_init_data(good_owner, TEST_BOT_TOKEN)["user_id"] == OWNER_ID
-    with pytest.raises(ValueError, match="invalid_hash"):
+    with pytest.raises(ValueError, match="bad_hash"):
         validate_telegram_init_data(bad_hash, TEST_BOT_TOKEN)
-    with pytest.raises(ValueError, match="expired_init_data"):
+    with pytest.raises(ValueError, match="expired_auth_date"):
         validate_telegram_init_data(old_init, TEST_BOT_TOKEN)
 
     # 2. Start real HealthServer with WebAppRouter on ephemeral localhost port & test live HTTP!
@@ -402,13 +402,15 @@ async def test_v200_permissions_unlimited_owner_only_channel_admin_flow_and_live
         async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=5.0) as client:
             # Health endpoint untouched
             r_h = await client.get("/healthz")
-            assert r_h.status_code == 200 and r_h.json()["version"] == "2.0.0"
+            assert r_h.status_code == 200 and r_h.json()["version"] == "2.0.1"
 
-            # Static Web App HTML + transparent BME logo PNG served cleanly
+            # Static Web App HTML + transparent BME logo PNG served cleanly with no-cache headers
             r_html = await client.get("/webapp")
             assert r_html.status_code == 200 and "Binance Master Event" in r_html.text and "bmeDotWave" in r_html.text
+            assert "no-cache" in r_html.headers.get("cache-control", "").lower()
             r_png = await client.get("/webapp/bme_logo.png")
             assert r_png.status_code == 200 and r_png.content[:4] == b"\x89PNG"
+            assert "no-cache" in r_png.headers.get("cache-control", "").lower()
 
             # Unauthenticated / tampered API rejected (401)
             r_401 = await client.post("/api/webapp/auth", headers={"X-Telegram-Init-Data": bad_hash})
@@ -488,11 +490,11 @@ async def test_v200_permissions_unlimited_owner_only_channel_admin_flow_and_live
 
 
 def test_v200_schema_sql_contains_all_premium_tables_and_version() -> None:
-    """Confirm single idempotent db/schema.sql includes all 5 premium tables + tx_hash UNIQUE + v2.0.0."""
-    assert BOT_VERSION == "2.0.0"
-    assert HealthState().build_payload()["version"] == "2.0.0"
+    """Confirm single idempotent db/schema.sql includes all 5 premium tables + tx_hash UNIQUE + v2.0.1."""
+    assert BOT_VERSION == "2.0.1"
+    assert HealthState().build_payload()["version"] == "2.0.1"
     sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 2.0.0" in sql[:400]
+    assert "Schema Version : 2.0.1" in sql[:400]
     for tbl in (
         "public.subscriptions",
         "public.payments",
@@ -502,6 +504,7 @@ def test_v200_schema_sql_contains_all_premium_tables_and_version() -> None:
     ):
         assert f"CREATE TABLE IF NOT EXISTS {tbl}" in sql
     assert "tx_hash         TEXT NOT NULL UNIQUE" in sql
+    assert "'monthly_fee_usdt', '{\"value\": \"\"}'" in sql
     # Config rollout defaults
     s = Settings(
         bot_token=TEST_BOT_TOKEN,
@@ -510,3 +513,236 @@ def test_v200_schema_sql_contains_all_premium_tables_and_version() -> None:
     )
     assert s.premium_enabled is False
     assert s.webapp_url == ""
+
+
+@pytest.mark.asyncio
+async def test_v201_real_initdata_large_headers_api_me_roles_and_unset_fee_placeholder() -> None:
+    """v2.0.1:
+    1. Real Telegram Bot API 8.0+ initData (with signature + photo_url + >5KB proxy headers) succeeds (no 431!).
+    2. Single-encoded initData (from #tgWebAppData= hash) validates cleanly.
+    3. /api/webapp/me & /api/me return exact server-side role (owner / admin / public).
+    4. Fee is settings-only (empty placeholder until owner sets it; never hardcoded 5 USDT!).
+    """
+    from urllib.parse import quote
+
+    db = InMemoryDatabase()
+    await db.ensure_owner(OWNER_ID)
+    await db.add_admin(OWNER_ID, ADMIN_ID, "admin_bme")
+
+    sub_svc = SubscriptionService(db=db, premium_enabled=True, owner_telegram_id=OWNER_ID)
+    verifier = PaymentVerifyService(db, sub_svc, rpc_call=_make_mock_rpc())
+    router = WebAppRouter(
+        db=db,
+        bot_token=TEST_BOT_TOKEN,
+        owner_telegram_id=OWNER_ID,
+        subscription_service=sub_svc,
+        payment_verifier=verifier,
+    )
+
+    ad = int(time.time())
+    user_json = json.dumps(
+        {
+            "id": OWNER_ID,
+            "first_name": "BME Owner",
+            "username": "bme_owner",
+            "language_code": "en",
+            "allows_write_to_pm": True,
+            "photo_url": "https://t.me/i/userpic/320/example_photo_url_long_token.svg",
+        },
+        separators=(",", ":"),
+    )
+    fields = {
+        "auth_date": str(ad),
+        "chat_instance": "-1234567890123456789",
+        "chat_type": "private",
+        "signature": "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-SignatureEd25519Payload",
+        "user": user_json,
+    }
+    dcs = "\n".join(f"{k}={fields[k]}" for k in sorted(fields))
+    secret = hmac.new(b"WebAppData", TEST_BOT_TOKEN.encode("utf-8"), hashlib.sha256).digest()
+    fields["hash"] = hmac.new(secret, dcs.encode("utf-8"), hashlib.sha256).hexdigest()
+    real_owner_init = urlencode(fields)
+
+    assert validate_telegram_init_data(quote(real_owner_init, safe=""), TEST_BOT_TOKEN)["user_id"] == OWNER_ID
+
+    server = HealthServer(HealthState(db=db), host="127.0.0.1", port=0, webapp_router=router)
+    port = await server.start()
+    try:
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=5.0) as client:
+            proxy_headers = {
+                "X-Telegram-Init-Data": real_owner_init,
+                "X-Forwarded-For": "203.0.113.10",
+                "X-Proxy-Trace-Pad-1": "a" * 2000,
+                "X-Proxy-Trace-Pad-2": "b" * 2000,
+            }
+            r_me = await client.post("/api/webapp/auth", headers=proxy_headers, json={})
+            assert r_me.status_code == 200
+            me_data = r_me.json()
+            assert me_data["ok"] is True
+            assert me_data["version"] == "2.0.1"
+            assert me_data["build_date"] == "2026-12-15"
+            assert me_data["user"]["role"] == "owner"
+            assert me_data["public_config"]["monthly_fee_usdt"] == ""
+            assert me_data["public_config"]["payment_wallet"] == ""
+            assert all(p["amount_usdt"] is None for p in me_data["plans"])
+
+            # All structured auth reason codes (section 3.5)
+            def _sign_fields(fmap: dict[str, str]) -> str:
+                d = "\n".join(f"{k}={fmap[k]}" for k in sorted(fmap))
+                s = hmac.new(b"WebAppData", TEST_BOT_TOKEN.encode("utf-8"), hashlib.sha256).digest()
+                out = dict(fmap)
+                out["hash"] = hmac.new(s, d.encode("utf-8"), hashlib.sha256).hexdigest()
+                return urlencode(out)
+
+            r_empty = await client.post("/api/webapp/auth", json={})
+            assert r_empty.status_code == 401 and r_empty.json()["reason"] == "no_init_data"
+
+            r_bad_h = await client.post(
+                "/api/webapp/auth", headers={"X-Telegram-Init-Data": _make_init_data(OWNER_ID, tamper_hash=True)}
+            )
+            assert r_bad_h.status_code == 401 and r_bad_h.json()["reason"] == "bad_hash"
+
+            r_exp = await client.post(
+                "/api/webapp/auth",
+                headers={"X-Telegram-Init-Data": _make_init_data(OWNER_ID, auth_date=ad - 90_000)},
+            )
+            assert r_exp.status_code == 401 and r_exp.json()["reason"] == "expired_auth_date"
+
+            r_no_user = await client.post(
+                "/api/webapp/auth",
+                headers={"X-Telegram-Init-Data": _sign_fields({"auth_date": str(ad)})},
+            )
+            assert r_no_user.status_code == 401 and r_no_user.json()["reason"] == "bad_user_json"
+
+            r_no_uid = await client.post(
+                "/api/webapp/auth",
+                headers={"X-Telegram-Init-Data": _sign_fields({"auth_date": str(ad), "user": '{"username":"x"}'})},
+            )
+            assert r_no_uid.status_code == 401 and r_no_uid.json()["reason"] == "missing_user_id"
+
+            r_adm = await client.get("/api/me", headers={"X-Telegram-Init-Data": _make_init_data(ADMIN_ID)})
+            assert r_adm.status_code == 200 and r_adm.json()["user"]["role"] == "admin"
+
+            r_pub = await client.get("/api/me", headers={"X-Telegram-Init-Data": _make_init_data(USER_A)})
+            assert r_pub.status_code == 200 and r_pub.json()["user"]["role"] == "public"
+
+            # Fee unset -> payment rejected with fee_not_configured
+            r_pay_unset = await client.post(
+                "/api/webapp/payment/verify",
+                headers={"X-Telegram-Init-Data": _make_init_data(USER_A)},
+                json={"sender_wallet": SENDER_WALLET, "tx_hash": "0x" + "f" * 64, "months": 1},
+            )
+            assert r_pay_unset.status_code == 400 and r_pay_unset.json()["code"] == "fee_not_configured"
+
+            # Set fee (8.5 USDT), wallet STILL unset -> exact quotes for 1/3/6/12/custom, payment blocked (wallet_not_configured)!
+            r_set_fee = await client.post(
+                "/api/webapp/admin/settings",
+                headers={"X-Telegram-Init-Data": _make_init_data(ADMIN_ID)},
+                json={"monthly_fee_usdt": "8.5"},
+            )
+            assert r_set_fee.status_code == 200
+            for months_in, expected_amt in ((1, "8.5"), (3, "25.5"), (6, "51"), (12, "102"), (4, "34")):
+                rq = await client.post(
+                    "/api/webapp/quote",
+                    headers={"X-Telegram-Init-Data": _make_init_data(USER_A)},
+                    json={"months": months_in},
+                )
+                assert rq.status_code == 200 and rq.json()["required_amount_usdt"] == expected_amt
+
+            r_pay_no_wal = await client.post(
+                "/api/webapp/payment/verify",
+                headers={"X-Telegram-Init-Data": _make_init_data(USER_A)},
+                json={"sender_wallet": SENDER_WALLET, "tx_hash": "0x" + "f" * 64, "months": 1},
+            )
+            assert r_pay_no_wal.status_code == 400 and r_pay_no_wal.json()["code"] == "wallet_not_configured"
+    finally:
+        await server.stop()
+
+
+def test_v201_no_preview_mock_or_fake_wallet_in_shipped_code() -> None:
+    """Section 2 & Acceptance #4: grep proof that zero fake wallet, fake support names,
+    preview mocks, or hardcoded 5 USDT defaults exist anywhere in shipped code."""
+    shipped_files = [
+        REPO_ROOT / "bot" / "webapp_static" / "index.html",
+        REPO_ROOT / "bot" / "webapp.py",
+        REPO_ROOT / "bot" / "services" / "subscription.py",
+    ]
+    forbidden = (
+        "0x742d",
+        "bme_support",
+        "bme_owner",
+        "loadPreviewMock",
+        "previewMode",
+        "DEFAULT_MONTHLY_FEE_USDT",
+    )
+    for fp in shipped_files:
+        text = fp.read_text(encoding="utf-8")
+        for needle in forbidden:
+            assert needle not in text, f"Forbidden token {needle!r} found in {fp.name}"
+
+
+def test_v201_schema_sql_fk_column_integrity_existing_and_fresh_db_and_db_py_joins() -> None:
+    """Guard against PostgreSQL 42703 (FK column does not exist) on both fresh & existing live DBs."""
+    import re
+
+    sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
+
+    # 1. Zero destructive SQL statements
+    sql_no_comments = "\n".join(
+        line for line in sql.splitlines() if not line.lstrip().startswith("--")
+    )
+    for bad_kw in ("DROP TABLE", "TRUNCATE ", "DELETE FROM"):
+        assert bad_kw not in sql_no_comments.upper()
+
+    # 2. Extract every CREATE TABLE public.<name> and its declared columns (in order)
+    table_cols: dict[str, set[str]] = {}
+    table_order: list[str] = []
+    create_re = re.compile(
+        r"CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+public\.([a-z_]+)\s*\((.*?)\);",
+        re.IGNORECASE | re.DOTALL,
+    )
+    for m in create_re.finditer(sql_no_comments):
+        tname = m.group(1).lower()
+        body = m.group(2)
+        cols: set[str] = set()
+        for raw_line in body.splitlines():
+            ln = raw_line.strip()
+            if not ln or ln.upper().startswith(("PRIMARY ", "UNIQUE ", "CHECK ", "CONSTRAINT ", "FOREIGN ")):
+                continue
+            cm = re.match(r"^([a-z_][a-z0-9_]*)\s+", ln, re.IGNORECASE)
+            if cm:
+                cols.add(cm.group(1).lower())
+        table_cols[tname] = cols
+        table_order.append(tname)
+
+    # Verify existing-schema fixture: public.users PK is `id`, NOT `user_id`
+    assert "id" in table_cols["users"]
+    assert "user_id" not in table_cols["users"]
+
+    # 3. Every inline REFERENCES public.<tbl>(<col>) must point to an ALREADY-CREATED table & existing column!
+    ref_re = re.compile(r"REFERENCES\s+public\.([a-z_]+)\s*\(\s*([a-z_]+)\s*\)", re.IGNORECASE)
+    for m in create_re.finditer(sql_no_comments):
+        src_tbl = m.group(1).lower()
+        for rm in ref_re.finditer(m.group(2)):
+            ref_tbl = rm.group(1).lower()
+            ref_col = rm.group(2).lower()
+            assert ref_tbl in table_cols, f"{src_tbl} references unknown table {ref_tbl}"
+            assert table_order.index(ref_tbl) <= table_order.index(src_tbl), (
+                f"{src_tbl} references {ref_tbl} before it is created"
+            )
+            assert ref_col in table_cols[ref_tbl], (
+                f"PostgreSQL 42703 bug: {src_tbl} references {ref_tbl}({ref_col}) which does not exist!"
+            )
+
+    # 4. Guarded DO $$ / information_schema / pg_constraint FK attachment for premium tables
+    assert "REFERENCES public.users(user_id)" not in sql
+    assert "information_schema.columns" in sql
+    assert "pg_constraint" in sql
+    for tbl in ("public.subscriptions", "public.payments", "public.channel_admin_applications"):
+        assert f"'{tbl}'::regclass" in sql
+
+    # 5. Also verify bot/db.py never queries nonexistent users.user_id column!
+    db_py = (REPO_ROOT / "bot" / "db.py").read_text(encoding="utf-8")
+    assert "u.user_id" not in db_py
+    assert "INSERT INTO users (user_id" not in db_py
+    assert "ON CONFLICT (user_id)" not in db_py.split("INSERT INTO users")[1].split("RETURNING")[0] if "INSERT INTO users" in db_py else True
