@@ -1,7 +1,7 @@
 -- ============================================================================
 -- Binance Events Telegram Bot — ONE Complete Database SQL File (db/schema.sql)
 -- ============================================================================
--- Schema Version : 2.0.5
+-- Schema Version : 2.0.7
 -- Last Updated   : 2026-12-15 (baseline 2026-12-13)
 --
 -- WHAT THIS FILE IS (Simple Guide):
@@ -31,6 +31,8 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 CREATE TABLE IF NOT EXISTS public.users (
     id bigint PRIMARY KEY,
     username text,
+    first_name text,
+    last_name text,
     language text CHECK (language IS NULL OR language IN ('bn', 'en')),
     notifications_on boolean NOT NULL DEFAULT true,
     sub_binance_internal boolean NOT NULL DEFAULT true,
@@ -277,6 +279,8 @@ CREATE TABLE IF NOT EXISTS public.ended_first_seen_markers (
 -- Ensure newer columns exist on existing live tables
 ALTER TABLE public.users
     ADD COLUMN IF NOT EXISTS username text,
+    ADD COLUMN IF NOT EXISTS first_name text,
+    ADD COLUMN IF NOT EXISTS last_name text,
     ADD COLUMN IF NOT EXISTS language text,
     ADD COLUMN IF NOT EXISTS notifications_on boolean NOT NULL DEFAULT true,
     ADD COLUMN IF NOT EXISTS sub_binance_internal boolean NOT NULL DEFAULT true,
@@ -577,7 +581,7 @@ WHERE s_pre.key = 'pre_tge'
   AND lower(d_en.title) NOT LIKE '%booster%';
 
 -- ============================================================================
--- SECTION 5: BME PREMIUM SUBSCRIPTION SYSTEM (v2.0.5 — Idempotent & Live-Safe)
+-- SECTION 5: BME PREMIUM SUBSCRIPTION SYSTEM (v2.0.7 — Idempotent & Live-Safe)
 -- Creates/alters tables BEFORE attaching FKs guarded via information_schema +
 -- pg_constraint DO blocks so both fresh DBs and existing live DBs run cleanly.
 -- ============================================================================
@@ -589,14 +593,29 @@ CREATE TABLE IF NOT EXISTS public.subscriptions (
     expires_at              TIMESTAMPTZ,
     unlimited               BOOLEAN NOT NULL DEFAULT false,
     source                  TEXT NOT NULL DEFAULT 'payment'
-                            CHECK (source IN ('payment', 'admin', 'owner', 'channel')),
+                            CHECK (source IN ('payment', 'admin', 'owner', 'channel', 'gift')),
     status                  TEXT NOT NULL DEFAULT 'active'
                             CHECK (status IN ('active', 'expired', 'cancelled')),
     renew_reminder_sent_for TIMESTAMPTZ,
     expiry_notified_for     TIMESTAMPTZ,
     granted_by              BIGINT,
+    cancelled_by            BIGINT,
+    cancelled_at            TIMESTAMPTZ,
+    cancel_reason           TEXT,
     note                    TEXT,
     updated_at              TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS public.premium_gift_log (
+    id                     UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    request_id             TEXT UNIQUE,
+    admin_id               BIGINT NOT NULL,
+    target_user_id         BIGINT NOT NULL,
+    days                   INTEGER NOT NULL CHECK (days >= 1 AND days <= 365),
+    old_expires_at         TIMESTAMPTZ,
+    new_expires_at         TIMESTAMPTZ NOT NULL,
+    notification_delivered BOOLEAN NOT NULL DEFAULT false,
+    created_at             TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 CREATE TABLE IF NOT EXISTS public.payments (
@@ -618,18 +637,84 @@ CREATE TABLE IF NOT EXISTS public.payments (
 );
 
 CREATE TABLE IF NOT EXISTS public.channel_admin_applications (
-    id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    user_id      BIGINT NOT NULL,
-    username     TEXT NOT NULL,
-    channel_link TEXT NOT NULL,
-    subs         INTEGER NOT NULL DEFAULT 0 CHECK (subs >= 0),
-    status       TEXT NOT NULL DEFAULT 'pending'
-                 CHECK (status IN ('pending', 'approved', 'rejected')),
-    review_note  TEXT,
-    reviewed_by  BIGINT,
-    reviewed_at  TIMESTAMPTZ,
-    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+    id                     UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id                BIGINT NOT NULL,
+    username               TEXT NOT NULL,
+    contact_username       TEXT,
+    channel_link           TEXT NOT NULL,
+    canonical_channel_key  TEXT,
+    subs                   INTEGER NOT NULL DEFAULT 0 CHECK (subs >= 0),
+    member_count_at_submit INTEGER,
+    checked_at             TIMESTAMPTZ,
+    status                 TEXT NOT NULL DEFAULT 'pending'
+                           CHECK (status IN ('pending', 'approved', 'rejected')),
+    review_note            TEXT,
+    reviewed_by            BIGINT,
+    reviewed_at            TIMESTAMPTZ,
+    released_by            BIGINT,
+    released_at            TIMESTAMPTZ,
+    is_legacy_duplicate    BOOLEAN NOT NULL DEFAULT false,
+    created_at             TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- Safe idempotent upgrades for existing live v2.0.0–v2.0.6 databases
+ALTER TABLE public.subscriptions
+    DROP CONSTRAINT IF EXISTS subscriptions_source_check;
+ALTER TABLE public.subscriptions
+    ADD CONSTRAINT subscriptions_source_check
+    CHECK (source IN ('payment', 'admin', 'owner', 'channel', 'gift'));
+ALTER TABLE public.subscriptions
+    ADD COLUMN IF NOT EXISTS cancelled_by BIGINT,
+    ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS cancel_reason TEXT;
+
+ALTER TABLE public.channel_admin_applications
+    ADD COLUMN IF NOT EXISTS contact_username TEXT,
+    ADD COLUMN IF NOT EXISTS canonical_channel_key TEXT,
+    ADD COLUMN IF NOT EXISTS member_count_at_submit INTEGER,
+    ADD COLUMN IF NOT EXISTS checked_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS released_by BIGINT,
+    ADD COLUMN IF NOT EXISTS released_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS is_legacy_duplicate BOOLEAN NOT NULL DEFAULT false;
+
+-- Backfill canonical_channel_key idempotently on pre-existing rows (lowercase public handle, no @)
+UPDATE public.channel_admin_applications
+SET canonical_channel_key = lower(
+        regexp_replace(
+            regexp_replace(
+                regexp_replace(
+                    split_part(btrim(channel_link), '?', 1),
+                    '^https?://(www\.)?(t\.me|telegram\.me)/', '', 'i'
+                ),
+                '^@+', ''
+            ),
+            '/.*$', ''
+        )
+    )
+WHERE canonical_channel_key IS NULL
+  AND channel_link IS NOT NULL
+  AND btrim(channel_link) <> ''
+  AND channel_link !~* '(t\.me|telegram\.me)/(\+|joinchat/)';
+
+-- Flag any pre-existing active duplicate rows without deleting or revoking existing grants,
+-- so the unique partial index installs cleanly and blocks ALL new duplicates at DB level.
+WITH ranked AS (
+    SELECT id,
+           ROW_NUMBER() OVER (
+               PARTITION BY canonical_channel_key
+               ORDER BY CASE status WHEN 'approved' THEN 0 ELSE 1 END, created_at ASC, id ASC
+           ) AS rn
+    FROM public.channel_admin_applications
+    WHERE canonical_channel_key IS NOT NULL
+      AND status IN ('pending', 'approved')
+      AND released_at IS NULL
+)
+UPDATE public.channel_admin_applications a
+SET is_legacy_duplicate = true
+FROM ranked r
+WHERE a.id = r.id
+  AND r.rn > 1
+  AND a.is_legacy_duplicate = false;
 
 CREATE TABLE IF NOT EXISTS public.premium_settings (
     key         TEXT PRIMARY KEY,
@@ -708,6 +793,23 @@ CREATE INDEX IF NOT EXISTS idx_channel_apps_status_created
 CREATE INDEX IF NOT EXISTS idx_channel_apps_user_created
     ON public.channel_admin_applications (user_id, created_at DESC);
 
+CREATE UNIQUE INDEX IF NOT EXISTS uq_channel_apps_canonical_active
+    ON public.channel_admin_applications (canonical_channel_key)
+    WHERE canonical_channel_key IS NOT NULL
+      AND status IN ('pending', 'approved')
+      AND released_at IS NULL
+      AND is_legacy_duplicate = false;
+
+CREATE INDEX IF NOT EXISTS idx_channel_apps_canonical_user_status
+    ON public.channel_admin_applications (canonical_channel_key, user_id, status, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_channel_apps_user_active
+    ON public.channel_admin_applications (user_id)
+    WHERE status IN ('pending', 'approved') AND released_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_premium_gift_log_target_created
+    ON public.premium_gift_log (target_user_id, created_at DESC);
+
 -- Idempotent default premium settings (monthly_fee_usdt stays empty until owner sets it!)
 INSERT INTO public.premium_settings (key, value_json) VALUES
     ('monthly_fee_usdt', '{"value": ""}'::jsonb),
@@ -715,12 +817,19 @@ INSERT INTO public.premium_settings (key, value_json) VALUES
     ('support_usernames', '{"value": []}'::jsonb),
     ('min_months', '{"value": 1}'::jsonb),
     ('max_months', '{"value": 12}'::jsonb),
-    ('min_channel_subs', '{"value": 5000}'::jsonb),
+    ('min_channel_subs', '{"value": 3000}'::jsonb),
     ('custom_plans', '{"value": []}'::jsonb),
     ('free_for_everyone', '{"value": false}'::jsonb),
     ('channel_admins_free_enabled', '{"value": true}'::jsonb),
     ('free_trial_enabled', '{"value": false}'::jsonb)
 ON CONFLICT (key) DO NOTHING;
+
+-- Migrate untouched default min_channel_subs from 5000 -> 3000 (v2.0.6)
+UPDATE public.premium_settings
+SET value_json = '{"value": 3000}'::jsonb
+WHERE key = 'min_channel_subs'
+  AND updated_by IS NULL
+  AND value_json = '{"value": 5000}'::jsonb;
 
 -- Clear legacy v2.0.0 auto-seeded '5' ONLY if never explicitly set by an owner/admin
 UPDATE public.premium_settings

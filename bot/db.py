@@ -380,8 +380,43 @@ class Database:
     # ------------------------------------------------------------------
     # Users
     # ------------------------------------------------------------------
-    async def upsert_user(self, user_id: int, username: str | None) -> dict[str, Any]:
+    async def upsert_user(
+        self,
+        user_id: int,
+        username: str | None,
+        *,
+        first_name: str | None = None,
+        last_name: str | None = None,
+    ) -> dict[str, Any]:
         clean_username = username.lstrip("@") if username else None
+        clean_fn = (first_name or "").strip() or None
+        clean_ln = (last_name or "").strip() or None
+        use_names = self._has_column("users", "first_name") and self._has_column("users", "last_name")
+        if use_names:
+            try:
+                async with self._tx() as conn:
+                    cur = await conn.execute(
+                        """
+                        INSERT INTO users (id, username, first_name, last_name, last_seen_at)
+                        VALUES (%s, %s, %s, %s, now())
+                        ON CONFLICT (id) DO UPDATE
+                        SET username = COALESCE(EXCLUDED.username, users.username),
+                            first_name = COALESCE(EXCLUDED.first_name, users.first_name),
+                            last_name = COALESCE(EXCLUDED.last_name, users.last_name),
+                            last_seen_at = now(),
+                            is_blocked = false
+                        RETURNING *
+                        """,
+                        (user_id, clean_username, clean_fn, clean_ln),
+                    )
+                    row = await cur.fetchone()
+                    return dict(row)
+            except Exception as exc:
+                if self._is_undefined_column_error(exc):
+                    self._record_missing_column("users", "first_name")
+                    self._record_missing_column("users", "last_name")
+                else:
+                    raise
         async with self._tx() as conn:
             cur = await conn.execute(
                 """
@@ -3221,20 +3256,46 @@ class Database:
         status: str,
         *,
         unlimited: bool | None = None,
+        expires_at: Any = _UNSET,
         expiry_notified_for: datetime | None = None,
         renew_reminder_sent_for: datetime | None = None,
+        cancelled_by: int | None = None,
+        cancelled_at: datetime | None = None,
+        cancel_reason: str | None = None,
+        note: str | None = None,
     ) -> dict[str, Any] | None:
         sets = ["status = %s", "updated_at = now()"]
         params: list[Any] = [status]
         if unlimited is not None:
             sets.append("unlimited = %s")
             params.append(bool(unlimited))
+        if expires_at is not _UNSET:
+            sets.append("expires_at = %s")
+            params.append(expires_at)
         if expiry_notified_for is not None:
             sets.append("expiry_notified_for = %s")
             params.append(expiry_notified_for)
         if renew_reminder_sent_for is not None:
             sets.append("renew_reminder_sent_for = %s")
             params.append(renew_reminder_sent_for)
+        if note is not None:
+            sets.append("note = %s")
+            params.append(note)
+        use_cancel_cols = (
+            self._has_column("subscriptions", "cancelled_by")
+            and self._has_column("subscriptions", "cancelled_at")
+            and self._has_column("subscriptions", "cancel_reason")
+        )
+        if use_cancel_cols:
+            if cancelled_by is not None:
+                sets.append("cancelled_by = %s")
+                params.append(int(cancelled_by))
+            if cancelled_at is not None:
+                sets.append("cancelled_at = %s")
+                params.append(cancelled_at)
+            if cancel_reason is not None:
+                sets.append("cancel_reason = %s")
+                params.append(cancel_reason)
         params.append(int(user_id))
         async with self._tx() as conn:
             cur = await conn.execute(
@@ -3470,23 +3531,334 @@ class Database:
         username: str,
         channel_link: str,
         subs: int,
+        contact_username: str | None = None,
+        canonical_channel_key: str | None = None,
+        member_count_at_submit: int | None = None,
+        checked_at: datetime | None = None,
     ) -> dict[str, Any]:
         uid = int(user_id)
+        eff_subs = int(member_count_at_submit if member_count_at_submit is not None else subs)
+        eff_checked = checked_at or datetime.now(timezone.utc)
+        clean_contact = (contact_username or "").strip().lstrip("@").lower() or None
+        clean_key = (canonical_channel_key or "").strip().lower() or None
         async with self._tx() as conn:
             await conn.execute(
                 "INSERT INTO users (id, username) VALUES (%s, %s) ON CONFLICT (id) DO NOTHING",
-                (uid, username.lstrip("@") or None),
+                (uid, (username or "").lstrip("@") or None),
             )
             cur = await conn.execute(
                 """
-                INSERT INTO channel_admin_applications (user_id, username, channel_link, subs, status)
-                VALUES (%s, %s, %s, %s, 'pending')
+                INSERT INTO channel_admin_applications (
+                    user_id, username, contact_username, channel_link, canonical_channel_key,
+                    subs, member_count_at_submit, checked_at, status
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'pending')
                 RETURNING *
                 """,
-                (uid, username.lstrip("@"), channel_link.strip(), int(subs)),
+                (
+                    uid,
+                    (username or "").lstrip("@"),
+                    clean_contact,
+                    channel_link.strip(),
+                    clean_key,
+                    eff_subs,
+                    eff_subs,
+                    eff_checked,
+                ),
             )
             row = await cur.fetchone()
             return dict(row)
+
+    async def get_active_channel_application_by_key(
+        self, canonical_channel_key: str, *, exclude_app_id: str | None = None
+    ) -> dict[str, Any] | None:
+        key = str(canonical_channel_key or "").strip().lower()
+        if not key:
+            return None
+        async with self._tx() as conn:
+            if exclude_app_id:
+                cur = await conn.execute(
+                    """
+                    SELECT * FROM channel_admin_applications
+                    WHERE canonical_channel_key = %s
+                      AND status IN ('pending', 'approved')
+                      AND released_at IS NULL
+                      AND id != %s::uuid
+                    ORDER BY created_at ASC
+                    LIMIT 1
+                    """,
+                    (key, _to_uuid_str(exclude_app_id)),
+                )
+            else:
+                cur = await conn.execute(
+                    """
+                    SELECT * FROM channel_admin_applications
+                    WHERE canonical_channel_key = %s
+                      AND status IN ('pending', 'approved')
+                      AND released_at IS NULL
+                    ORDER BY created_at ASC
+                    LIMIT 1
+                    """,
+                    (key,),
+                )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def get_latest_rejected_channel_application(
+        self, user_id: int, canonical_channel_key: str
+    ) -> dict[str, Any] | None:
+        key = str(canonical_channel_key or "").strip().lower()
+        if not key:
+            return None
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                """
+                SELECT * FROM channel_admin_applications
+                WHERE user_id = %s
+                  AND canonical_channel_key = %s
+                  AND status = 'rejected'
+                ORDER BY COALESCE(reviewed_at, created_at) DESC
+                LIMIT 1
+                """,
+                (int(user_id), key),
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def release_channel_admin_application(
+        self, app_id: str | UUID, *, released_by: int
+    ) -> dict[str, Any] | None:
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                """
+                UPDATE channel_admin_applications
+                SET released_by = %s,
+                    released_at = now()
+                WHERE id = %s::uuid
+                RETURNING *
+                """,
+                (int(released_by), _to_uuid_str(app_id)),
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def release_user_active_channel_applications(
+        self,
+        user_id: int,
+        *,
+        released_by: int,
+        reason: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Release all unreleased pending/approved channel claims for a user so channels can re-apply later."""
+        clean_reason = (reason or "").strip() or None
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                """
+                UPDATE channel_admin_applications
+                SET released_by = %s,
+                    released_at = now(),
+                    review_note = CASE
+                        WHEN %s IS NOT NULL AND %s != '' THEN %s
+                        ELSE review_note
+                    END
+                WHERE user_id = %s
+                  AND status IN ('pending', 'approved')
+                  AND released_at IS NULL
+                RETURNING *
+                """,
+                (int(released_by), clean_reason, clean_reason, clean_reason, int(user_id)),
+            )
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def update_channel_application_member_count(
+        self, app_id: str | UUID, *, member_count: int, checked_at: datetime | None = None
+    ) -> dict[str, Any] | None:
+        eff_checked = checked_at or datetime.now(timezone.utc)
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                """
+                UPDATE channel_admin_applications
+                SET subs = %s,
+                    member_count_at_submit = COALESCE(member_count_at_submit, %s),
+                    checked_at = %s
+                WHERE id = %s::uuid
+                RETURNING *
+                """,
+                (int(member_count), int(member_count), eff_checked, _to_uuid_str(app_id)),
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def list_duplicate_channel_applications(self) -> list[dict[str, Any]]:
+        """Return any pre-existing active duplicate channel applications for owner audit."""
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                """
+                SELECT canonical_channel_key, id, user_id, username, contact_username,
+                       channel_link, status, is_legacy_duplicate, created_at
+                FROM channel_admin_applications
+                WHERE canonical_channel_key IN (
+                    SELECT canonical_channel_key
+                    FROM channel_admin_applications
+                    WHERE canonical_channel_key IS NOT NULL
+                      AND status IN ('pending', 'approved')
+                      AND released_at IS NULL
+                    GROUP BY canonical_channel_key
+                    HAVING COUNT(*) > 1
+                )
+                  AND status IN ('pending', 'approved')
+                  AND released_at IS NULL
+                ORDER BY canonical_channel_key, created_at ASC
+                """
+            )
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def get_gift_by_request_id(self, request_id: str) -> dict[str, Any] | None:
+        rid = str(request_id or "").strip()
+        if not rid:
+            return None
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM premium_gift_log WHERE request_id = %s",
+                (rid,),
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def insert_gift_log(
+        self,
+        *,
+        request_id: str | None,
+        admin_id: int,
+        target_user_id: int,
+        days: int,
+        old_expires_at: datetime | None,
+        new_expires_at: datetime,
+        notification_delivered: bool,
+    ) -> dict[str, Any]:
+        rid = str(request_id or "").strip() or None
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                """
+                INSERT INTO premium_gift_log (
+                    request_id, admin_id, target_user_id, days,
+                    old_expires_at, new_expires_at, notification_delivered
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                RETURNING *
+                """,
+                (
+                    rid,
+                    int(admin_id),
+                    int(target_user_id),
+                    int(days),
+                    old_expires_at,
+                    new_expires_at,
+                    bool(notification_delivered),
+                ),
+            )
+            row = await cur.fetchone()
+            return dict(row)
+
+    async def list_all_bot_users(
+        self,
+        *,
+        search: str | None = None,
+        status_filter: str = "all",
+        limit: int = 50,
+        offset: int = 0,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        """List EVERY row in public.users joined with subscriptions/admins, newest first.
+        Single source of truth matching Dashboard total_bot_users exactly.
+        """
+        now_dt = now_utc or datetime.now(timezone.utc)
+        use_names = self._has_column("users", "first_name") and self._has_column("users", "last_name")
+        name_select = "u.first_name, u.last_name," if use_names else "NULL::text AS first_name, NULL::text AS last_name,"
+        q_clean = (search or "").strip().lstrip("@").lower()
+        sf = str(status_filter or "all").strip().lower()
+        lim = max(1, min(int(limit), 500))
+        off = max(0, int(offset))
+
+        where_parts: list[str] = []
+        params: list[Any] = []
+        if q_clean:
+            like = f"%{q_clean}%"
+            if use_names:
+                where_parts.append(
+                    "(lower(COALESCE(u.username, '')) LIKE %s OR lower(COALESCE(u.first_name, '')) LIKE %s OR lower(COALESCE(u.last_name, '')) LIKE %s OR lower(btrim(COALESCE(u.first_name, '') || ' ' || COALESCE(u.last_name, ''))) LIKE %s OR CAST(u.id AS TEXT) LIKE %s)"
+                )
+                params.extend([like, like, like, like, like])
+            else:
+                where_parts.append(
+                    "(lower(COALESCE(u.username, '')) LIKE %s OR CAST(u.id AS TEXT) LIKE %s)"
+                )
+                params.extend([like, like])
+
+        is_active_sql = (
+            "(s.status = 'active' AND (s.unlimited = true OR (s.expires_at IS NOT NULL AND s.expires_at > %s)))"
+        )
+        if sf == "active":
+            where_parts.append(is_active_sql)
+            params.append(now_dt)
+        elif sf == "free":
+            where_parts.append(f"NOT COALESCE({is_active_sql}, false)")
+            params.append(now_dt)
+        elif sf == "expired":
+            where_parts.append(
+                f"(s.user_id IS NOT NULL AND NOT COALESCE({is_active_sql}, false))"
+            )
+            params.append(now_dt)
+
+        where_sql = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
+        async with self._tx() as conn:
+            tot_cur = await conn.execute(
+                f"""
+                SELECT
+                    COUNT(*)::int AS total_all,
+                    COUNT(*) FILTER (WHERE {is_active_sql})::int AS active_all
+                FROM users u
+                LEFT JOIN subscriptions s ON s.user_id = u.id
+                """,
+                (now_dt,),
+            )
+            tot_row = dict(await tot_cur.fetchone())
+            filt_cur = await conn.execute(
+                f"""
+                SELECT COUNT(*)::int AS cnt
+                FROM users u
+                LEFT JOIN subscriptions s ON s.user_id = u.id
+                {where_sql}
+                """,
+                tuple(params),
+            )
+            filtered_total = int((await filt_cur.fetchone())["cnt"])
+
+            cur = await conn.execute(
+                f"""
+                SELECT u.id AS user_id, u.username, {name_select}
+                       COALESCE(u.language, 'en') AS language,
+                       COALESCE(u.is_blocked, false) AS is_blocked,
+                       u.created_at, u.last_seen_at,
+                       a.role AS admin_role,
+                       s.plan, s.starts_at, s.expires_at, s.unlimited, s.source, s.status AS sub_status
+                FROM users u
+                LEFT JOIN subscriptions s ON s.user_id = u.id
+                LEFT JOIN admins a ON a.user_id = u.id
+                {where_sql}
+                ORDER BY u.created_at DESC, u.id DESC
+                LIMIT %s OFFSET %s
+                """,
+                tuple([*params, lim, off]),
+            )
+            rows = [dict(r) for r in await cur.fetchall()]
+        return {
+            "total": int(tot_row["total_all"]),
+            "active_total": int(tot_row["active_all"]),
+            "free_total": int(tot_row["total_all"]) - int(tot_row["active_all"]),
+            "filtered_total": filtered_total,
+            "users": rows,
+        }
 
     async def get_channel_admin_application(self, app_id: str | UUID) -> dict[str, Any] | None:
         async with self._tx() as conn:

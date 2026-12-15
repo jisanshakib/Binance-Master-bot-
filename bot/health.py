@@ -381,12 +381,11 @@ class HealthServer:
         extra_headers: dict[str, str] | None = None,
     ) -> None:
         has_cc = bool(extra_headers and any(k.lower() == "cache-control" for k in extra_headers))
-        headers = [
-            f"HTTP/1.1 {status_code} {reason}",
-            f"Content-Type: {content_type}",
-            f"Content-Length: {len(body)}",
-            "Connection: close",
-        ]
+        headers = [f"HTTP/1.1 {status_code} {reason}"]
+        if status_code != 304:
+            headers.append(f"Content-Type: {content_type}")
+            headers.append(f"Content-Length: {len(body)}")
+        headers.append("Connection: close")
         if not has_cc:
             headers.append("Cache-Control: no-store")
         if extra_headers:
@@ -394,7 +393,7 @@ class HealthServer:
                 headers.append(f"{k}: {v}")
         header_blob = ("\r\n".join(headers) + "\r\n\r\n").encode("ascii")
         writer.write(header_blob)
-        if not head:
+        if not head and status_code != 304 and body:
             writer.write(body)
         await writer.drain()
 

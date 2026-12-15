@@ -418,15 +418,17 @@ async def test_v200_permissions_unlimited_owner_only_channel_admin_flow_and_live
         async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=5.0) as client:
             # Health endpoint untouched
             r_h = await client.get("/healthz")
-            assert r_h.status_code == 200 and r_h.json()["version"] == "2.0.5"
+            assert r_h.status_code == 200 and r_h.json()["version"] == "2.0.7"
 
-            # Static Web App HTML + transparent BME logo PNG served cleanly with no-cache headers
+            # Static Web App HTML (ETag + must-revalidate) + version-busted long-cached BME logo PNG
             r_html = await client.get("/webapp")
             assert r_html.status_code == 200 and "Binance Master Event" in r_html.text and "bmeDotWave" in r_html.text
             assert "no-cache" in r_html.headers.get("cache-control", "").lower()
-            r_png = await client.get("/webapp/bme_logo.png")
+            assert r_html.headers.get("etag")
+            r_png = await client.get("/webapp/bme_logo.png?v=2.0.7")
             assert r_png.status_code == 200 and r_png.content[:4] == b"\x89PNG"
-            assert "no-cache" in r_png.headers.get("cache-control", "").lower()
+            assert "immutable" in r_png.headers.get("cache-control", "").lower()
+            assert "max-age=31536000" in r_png.headers.get("cache-control", "").lower()
 
             # Unauthenticated / tampered API rejected (401)
             r_401 = await client.post("/api/webapp/auth", headers={"X-Telegram-Init-Data": bad_hash})
@@ -478,18 +480,21 @@ async def test_v200_permissions_unlimited_owner_only_channel_admin_flow_and_live
             )
             assert r_own_unlim.status_code == 200 and r_own_unlim.json()["subscription"]["unlimited"] is True
 
-            # Channel Admin flow: <5,000 rejected; >=5,000 pending -> admin approves -> free unlimited!
+            # Channel Admin flow (v2.0.6): live Telegram count <3,000 rejected with current+needed; >=3,000 pending -> admin approves -> free unlimited!
+            bot.channel_member_counts["small_ch"] = 2999
+            bot.channel_member_counts["crypto_bd_pro"] = 8500
             r_ch_low = await client.post(
                 "/api/webapp/channel-admin/apply",
                 headers={"X-Telegram-Init-Data": good_user},
-                json={"username": "@chan_owner", "channel_link": "https://t.me/small_ch", "subs": 4999},
+                json={"contact_username": "@chan_owner", "channel_link": "https://t.me/small_ch"},
             )
-            assert r_ch_low.status_code == 400 and "min_subs_required" in r_ch_low.json()["error"]
+            assert r_ch_low.status_code == 400 and r_ch_low.json()["error"] == "insufficient_members"
+            assert r_ch_low.json()["current"] == 2999 and r_ch_low.json()["needed"] == 1
 
             r_ch_ok = await client.post(
                 "/api/webapp/channel-admin/apply",
                 headers={"X-Telegram-Init-Data": good_user},
-                json={"username": "@chan_owner", "channel_link": "https://t.me/crypto_bd_pro", "subs": 8500},
+                json={"contact_username": "@chan_owner", "channel_link": "https://t.me/crypto_bd_pro"},
             )
             assert r_ch_ok.status_code == 200
             app_id = r_ch_ok.json()["application"]["id"]
@@ -507,10 +512,10 @@ async def test_v200_permissions_unlimited_owner_only_channel_admin_flow_and_live
 
 def test_v200_schema_sql_contains_all_premium_tables_and_version() -> None:
     """Confirm single idempotent db/schema.sql includes all 5 premium tables + tx_hash UNIQUE + v2.0.1."""
-    assert BOT_VERSION == "2.0.5"
-    assert HealthState().build_payload()["version"] == "2.0.5"
+    assert BOT_VERSION == "2.0.7"
+    assert HealthState().build_payload()["version"] == "2.0.7"
     sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 2.0.5" in sql[:400]
+    assert "Schema Version : 2.0.7" in sql[:400]
     for tbl in (
         "public.subscriptions",
         "public.payments",
@@ -595,7 +600,7 @@ async def test_v201_real_initdata_large_headers_api_me_roles_and_unset_fee_place
             assert r_me.status_code == 200
             me_data = r_me.json()
             assert me_data["ok"] is True
-            assert me_data["version"] == "2.0.5"
+            assert me_data["version"] == "2.0.7"
             assert me_data["build_date"] == "2026-12-15"
             assert me_data["user"]["role"] == "owner"
             assert me_data["public_config"]["monthly_fee_usdt"] == ""
@@ -896,7 +901,7 @@ async def test_v201_telegram_only_restriction_screen_cache_no_store_and_zero_lea
             r_page = await client.get("/webapp")
             assert r_page.status_code == 200
             cc = r_page.headers.get("cache-control", "").lower()
-            assert "no-store" in cc and "no-cache" in cc
+            assert "no-cache" in cc and "must-revalidate" in cc and r_page.headers.get("etag")
             html = r_page.text
 
             # App shell & nav MUST start hidden so unauthenticated browsers see ONLY restriction screen
@@ -1231,22 +1236,23 @@ async def test_v202_pdf_webapp_unlimited_plans_revenue_toggles_and_locked_design
             assert r_own_tog.json()["settings"]["free_for_everyone"] is True
             assert await sub_svc.has_feature_access(USER_B, "binance_internal", now_utc=NOW_REF) is True
 
-            # 3. 2-field PDF Channel Admin submission (subs omitted -> pending, never invented)
+            # 3. 2-field PDF Channel Admin submission (live Telegram member count >= 3,000 verified)
+            bot.channel_member_counts["my_signals_bd"] = 4500
             r_ch2 = await client.post(
                 "/api/webapp/channel-admin/apply",
                 headers={"X-Telegram-Init-Data": good_user},
-                json={"username": "@trader_a", "channel_link": "https://t.me/my_signals_bd"},
+                json={"contact_username": "@trader_a", "channel_link": "https://t.me/my_signals_bd"},
             )
             assert r_ch2.status_code == 200
             assert r_ch2.json()["application"]["status"] == "pending"
-            assert r_ch2.json()["application"]["subs"] == 0
+            assert r_ch2.json()["application"]["subs"] == 4500
 
             # 4. Static HTML fidelity & security checks
             html = (await client.get("/webapp")).text
             for must_have in (
                 'id="bme-splash"',
                 "@keyframes bmeDotWave",
-                'src="/webapp/bme_logo.png"',
+                'src="/webapp/bme_logo.png?v=2.0.7"',
                 "--bg: #181A20;",
                 "--card: #1E2329;",
                 "--yellow: #F0B90B;",

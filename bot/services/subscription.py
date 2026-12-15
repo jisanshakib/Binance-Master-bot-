@@ -13,13 +13,15 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, Awaitable, Callable
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 from telegram.constants import ParseMode
-from telegram.error import Forbidden, RetryAfter, TelegramError
+from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 
-from bot.formatting import ensure_utc, escape, format_dhaka_event_datetime
+from bot.config import BOT_VERSION
+from bot.formatting import DHAKA_TZ, ensure_utc, escape, format_dhaka_event_datetime
 from bot.i18n import normalize_lang
 from bot.ui import mark_protected_notification_message
 
@@ -44,7 +46,13 @@ MAX_SUB_MONTHS = 12
 MIN_SUB_DAYS = 30
 MAX_SUB_DAYS = 365
 DAYS_PER_MONTH = 30
-MIN_CHANNEL_ADMIN_SUBS = 5000
+MIN_CHANNEL_ADMIN_SUBS = 3000
+MAX_GIFT_DAYS = 365
+CHANNEL_REJECT_COOLDOWN_HOURS = 24
+GIFT_RATE_LIMIT_MAX = 30
+GIFT_RATE_LIMIT_WINDOW_SECONDS = 60.0
+CHANNEL_SUBMIT_RATE_LIMIT_MAX = 5
+CHANNEL_SUBMIT_RATE_LIMIT_WINDOW_SECONDS = 60.0
 
 # Exact Decimal amount tolerance (up to 0.02 USDT short is accepted; no tx age limit)
 PAYMENT_AMOUNT_TOLERANCE_USDT = Decimal("0.02")
@@ -61,6 +69,178 @@ TELEGRAM_CHANNEL_LINK_RE = re.compile(
     re.IGNORECASE,
 )
 USERNAME_RE = re.compile(r"^@?[A-Za-z][A-Za-z0-9_]{2,31}$")
+CONTACT_USERNAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{4,31}$")
+CHANNEL_HANDLE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{3,31}$")
+PRIVATE_INVITE_RE = re.compile(
+    r"^(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me)/(?:\+|joinchat/)",
+    re.IGNORECASE,
+)
+
+
+class ChannelApplicationError(ValueError):
+    """Structured BN/EN error for channel applications and premium gifts."""
+
+    def __init__(
+        self,
+        code: str,
+        *,
+        message_en: str = "",
+        message_bn: str = "",
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(code)
+        self.code = code
+        self.message_en = message_en or code
+        self.message_bn = message_bn or message_en or code
+        self.extra = dict(extra or {})
+
+
+def normalize_contact_username(raw: Any) -> str:
+    """Validate and normalise required contact Telegram username (5-32 chars, starts with letter, lowercase, no @)."""
+    s = str(raw or "").strip()
+    if not s:
+        raise ChannelApplicationError(
+            "contact_username_required",
+            message_en="Contact Telegram username is required so admins can reach you.",
+            message_bn="যোগাযোগের Telegram username অবশ্যই দিতে হবে, যাতে admin-রা যোগাযোগ করতে পারে।",
+        )
+    cleaned = s[1:] if s.startswith("@") else s
+    if not CONTACT_USERNAME_RE.match(cleaned):
+        raise ChannelApplicationError(
+            "invalid_contact_username",
+            message_en="Invalid Telegram username (5–32 chars, letters/digits/underscore, must start with a letter).",
+            message_bn="সঠিক Telegram username দিন (৫–৩২ অক্ষর, অক্ষর দিয়ে শুরু, শুধু অক্ষর/সংখ্যা/আন্ডারস্কোর)।",
+        )
+    return cleaned.lower()
+
+
+def normalize_channel_reference(raw: Any) -> tuple[str, str]:
+    """Reduce any public Telegram channel link/username/post URL to (canonical_key, display_link).
+
+    Rejects private invite links (t.me/+... / joinchat/...) with a clear BN/EN error.
+    """
+    s = str(raw or "").strip()
+    if not s:
+        raise ChannelApplicationError(
+            "invalid_channel_link",
+            message_en="Please enter a public Telegram channel link or @username.",
+            message_bn="অনুগ্রহ করে একটি পাবলিক Telegram channel link বা @username দিন।",
+        )
+    if PRIVATE_INVITE_RE.match(s):
+        raise ChannelApplicationError(
+            "private_channel_link_not_supported",
+            message_en="Private invite links cannot be verified automatically. Please submit your public channel link or @username.",
+            message_bn="প্রাইভেট ইনভাইট লিংক যাচাই করা যায় না। অনুগ্রহ করে পাবলিক channel link বা @username দিন।",
+        )
+
+    # Strip query string and fragment before extracting handle
+    no_query = re.split(r"[?#]", s, maxsplit=1)[0].strip()
+    handle = ""
+    had_url = False
+
+    m_url = re.match(
+        r"^(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me)/([^/\s]+)(?:/.*)?$",
+        no_query,
+        re.IGNORECASE,
+    )
+    if m_url:
+        had_url = True
+        handle = m_url.group(1).strip()
+        if handle.lower() == "s":
+            # Handle https://t.me/s/ChannelName preview URLs cleanly
+            m_s = re.match(
+                r"^(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me)/s/([^/\s]+)(?:/.*)?$",
+                no_query,
+                re.IGNORECASE,
+            )
+            handle = m_s.group(1).strip() if m_s else ""
+    else:
+        handle = no_query[1:] if no_query.startswith("@") else no_query
+        if "/" in handle or " " in handle:
+            handle = ""
+
+    if handle.startswith("+") or handle.lower() == "joinchat":
+        raise ChannelApplicationError(
+            "private_channel_link_not_supported",
+            message_en="Private invite links cannot be verified automatically. Please submit your public channel link or @username.",
+            message_bn="প্রাইভেট ইনভাইট লিংক যাচাই করা যায় না। অনুগ্রহ করে পাবলিক channel link বা @username দিন।",
+        )
+    if not handle or not CHANNEL_HANDLE_RE.match(handle):
+        raise ChannelApplicationError(
+            "invalid_channel_link",
+            message_en="Please enter a valid public Telegram channel link (e.g. https://t.me/ChannelName or @ChannelName).",
+            message_bn="সঠিক পাবলিক Telegram channel link বা @username দিন (যেমন https://t.me/ChannelName বা @ChannelName)।",
+        )
+
+    canonical_key = handle.lower()
+    if had_url:
+        display_link = s if s.lower().startswith(("http://", "https://")) else f"https://{s}"
+    else:
+        display_link = f"https://t.me/{handle}"
+    return canonical_key, display_link
+
+
+def format_dhaka_gift_date(dt: datetime) -> str:
+    """Format expiry date in Asia/Dhaka human format (e.g. '22 Dec 2026')."""
+    local_dt = ensure_utc(dt).astimezone(DHAKA_TZ)
+    return f"{local_dt.day} {local_dt.strftime('%b %Y')}"
+
+
+def render_gift_notification_message(
+    days: int,
+    expires_at: datetime,
+    lang: str,
+) -> str:
+    """Locked BN/EN transactional notification template for gifted Premium days (Section 3.5)."""
+    norm = normalize_lang(lang)
+    expiry_date = format_dhaka_gift_date(expires_at)
+    if norm == "bn":
+        return (
+            "🎁 <b>Premium Gift পেয়েছো!</b>\n"
+            f"তোমাকে <b>{int(days)} দিনের</b> Premium gift দেওয়া হয়েছে।\n"
+            f"মেয়াদ শেষ: <b>{escape(expiry_date)}</b>\n"
+            "এখন সব Premium feature ব্যবহার করতে পারবে।"
+        )
+    return (
+        "🎁 <b>You received a Premium Gift!</b>\n"
+        f"You have been gifted <b>{int(days)} days</b> of Premium.\n"
+        f"Valid until: <b>{escape(expiry_date)}</b>\n"
+        "All Premium features are now unlocked for you."
+    )
+
+
+def parse_strict_gift_days(raw: Any) -> int:
+    """Strictly parse integer gift days in [1, 365]; reject bool, float, decimal strings, <=0, >365."""
+    if isinstance(raw, bool) or raw is None:
+        raise ChannelApplicationError(
+            "invalid_gift_days",
+            message_en="Days must be a whole number between 1 and 365.",
+            message_bn="দিন ১ থেকে ৩৬৫ এর মধ্যে একটি পূর্ণ সংখ্যা হতে হবে।",
+        )
+    if isinstance(raw, float):
+        raise ChannelApplicationError(
+            "invalid_gift_days",
+            message_en="Days must be a whole number between 1 and 365 (no decimals).",
+            message_bn="দিন ১ থেকে ৩৬৫ এর মধ্যে একটি পূর্ণ সংখ্যা হতে হবে (দশমিক গ্রহণযোগ্য নয়)।",
+        )
+    if isinstance(raw, int):
+        val = raw
+    else:
+        s = str(raw).strip()
+        if not re.fullmatch(r"\d+", s):
+            raise ChannelApplicationError(
+                "invalid_gift_days",
+                message_en="Days must be a whole number between 1 and 365.",
+                message_bn="দিন ১ থেকে ৩৬৫ এর মধ্যে একটি পূর্ণ সংখ্যা হতে হবে।",
+            )
+        val = int(s)
+    if val < 1 or val > MAX_GIFT_DAYS:
+        raise ChannelApplicationError(
+            "invalid_gift_days",
+            message_en="Days must be a whole number between 1 and 365.",
+            message_bn="দিন ১ থেকে ৩৬৫ এর মধ্যে একটি পূর্ণ সংখ্যা হতে হবে।",
+        )
+    return val
 
 # Canonical 10 Granular Controlled Features (v2.0.3)
 CONTROLLED_FEATURES: tuple[dict[str, Any], ...] = (
@@ -481,6 +661,20 @@ def compute_days_left(sub: dict[str, Any] | None, *, now_utc: datetime | None = 
     return max(1, int(math.ceil(delta_s / 86400.0)))
 
 
+def versioned_webapp_url(webapp_url: str, *, version: str = BOT_VERSION) -> str:
+    """Append ?v=<BOT_VERSION> to the Telegram Web App launch URL for cache busting on deploy."""
+    url = (webapp_url or "").strip()
+    if not url:
+        return ""
+    ver = str(version or "").strip()
+    if not ver:
+        return url
+    parts = urlsplit(url)
+    q = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != "v"]
+    q.append(("v", ver))
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(q), parts.fragment))
+
+
 def build_webapp_inline_markup(label: str, webapp_url: str) -> InlineKeyboardMarkup | None:
     """Sole approved inline button: opens the BME Telegram Web App cleanly."""
     url = (webapp_url or "").strip()
@@ -489,6 +683,70 @@ def build_webapp_inline_markup(label: str, webapp_url: str) -> InlineKeyboardMar
     return InlineKeyboardMarkup(
         [[InlineKeyboardButton(text=label, web_app=WebAppInfo(url=url))]]
     )
+
+
+def render_subscription_cancel_notification_message(
+    *,
+    was_unlimited: bool,
+    language: str,
+    reason: str | None = None,
+    released_channels: list[str] | None = None,
+) -> str:
+    """Render transactional BN/EN DM sent when an owner/admin cancels a user's membership."""
+    lang = normalize_lang(language)
+    clean_reason = (reason or "").strip()
+    ch_handles = [
+        f"@{str(c).strip().lstrip('@')}"
+        for c in (released_channels or [])
+        if str(c or "").strip()
+    ]
+    ch_str = ", ".join(ch_handles)
+    if lang == "bn":
+        header = (
+            "⚠️ <b>আনলিমিটেড প্রিমিয়াম মেম্বারশিপ বাতিল করা হয়েছে</b>"
+            if was_unlimited
+            else "⚠️ <b>প্রিমিয়াম মেম্বারশিপ বাতিল করা হয়েছে</b>"
+        )
+        intro = (
+            "অ্যাডমিনের মাধ্যমে আপনার <b>Binance Master Event (BME)</b> আনলিমিটেড প্রিমিয়াম অ্যাক্সেস বাতিল করা হয়েছে।"
+            if was_unlimited
+            else "অ্যাডমিনের মাধ্যমে আপনার <b>Binance Master Event (BME)</b> প্রিমিয়াম সাবস্ক্রিপশন বাতিল করা হয়েছে।"
+        )
+        lines = [header, "", intro]
+        if clean_reason:
+            lines.append(f"📝 কারণ: {escape(clean_reason)}")
+        if ch_str:
+            lines.append(
+                f"🔓 রিলিজ হওয়া চ্যানেল: <b>{escape(ch_str)}</b> — যোগ্য হলে পরবর্তীতে আবার আবেদন করতে পারবেন।"
+            )
+        lines.append("")
+        lines.append(
+            "প্রিমিয়াম ফিচার ও লাইভ নোটিফিকেশন এখন বন্ধ করা হয়েছে। যেকোনো সময় Web App থেকে সাবস্ক্রাইব বা পুনরায় আবেদন করতে পারবেন।"
+        )
+        return "\n".join(lines)
+
+    header = (
+        "⚠️ <b>Unlimited Premium Membership Cancelled</b>"
+        if was_unlimited
+        else "⚠️ <b>Premium Membership Cancelled</b>"
+    )
+    intro = (
+        "Your <b>Binance Master Event (BME)</b> Unlimited Premium access has been cancelled by an administrator."
+        if was_unlimited
+        else "Your <b>Binance Master Event (BME)</b> Premium subscription has been cancelled by an administrator."
+    )
+    lines = [header, "", intro]
+    if clean_reason:
+        lines.append(f"📝 Reason: {escape(clean_reason)}")
+    if ch_str:
+        lines.append(
+            f"🔓 Released channel: <b>{escape(ch_str)}</b> — you may apply again later if eligible."
+        )
+    lines.append("")
+    lines.append(
+        "Premium features and live notifications are now paused. You can subscribe anytime or re-apply in the Web App."
+    )
+    return "\n".join(lines)
 
 
 @dataclass
@@ -534,22 +792,39 @@ class SubscriptionService:
         self._sub_cache: dict[int, tuple[float, dict[str, Any] | None]] = {}
         self._flags_cache: tuple[float, dict[str, bool]] | None = None
         self._settings_cache: tuple[float, dict[str, Any]] | None = None
+        self._cache_epoch: int = 1
         self._in_flight_feature_toggles: set[tuple[str, bool]] = set()
         self._recent_feature_dedupes: set[str] = set()
+        self._gift_rate_window: dict[int, deque[float]] = {}
+        self._gift_request_cache: dict[str, dict[str, Any]] = {}
+        self._gift_recent_fallback: dict[tuple[int, int, int], tuple[float, dict[str, Any]]] = {}
+        self._channel_submit_rate_window: dict[int, deque[float]] = {}
+        self._channel_submit_lock = asyncio.Lock()
+
+    @property
+    def cache_epoch(self) -> int:
+        return self._cache_epoch
+
+    def bump_cache_epoch(self) -> int:
+        self._cache_epoch += 1
+        return self._cache_epoch
 
     def invalidate_user(self, user_id: int) -> None:
         self._sub_cache.pop(int(user_id), None)
 
     def invalidate_flags(self) -> None:
         self._flags_cache = None
+        self._cache_epoch += 1
 
     def invalidate_settings(self) -> None:
         self._settings_cache = None
+        self._cache_epoch += 1
 
     def invalidate_all(self) -> None:
         self._sub_cache.clear()
         self._flags_cache = None
         self._settings_cache = None
+        self._cache_epoch += 1
 
     async def get_settings(self, *, bypass_cache: bool = False) -> dict[str, Any]:
         now = time.monotonic()
@@ -1205,20 +1480,375 @@ class SubscriptionService:
         actor_id: int,
         actor_role: str,
         reason: str | None = None,
-    ) -> dict[str, Any] | None:
+        confirmed: bool = True,
+        release_channels: bool = True,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Cancel a user's active subscription (including Unlimited).
+
+        - Owner & appointed admins can cancel (non-owner cannot cancel owner).
+        - Requires explicit confirmation for Unlimited cancellations.
+        - Clears unlimited=False, sets status='cancelled' & expires_at=now_utc so ZERO access remains.
+        - Releases all unreleased active channel applications for the user so the same channel can apply again later.
+        - Invalidates user & bot caches immediately, logs detailed audit entry, and sends protected BN/EN DM.
+        """
         if actor_role not in ("owner", "admin"):
             raise PermissionError("admin_required")
         uid = int(target_user_id)
-        updated = await self.db.mark_subscription_status(uid, "cancelled", unlimited=False)
+        if self.owner_telegram_id and uid == self.owner_telegram_id and actor_role != "owner":
+            raise PermissionError("cannot_cancel_owner")
+
+        now_dt = ensure_utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
+        clean_reason = (reason or "").strip()[:200] or None
+
+        existing = await self.get_subscription(uid, bypass_cache=True)
+        was_unlimited = bool(existing and existing.get("unlimited"))
+        was_active = bool(
+            existing
+            and existing.get("status") == "active"
+            and (
+                existing.get("unlimited")
+                or (isinstance(existing.get("expires_at"), datetime) and ensure_utc(existing["expires_at"]) > now_dt)
+            )
+        )
+
+        if was_unlimited and not confirmed:
+            raise ChannelApplicationError(
+                "confirmation_required",
+                message_en="Please confirm cancelling this user's Unlimited membership.",
+                message_bn="এই ইউজারের আনলিমিটেড মেম্বারশিপ বাতিল করার আগে নিশ্চিত করুন।",
+            )
+
+        released_rows: list[dict[str, Any]] = []
+        if release_channels and hasattr(self.db, "release_user_active_channel_applications"):
+            released_rows = await self.db.release_user_active_channel_applications(
+                uid,
+                released_by=int(actor_id),
+                reason=clean_reason or "Unlimited membership cancelled",
+            )
+        released_app_ids = [str(r["id"]) for r in released_rows]
+        released_keys = [
+            str(r["canonical_channel_key"])
+            for r in released_rows
+            if r.get("canonical_channel_key")
+        ]
+
+        if not existing or not was_active:
+            self.invalidate_user(uid)
+            if self.cache is not None and hasattr(self.cache, "invalidate_user"):
+                self.cache.invalidate_user(uid)
+            return {
+                "ok": True,
+                "already_inactive": True,
+                "was_unlimited": False,
+                "subscription": existing,
+                "released_application_ids": released_app_ids,
+                "released_channels": released_keys,
+                "notification_delivered": False,
+            }
+
+        cancel_note = (
+            f"Cancelled by {actor_role} {int(actor_id)}: {clean_reason}"
+            if clean_reason
+            else f"Cancelled by {actor_role} {int(actor_id)}"
+        )
+        updated = await self.db.mark_subscription_status(
+            uid,
+            "cancelled",
+            unlimited=False,
+            expires_at=now_dt,
+            cancelled_by=int(actor_id),
+            cancelled_at=now_dt,
+            cancel_reason=clean_reason,
+            note=cancel_note,
+        )
+
+        # Instant cache invalidation everywhere so ZERO premium access remains
         self.invalidate_user(uid)
+        if self.cache is not None and hasattr(self.cache, "invalidate_user"):
+            self.cache.invalidate_user(uid)
+
+        # Transactional protected BN/EN DM (delivery failure NEVER rolls back cancellation)
+        notif_delivered = False
+        user_lang = "en"
+        try:
+            u_row = await self.db.get_user(uid) if hasattr(self.db, "get_user") else None
+            if u_row and u_row.get("language"):
+                user_lang = normalize_lang(u_row["language"])
+        except Exception:  # noqa: BLE001
+            pass
+
+        if self.bot is not None:
+            msg_text = render_subscription_cancel_notification_message(
+                was_unlimited=was_unlimited,
+                language=user_lang,
+                reason=clean_reason,
+                released_channels=released_keys,
+            )
+            markup = build_webapp_inline_markup(
+                "⚡ প্ল্যান দেখুন" if user_lang == "bn" else "⚡ View Plans",
+                self.webapp_url,
+            )
+            try:
+                sent_msg = await self.bot.send_message(
+                    chat_id=uid,
+                    text=msg_text,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=markup,
+                    disable_web_page_preview=True,
+                )
+                mark_protected_notification_message(uid, sent_msg)
+                notif_delivered = True
+            except Forbidden:
+                logger.info("Cancel notification blocked (403) for user_id=%s; cancellation kept intact", uid)
+                if hasattr(self.db, "mark_user_blocked"):
+                    await self.db.mark_user_blocked(uid)
+                if self.cache is not None and hasattr(self.cache, "invalidate_user"):
+                    self.cache.invalidate_user(uid)
+                notif_delivered = False
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Cancel notification failed for user_id=%s: %s", uid, type(exc).__name__)
+                notif_delivered = False
+
         if hasattr(self.db, "log_audit"):
             await self.db.log_audit(
                 int(actor_id),
-                "subscription_cancel",
+                "subscription_cancel_unlimited" if was_unlimited else "subscription_cancel",
                 None,
-                {"target_user_id": uid, "reason": reason},
+                {
+                    "target_user_id": uid,
+                    "actor_role": actor_role,
+                    "was_unlimited": was_unlimited,
+                    "previous_plan": existing.get("plan"),
+                    "previous_source": existing.get("source"),
+                    "reason": clean_reason,
+                    "released_application_ids": released_app_ids,
+                    "released_channels": released_keys,
+                    "notification_delivered": notif_delivered,
+                },
             )
-        return updated
+
+        return {
+            "ok": True,
+            "already_inactive": False,
+            "was_unlimited": was_unlimited,
+            "subscription": updated,
+            "released_application_ids": released_app_ids,
+            "released_channels": released_keys,
+            "notification_delivered": notif_delivered,
+        }
+
+    def _check_sliding_rate_limit(
+        self,
+        store: dict[int, deque[float]],
+        key: int,
+        max_calls: int,
+        window_seconds: float,
+    ) -> None:
+        now_m = time.monotonic()
+        dq = store.setdefault(int(key), deque())
+        while dq and (now_m - dq[0]) >= window_seconds:
+            dq.popleft()
+        if len(dq) >= max_calls:
+            raise ChannelApplicationError(
+                "rate_limited",
+                message_en="Too many requests. Please wait a minute and try again.",
+                message_bn="অনেক বেশি অনুরোধ পাঠানো হয়েছে। অনুগ্রহ করে এক মিনিট পরে আবার চেষ্টা করুন।",
+            )
+        dq.append(now_m)
+
+    async def gift_premium_days(
+        self,
+        target_user_id: int,
+        days: Any,
+        *,
+        actor_id: int,
+        actor_role: str,
+        request_id: str | None = None,
+        unlimited: bool = False,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Gift 1–365 timed Premium days to a user (Owner & Admin; NEVER unlimited; excludes revenue).
+
+        Enforces exact extend-from-expiry math, idempotency via request_id / short dedupe window,
+        audit logging, instant cache invalidation, and transactional protected BN/EN notification.
+        """
+        if actor_role not in ("owner", "admin"):
+            raise PermissionError("admin_required")
+        if unlimited:
+            raise ChannelApplicationError(
+                "gift_cannot_be_unlimited",
+                message_en="Unlimited access cannot be gifted through this action.",
+                message_bn="এই অপশন থেকে আনলিমিটেড অ্যাক্সেস গিফট করা যাবে না।",
+            )
+        try:
+            uid = int(target_user_id)
+        except (TypeError, ValueError) as exc:
+            raise ChannelApplicationError(
+                "invalid_user_id",
+                message_en="Invalid target user ID.",
+                message_bn="সঠিক ইউজার আইডি দিন।",
+            ) from exc
+        if uid <= 0:
+            raise ChannelApplicationError(
+                "invalid_user_id",
+                message_en="Invalid target user ID.",
+                message_bn="সঠিক ইউজার আইডি দিন।",
+            )
+
+        days_int = parse_strict_gift_days(days)
+        rid = str(request_id or "").strip() or None
+        now_dt = ensure_utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
+
+        # 1. Idempotency check (request_id in memory & DB, plus 10s fallback dedupe if no request_id)
+        if rid:
+            if rid in self._gift_request_cache:
+                cached = dict(self._gift_request_cache[rid])
+                cached["idempotent_replay"] = True
+                return cached
+            if hasattr(self.db, "get_gift_by_request_id"):
+                prev_log = await self.db.get_gift_by_request_id(rid)
+                if prev_log:
+                    cur_sub = await self.get_subscription(uid, bypass_cache=True)
+                    replay = {
+                        "ok": True,
+                        "idempotent_replay": True,
+                        "subscription": cur_sub,
+                        "days": int(prev_log["days"]),
+                        "old_expires_at": prev_log.get("old_expires_at"),
+                        "new_expires_at": prev_log["new_expires_at"],
+                        "notification_delivered": bool(prev_log.get("notification_delivered", False)),
+                    }
+                    self._gift_request_cache[rid] = dict(replay)
+                    return replay
+        else:
+            fb_key = (int(actor_id), uid, days_int)
+            fb_hit = self._gift_recent_fallback.get(fb_key)
+            if fb_hit and (time.monotonic() - fb_hit[0]) < 10.0:
+                replay = dict(fb_hit[1])
+                replay["idempotent_replay"] = True
+                return replay
+
+        # 2. Rate limit per admin
+        self._check_sliding_rate_limit(
+            self._gift_rate_window,
+            int(actor_id),
+            GIFT_RATE_LIMIT_MAX,
+            GIFT_RATE_LIMIT_WINDOW_SECONDS,
+        )
+
+        # 3. Verify existing subscription (reject unlimited users cleanly!)
+        existing = await self.get_subscription(uid, bypass_cache=True)
+        if existing and existing.get("status") == "active" and existing.get("unlimited"):
+            raise ChannelApplicationError(
+                "user_already_unlimited",
+                message_en="This user already has Unlimited Premium access.",
+                message_bn="এই ইউজারের ইতিমধ্যেই আনলিমিটেড প্রিমিয়াম অ্যাক্সেস আছে।",
+            )
+
+        old_exp: datetime | None = None
+        if existing and isinstance(existing.get("expires_at"), datetime):
+            old_exp = ensure_utc(existing["expires_at"])
+
+        starts_at, new_exp, _ = self.compute_new_window(existing, days=days_int, now_utc=now_dt)
+        plan_name = "yearly" if days_int == 365 else ("monthly" if days_int == 30 else "gift")
+        sub = await self.db.upsert_subscription(
+            uid,
+            plan=plan_name,
+            starts_at=starts_at,
+            expires_at=new_exp,
+            unlimited=False,
+            source="gift",
+            status="active",
+            granted_by=int(actor_id),
+            note=f"Gifted {days_int} days by {actor_role} {int(actor_id)}",
+            reset_reminders=True,
+        )
+
+        # Instant cache invalidation so Premium features & unlocked buttons activate immediately
+        self.invalidate_user(uid)
+        if self.cache is not None and hasattr(self.cache, "invalidate_user"):
+            self.cache.invalidate_user(uid)
+
+        # 4. Send transactional protected notification in target user's language (never roll back on failure!)
+        notif_delivered = False
+        user_lang = "en"
+        try:
+            u_row = await self.db.get_user(uid) if hasattr(self.db, "get_user") else None
+            if u_row and u_row.get("language"):
+                user_lang = normalize_lang(u_row["language"])
+        except Exception:  # noqa: BLE001
+            pass
+
+        if self.bot is not None:
+            msg_text = render_gift_notification_message(days_int, new_exp, user_lang)
+            try:
+                sent_msg = await self.bot.send_message(
+                    chat_id=uid,
+                    text=msg_text,
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                )
+                mark_protected_notification_message(uid, sent_msg)
+                notif_delivered = True
+            except Forbidden:
+                logger.info("Gift notification blocked (403) for user_id=%s; gift kept intact", uid)
+                if hasattr(self.db, "mark_user_blocked"):
+                    await self.db.mark_user_blocked(uid)
+                if self.cache is not None and hasattr(self.cache, "invalidate_user"):
+                    self.cache.invalidate_user(uid)
+                notif_delivered = False
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Gift notification failed for user_id=%s: %s", uid, type(exc).__name__)
+                notif_delivered = False
+
+        # 5. Persist gift log & audit log
+        if hasattr(self.db, "insert_gift_log"):
+            try:
+                await self.db.insert_gift_log(
+                    request_id=rid,
+                    admin_id=int(actor_id),
+                    target_user_id=uid,
+                    days=days_int,
+                    old_expires_at=old_exp,
+                    new_expires_at=new_exp,
+                    notification_delivered=notif_delivered,
+                )
+            except Exception as gl_exc:  # noqa: BLE001
+                logger.warning("premium_gift_log insert skipped: %s", gl_exc)
+
+        if hasattr(self.db, "log_audit"):
+            await self.db.log_audit(
+                int(actor_id),
+                "subscription_gift",
+                None,
+                {
+                    "target_user_id": uid,
+                    "days": days_int,
+                    "old_expires_at": old_exp.isoformat() if old_exp else None,
+                    "new_expires_at": new_exp.isoformat(),
+                    "request_id": rid,
+                    "notification_delivered": notif_delivered,
+                    "actor_role": actor_role,
+                },
+            )
+
+        outcome = {
+            "ok": True,
+            "idempotent_replay": False,
+            "subscription": sub,
+            "days": days_int,
+            "old_expires_at": old_exp,
+            "new_expires_at": new_exp,
+            "notification_delivered": notif_delivered,
+        }
+        if rid:
+            self._gift_request_cache[rid] = dict(outcome)
+            if len(self._gift_request_cache) > 500:
+                self._gift_request_cache.clear()
+        else:
+            self._gift_recent_fallback[(int(actor_id), uid, days_int)] = (time.monotonic(), dict(outcome))
+        return outcome
 
     async def update_settings(
         self,
@@ -1366,54 +1996,218 @@ class SubscriptionService:
             await self.db.log_audit(int(actor_id), "custom_plan_delete", None, {"plan_id": pid})
         return {"custom_plans": remaining}
 
+    async def _fetch_live_channel_member_count(self, canonical_key: str) -> int:
+        """Fetch real current member count from Telegram Bot API for a public channel @handle.
+
+        Never invents a count. Distinguishes channel-not-found vs temporary API failure.
+        """
+        if self.bot is None or not hasattr(self.bot, "get_chat_member_count"):
+            raise ChannelApplicationError(
+                "telegram_check_failed",
+                message_en="Could not verify your channel right now. Please try again in a few minutes.",
+                message_bn="এই মুহূর্তে channel যাচাই করা যায়নি। কয়েক মিনিট পর আবার চেষ্টা করো।",
+            )
+        target = f"@{canonical_key}"
+        if hasattr(self.bot, "get_chat"):
+            try:
+                chat_obj = await self.bot.get_chat(target)
+                ctype = str(getattr(chat_obj, "type", "") or "").lower()
+                if ctype and ctype != "channel":
+                    raise ChannelApplicationError(
+                        "channel_not_found",
+                        message_en="Channel not found. Please check that the public channel link/username is correct.",
+                        message_bn="channel পাওয়া যায়নি, public link ঠিক আছে কিনা দেখো।",
+                    )
+            except ChannelApplicationError:
+                raise
+            except (BadRequest, Forbidden) as exc:
+                logger.info("Channel lookup not found/inaccessible for @%s: %s", canonical_key, exc)
+                raise ChannelApplicationError(
+                    "channel_not_found",
+                    message_en="Channel not found. Please check that the public channel link/username is correct.",
+                    message_bn="channel পাওয়া যায়নি, public link ঠিক আছে কিনা দেখো।",
+                ) from exc
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Telegram get_chat temporary failure for @%s: %s", canonical_key, exc)
+                raise ChannelApplicationError(
+                    "telegram_check_failed",
+                    message_en="Could not verify your channel right now. Please try again in a few minutes.",
+                    message_bn="এই মুহূর্তে channel যাচাই করা যায়নি। কয়েক মিনিট পর আবার চেষ্টা করো।",
+                ) from exc
+
+        try:
+            cnt = await self.bot.get_chat_member_count(target)
+            if not isinstance(cnt, int) or cnt < 0:
+                raise ChannelApplicationError(
+                    "telegram_check_failed",
+                    message_en="Could not verify your channel right now. Please try again in a few minutes.",
+                    message_bn="এই মুহূর্তে channel যাচাই করা যায়নি। কয়েক মিনিট পর আবার চেষ্টা করো।",
+                )
+            return int(cnt)
+        except ChannelApplicationError:
+            raise
+        except (BadRequest, Forbidden) as exc:
+            logger.info("Channel member count not found/inaccessible for @%s: %s", canonical_key, exc)
+            raise ChannelApplicationError(
+                "channel_not_found",
+                message_en="Channel not found. Please check that the public channel link/username is correct.",
+                message_bn="channel পাওয়া যায়নি, public link ঠিক আছে কিনা দেখো।",
+            ) from exc
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Telegram get_chat_member_count temporary failure for @%s: %s", canonical_key, exc)
+            raise ChannelApplicationError(
+                "telegram_check_failed",
+                message_en="Could not verify your channel right now. Please try again in a few minutes.",
+                message_bn="এই মুহূর্তে channel যাচাই করা যায়নি। কয়েক মিনিট পর আবার চেষ্টা করো।",
+            ) from exc
+
     async def submit_channel_admin_application(
         self,
         *,
         user_id: int,
-        username: str,
+        username: str | None = None,
+        contact_username: str | None = None,
         channel_link: str,
         subs: int | None = None,
+        now_utc: datetime | None = None,
     ) -> dict[str, Any]:
-        clean_user = (username or "").strip().lstrip("@")
-        if not clean_user or not USERNAME_RE.match(clean_user):
-            raise ValueError("invalid_username")
-        clean_link = (channel_link or "").strip()
-        if not TELEGRAM_CHANNEL_LINK_RE.match(clean_link):
-            raise ValueError("invalid_channel_link")
-        if not clean_link.lower().startswith("http"):
-            clean_link = "https://" + clean_link
+        """Submit Admin Priority Plan channel application.
+
+        Strict validation order (Section 4.4):
+          1. Feature enabled + rate limit
+          2. Format validation (required contact username + public channel normalisation)
+          3. One-channel-one-account duplicate check + 24h rejected cooldown + pending check
+          4. Live Telegram member-count verification (>= 3,000; never trusts client-supplied subs)
+          5. DB insert guarded by unique partial index on canonical_channel_key
+        """
+        _ = subs  # Never trust client-typed subscriber counts (Section 5.2)!
+        uid = int(user_id)
+        now_dt = ensure_utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
+
         cfg = await self.get_settings()
         if not cfg.get("channel_admins_free_enabled", True):
-            raise ValueError("channel_admin_plan_disabled")
-        min_subs = int(cfg.get("min_channel_subs") or MIN_CHANNEL_ADMIN_SUBS)
-        if subs is not None:
-            try:
-                subs_int = int(subs)
-            except (TypeError, ValueError) as exc:
-                raise ValueError("invalid_subs") from exc
-            if subs_int < min_subs:
-                raise ValueError(f"min_subs_required:{min_subs}")
-        else:
-            subs_int = 0
-            # Best-effort live subscriber lookup via Telegram Bot API for public t.me/<handle> (never invented!)
-            if self.bot is not None and hasattr(self.bot, "get_chat_member_count"):
-                m_slug = re.search(r"(?:t\.me|telegram\.me)/([A-Za-z][A-Za-z0-9_]{3,})$", clean_link, re.IGNORECASE)
-                if m_slug:
-                    try:
-                        cnt = await self.bot.get_chat_member_count("@" + m_slug.group(1))
-                        if isinstance(cnt, int) and cnt > 0:
-                            subs_int = cnt
-                    except Exception:  # noqa: BLE001
-                        subs_int = 0
-        existing = await self.db.get_latest_channel_admin_application_for_user(int(user_id))
-        if existing and existing.get("status") == "pending":
-            raise ValueError("application_already_pending")
-        return await self.db.create_channel_admin_application(
-            user_id=int(user_id),
-            username=clean_user,
-            channel_link=clean_link,
-            subs=subs_int,
+            raise ChannelApplicationError(
+                "channel_admin_plan_disabled",
+                message_en="Channel admin applications are currently disabled.",
+                message_bn="চ্যানেল অ্যাডমিন আবেদন বর্তমানে বন্ধ আছে।",
+            )
+
+        self._check_sliding_rate_limit(
+            self._channel_submit_rate_window,
+            uid,
+            CHANNEL_SUBMIT_RATE_LIMIT_MAX,
+            CHANNEL_SUBMIT_RATE_LIMIT_WINDOW_SECONDS,
         )
+
+        # 1. Contact Telegram username (REQUIRED — Section 6)
+        raw_contact = contact_username if contact_username is not None else username
+        clean_contact = normalize_contact_username(raw_contact)
+
+        # 2. Canonical public channel identity (Section 4.2)
+        canonical_key, display_link = normalize_channel_reference(channel_link)
+
+        # Serialize concurrent submissions in-process alongside DB unique partial index
+        async with self._channel_submit_lock:
+            # 3. Duplicate check (active pending/approved, not released -> privacy-safe rejection!)
+            if hasattr(self.db, "get_active_channel_application_by_key"):
+                active_dup = await self.db.get_active_channel_application_by_key(canonical_key)
+                if active_dup is not None:
+                    logger.warning(
+                        "Duplicate channel application blocked: account_id=%s canonical_channel_key=%s",
+                        uid,
+                        canonical_key,
+                    )
+                    if hasattr(self.db, "log_audit"):
+                        try:
+                            await self.db.log_audit(
+                                uid,
+                                "channel_duplicate_blocked",
+                                None,
+                                {"account_id": uid, "canonical_channel_key": canonical_key},
+                            )
+                        except Exception:  # noqa: BLE001
+                            pass
+                    raise ChannelApplicationError(
+                        "channel_already_used",
+                        message_en="This channel has already been used for an application. One channel can be used by only one account.",
+                        message_bn="এই channel দিয়ে ইতিমধ্যে আবেদন করা হয়েছে। এক channel দিয়ে শুধু একটি account-ই এই সুবিধা পেতে পারে।",
+                    )
+
+            # 3b. 24-hour rejected cooldown for same account + same rejected channel (Section 4.3)
+            if hasattr(self.db, "get_latest_rejected_channel_application"):
+                prev_rej = await self.db.get_latest_rejected_channel_application(uid, canonical_key)
+                if prev_rej is not None:
+                    rej_at = prev_rej.get("reviewed_at") or prev_rej.get("created_at")
+                    if isinstance(rej_at, datetime):
+                        elapsed = now_dt - ensure_utc(rej_at)
+                        cooldown = timedelta(hours=CHANNEL_REJECT_COOLDOWN_HOURS)
+                        if elapsed < cooldown:
+                            rem_hours = max(
+                                1,
+                                int(math.ceil((cooldown - elapsed).total_seconds() / 3600.0)),
+                            )
+                            raise ChannelApplicationError(
+                                "rejected_cooldown",
+                                message_en=f"Your previous application for this channel was recently rejected. Please wait {rem_hours} hour(s) before submitting again.",
+                                message_bn=f"এই channel-এর আগের আবেদন সম্প্রতি বাতিল হয়েছে। পুনরায় আবেদন করতে {rem_hours} ঘণ্টা অপেক্ষা করো।",
+                                extra={"hours_left": rem_hours},
+                            )
+
+            existing = await self.db.get_latest_channel_admin_application_for_user(uid)
+            if existing and existing.get("status") == "pending" and not existing.get("released_at"):
+                raise ChannelApplicationError(
+                    "application_already_pending",
+                    message_en="You already have a pending application under review.",
+                    message_bn="আপনার একটি আবেদন ইতিমধ্যেই যাচাইয়ের অপেক্ষায় আছে।",
+                )
+
+            # 4. Live Telegram member-count verification (limit = 3,000; Section 5.2)
+            min_subs = int(cfg.get("min_channel_subs") or MIN_CHANNEL_ADMIN_SUBS)
+            current_members = await self._fetch_live_channel_member_count(canonical_key)
+            if current_members < min_subs:
+                needed = min_subs - current_members
+                cur_fmt = f"{current_members:,}"
+                req_fmt = f"{min_subs:,}"
+                need_fmt = f"{needed:,}"
+                raise ChannelApplicationError(
+                    "insufficient_members",
+                    message_en=(
+                        f"❌ Not enough members\n"
+                        f"Your channel currently has {cur_fmt} members.\n"
+                        f"Required: {req_fmt} · You need {need_fmt} more members.\n"
+                        f"Apply again once your channel grows."
+                    ),
+                    message_bn=(
+                        f"❌ পর্যাপ্ত member নেই\n"
+                        f"তোমার channel-এ বর্তমান member: {cur_fmt}\n"
+                        f"দরকার: {req_fmt} · আরো {need_fmt} member লাগবে।\n"
+                        f"Member বাড়লে আবার আবেদন করতে পারবে।"
+                    ),
+                    extra={"current": current_members, "required": min_subs, "needed": needed},
+                )
+
+            # 5. Persist application (catch DB unique constraint race cleanly -> duplicate error, NEVER 500)
+            applicant_own_username = (username or "").strip().lstrip("@").lower() or clean_contact
+            try:
+                return await self.db.create_channel_admin_application(
+                    user_id=uid,
+                    username=applicant_own_username,
+                    contact_username=clean_contact,
+                    channel_link=display_link,
+                    canonical_channel_key=canonical_key,
+                    subs=current_members,
+                    member_count_at_submit=current_members,
+                    checked_at=now_dt,
+                )
+            except Exception as exc:
+                err_low = str(exc).lower()
+                if "unique" in err_low or "duplicate key" in err_low or "uq_channel_apps_canonical_active" in err_low:
+                    raise ChannelApplicationError(
+                        "channel_already_used",
+                        message_en="This channel has already been used for an application. One channel can be used by only one account.",
+                        message_bn="এই channel দিয়ে ইতিমধ্যে আবেদন করা হয়েছে। এক channel দিয়ে শুধু একটি account-ই এই সুবিধা পেতে পারে।",
+                    ) from exc
+                raise
 
     async def review_channel_admin_application(
         self,
@@ -1430,6 +2224,24 @@ class SubscriptionService:
         app_row = await self.db.get_channel_admin_application(app_id)
         if not app_row:
             raise ValueError("application_not_found")
+
+        # Approval-time re-check: block granting a second unlimited for the same canonical channel key (Section 4.4)
+        if approve and hasattr(self.db, "get_active_channel_application_by_key"):
+            ckey = (app_row.get("canonical_channel_key") or "").strip().lower()
+            if not ckey and app_row.get("channel_link"):
+                try:
+                    ckey, _ = normalize_channel_reference(app_row["channel_link"])
+                except ValueError:
+                    ckey = ""
+            if ckey:
+                other = await self.db.get_active_channel_application_by_key(ckey, exclude_app_id=str(app_id))
+                if other and other.get("status") == "approved":
+                    raise ChannelApplicationError(
+                        "channel_already_approved_other",
+                        message_en="Another approved application already holds this channel. Release it first before approving.",
+                        message_bn="এই channel-এ ইতিমধ্যে অন্য একটি অনুমোদিত আবেদন রয়েছে। আগে সেটি রিলিজ করতে হবে।",
+                    )
+
         new_status = "approved" if approve else "rejected"
         updated = await self.db.update_channel_admin_application_status(
             app_id,
@@ -1455,10 +2267,68 @@ class SubscriptionService:
                 int(actor_id),
                 f"channel_admin_{new_status}",
                 None,
-                {"application_id": str(app_id), "target_user_id": target_uid, "note": note},
+                {
+                    "application_id": str(app_id),
+                    "target_user_id": target_uid,
+                    "canonical_channel_key": app_row.get("canonical_channel_key"),
+                    "note": note,
+                },
             )
         await self._notify_channel_application_result(target_uid, approve=approve, note=note)
         return {"application": updated, "subscription": sub_row}
+
+    async def release_channel_application(
+        self,
+        app_id: str,
+        *,
+        actor_id: int,
+        actor_role: str,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Owner-only explicit release of a locked canonical channel key (Section 4.3)."""
+        if actor_role != "owner":
+            raise PermissionError("owner_only_release")
+        app_row = await self.db.get_channel_admin_application(app_id)
+        if not app_row:
+            raise ValueError("application_not_found")
+        updated = await self.db.release_channel_admin_application(app_id, released_by=int(actor_id))
+        if hasattr(self.db, "log_audit"):
+            await self.db.log_audit(
+                int(actor_id),
+                "channel_release",
+                None,
+                {
+                    "application_id": str(app_id),
+                    "target_user_id": int(app_row["user_id"]),
+                    "canonical_channel_key": app_row.get("canonical_channel_key"),
+                    "reason": (reason or "").strip() or None,
+                },
+            )
+        return updated or app_row
+
+    async def recheck_channel_application_members(
+        self,
+        app_id: str,
+        *,
+        actor_id: int,
+        actor_role: str,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Refresh live Telegram member count on an existing channel application (Owner/Admin)."""
+        if actor_role not in ("owner", "admin"):
+            raise PermissionError("admin_required")
+        app_row = await self.db.get_channel_admin_application(app_id)
+        if not app_row:
+            raise ValueError("application_not_found")
+        ckey = (app_row.get("canonical_channel_key") or "").strip().lower()
+        if not ckey:
+            ckey, _ = normalize_channel_reference(app_row.get("channel_link") or "")
+        live_count = await self._fetch_live_channel_member_count(ckey)
+        now_dt = ensure_utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
+        updated = await self.db.update_channel_application_member_count(
+            app_id, member_count=live_count, checked_at=now_dt
+        )
+        return updated or app_row
 
     async def _notify_channel_application_result(
         self, user_id: int, *, approve: bool, note: str = ""

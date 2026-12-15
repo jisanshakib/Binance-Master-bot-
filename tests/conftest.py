@@ -119,13 +119,14 @@ class InMemoryStore:
         self.subscriptions: dict[int, dict[str, Any]] = {}
         self.payments: dict[str, dict[str, Any]] = {}
         self.channel_admin_applications: dict[str, dict[str, Any]] = {}
+        self.premium_gift_log: list[dict[str, Any]] = []
         self.premium_settings: dict[str, Any] = {
             "monthly_fee_usdt": "",
             "payment_wallet": "",
             "support_usernames": [],
             "min_months": 1,
             "max_months": 12,
-            "min_channel_subs": 5000,
+            "min_channel_subs": 3000,
         }
         self.feature_flags: dict[str, bool] = {
             "binance_internal": False,
@@ -144,13 +145,24 @@ class InMemoryDatabase:
     def __init__(self, store: InMemoryStore | None = None) -> None:
         self.store = store or InMemoryStore()
 
-    async def upsert_user(self, user_id: int, username: str | None) -> dict[str, Any]:
+    async def upsert_user(
+        self,
+        user_id: int,
+        username: str | None,
+        *,
+        first_name: str | None = None,
+        last_name: str | None = None,
+    ) -> dict[str, Any]:
         clean = username.lstrip("@") if username else None
+        clean_fn = (first_name or "").strip() or None
+        clean_ln = (last_name or "").strip() or None
         now = datetime.now(timezone.utc)
         if user_id not in self.store.users:
             self.store.users[user_id] = {
                 "id": user_id,
                 "username": clean,
+                "first_name": clean_fn,
+                "last_name": clean_ln,
                 "language": None,
                 "notifications_on": True,
                 "sub_binance_internal": True,
@@ -165,6 +177,10 @@ class InMemoryDatabase:
             u = self.store.users[user_id]
             if clean:
                 u["username"] = clean
+            if clean_fn is not None:
+                u["first_name"] = clean_fn
+            if clean_ln is not None:
+                u["last_name"] = clean_ln
             u["last_seen_at"] = now
             u["is_blocked"] = False
         return copy.deepcopy(self.store.users[user_id])
@@ -1678,8 +1694,13 @@ class InMemoryDatabase:
         status: str,
         *,
         unlimited: bool | None = None,
+        expires_at: Any = _TEST_UNSET,
         expiry_notified_for: datetime | None = None,
         renew_reminder_sent_for: datetime | None = None,
+        cancelled_by: int | None = None,
+        cancelled_at: datetime | None = None,
+        cancel_reason: str | None = None,
+        note: str | None = None,
     ) -> dict[str, Any] | None:
         uid = int(user_id)
         row = self.store.subscriptions.get(uid)
@@ -1688,10 +1709,20 @@ class InMemoryDatabase:
         row["status"] = status
         if unlimited is not None:
             row["unlimited"] = bool(unlimited)
+        if expires_at is not _TEST_UNSET:
+            row["expires_at"] = expires_at
         if expiry_notified_for is not None:
             row["expiry_notified_for"] = expiry_notified_for
         if renew_reminder_sent_for is not None:
             row["renew_reminder_sent_for"] = renew_reminder_sent_for
+        if cancelled_by is not None:
+            row["cancelled_by"] = int(cancelled_by)
+        if cancelled_at is not None:
+            row["cancelled_at"] = cancelled_at
+        if cancel_reason is not None:
+            row["cancel_reason"] = cancel_reason
+        if note is not None:
+            row["note"] = note
         row["updated_at"] = datetime.now(timezone.utc)
         return copy.deepcopy(row)
 
@@ -1853,25 +1884,277 @@ class InMemoryDatabase:
         username: str,
         channel_link: str,
         subs: int,
+        contact_username: str | None = None,
+        canonical_channel_key: str | None = None,
+        member_count_at_submit: int | None = None,
+        checked_at: datetime | None = None,
     ) -> dict[str, Any]:
         uid = int(user_id)
         if uid not in self.store.users:
             await self.upsert_user(uid, username)
+        clean_key = (canonical_channel_key or "").strip().lower() or None
+        if clean_key:
+            for existing in self.store.channel_admin_applications.values():
+                if (
+                    existing.get("canonical_channel_key") == clean_key
+                    and existing.get("status") in ("pending", "approved")
+                    and existing.get("released_at") is None
+                    and not existing.get("is_legacy_duplicate", False)
+                ):
+                    raise ValueError("unique_violation:uq_channel_apps_canonical_active")
         app_id = str(uuid.uuid4())
+        eff_subs = int(member_count_at_submit if member_count_at_submit is not None else subs)
+        eff_checked = checked_at or datetime.now(timezone.utc)
+        clean_contact = (contact_username or "").strip().lstrip("@").lower() or None
         row = {
             "id": app_id,
             "user_id": uid,
-            "username": username.lstrip("@"),
+            "username": (username or "").lstrip("@"),
+            "contact_username": clean_contact,
             "channel_link": channel_link.strip(),
-            "subs": int(subs),
+            "canonical_channel_key": clean_key,
+            "subs": eff_subs,
+            "member_count_at_submit": eff_subs,
+            "checked_at": eff_checked,
             "status": "pending",
             "review_note": None,
             "reviewed_by": None,
             "reviewed_at": None,
+            "released_by": None,
+            "released_at": None,
+            "is_legacy_duplicate": False,
             "created_at": datetime.now(timezone.utc),
         }
         self.store.channel_admin_applications[app_id] = row
         return copy.deepcopy(row)
+
+    async def get_active_channel_application_by_key(
+        self, canonical_channel_key: str, *, exclude_app_id: str | None = None
+    ) -> dict[str, Any] | None:
+        key = str(canonical_channel_key or "").strip().lower()
+        if not key:
+            return None
+        matches = [
+            r
+            for r in self.store.channel_admin_applications.values()
+            if r.get("canonical_channel_key") == key
+            and r.get("status") in ("pending", "approved")
+            and r.get("released_at") is None
+            and (exclude_app_id is None or str(r["id"]) != str(exclude_app_id))
+        ]
+        if not matches:
+            return None
+        matches.sort(key=lambda r: r["created_at"])
+        return copy.deepcopy(matches[0])
+
+    async def get_latest_rejected_channel_application(
+        self, user_id: int, canonical_channel_key: str
+    ) -> dict[str, Any] | None:
+        key = str(canonical_channel_key or "").strip().lower()
+        if not key:
+            return None
+        matches = [
+            r
+            for r in self.store.channel_admin_applications.values()
+            if int(r["user_id"]) == int(user_id)
+            and r.get("canonical_channel_key") == key
+            and r.get("status") == "rejected"
+        ]
+        if not matches:
+            return None
+        matches.sort(key=lambda r: r.get("reviewed_at") or r["created_at"], reverse=True)
+        return copy.deepcopy(matches[0])
+
+    async def release_channel_admin_application(
+        self, app_id: str, *, released_by: int
+    ) -> dict[str, Any] | None:
+        row = self.store.channel_admin_applications.get(str(app_id))
+        if not row:
+            return None
+        row["released_by"] = int(released_by)
+        row["released_at"] = datetime.now(timezone.utc)
+        return copy.deepcopy(row)
+
+    async def release_user_active_channel_applications(
+        self,
+        user_id: int,
+        *,
+        released_by: int,
+        reason: str | None = None,
+    ) -> list[dict[str, Any]]:
+        uid = int(user_id)
+        clean_reason = (reason or "").strip() or None
+        released: list[dict[str, Any]] = []
+        now_dt = datetime.now(timezone.utc)
+        for row in self.store.channel_admin_applications.values():
+            if (
+                int(row["user_id"]) == uid
+                and row.get("status") in ("pending", "approved")
+                and row.get("released_at") is None
+            ):
+                row["released_by"] = int(released_by)
+                row["released_at"] = now_dt
+                if clean_reason:
+                    row["review_note"] = clean_reason
+                released.append(copy.deepcopy(row))
+        return released
+
+    async def update_channel_application_member_count(
+        self, app_id: str, *, member_count: int, checked_at: datetime | None = None
+    ) -> dict[str, Any] | None:
+        row = self.store.channel_admin_applications.get(str(app_id))
+        if not row:
+            return None
+        row["subs"] = int(member_count)
+        if row.get("member_count_at_submit") is None:
+            row["member_count_at_submit"] = int(member_count)
+        row["checked_at"] = checked_at or datetime.now(timezone.utc)
+        return copy.deepcopy(row)
+
+    async def list_duplicate_channel_applications(self) -> list[dict[str, Any]]:
+        by_key: dict[str, list[dict[str, Any]]] = {}
+        for r in self.store.channel_admin_applications.values():
+            k = r.get("canonical_channel_key")
+            if k and r.get("status") in ("pending", "approved") and r.get("released_at") is None:
+                by_key.setdefault(k, []).append(r)
+        out: list[dict[str, Any]] = []
+        for k, rows in sorted(by_key.items()):
+            if len(rows) > 1:
+                rows.sort(key=lambda x: x["created_at"])
+                out.extend(copy.deepcopy(rows))
+        return out
+
+    async def get_gift_by_request_id(self, request_id: str) -> dict[str, Any] | None:
+        rid = str(request_id or "").strip()
+        if not rid:
+            return None
+        for r in self.store.premium_gift_log:
+            if r.get("request_id") == rid:
+                return copy.deepcopy(r)
+        return None
+
+    async def insert_gift_log(
+        self,
+        *,
+        request_id: str | None,
+        admin_id: int,
+        target_user_id: int,
+        days: int,
+        old_expires_at: datetime | None,
+        new_expires_at: datetime,
+        notification_delivered: bool,
+    ) -> dict[str, Any]:
+        rid = str(request_id or "").strip() or None
+        if rid:
+            for existing in self.store.premium_gift_log:
+                if existing.get("request_id") == rid:
+                    raise ValueError("unique_violation:premium_gift_log_request_id_key")
+        row = {
+            "id": str(uuid.uuid4()),
+            "request_id": rid,
+            "admin_id": int(admin_id),
+            "target_user_id": int(target_user_id),
+            "days": int(days),
+            "old_expires_at": old_expires_at,
+            "new_expires_at": new_expires_at,
+            "notification_delivered": bool(notification_delivered),
+            "created_at": datetime.now(timezone.utc),
+        }
+        self.store.premium_gift_log.append(row)
+        return copy.deepcopy(row)
+
+    async def list_all_bot_users(
+        self,
+        *,
+        search: str | None = None,
+        status_filter: str = "all",
+        limit: int = 50,
+        offset: int = 0,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        now_dt = now_utc or datetime.now(timezone.utc)
+        q_clean = (search or "").strip().lstrip("@").lower()
+        sf = str(status_filter or "all").strip().lower()
+        all_rows: list[dict[str, Any]] = []
+        active_all = 0
+        for uid, u in self.store.users.items():
+            sub = self.store.subscriptions.get(uid)
+            adm = self.store.admins.get(uid)
+            is_active = False
+            if sub and sub.get("status") == "active":
+                if sub.get("unlimited"):
+                    is_active = True
+                else:
+                    exp = sub.get("expires_at")
+                    if isinstance(exp, datetime):
+                        exp_u = exp if exp.tzinfo else exp.replace(tzinfo=timezone.utc)
+                        if exp_u > now_dt:
+                            is_active = True
+            if is_active:
+                active_all += 1
+            all_rows.append(
+                {
+                    "user_id": int(uid),
+                    "username": u.get("username"),
+                    "first_name": u.get("first_name"),
+                    "last_name": u.get("last_name"),
+                    "language": u.get("language") or "en",
+                    "is_blocked": bool(u.get("is_blocked", False)),
+                    "created_at": u.get("created_at"),
+                    "last_seen_at": u.get("last_seen_at"),
+                    "admin_role": (adm or {}).get("role"),
+                    "plan": (sub or {}).get("plan"),
+                    "starts_at": (sub or {}).get("starts_at"),
+                    "expires_at": (sub or {}).get("expires_at"),
+                    "unlimited": bool((sub or {}).get("unlimited", False)),
+                    "source": (sub or {}).get("source"),
+                    "sub_status": (sub or {}).get("status"),
+                    "_is_active": is_active,
+                    "_has_sub": sub is not None,
+                }
+            )
+        all_rows.sort(
+            key=lambda r: (
+                r["created_at"].timestamp() if isinstance(r.get("created_at"), datetime) else 0.0,
+                r["user_id"],
+            ),
+            reverse=True,
+        )
+        filtered = all_rows
+        if q_clean:
+            def _matches(r: dict[str, Any]) -> bool:
+                uname = (r.get("username") or "").lower()
+                fn = (r.get("first_name") or "").lower()
+                ln = (r.get("last_name") or "").lower()
+                full = f"{fn} {ln}".strip()
+                return (
+                    q_clean in uname
+                    or q_clean in fn
+                    or q_clean in ln
+                    or q_clean in full
+                    or q_clean in str(r["user_id"])
+                )
+            filtered = [r for r in filtered if _matches(r)]
+        if sf == "active":
+            filtered = [r for r in filtered if r["_is_active"]]
+        elif sf == "free":
+            filtered = [r for r in filtered if not r["_is_active"]]
+        elif sf == "expired":
+            filtered = [r for r in filtered if r["_has_sub"] and not r["_is_active"]]
+
+        total_all = len(all_rows)
+        filtered_total = len(filtered)
+        page_rows = filtered[max(0, int(offset)) : max(0, int(offset)) + max(1, min(int(limit), 500))]
+        for r in page_rows:
+            r.pop("_is_active", None)
+            r.pop("_has_sub", None)
+        return {
+            "total": total_all,
+            "active_total": active_all,
+            "free_total": total_all - active_all,
+            "filtered_total": filtered_total,
+            "users": copy.deepcopy(page_rows),
+        }
 
     async def get_channel_admin_application(self, app_id: str) -> dict[str, Any] | None:
         row = self.store.channel_admin_applications.get(str(app_id))
@@ -1976,6 +2259,8 @@ class FakeBot:
     blocked_user_ids: set[int] = field(default_factory=set)
     retry_once_user_ids: set[int] = field(default_factory=set)
     chats_by_username: dict[str, Any] = field(default_factory=dict)
+    channel_member_counts: dict[str, int | Exception] = field(default_factory=dict)
+    channel_chat_types: dict[str, str] = field(default_factory=dict)
     missing_delete_ids: set[int] = field(default_factory=set)
     undeletable_ids: set[int] = field(default_factory=set)
     uneditable_ids: set[int] = field(default_factory=set)
@@ -2033,7 +2318,22 @@ class FakeBot:
         key = str(chat_id).lstrip("@").lower()
         if key in self.chats_by_username:
             return self.chats_by_username[key]
-        raise ValueError("Chat not found")
+        if key in self.channel_member_counts:
+            val = self.channel_member_counts[key]
+            if isinstance(val, Exception):
+                raise val
+            ctype = self.channel_chat_types.get(key, "channel")
+            return FakeChat(id=abs(hash(key)) % 10_000_000, type=ctype)
+        raise BadRequest("Chat not found")
+
+    async def get_chat_member_count(self, chat_id: str | int) -> int:
+        key = str(chat_id).lstrip("@").lower()
+        if key in self.channel_member_counts:
+            val = self.channel_member_counts[key]
+            if isinstance(val, Exception):
+                raise val
+            return int(val)
+        raise BadRequest("Chat not found")
 
 
 @dataclass

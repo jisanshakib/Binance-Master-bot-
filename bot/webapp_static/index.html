@@ -4,6 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
 <title>BME — Binance Master Event</title>
+<link rel="preload" as="image" href="/webapp/bme_logo.png" />
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
   :root {
@@ -1109,9 +1110,48 @@
     border: 1px solid var(--border);
     border-radius: 16px;
     padding: 16px;
+    text-align: left;
+    width: 100%;
+    font-family: inherit;
   }
+  .kpi-box.kpi-tappable {
+    cursor: pointer;
+    transition: border-color 0.18s var(--ease), background 0.18s var(--ease);
+  }
+  .kpi-box.kpi-tappable:hover { border-color: var(--yellow-border); background: #222831; }
+  .kpi-box .kpi-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .kpi-box .kpi-chev { color: var(--cream); font-size: 18px; line-height: 1; opacity: 0.8; }
   .kpi-box .lbl { font-size: 12.5px; color: var(--muted); }
   .kpi-box .num { font-size: 28px; font-weight: 800; color: var(--text); letter-spacing: -0.6px; margin-top: 6px; font-variant-numeric: tabular-nums; }
+  .users-head-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
+  .users-back-btn { background: none; border: 1px solid var(--border); color: var(--cream); border-radius: 10px; padding: 6px 11px; font-size: 12.5px; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; }
+  .users-back-btn:hover { border-color: var(--yellow-border); color: var(--yellow); }
+  .user-meta-pills { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 10px; align-items: center; }
+  .toast-bar {
+    position: fixed;
+    left: 50%;
+    bottom: 82px;
+    transform: translateX(-50%) translateY(16px);
+    z-index: 9600;
+    background: #1E2329;
+    border: 1px solid var(--yellow-border);
+    color: #FFFFFF;
+    padding: 11px 16px;
+    border-radius: 12px;
+    font-size: 13px;
+    font-weight: 600;
+    max-width: min(380px, calc(100vw - 32px));
+    text-align: center;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.22s var(--ease), transform 0.22s var(--ease);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  }
+  .toast-bar.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  .field-hint { font-size: 11.5px; color: var(--muted); margin-top: 5px; line-height: 1.4; }
+  .ch-contact-link { color: var(--yellow); font-weight: 700; text-decoration: none; }
+  .ch-contact-link:hover { text-decoration: underline; }
+  .alert { white-space: pre-line; }
 
   /* 7-day Revenue Bar Chart (Page 16) */
   .chart-card {
@@ -1664,17 +1704,18 @@
         <span data-i18n="channel_admins_eyebrow">CHANNEL ADMINS</span>
       </div>
       <div class="priority-title" data-i18n="priority_title">Admin Priority Plan</div>
-      <div class="priority-desc" id="priority-desc">Free and unlimited for channel admins with 5,000+ subscribers.</div>
+      <div class="priority-desc" id="priority-desc">Free and unlimited for channel admins with 3,000+ subscribers.</div>
 
       <div id="ch-status-box" class="alert hidden"></div>
 
       <div class="field">
-        <label for="ch-username" data-i18n="ch_username_lbl">Telegram username</label>
-        <input id="ch-username" class="input-box" placeholder="@username" autocomplete="off" />
+        <label for="ch-username" data-i18n="ch_username_lbl">Contact Telegram username *</label>
+        <input id="ch-username" class="input-box" placeholder="@username" autocomplete="off" required />
+        <div class="field-hint" data-i18n="ch_username_hint">Admins will contact you at this username.</div>
       </div>
       <div class="field">
-        <label for="ch-link" data-i18n="ch_link_lbl">Channel link</label>
-        <input id="ch-link" class="input-box" placeholder="https://t.me/..." autocomplete="off" />
+        <label for="ch-link" data-i18n="ch_link_lbl">Public channel link or @username *</label>
+        <input id="ch-link" class="input-box" placeholder="https://t.me/ChannelName or @ChannelName" autocomplete="off" required />
       </div>
 
       <div id="ch-form-msg" class="alert hidden"></div>
@@ -1844,10 +1885,13 @@
     </div>
 
     <div class="kpi-2">
-      <div class="kpi-box">
-        <div class="lbl" data-i18n="total_users">Total users</div>
+      <button id="btn-dash-total-users" class="kpi-box kpi-tappable" type="button" onclick="openUsersFromDashboard()">
+        <div class="kpi-head">
+          <span class="lbl" data-i18n="total_users">Total users</span>
+          <span class="kpi-chev" aria-hidden="true">›</span>
+        </div>
         <div class="num" id="adm-total-users">0</div>
-      </div>
+      </button>
       <div class="kpi-box">
         <div class="lbl" data-i18n="active_users">Active users</div>
         <div class="num" id="adm-active-users">0</div>
@@ -1870,22 +1914,29 @@
       </span>
     </button>
 
-    <div class="build-marker" id="admin-build-marker">BME WebApp v2.0.5 · Build 2026-12-15</div>
+    <div class="build-marker" id="admin-build-marker">BME WebApp v2.0.7 · Build 2026-12-15</div>
   </section>
 
   <!-- =================================================================== -->
   <!-- PAGE 17: ADMIN USERS                                                -->
   <!-- =================================================================== -->
   <section id="page-users" class="page">
-    <h1 class="page-h1" data-i18n="adm_users_title">Users</h1>
+    <div class="users-head-row">
+      <div style="display:flex;align-items:center;gap:10px">
+        <button id="btn-users-back-dash" class="users-back-btn hidden" type="button" onclick="backToDashboardFromUsers()">‹ <span data-i18n="tab_admin">Dashboard</span></button>
+        <h1 class="page-h1" style="margin:0" data-i18n="adm_users_title">Users</h1>
+      </div>
+      <span class="pill pill-muted" id="um-total-badge">Total: 0</span>
+    </div>
 
     <div class="search-wrap">
       <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-      <input id="um-search" data-i18n-ph="ph_search_users" placeholder="Search username" oninput="renderAdminUsers()" />
+      <input id="um-search" data-i18n-ph="ph_search_users" placeholder="Search username or name" oninput="onUsersSearchInput()" />
     </div>
 
     <div class="filter-pills" id="um-filter-pills"></div>
     <div id="admin-users-list"></div>
+    <button id="btn-users-load-more" class="btn btn-ghost hidden" type="button" style="margin-top:8px" onclick="loadMoreAdminUsers()" data-i18n="btn_load_more">Load more</button>
 
     <div class="card" style="margin-top:16px">
       <div class="set-card-title" data-i18n="um_manual_grant_title">Add / grant user by Telegram ID</div>
@@ -1913,8 +1964,9 @@
   <!-- =================================================================== -->
   <section id="page-channels" class="page">
     <h1 class="page-h1" data-i18n="ch_apps_title">Channel applications</h1>
-    <p class="page-sub" id="ch-apps-sub">Admin Priority Plan requests. 5,000+ subscribers qualify.</p>
-    <div style="height:14px"></div>
+    <p class="page-sub" id="ch-apps-sub">Admin Priority Plan requests. 3,000+ subscribers qualify.</p>
+    <div id="ch-admin-msg" class="alert hidden"></div>
+    <div style="height:10px"></div>
     <div id="admin-apps-list"></div>
   </section>
 
@@ -1978,7 +2030,7 @@
         <div class="toggle-row">
           <div>
             <div class="toggle-name" data-i18n="tog_free_ch">Free for channel admins</div>
-            <div class="toggle-desc" data-i18n="tog_free_ch_desc">Approved channels with 5,000+ subscribers.</div>
+            <div class="toggle-desc" data-i18n="tog_free_ch_desc">Approved channels with 3,000+ subscribers.</div>
           </div>
           <label class="switch">
             <input type="checkbox" id="tog-free-channels" checked />
@@ -2035,6 +2087,50 @@
     <button class="btn btn-yellow" type="button" onclick="saveAdminSettings()" data-i18n="btn_save_changes">Save changes</button>
   </section>
 </div>
+
+<!-- Gift Premium Days Bottom Sheet (Change 2) -->
+<div id="gift-premium-sheet" class="sheet-backdrop" onclick="if(event.target===this) closeGiftSheet()">
+  <div class="sheet-box">
+    <div class="set-card-title" id="gift-sheet-title">🎁 Gift Premium</div>
+    <div id="gift-user-meta" style="font-size:13px;color:var(--text-soft);line-height:1.5;margin:6px 0 12px"></div>
+    <div class="preset-row">
+      <button class="preset-btn" type="button" onclick="setGiftDays(7)">7d</button>
+      <button class="preset-btn" type="button" onclick="setGiftDays(15)">15d</button>
+      <button class="preset-btn" type="button" onclick="setGiftDays(30)">30d</button>
+    </div>
+    <div class="field">
+      <label for="gift-days-input" data-i18n="gift_days_lbl">Days (1–365)</label>
+      <input id="gift-days-input" class="input-box" type="number" step="1" min="1" max="365" value="7" oninput="updateGiftPreview()" />
+    </div>
+    <div id="gift-confirm-box" class="alert alert-warn" style="margin-bottom:12px"></div>
+    <div id="gift-msg" class="alert hidden"></div>
+    <div class="action-2col">
+      <button class="btn btn-ghost" type="button" onclick="closeGiftSheet()" data-i18n="btn_cancel">Cancel</button>
+      <button id="btn-gift-confirm" class="btn btn-yellow" type="button" onclick="confirmGiftSheet()" data-i18n="btn_gift_premium">Gift Premium</button>
+    </div>
+  </div>
+</div>
+
+<!-- Cancel Subscription / Unlimited Membership Confirmation Sheet (v2.0.7) -->
+<div id="cancel-sub-sheet" class="sheet-backdrop" onclick="if(event.target===this) closeCancelSubSheet()">
+  <div class="sheet-box">
+    <div class="set-card-title" id="cancel-sheet-title">⚠️ Cancel Unlimited Membership</div>
+    <div id="cancel-user-meta" style="font-size:13px;color:var(--text-soft);line-height:1.5;margin:6px 0 12px"></div>
+    <div id="cancel-warning-box" class="alert alert-err" style="margin-bottom:12px"></div>
+    <div class="field">
+      <label for="cancel-reason-input" id="cancel-reason-lbl" data-i18n="cancel_reason_lbl">Reason (optional)</label>
+      <input id="cancel-reason-input" class="input-box" type="text" maxlength="200" data-i18n-ph="ph_cancel_reason" placeholder="Optional reason sent to user" />
+    </div>
+    <div id="cancel-msg" class="alert hidden"></div>
+    <div class="action-2col">
+      <button class="btn btn-ghost" type="button" onclick="closeCancelSubSheet()" data-i18n="btn_cancel">Cancel</button>
+      <button id="btn-cancel-confirm" class="btn btn-outline-red" type="button" onclick="confirmCancelSubSheet()" data-i18n="btn_confirm_cancel">Confirm cancel</button>
+    </div>
+  </div>
+</div>
+
+<!-- Toast Feedback Bar -->
+<div id="bme-toast" class="toast-bar" role="status" aria-live="polite"></div>
 
 <!-- Feature Free/Premium Toggle Confirmation Sheet -->
 <div id="feature-toggle-sheet" class="sheet-backdrop" onclick="if(event.target===this) closeFeatureToggleSheet()">
@@ -2129,10 +2225,17 @@ const I18N = {
     total_lbl: "Total",
     channel_admins_eyebrow: "CHANNEL ADMINS",
     priority_title: "Admin Priority Plan",
-    ch_username_lbl: "Telegram username",
-    ch_link_lbl: "Channel link",
+    ch_username_lbl: "Contact Telegram username *",
+    ch_username_hint: "Admins will contact you at this username.",
+    ch_link_lbl: "Public channel link or @username *",
     btn_submit_app: "Submit application",
     priority_foot: "An admin reviews every application.",
+    btn_load_more: "Load more",
+    gift_days_lbl: "Days (1–365)",
+    btn_gift_premium: "Gift Premium",
+    cancel_reason_lbl: "Reason (optional)",
+    ph_cancel_reason: "Optional reason sent to user",
+    btn_confirm_cancel: "Confirm cancel",
     fvp_title: "Free vs Premium",
     checkout_included_title: "Included in Premium",
     pay_title: "Pay with USDT",
@@ -2161,7 +2264,7 @@ const I18N = {
     rev_7d_title: "Revenue · last 7 days",
     pending_ch_apps: "Pending channel applications",
     adm_users_title: "Users",
-    ph_search_users: "Search username",
+    ph_search_users: "Search username or name",
     um_manual_grant_title: "Add / grant user by Telegram ID",
     um_uid_lbl: "Telegram User ID",
     um_days_lbl: "Days",
@@ -2183,7 +2286,7 @@ const I18N = {
     tog_free_all: "Free for everyone",
     tog_free_all_desc: "Turns payment off for all users.",
     tog_free_ch: "Free for channel admins",
-    tog_free_ch_desc: "Approved channels with 5,000+ subscribers.",
+    tog_free_ch_desc: "Approved channels with 3,000+ subscribers.",
     tog_free_trial: "Free trial for new users",
     tog_free_trial_desc: "Short access on first visit.",
     set_plans_title: "Plans",
@@ -2216,10 +2319,17 @@ const I18N = {
     total_lbl: "মোট",
     channel_admins_eyebrow: "চ্যানেল অ্যাডমিন",
     priority_title: "অ্যাডমিন প্রায়োরিটি প্ল্যান",
-    ch_username_lbl: "Telegram ইউজারনেম",
-    ch_link_lbl: "চ্যানেল লিংক",
+    ch_username_lbl: "যোগাযোগের Telegram username *",
+    ch_username_hint: "Admin-রা এই username-এ যোগাযোগ করবে।",
+    ch_link_lbl: "পাবলিক channel link বা @username *",
     btn_submit_app: "আবেদন পাঠান",
     priority_foot: "প্রতিটি আবেদন অ্যাডমিন যাচাই করেন।",
+    btn_load_more: "আরও দেখুন",
+    gift_days_lbl: "দিন (১–৩৬৫)",
+    btn_gift_premium: "প্রিমিয়াম গিফট করুন",
+    cancel_reason_lbl: "কারণ (ঐচ্ছিক)",
+    ph_cancel_reason: "ঐচ্ছিক কারণ (ইউজারকে দেখানো হবে)",
+    btn_confirm_cancel: "বাতিল নিশ্চিত করুন",
     fvp_title: "ফ্রি বনাম প্রিমিয়াম",
     checkout_included_title: "প্রিমিয়ামে যা থাকছে",
     pay_title: "USDT দিয়ে পেমেন্ট",
@@ -2248,7 +2358,7 @@ const I18N = {
     rev_7d_title: "আয় · শেষ ৭ দিন",
     pending_ch_apps: "অপেক্ষমান চ্যানেল আবেদন",
     adm_users_title: "ইউজার",
-    ph_search_users: "ইউজারনেম খুঁজুন",
+    ph_search_users: "ইউজারনেম বা নাম খুঁজুন",
     um_manual_grant_title: "টেলিগ্রাম আইডি দিয়ে প্ল্যান দিন",
     um_uid_lbl: "টেলিগ্রাম ইউজার আইডি",
     um_days_lbl: "দিন",
@@ -2270,7 +2380,7 @@ const I18N = {
     tog_free_all: "সবার জন্য ফ্রি",
     tog_free_all_desc: "সব ইউজারের জন্য পেমেন্ট বন্ধ রাখে।",
     tog_free_ch: "চ্যানেল অ্যাডমিনদের জন্য ফ্রি",
-    tog_free_ch_desc: "5,000+ সাবস্ক্রাইবারের অনুমোদিত চ্যানেল।",
+    tog_free_ch_desc: "৩,০০০+ সাবস্ক্রাইবারের অনুমোদিত চ্যানেল।",
     tog_free_trial: "নতুন ইউজারদের ফ্রি ট্রায়াল",
     tog_free_trial_desc: "প্রথমবার ভিজিটে সংক্ষিপ্ত অ্যাক্সেস।",
     set_plans_title: "প্ল্যানসমূহ",
@@ -2423,17 +2533,31 @@ const STATE = {
   bootstrap: null,
   adminOverview: null,
   adminUsers: [],
-  adminUsersFilter: "all", // "all" | "active" | "expired"
+  adminUsersTotal: 0,
+  adminUsersActiveTotal: 0,
+  adminUsersFreeTotal: 0,
+  adminUsersFilteredTotal: 0,
+  adminUsersOffset: 0,
+  adminUsersFilter: "all", // "all" | "active" | "free"
+  adminUsersFromDashboard: false,
+  adminUsersSearchTimer: null,
   adminApps: [],
   authBannerReason: "",
   verifyingPayment: false,
   payVerifyStatus: "", // "" | "verifying" | "success" | "fail"
   payVerifyData: null,
   sheetTargetUid: null,
+  giftTargetUser: null,
+  giftSubmitting: false,
+  giftRequestId: "",
+  cancelTargetUser: null,
+  cancelSubmitting: false,
+  cacheEpoch: 1,
+  checkoutFeaturesCache: null,
   pendingFeatureToggle: null,
   pvState: "",
   pvDetailText: "",
-  version: "2.0.5",
+  version: "2.0.7",
   buildDate: "2026-12-15",
 };
 
@@ -2494,11 +2618,27 @@ function switchTab(tab) {
     refreshCheckoutFeatures();
   }
   if (tab === "profile") renderProfile();
+  if (tab !== "users") STATE.adminUsersFromDashboard = false;
+  const backBtn = document.getElementById("btn-users-back-dash");
+  if (backBtn) backBtn.classList.toggle("hidden", !(tab === "users" && STATE.adminUsersFromDashboard));
   if ((tab === "admin" || tab === "users" || tab === "channels" || tab === "settings") && (STATE.role === "owner" || STATE.role === "admin")) {
-    loadAdminOverview();
-    loadAdminUsers();
-    loadAdminApps();
+    const tasks = [loadAdminOverview()];
+    if (tab === "users") tasks.push(loadAdminUsers(false));
+    if (tab === "channels" || tab === "admin") tasks.push(loadAdminApps());
+    Promise.all(tasks).catch(() => {});
   }
+}
+
+function openUsersFromDashboard() {
+  STATE.adminUsersFromDashboard = true;
+  STATE.adminUsersFilter = "all";
+  const inp = document.getElementById("um-search");
+  if (inp) inp.value = "";
+  switchTab("users");
+}
+function backToDashboardFromUsers() {
+  STATE.adminUsersFromDashboard = false;
+  switchTab("admin");
 }
 
 function openPaymentFromPlans() {
@@ -2722,10 +2862,11 @@ function renderPlansHero(sub) {
   }
 
   if (sub && (sub.status === "expired" || sub.status === "cancelled")) {
+    const isCancelled = sub.status === "cancelled";
     const expStr = bn ? (sub.expires_dhaka_bn || "—") : (sub.expires_dhaka_en || "—");
     el.innerHTML = `
       <div class="hero-status-top">
-        <span class="pill pill-red">${bn ? "মেয়াদ শেষ" : "Expired"}</span>
+        <span class="pill pill-red">${isCancelled ? (bn ? "বাতিলকৃত" : "Cancelled") : (bn ? "মেয়াদ শেষ" : "Expired")}</span>
         <span class="hero-tz">Asia/Dhaka</span>
       </div>
       <div class="hero-days-row">
@@ -2733,10 +2874,10 @@ function renderPlansHero(sub) {
         <span class="hero-days-lbl">${bn ? "দিন বাকি" : "days left"}</span>
       </div>
       <div class="progress-track"><div class="progress-fill" style="width:0%"></div></div>
-      <div class="hero-exp-row">
+      ${isCancelled ? "" : `<div class="hero-exp-row">
         <span class="k">${bn ? "মেয়াদ শেষ হয়েছে" : "Expired"}</span>
         <span class="v">${esc(expStr)}</span>
-      </div>`;
+      </div>`}`;
     return;
   }
 
@@ -2815,8 +2956,8 @@ function renderPlans() {
   const isActive = Boolean(sub && sub.active && !sub.unlimited);
   ctaBtn.textContent = isActive ? (bn ? "নবায়ন করুন" : "Renew") : (bn ? "সাবস্ক্রাইব করুন" : "Subscribe");
 
-  // Priority Plan card visibility & subscriber threshold copy
-  const minSubs = Number(cfg.min_channel_subs || 5000);
+  // Priority Plan card visibility & subscriber threshold copy (default 3,000)
+  const minSubs = Number(cfg.min_channel_subs || 3000);
   document.getElementById("priority-desc").textContent = bn
     ? `${fmtInt(minSubs)}+ সাবস্ক্রাইবারের চ্যানেল অ্যাডমিনদের জন্য ফ্রি ও আনলিমিটেড।`
     : `Free and unlimited for channel admins with ${fmtInt(minSubs)}+ subscribers.`;
@@ -2870,11 +3011,23 @@ function renderCheckoutFeaturesList() {
   }).join("");
 }
 
-async function refreshCheckoutFeatures() {
+function invalidateClientSafeCache() {
+  STATE.checkoutFeaturesCache = null;
+}
+
+async function refreshCheckoutFeatures(forceFresh = false) {
   if (!STATE.authenticated || !STATE.initData) return;
+  const nowMs = Date.now();
+  const c = STATE.checkoutFeaturesCache;
+  if (!forceFresh && c && c.epoch === STATE.cacheEpoch && (nowMs - c.ts) < 10000) {
+    return;
+  }
   try {
-    const { data } = await api("/api/webapp/checkout-features", "GET");
+    const url = forceFresh ? `/api/webapp/checkout-features?_=${nowMs}` : "/api/webapp/checkout-features";
+    const { data } = await api(url, "GET", null, { allowCache: !forceFresh });
     if (data && data.ok && Array.isArray(data.checkout_features)) {
+      if (data.cache_epoch) STATE.cacheEpoch = Number(data.cache_epoch);
+      STATE.checkoutFeaturesCache = { ts: Date.now(), epoch: STATE.cacheEpoch };
       if (!STATE.bootstrap) STATE.bootstrap = {};
       STATE.bootstrap.checkout_features = data.checkout_features;
       if (STATE.bootstrap.public_config) {
@@ -3106,9 +3259,10 @@ function renderProfile() {
       </div>
       <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>`;
   } else if (sub.status === "expired" || sub.status === "cancelled") {
+    const isCancelled = sub.status === "cancelled";
     hero.innerHTML = `
       <div class="hero-status-top">
-        <span class="pill pill-red">${bn ? "মেয়াদ শেষ" : "Expired"}</span>
+        <span class="pill pill-red">${isCancelled ? (bn ? "বাতিলকৃত" : "Cancelled") : (bn ? "মেয়াদ শেষ" : "Expired")}</span>
         <span class="hero-tz">Asia/Dhaka</span>
       </div>
       <div class="hero-days-row">
@@ -3131,9 +3285,11 @@ function renderProfile() {
 
   const statusLbl = sub.active
     ? (bn ? "সক্রিয়" : "Active")
-    : (sub.status === "expired" || sub.status === "cancelled"
-        ? (bn ? "মেয়াদ শেষ" : "Expired")
-        : (bn ? "সাবস্ক্রাইব করা নেই" : "Not subscribed"));
+    : (sub.status === "cancelled"
+        ? (bn ? "বাতিলকৃত" : "Cancelled")
+        : (sub.status === "expired"
+            ? (bn ? "মেয়াদ শেষ" : "Expired")
+            : (bn ? "সাবস্ক্রাইব করা নেই" : "Not subscribed")));
   const startsVal = bn ? (sub.starts_dhaka_bn || "—") : (sub.starts_dhaka_en || "—");
   const expiresVal = sub.unlimited
     ? (bn ? "কখনোই শেষ হবে না" : "Never")
@@ -3228,10 +3384,10 @@ function renderBootstrap() {
     contactBtn.classList.remove("hidden");
   }
 
-  // Channel Admin Application status on Plans page
+  // Channel Admin Application status on Plans page (never show stale Approved banner if cancelled/released)
   const app = b.channel_application;
   const chBox = document.getElementById("ch-status-box");
-  if (app) {
+  if (app && !(app.status === "approved" && !(b.subscription && b.subscription.active))) {
     chBox.classList.remove("hidden", "alert-warn", "alert-ok", "alert-err");
     if (app.status === "approved") {
       chBox.classList.add("alert-ok");
@@ -3290,7 +3446,7 @@ function renderAdminOverview() {
   document.getElementById("tog-free-everyone").checked = Boolean(cfg.free_for_everyone);
   document.getElementById("tog-free-channels").checked = cfg.channel_admins_free_enabled !== false;
   document.getElementById("tog-free-trial").checked = Boolean(cfg.free_trial_enabled);
-  const minSubs = Number(cfg.min_channel_subs || 5000);
+  const minSubs = Number(cfg.min_channel_subs || 3000);
   document.getElementById("ch-apps-sub").textContent = bn
     ? `অ্যাডমিন প্রায়োরিটি প্ল্যানের আবেদন। ${fmtInt(minSubs)}+ সাবস্ক্রাইবার যোগ্য।`
     : `Admin Priority Plan requests. ${fmtInt(minSubs)}+ subscribers qualify.`;
@@ -3397,8 +3553,9 @@ async function confirmFeatureToggleSheet() {
     if (STATE.bootstrap && Array.isArray(data.checkout_features)) {
       STATE.bootstrap.checkout_features = data.checkout_features;
     }
-    await loadAdminOverview();
-    await loadBootstrap(false);
+    if (data.cache_epoch) STATE.cacheEpoch = Number(data.cache_epoch);
+    invalidateClientSafeCache();
+    await Promise.all([loadAdminOverview(), loadBootstrap(false)]);
   } else {
     sheetMsg.className = "alert alert-err";
     sheetMsg.textContent = localizedApiError(data && data.error);
@@ -3460,56 +3617,108 @@ function renderSettingsPlansList() {
   document.getElementById("settings-plans-list").innerHTML = html;
 }
 
-function setUsersFilter(f) { STATE.adminUsersFilter = f; renderAdminUsers(); }
+function showToast(msg) {
+  const el = document.getElementById("bme-toast");
+  if (!el) return;
+  el.textContent = String(msg || "");
+  el.classList.add("show");
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.classList.remove("show"), 3200);
+}
+
+function setUsersFilter(f) {
+  STATE.adminUsersFilter = f;
+  loadAdminUsers(false);
+}
+
+function onUsersSearchInput() {
+  clearTimeout(STATE.adminUsersSearchTimer);
+  STATE.adminUsersSearchTimer = setTimeout(() => loadAdminUsers(false), 180);
+}
+
+function loadMoreAdminUsers() {
+  loadAdminUsers(true);
+}
 
 function renderAdminUsers() {
   const bn = STATE.lang === "bn";
-  const all = STATE.adminUsers || [];
-  const activeAll = all.filter(u => u.active);
-  const expiredAll = all.filter(u => !u.active);
+  const list = STATE.adminUsers || [];
+  const totalAll = Number(STATE.adminUsersTotal || 0);
+  const activeAll = Number(STATE.adminUsersActiveTotal || 0);
+  const freeAll = Number(STATE.adminUsersFreeTotal || Math.max(0, totalAll - activeAll));
+  const filteredTotal = Number(STATE.adminUsersFilteredTotal || list.length);
+
+  const badgeEl = document.getElementById("um-total-badge");
+  if (badgeEl) badgeEl.textContent = bn ? `মোট: ${fmtInt(totalAll)}` : `Total: ${fmtInt(totalAll)}`;
 
   document.getElementById("um-filter-pills").innerHTML = [
-    ["all", bn ? `সব (${fmtInt(all.length)})` : `All (${fmtInt(all.length)})`],
-    ["active", bn ? `সক্রিয় (${fmtInt(activeAll.length)})` : `Active (${fmtInt(activeAll.length)})`],
-    ["expired", bn ? `মেয়াদ শেষ (${fmtInt(expiredAll.length)})` : `Expired (${fmtInt(expiredAll.length)})`],
+    ["all", bn ? `সব (${fmtInt(totalAll)})` : `All (${fmtInt(totalAll)})`],
+    ["active", bn ? `প্রিমিয়াম (${fmtInt(activeAll)})` : `Premium (${fmtInt(activeAll)})`],
+    ["free", bn ? `ফ্রি (${fmtInt(freeAll)})` : `Free (${fmtInt(freeAll)})`],
   ].map(([key, lbl]) => `<button type="button" class="filter-pill ${STATE.adminUsersFilter === key ? "active" : ""}" onclick="setUsersFilter('${key}')">${esc(lbl)}</button>`).join("");
 
-  const q = (document.getElementById("um-search").value || "").trim().toLowerCase();
-  let list = STATE.adminUsersFilter === "active" ? activeAll : STATE.adminUsersFilter === "expired" ? expiredAll : all;
-  if (q) {
-    list = list.filter(u => String(u.user_id).includes(q) || String(u.username || "").toLowerCase().includes(q));
-  }
-
+  const q = (document.getElementById("um-search").value || "").trim();
   const box = document.getElementById("admin-users-list");
+  const loadMoreBtn = document.getElementById("btn-users-load-more");
+  if (loadMoreBtn) loadMoreBtn.classList.toggle("hidden", list.length >= filteredTotal);
+
   if (!list.length) {
-    box.innerHTML = `<div class="card" style="color:var(--muted);font-size:13px">${bn ? "কোনো ইউজার পাওয়া যায়নি।" : "No users found."}</div>`;
+    box.innerHTML = `<div class="card" style="color:var(--muted);font-size:13px">${
+      q
+        ? (bn ? `"${esc(q)}" মিল এমন কোনো ইউজার পাওয়া যায়নি।` : `No users match "${esc(q)}".`)
+        : (bn ? "এখনো কোনো বট ইউজার নেই।" : "No bot users yet.")
+    }</div>`;
     return;
   }
 
   box.innerHTML = list.map(u => {
-    const label = u.username ? "@" + u.username : `UID ${u.user_id}`;
-    const planTxt = formatPlanDurationLabel(u);
+    const dispName = (u.display_name || "").trim() || "—";
+    const unameTxt = u.username ? ("@" + u.username) : (bn ? "ইউজারনেম নেই" : "No username");
+    const avatarSrc = u.display_name || u.username || "U";
+    const langTag = (u.language || "en").toUpperCase();
+    const joinedTxt = u.joined_dhaka_en || "—";
+
+    let statusPill = "";
     let rightBig = "";
     let rightSub = "";
     let bigCls = "";
     if (u.active && u.unlimited) {
+      statusPill = `<span class="pill pill-amber">${bn ? "আনলিমিটেড" : "Unlimited"}</span>`;
       rightBig = "∞";
       rightSub = bn ? "আনলিমিটেড" : "Unlimited";
     } else if (u.active) {
-      rightBig = fmtInt(u.days_left || 0);
+      const dl = fmtInt(u.days_left || 0);
+      statusPill = `<span class="pill pill-green">${bn ? `প্রিমিয়াম · ${dl} দিন` : `Premium · ${dl}d`}</span>`;
+      rightBig = dl;
       rightSub = bn ? "দিন বাকি" : "days left";
     } else {
-      rightBig = "0";
-      rightSub = bn ? "মেয়াদ শেষ" : "Expired";
+      statusPill = `<span class="pill pill-muted">${bn ? "ফ্রি" : "Free"}</span>`;
+      rightBig = "—";
+      rightSub = bn ? "ফ্রি" : "Free";
       bigCls = "expired";
     }
-    return `<div class="user-card">
+    const blockedPill = u.is_blocked ? `<span class="pill pill-red">${bn ? "ব্লকড" : "Blocked"}</span>` : "";
+
+    const isUnlim = Boolean(u.active && u.unlimited);
+    const giftBtnHtml = isUnlim
+      ? `<button class="btn btn-ghost" type="button" disabled style="opacity:0.55;cursor:not-allowed">👑 ${bn ? "আনলিমিটেড" : "Unlimited"}</button>`
+      : `<button class="btn btn-yellow" style="padding:10px 12px;font-size:13px" type="button" onclick="openGiftSheet(${u.user_id})">🎁 ${bn ? "গিফট" : "Gift"}</button>`;
+
+    const secondBtnHtml = u.active
+      ? `<button class="btn btn-outline-red" type="button" onclick="openCancelSubSheet(${u.user_id})">✕ ${
+          isUnlim
+            ? (bn ? "আনলিমিটেড বাতিল" : "Cancel Unlimited")
+            : (bn ? "প্ল্যান বাতিল" : "Cancel plan")
+        }</button>`
+      : `<button class="btn btn-outline-yellow" type="button" onclick="openAddDaysSheet(${u.user_id}, '${esc(u.username ? "@" + u.username : dispName)}')">+ ${bn ? "দিন যোগ" : "Add days"}</button>`;
+
+    return `<div class="user-card" data-user-id="${u.user_id}">
       <div class="user-card-top">
         <div class="user-card-left">
-          <div class="avatar-circle">${esc(singleInitial(u.username || String(u.user_id)))}</div>
+          <div class="avatar-circle">${esc(singleInitial(avatarSrc))}</div>
           <div class="sup-meta">
-            <div class="sup-handle">${esc(label)}</div>
-            <div class="sup-role">${esc(planTxt)}</div>
+            <div class="sup-handle">${esc(dispName)}</div>
+            <div class="sup-role">${esc(unameTxt)}</div>
           </div>
         </div>
         <div class="user-card-right">
@@ -3517,9 +3726,15 @@ function renderAdminUsers() {
           <div class="user-days-sub">${esc(rightSub)}</div>
         </div>
       </div>
+      <div class="user-meta-pills">
+        ${statusPill}
+        <span class="pill pill-muted">${esc(langTag)}</span>
+        <span class="pill pill-muted">${bn ? "যোগদান" : "Joined"}: ${esc(joinedTxt)}</span>
+        ${blockedPill}
+      </div>
       <div class="action-2col">
-        <button class="btn btn-outline-yellow" type="button" onclick="openAddDaysSheet(${u.user_id}, '${esc(label)}')">+ ${bn ? "দিন যোগ" : "Add days"}</button>
-        <button class="btn btn-outline-red" type="button" onclick="adminCancelUser(${u.user_id})">✕ ${bn ? "প্ল্যান বাতিল" : "Cancel plan"}</button>
+        ${giftBtnHtml}
+        ${secondBtnHtml}
       </div>
     </div>`;
   }).join("");
@@ -3528,7 +3743,8 @@ function renderAdminUsers() {
 function renderAdminApps() {
   const bn = STATE.lang === "bn";
   const apps = STATE.adminApps || [];
-  const minSubs = Number((STATE.adminOverview && STATE.adminOverview.settings && STATE.adminOverview.settings.min_channel_subs) || 5000);
+  const minSubs = Number((STATE.adminOverview && STATE.adminOverview.settings && STATE.adminOverview.settings.min_channel_subs) || 3000);
+  const isOwner = STATE.role === "owner";
   const box = document.getElementById("admin-apps-list");
   if (!apps.length) {
     box.innerHTML = `<div class="card" style="color:var(--muted);font-size:13px">${bn ? "কোনো চ্যানেল আবেদন নেই।" : "No channel applications yet."}</div>`;
@@ -3537,14 +3753,24 @@ function renderAdminApps() {
 
   box.innerHTML = apps.map(a => {
     const cleanLink = String(a.channel_link || "").replace(/^https?:\/\//i, "");
-    const slug = cleanLink.split("/").filter(Boolean).pop() || a.username || "Channel";
-    const subsN = Number(a.subs || 0);
+    const canonical = a.canonical_channel_key ? ("@" + a.canonical_channel_key) : (cleanLink.split("/").filter(Boolean).pop() || "Channel");
+    const subsN = Number(a.member_count_at_submit ?? a.subs ?? 0);
     const qualifies = subsN >= minSubs;
     const badgeHtml = subsN > 0
       ? (qualifies
           ? `<span class="pill pill-amber">${fmtInt(minSubs)}+ ✓</span>`
           : `<span class="pill pill-red">${bn ? `${fmtInt(minSubs)}-এর কম` : `Below ${fmtInt(minSubs)}`}</span>`)
       : `<span class="pill pill-muted">${bn ? "ম্যানুয়াল যাচাই" : "Manual check"}</span>`;
+
+    const contactClean = (a.contact_username || "").replace(/^@/, "").trim();
+    const applicantClean = (a.username || "").replace(/^@/, "").trim();
+    const contactHtml = contactClean
+      ? `<a class="ch-contact-link" href="https://t.me/${encodeURIComponent(contactClean)}" target="_blank" rel="noopener">@${esc(contactClean)}</a>`
+      : "—";
+    const applicantLine = (applicantClean && applicantClean.toLowerCase() !== contactClean.toLowerCase())
+      ? `<div style="font-size:12px;color:var(--muted);margin-top:2px">${bn ? "আবেদনকারী" : "Applicant"}: @${esc(applicantClean)}</div>`
+      : "";
+    const releasedBadge = a.released_at ? `<span class="pill pill-muted" style="margin-left:6px">${bn ? "রিলিজড" : "Released"}</span>` : "";
 
     let footerHtml = "";
     if (a.status === "pending") {
@@ -3553,7 +3779,13 @@ function renderAdminApps() {
         <button class="btn btn-yellow" style="padding:11px 14px;font-size:13.5px" type="button" onclick="reviewApp('${esc(a.id)}', true)">✓ ${bn ? "অনুমোদন" : "Approve"}</button>
       </div>`;
     } else if (a.status === "approved") {
-      footerHtml = `<span class="pill pill-green">${bn ? "অনুমোদিত" : "Approved"}</span>`;
+      const relBtn = (isOwner && !a.released_at)
+        ? `<button class="btn btn-outline-yellow" style="padding:8px 12px;font-size:12px;width:auto" type="button" onclick="releaseChannelApp('${esc(a.id)}')">🔓 ${bn ? "চ্যানেল রিলিজ" : "Release channel"}</button>`
+        : "";
+      footerHtml = `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+        <div><span class="pill pill-green">${bn ? "অনুমোদিত" : "Approved"}</span>${releasedBadge}</div>
+        ${relBtn}
+      </div>`;
     } else {
       footerHtml = `<span class="pill pill-red">${bn ? "বাতিলকৃত" : "Rejected"}</span>`;
     }
@@ -3561,8 +3793,9 @@ function renderAdminApps() {
     return `<div class="ch-app-card">
       <div class="ch-app-top">
         <div style="min-width:0">
-          <div class="ch-app-name">${esc(slug)}</div>
-          <div class="ch-app-handle">@${esc(String(a.username || "").replace(/^@/, ""))}</div>
+          <div class="ch-app-name">${esc(canonical)}</div>
+          <div class="ch-app-handle">${bn ? "যোগাযোগ" : "Contact"}: ${contactHtml}</div>
+          ${applicantLine}
         </div>
         <div class="ch-app-subs-col">
           <div class="ch-app-subs-num">${subsN > 0 ? fmtInt(subsN) : "—"}</div>
@@ -3576,6 +3809,133 @@ function renderAdminApps() {
       ${footerHtml}
     </div>`;
   }).join("");
+}
+
+/* Gift Premium Days Sheet (Change 2) */
+function formatDhakaHumanDate(dateObj) {
+  const utcMs = dateObj.getTime();
+  const dhaka = new Date(utcMs + 6 * 3600 * 1000);
+  const months = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+  return `${dhaka.getUTCDate()} ${months[dhaka.getUTCMonth()]} ${dhaka.getUTCFullYear()}`;
+}
+
+function makeGiftRequestId() {
+  return "gift_" + Date.now() + "_" + Math.random().toString(36).slice(2, 10);
+}
+
+function openGiftSheet(uid) {
+  const u = (STATE.adminUsers || []).find(x => Number(x.user_id) === Number(uid));
+  if (!u || (u.active && u.unlimited)) return;
+  const bn = STATE.lang === "bn";
+  STATE.giftTargetUser = u;
+  STATE.giftSubmitting = false;
+  STATE.giftRequestId = makeGiftRequestId();
+
+  const dispName = (u.display_name || "").trim() || "—";
+  const unameTxt = u.username ? ("@" + u.username) : (bn ? "ইউজারনেম নেই" : "No username");
+  const statusStr = u.active
+    ? (bn ? `সক্রিয় প্রিমিয়াম (মেয়াদ শেষ: ${u.expires_dhaka_bn || "—"})` : `Active Premium (until ${u.expires_dhaka_en || "—"})`)
+    : (bn ? "ফ্রি ইউজার" : "Free user");
+
+  document.getElementById("gift-sheet-title").textContent = bn ? "🎁 প্রিমিয়াম গিফট" : "🎁 Gift Premium";
+  document.getElementById("gift-user-meta").innerHTML =
+    `<b>${esc(dispName)}</b> · ${esc(unameTxt)}<br/><span style="color:var(--muted)">${esc(statusStr)}</span>`;
+  document.getElementById("gift-days-input").value = "7";
+  document.getElementById("gift-msg").className = "alert hidden";
+  document.getElementById("btn-gift-confirm").disabled = false;
+  updateGiftPreview();
+  document.getElementById("gift-premium-sheet").classList.add("open");
+}
+
+function closeGiftSheet() {
+  document.getElementById("gift-premium-sheet").classList.remove("open");
+  STATE.giftTargetUser = null;
+  STATE.giftSubmitting = false;
+}
+
+function setGiftDays(d) {
+  document.getElementById("gift-days-input").value = String(d);
+  STATE.giftRequestId = makeGiftRequestId();
+  updateGiftPreview();
+}
+
+function updateGiftPreview() {
+  const u = STATE.giftTargetUser;
+  if (!u) return;
+  const bn = STATE.lang === "bn";
+  const raw = String(document.getElementById("gift-days-input").value || "").trim();
+  const box = document.getElementById("gift-confirm-box");
+  const btn = document.getElementById("btn-gift-confirm");
+
+  if (!/^\d+$/.test(raw) || Number(raw) < 1 || Number(raw) > 365) {
+    box.className = "alert alert-err";
+    box.textContent = bn ? "দিন ১ থেকে ৩৬৫ এর মধ্যে একটি পূর্ণ সংখ্যা হতে হবে।" : "Days must be a whole number between 1 and 365.";
+    btn.disabled = true;
+    return;
+  }
+  const days = Number(raw);
+  let baseMs = Date.now();
+  if (u.active && !u.unlimited && u.expires_at) {
+    const expMs = Date.parse(u.expires_at);
+    if (isFinite(expMs) && expMs > baseMs) baseMs = expMs;
+  }
+  const newExpDate = formatDhakaHumanDate(new Date(baseMs + days * 86400 * 1000));
+  const who = u.username ? ("@" + u.username) : ((u.display_name || "").trim() || (bn ? "এই ইউজার" : "this user"));
+  box.className = "alert alert-warn";
+  box.textContent = bn
+    ? `${who}-কে ${days} দিনের Premium গিফট করবে?\nনতুন মেয়াদ শেষ: ${newExpDate}`
+    : `Give ${days} days Premium to ${who}?\nNew expiry: ${newExpDate}.`;
+  btn.disabled = STATE.giftSubmitting;
+}
+
+async function confirmGiftSheet() {
+  if (!STATE.giftTargetUser || STATE.giftSubmitting) return;
+  const bn = STATE.lang === "bn";
+  const raw = String(document.getElementById("gift-days-input").value || "").trim();
+  const msg = document.getElementById("gift-msg");
+  if (!/^\d+$/.test(raw) || Number(raw) < 1 || Number(raw) > 365) {
+    msg.className = "alert alert-err";
+    msg.textContent = bn ? "দিন ১ থেকে ৩৬৫ এর মধ্যে একটি পূর্ণ সংখ্যা হতে হবে।" : "Days must be a whole number between 1 and 365.";
+    return;
+  }
+  STATE.giftSubmitting = true;
+  const btn = document.getElementById("btn-gift-confirm");
+  btn.disabled = true;
+  try {
+    const uid = STATE.giftTargetUser.user_id;
+    const days = Number(raw);
+    const { data } = await api("/api/webapp/admin/users/gift", "POST", {
+      user_id: uid,
+      days,
+      request_id: STATE.giftRequestId,
+    });
+    if (data && data.ok) {
+      // Update user row in-place immediately without full reload
+      const idx = (STATE.adminUsers || []).findIndex(x => Number(x.user_id) === Number(uid));
+      if (idx >= 0 && data.subscription) {
+        const wasActive = Boolean(STATE.adminUsers[idx].active);
+        STATE.adminUsers[idx] = { ...STATE.adminUsers[idx], ...data.subscription };
+        if (!wasActive && data.subscription.active) {
+          STATE.adminUsersActiveTotal = Number(STATE.adminUsersActiveTotal || 0) + 1;
+          STATE.adminUsersFreeTotal = Math.max(0, Number(STATE.adminUsersFreeTotal || 0) - 1);
+        }
+      }
+      closeGiftSheet();
+      renderAdminUsers();
+      loadAdminOverview();
+      if (data.notification_delivered === false) {
+        showToast(bn ? "গিফট হয়েছে, তবে ইউজারকে নোটিফিকেশন পাঠানো যায়নি।" : "Gifted, but notification could not be delivered.");
+      } else {
+        showToast(bn ? `🎁 ${days} দিনের Premium গিফট সফল হয়েছে!` : `🎁 Gifted ${days} days of Premium!`);
+      }
+    } else {
+      msg.className = "alert alert-err";
+      msg.textContent = (bn ? (data && data.message_bn) : (data && data.message_en)) || localizedApiError(data && data.error);
+    }
+  } finally {
+    STATE.giftSubmitting = false;
+    btn.disabled = false;
+  }
 }
 
 /* Quick Add-Days Bottom Sheet */
@@ -3644,8 +4004,9 @@ function copyInput(elId, btn) {
   flashCopy(btn);
 }
 
-async function api(path, method = "GET", body = null) {
-  const opts = { method, headers: {} };
+async function api(path, method = "GET", body = null, optsExtra = {}) {
+  const allowCache = Boolean(optsExtra && optsExtra.allowCache) && method === "GET";
+  const opts = { method, headers: {}, cache: allowCache ? "default" : "no-store" };
   if (STATE.initData) opts.headers["X-Telegram-Init-Data"] = STATE.initData;
   if (body !== null) {
     opts.headers["Content-Type"] = "application/json";
@@ -3760,36 +4121,79 @@ async function submitPaymentVerify() {
 function localizedApiError(code) {
   const c = String(code || "");
   if (STATE.lang === "bn") {
-    if (c === "invalid_username") return "সঠিক Telegram @ইউজারনেম দিন।";
-    if (c === "invalid_channel_link") return "সঠিক https://t.me/ চ্যানেল লিংক দিন।";
-    if (c.startsWith("min_subs_required")) return "সর্বনিম্ন 5,000 সাবস্ক্রাইবার প্রয়োজন।";
+    if (c === "contact_username_required") return "যোগাযোগের Telegram username অবশ্যই দিতে হবে, যাতে admin-রা যোগাযোগ করতে পারে।";
+    if (c === "invalid_contact_username" || c === "invalid_username") return "সঠিক Telegram username দিন (৫–৩২ অক্ষর, অক্ষর দিয়ে শুরু)।";
+    if (c === "invalid_channel_link") return "সঠিক পাবলিক Telegram channel link বা @username দিন।";
+    if (c === "private_channel_link_not_supported") return "প্রাইভেট ইনভাইট লিংক যাচাই করা যায় না। অনুগ্রহ করে পাবলিক channel link বা @username দিন।";
+    if (c === "channel_already_used") return "এই channel দিয়ে ইতিমধ্যে আবেদন করা হয়েছে। এক channel দিয়ে শুধু একটি account-ই এই সুবিধা পেতে পারে।";
+    if (c === "channel_not_found") return "channel পাওয়া যায়নি, public link ঠিক আছে কিনা দেখো।";
+    if (c === "telegram_check_failed") return "এই মুহূর্তে channel যাচাই করা যায়নি। কয়েক মিনিট পর আবার চেষ্টা করো।";
+    if (c.startsWith("min_subs_required")) return "সর্বনিম্ন ৩,০০০ সাবস্ক্রাইবার প্রয়োজন।";
     if (c === "application_already_pending") return "আপনার একটি আবেদন ইতিমধ্যেই যাচাইয়ের অপেক্ষায় আছে।";
     if (c === "channel_admin_plan_disabled") return "চ্যানেল অ্যাডমিন আবেদন বর্তমানে বন্ধ আছে।";
-    if (c === "owner_only_setting" || c === "owner_only_unlimited") return "এই অপশনটি শুধুমাত্র ওনারের জন্য।";
+    if (c === "owner_only_setting" || c === "owner_only_unlimited" || c === "owner_only_release") return "এই অপশনটি শুধুমাত্র ওনারের জন্য।";
+    if (c === "cannot_cancel_owner") return "ওনারের মেম্বারশিপ বাতিল করা যাবে না।";
+    if (c === "confirmation_required") return "বাতিল করার আগে নিশ্চিত করুন।";
     if (c === "invalid_user_id") return "সঠিক টেলিগ্রাম ইউজার আইডি দিন।";
+    if (c === "invalid_gift_days") return "দিন ১ থেকে ৩৬৫ এর মধ্যে একটি পূর্ণ সংখ্যা হতে হবে।";
+    if (c === "user_already_unlimited") return "এই ইউজারের ইতিমধ্যেই আনলিমিটেড প্রিমিয়াম অ্যাক্সেস আছে।";
     return "অনুরোধটি সম্পন্ন হয়নি। তথ্য যাচাই করে আবার চেষ্টা করুন।";
   }
-  if (c === "invalid_username") return "Please enter a valid Telegram @username.";
-  if (c === "invalid_channel_link") return "Please enter a valid https://t.me/ channel link.";
-  if (c.startsWith("min_subs_required")) return "Minimum 5,000 subscribers required.";
+  if (c === "contact_username_required") return "Contact Telegram username is required so admins can reach you.";
+  if (c === "invalid_contact_username" || c === "invalid_username") return "Invalid Telegram username (5–32 chars, starts with a letter).";
+  if (c === "invalid_channel_link") return "Please enter a valid public Telegram channel link or @username.";
+  if (c === "private_channel_link_not_supported") return "Private invite links cannot be verified. Please submit a public channel link or @username.";
+  if (c === "channel_already_used") return "This channel has already been used for an application. One channel can be used by only one account.";
+  if (c === "channel_not_found") return "Channel not found. Please check that the public channel link/username is correct.";
+  if (c === "telegram_check_failed") return "Could not verify your channel right now. Please try again in a few minutes.";
+  if (c.startsWith("min_subs_required")) return "Minimum 3,000 subscribers required.";
   if (c === "application_already_pending") return "You already have a pending application under review.";
   if (c === "channel_admin_plan_disabled") return "Channel admin applications are currently disabled.";
-  if (c === "owner_only_setting" || c === "owner_only_unlimited") return "This action is restricted to the Owner only.";
+  if (c === "owner_only_setting" || c === "owner_only_unlimited" || c === "owner_only_release") return "This action is restricted to the Owner only.";
+  if (c === "cannot_cancel_owner") return "Cannot cancel the Owner's membership.";
+  if (c === "confirmation_required") return "Confirmation is required before cancelling.";
   if (c === "invalid_user_id") return "Please enter a valid numeric Telegram User ID.";
+  if (c === "invalid_gift_days") return "Days must be a whole number between 1 and 365.";
+  if (c === "user_already_unlimited") return "This user already has Unlimited Premium access.";
   return c || "Request failed. Please check your input and try again.";
 }
 
 async function submitChannelApply() {
+  const bn = STATE.lang === "bn";
   const msgEl = document.getElementById("ch-form-msg");
-  const { data } = await api("/api/webapp/channel-admin/apply", "POST", {
-    username: document.getElementById("ch-username").value.trim(),
-    channel_link: document.getElementById("ch-link").value.trim(),
-  });
-  msgEl.className = data && data.ok ? "alert alert-ok" : "alert alert-err";
-  msgEl.textContent = data && data.ok
-    ? (STATE.lang === "bn" ? "আবেদন পাঠানো হয়েছে! অ্যাডমিন যাচাই করবেন।" : "Application submitted for review.")
-    : localizedApiError(data && data.error);
-  if (data && data.ok) await loadBootstrap(false);
+  const contactVal = document.getElementById("ch-username").value.trim();
+  const linkVal = document.getElementById("ch-link").value.trim();
+  const cleanContact = contactVal.replace(/^@/, "");
+  if (!cleanContact) {
+    msgEl.className = "alert alert-err";
+    msgEl.textContent = localizedApiError("contact_username_required");
+    return;
+  }
+  if (!/^[A-Za-z][A-Za-z0-9_]{4,31}$/.test(cleanContact)) {
+    msgEl.className = "alert alert-err";
+    msgEl.textContent = localizedApiError("invalid_contact_username");
+    return;
+  }
+  if (!linkVal) {
+    msgEl.className = "alert alert-err";
+    msgEl.textContent = localizedApiError("invalid_channel_link");
+    return;
+  }
+  const btn = document.getElementById("btn-ch-apply");
+  if (btn) btn.disabled = true;
+  try {
+    const { data } = await api("/api/webapp/channel-admin/apply", "POST", {
+      contact_username: contactVal,
+      channel_link: linkVal,
+    });
+    msgEl.className = data && data.ok ? "alert alert-ok" : "alert alert-err";
+    msgEl.textContent = data && data.ok
+      ? (bn ? "আবেদন পাঠানো হয়েছে! অ্যাডমিন যাচাই করবেন।" : "Application submitted for review.")
+      : ((bn ? (data && data.message_bn) : (data && data.message_en)) || localizedApiError(data && data.error));
+    if (data && data.ok) await loadBootstrap(false);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 async function saveAdminSettings() {
@@ -3810,8 +4214,9 @@ async function saveAdminSettings() {
     ? (STATE.lang === "bn" ? "পরিবর্তন সেভ হয়েছে।" : "Settings saved.")
     : localizedApiError(data && data.error);
   if (data && data.ok) {
-    await loadBootstrap(false);
-    await loadAdminOverview();
+    if (data.cache_epoch) STATE.cacheEpoch = Number(data.cache_epoch);
+    invalidateClientSafeCache();
+    await Promise.all([loadBootstrap(false), loadAdminOverview()]);
   }
 }
 
@@ -3830,6 +4235,7 @@ async function createCustomPlan() {
     document.getElementById("np-months").value = "";
     document.getElementById("np-price").value = "";
     STATE.customPlans = data.custom_plans || [];
+    invalidateClientSafeCache();
     renderSettingsPlansList();
     await loadBootstrap(false);
   }
@@ -3839,16 +4245,39 @@ async function deleteCustomPlan(planId) {
   const { data } = await api("/api/webapp/admin/plans/delete", "POST", { plan_id: planId });
   if (data && data.ok) {
     STATE.customPlans = data.custom_plans || [];
+    invalidateClientSafeCache();
     renderSettingsPlansList();
     await loadBootstrap(false);
   }
 }
 
 async function reviewApp(appId, approve) {
-  await api("/api/webapp/admin/applications/review", "POST", { application_id: appId, approve });
+  const bn = STATE.lang === "bn";
+  const msgEl = document.getElementById("ch-admin-msg");
+  const { data } = await api("/api/webapp/admin/applications/review", "POST", { application_id: appId, approve });
+  if (data && !data.ok && msgEl) {
+    msgEl.className = "alert alert-err";
+    msgEl.textContent = (bn ? data.message_bn : data.message_en) || localizedApiError(data.error);
+  } else if (msgEl) {
+    msgEl.className = "alert hidden";
+  }
   await loadAdminApps();
   await loadAdminOverview();
-  await loadAdminUsers();
+  await loadAdminUsers(false);
+}
+
+async function releaseChannelApp(appId) {
+  const bn = STATE.lang === "bn";
+  const msgEl = document.getElementById("ch-admin-msg");
+  const { data } = await api("/api/webapp/admin/applications/release", "POST", { application_id: appId });
+  if (data && data.ok) {
+    showToast(bn ? "🔓 চ্যানেল রিলিজ করা হয়েছে।" : "🔓 Channel released.");
+    if (msgEl) msgEl.className = "alert hidden";
+    await loadAdminApps();
+  } else if (msgEl) {
+    msgEl.className = "alert alert-err";
+    msgEl.textContent = (bn ? (data && data.message_bn) : (data && data.message_en)) || localizedApiError(data && data.error);
+  }
 }
 
 async function adminGrantManual() {
@@ -3867,10 +4296,95 @@ async function adminGrantManual() {
   }
 }
 
+/* Cancel Membership Confirmation Sheet (Unlimited + Timed, v2.0.7) */
+function openCancelSubSheet(uid) {
+  const u = (STATE.adminUsers || []).find(x => Number(x.user_id) === Number(uid));
+  if (!u || !u.active) return;
+  const bn = STATE.lang === "bn";
+  const isUnlim = Boolean(u.unlimited);
+  STATE.cancelTargetUser = u;
+  STATE.cancelSubmitting = false;
+
+  const dispName = (u.display_name || "").trim() || "—";
+  const unameTxt = u.username ? ("@" + u.username) : (bn ? "ইউজারনেম নেই" : "No username");
+  const who = u.username ? ("@" + u.username) : (dispName !== "—" ? dispName : `User ${u.user_id}`);
+  const planBadge = isUnlim
+    ? (bn ? "আনলিমিটেড প্রিমিয়াম" : "Unlimited Premium")
+    : (bn ? `সক্রিয় প্রিমিয়াম (${fmtInt(u.days_left || 0)} দিন বাকি)` : `Active Premium (${fmtInt(u.days_left || 0)}d left)`);
+
+  document.getElementById("cancel-sheet-title").textContent = isUnlim
+    ? (bn ? "⚠️ আনলিমিটেড মেম্বারশিপ বাতিল" : "⚠️ Cancel Unlimited Membership")
+    : (bn ? "⚠️ প্রিমিয়াম প্ল্যান বাতিল" : "⚠️ Cancel Premium Plan");
+  document.getElementById("cancel-user-meta").innerHTML =
+    `<b>${esc(dispName)}</b> · ${esc(unameTxt)}<br/><span style="color:var(--muted)">${esc(planBadge)}</span>`;
+  document.getElementById("cancel-warning-box").textContent = isUnlim
+    ? (bn
+        ? `${who}-এর আনলিমিটেড মেম্বারশিপ বাতিল করবেন? সব প্রিমিয়াম অ্যাক্সেস সাথে সাথে বন্ধ হবে, যুক্ত চ্যানেল রিলিজ হবে যাতে পরে আবার আবেদন করা যায়, এবং ইউজারকে নোটিফিকেশন পাঠানো হবে।`
+        : `Cancel Unlimited membership for ${who}? All premium access will stop immediately, any linked channel will be freed so it can apply again later, and the user will be notified.`)
+    : (bn
+        ? `${who}-এর সক্রিয় প্রিমিয়াম প্ল্যান বাতিল করবেন? প্রিমিয়াম অ্যাক্সেস সাথে সাথে বন্ধ হবে এবং ইউজারকে নোটিফিকেশন পাঠানো হবে।`
+        : `Cancel active Premium plan for ${who}? Premium access will stop immediately and the user will be notified.`);
+  document.getElementById("cancel-reason-input").value = "";
+  document.getElementById("cancel-msg").className = "alert hidden";
+  document.getElementById("btn-cancel-confirm").disabled = false;
+  document.getElementById("cancel-sub-sheet").classList.add("open");
+}
+
+function closeCancelSubSheet() {
+  document.getElementById("cancel-sub-sheet").classList.remove("open");
+  STATE.cancelTargetUser = null;
+  STATE.cancelSubmitting = false;
+}
+
+async function confirmCancelSubSheet() {
+  if (!STATE.cancelTargetUser || STATE.cancelSubmitting) return;
+  const bn = STATE.lang === "bn";
+  const u = STATE.cancelTargetUser;
+  const reason = (document.getElementById("cancel-reason-input").value || "").trim();
+  const msg = document.getElementById("cancel-msg");
+  const btn = document.getElementById("btn-cancel-confirm");
+  STATE.cancelSubmitting = true;
+  btn.disabled = true;
+  try {
+    const { data } = await api("/api/webapp/admin/users/cancel", "POST", {
+      user_id: u.user_id,
+      confirmed: true,
+      reason,
+    });
+    if (data && data.ok) {
+      const idx = (STATE.adminUsers || []).findIndex(x => Number(x.user_id) === Number(u.user_id));
+      if (idx >= 0) {
+        const wasActive = Boolean(STATE.adminUsers[idx].active);
+        const sub = data.subscription || { active: false, unlimited: false, status: "cancelled", days_left: 0 };
+        STATE.adminUsers[idx] = { ...STATE.adminUsers[idx], ...sub };
+        if (wasActive && !sub.active) {
+          STATE.adminUsersActiveTotal = Math.max(0, Number(STATE.adminUsersActiveTotal || 0) - 1);
+          STATE.adminUsersFreeTotal = Number(STATE.adminUsersFreeTotal || 0) + 1;
+        }
+      }
+      closeCancelSubSheet();
+      renderAdminUsers();
+      Promise.all([loadAdminOverview(), loadAdminApps()]).catch(() => {});
+      const rel = Array.isArray(data.released_channels) ? data.released_channels : [];
+      if (data.notification_delivered === false) {
+        showToast(bn ? "বাতিল হয়েছে (ইউজারকে নোটিফিকেশন পাঠানো যায়নি)।" : "Cancelled (user notification could not be delivered).");
+      } else if (rel.length) {
+        showToast(bn ? `✓ আনলিমিটেড বাতিল ও @${rel[0]} রিলিজ হয়েছে।` : `✓ Unlimited cancelled & @${rel[0]} freed.`);
+      } else {
+        showToast(bn ? "✓ মেম্বারশিপ বাতিল করা হয়েছে।" : "✓ Membership cancelled.");
+      }
+    } else {
+      msg.className = "alert alert-err";
+      msg.textContent = (bn ? (data && data.message_bn) : (data && data.message_en)) || localizedApiError(data && data.error);
+    }
+  } finally {
+    STATE.cancelSubmitting = false;
+    btn.disabled = false;
+  }
+}
+
 async function adminCancelUser(uid) {
-  await api("/api/webapp/admin/users/cancel", "POST", { user_id: uid });
-  await loadAdminUsers();
-  await loadAdminOverview();
+  openCancelSubSheet(uid);
 }
 
 /* ===================================================================== */
@@ -3904,6 +4418,8 @@ async function loadBootstrap(autoRouteByRole = true) {
   STATE.lang = (data.user && data.user.language) || "en";
   if (data.version) STATE.version = String(data.version);
   if (data.build_date) STATE.buildDate = String(data.build_date);
+  if (data.cache_epoch) STATE.cacheEpoch = Number(data.cache_epoch);
+  STATE.checkoutFeaturesCache = { ts: Date.now(), epoch: STATE.cacheEpoch };
   showAuthenticatedApp();
   applyTranslations();
   if (autoRouteByRole) {
@@ -3926,9 +4442,22 @@ async function loadAdminOverview() {
     renderAdminOverview();
   }
 }
-async function loadAdminUsers() {
-  const { data } = await api("/api/webapp/admin/users", "GET");
-  if (data && data.ok) { STATE.adminUsers = data.users || []; renderAdminUsers(); }
+async function loadAdminUsers(append = false) {
+  const limit = 100;
+  const offset = append ? Number(STATE.adminUsersOffset || 0) : 0;
+  const search = encodeURIComponent((document.getElementById("um-search")?.value || "").trim());
+  const filter = encodeURIComponent(STATE.adminUsersFilter || "all");
+  const { data } = await api(`/api/webapp/admin/users?search=${search}&filter=${filter}&limit=${limit}&offset=${offset}`, "GET");
+  if (data && data.ok) {
+    const batch = data.users || [];
+    STATE.adminUsers = append ? [...(STATE.adminUsers || []), ...batch] : batch;
+    STATE.adminUsersTotal = Number(data.total ?? STATE.adminUsers.length);
+    STATE.adminUsersActiveTotal = Number(data.active_total ?? 0);
+    STATE.adminUsersFreeTotal = Number(data.free_total ?? 0);
+    STATE.adminUsersFilteredTotal = Number(data.filtered_total ?? STATE.adminUsers.length);
+    STATE.adminUsersOffset = STATE.adminUsers.length;
+    renderAdminUsers();
+  }
 }
 async function loadAdminApps() {
   const { data } = await api("/api/webapp/admin/applications", "GET");
@@ -3963,7 +4492,7 @@ async function loadAdminApps() {
   }
 
   const elapsed = Date.now() - startedAt;
-  const remaining = Math.max(0, 680 - elapsed);
+  const remaining = Math.max(0, 220 - elapsed);
   setTimeout(() => {
     clearTimeout(hardSplashTimer);
     splash.classList.add("fade-out");

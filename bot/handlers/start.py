@@ -819,7 +819,12 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     db = context.bot_data["db"]
     cache = context.bot_data.get("cache")
     tg_user = update.effective_user
-    user = await db.upsert_user(tg_user.id, tg_user.username)
+    user = await db.upsert_user(
+        tg_user.id,
+        tg_user.username,
+        first_name=getattr(tg_user, "first_name", None),
+        last_name=getattr(tg_user, "last_name", None),
+    )
     if cache is not None:
         cache.set_user(tg_user.id, user)
     if not user.get("language"):
@@ -838,7 +843,12 @@ async def menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     tg_user = update.effective_user
     user = await get_cached_user(context, tg_user.id)
     if user is None:
-        user = await db.upsert_user(tg_user.id, tg_user.username)
+        user = await db.upsert_user(
+            tg_user.id,
+            tg_user.username,
+            first_name=getattr(tg_user, "first_name", None),
+            last_name=getattr(tg_user, "last_name", None),
+        )
         if cache is not None:
             cache.set_user(tg_user.id, user)
     if not user.get("language"):
@@ -879,7 +889,12 @@ async def dispatch_text_message(
 
     user = await get_cached_user(context, user_id)
     if user is None:
-        user = await db.upsert_user(user_id, tg_user.username)
+        user = await db.upsert_user(
+            user_id,
+            tg_user.username,
+            first_name=getattr(tg_user, "first_name", None),
+            last_name=getattr(tg_user, "last_name", None),
+        )
         if cache is not None:
             cache.set_user(user_id, user)
 

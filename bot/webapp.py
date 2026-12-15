@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import hmac
 import json
@@ -18,9 +19,11 @@ from bot.i18n import normalize_lang
 from bot.services.subscription import (
     ALL_FEATURE_KEYS,
     BSC_USDT_CONTRACT,
+    ChannelApplicationError,
     PaymentVerifyService,
     SubscriptionService,
     compute_days_left,
+    format_dhaka_gift_date,
     format_usdt_decimal,
     format_usdt_precise,
 )
@@ -30,6 +33,52 @@ logger = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).resolve().parent / "webapp_static"
 DEFAULT_INIT_DATA_MAX_AGE_SECONDS = 86_400  # 24 hours
 MAX_WEBAPP_BODY_BYTES = 32_768
+STATIC_LONG_CACHE_SECONDS = 31_536_000  # 1 year immutable for version-busted assets (?v=...)
+STATIC_UNVERSIONED_CACHE_SECONDS = 86_400  # 24h for unversioned static asset requests
+SAFE_API_HTTP_MAX_AGE_SECONDS = 15  # Short browser/WebView cache for safe public-config APIs
+SAFE_API_SERVER_TTL_SECONDS = 30.0  # Short server-side cache TTL (instantly invalidated on toggle/settings)
+GZIP_MIN_BYTES = 512
+
+_NO_CACHE_SECURITY_HEADERS: dict[str, str] = {
+    "Cache-Control": "no-store, no-cache, must-revalidate",
+    "Pragma": "no-cache",
+    "Expires": "0",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+}
+
+
+def _accepts_gzip(req_headers: dict[str, str] | None) -> bool:
+    if not req_headers:
+        return False
+    ae = str(req_headers.get("accept-encoding") or "").lower()
+    return "gzip" in ae
+
+
+def _etag_matches(etag: str, req_headers: dict[str, str] | None) -> bool:
+    if not etag or not req_headers:
+        return False
+    inm = str(req_headers.get("if-none-match") or "").strip()
+    if not inm:
+        return False
+    if inm == "*":
+        return True
+    clean_target = etag.removeprefix("W/").strip()
+    for part in inm.split(","):
+        cand = part.strip().removeprefix("W/").strip()
+        if cand == clean_target:
+            return True
+    return False
+
+
+def _merge_vary(existing: str | None, *tokens: str) -> str:
+    seen: list[str] = []
+    for raw in ([existing] if existing else []) + list(tokens):
+        for piece in str(raw or "").split(","):
+            p = piece.strip()
+            if p and all(p.lower() != s.lower() for s in seen):
+                seen.append(p)
+    return ", ".join(seen)
 
 
 def _best_effort_diag_user_id(init_data: str) -> int | None:
@@ -145,18 +194,24 @@ def _json_response(
     status: int,
     reason: str,
     payload: dict[str, Any],
+    *,
+    req_headers: dict[str, str] | None = None,
+    extra_headers: dict[str, str] | None = None,
 ) -> tuple[int, str, str, bytes, dict[str, str]]:
     body = json.dumps(payload, separators=(",", ":"), default=str).encode("utf-8")
+    hdrs = dict(_NO_CACHE_SECURITY_HEADERS)
+    if extra_headers:
+        hdrs.update(extra_headers)
+    if len(body) >= GZIP_MIN_BYTES and _accepts_gzip(req_headers):
+        body = gzip.compress(body, compresslevel=6)
+        hdrs["Content-Encoding"] = "gzip"
+        hdrs["Vary"] = _merge_vary(hdrs.get("Vary"), "Accept-Encoding")
     return (
         status,
         reason,
         "application/json; charset=utf-8",
         body,
-        {
-            "Cache-Control": "no-store",
-            "X-Content-Type-Options": "nosniff",
-            "Referrer-Policy": "no-referrer",
-        },
+        hdrs,
     )
 
 
@@ -179,6 +234,90 @@ class WebAppRouter:
         self.subs = subscription_service
         self.verifier = payment_verifier
         self.static_dir = static_dir or STATIC_DIR
+        self._html_cache: tuple[int, str, bytes, bytes, str] | None = None
+        self._logo_cache: tuple[int, bytes, str] | None = None
+        # Short-lived server cache for safe non-sensitive public APIs only: key -> (epoch, ts, raw_bytes, gz_bytes, etag)
+        self._safe_api_cache: dict[str, tuple[int, float, bytes, bytes, str]] = {}
+
+    def invalidate_api_cache(self) -> None:
+        """Immediately clear short-lived safe API caches (called on every toggle/settings/plan mutation)."""
+        self._safe_api_cache.clear()
+
+    def _get_cached_html(self) -> tuple[bytes, bytes, str] | None:
+        """Load, version-bust asset URLs, gzip-compress, and ETag-tag index.html in RAM."""
+        html_file = self.static_dir / "index.html"
+        if not html_file.exists():
+            return None
+        mtime_ns = html_file.stat().st_mtime_ns
+        if (
+            self._html_cache is not None
+            and self._html_cache[0] == mtime_ns
+            and self._html_cache[1] == BOT_VERSION
+        ):
+            _, _, raw_b, gz_b, etag = self._html_cache
+            return raw_b, gz_b, etag
+        text = html_file.read_text(encoding="utf-8")
+        # Version-bust static asset URLs dynamically on every deploy
+        ver_qs = f"/webapp/bme_logo.png?v={BOT_VERSION}"
+        rendered = text.replace('"/webapp/bme_logo.png"', f'"{ver_qs}"').replace(
+            "__BME_ASSET_VERSION__", BOT_VERSION
+        )
+        raw_b = rendered.encode("utf-8")
+        gz_b = gzip.compress(raw_b, compresslevel=6)
+        digest = hashlib.sha256(raw_b).hexdigest()[:12]
+        etag = f'"bme-html-{BOT_VERSION}-{digest}"'
+        self._html_cache = (mtime_ns, BOT_VERSION, raw_b, gz_b, etag)
+        return raw_b, gz_b, etag
+
+    def _get_cached_logo(self) -> tuple[bytes, str] | None:
+        """Load & cache transparent BME logo PNG bytes + strong ETag in RAM."""
+        logo_file = self.static_dir / "bme_logo.png"
+        if not logo_file.exists():
+            return None
+        mtime_ns = logo_file.stat().st_mtime_ns
+        if self._logo_cache is not None and self._logo_cache[0] == mtime_ns:
+            return self._logo_cache[1], self._logo_cache[2]
+        raw_b = logo_file.read_bytes()
+        digest = hashlib.sha256(raw_b).hexdigest()[:12]
+        etag = f'"bme-logo-{digest}"'
+        self._logo_cache = (mtime_ns, raw_b, etag)
+        return raw_b, etag
+
+    def _safe_cached_json_response(
+        self,
+        cache_key: str,
+        payload_builder_result: dict[str, Any] | None,
+        *,
+        req_headers: dict[str, str],
+    ) -> tuple[int, str, str, bytes, dict[str, str]] | None:
+        """Serve a short-cached safe API response with ETag/304 & gzip; None on cache miss."""
+        epoch = int(getattr(self.subs, "cache_epoch", 1))
+        now_m = time.monotonic()
+        hit = self._safe_api_cache.get(cache_key)
+        if hit is not None and hit[0] == epoch and (now_m - hit[1]) < SAFE_API_SERVER_TTL_SECONDS:
+            _, _, raw_b, gz_b, etag = hit
+        elif payload_builder_result is not None:
+            raw_b = json.dumps(payload_builder_result, separators=(",", ":"), default=str).encode("utf-8")
+            gz_b = gzip.compress(raw_b, compresslevel=6) if len(raw_b) >= GZIP_MIN_BYTES else raw_b
+            digest = hashlib.sha256(raw_b).hexdigest()[:12]
+            etag = f'"bme-{cache_key}-{epoch}-{digest}"'
+            self._safe_api_cache[cache_key] = (epoch, now_m, raw_b, gz_b, etag)
+        else:
+            return None
+
+        base_hdrs = {
+            "Cache-Control": f"private, max-age={SAFE_API_HTTP_MAX_AGE_SECONDS}, must-revalidate",
+            "ETag": etag,
+            "Vary": "X-Telegram-Init-Data, Accept-Encoding",
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+        }
+        if _etag_matches(etag, req_headers):
+            return (304, "Not Modified", "application/json; charset=utf-8", b"", base_hdrs)
+        if len(raw_b) >= GZIP_MIN_BYTES and _accepts_gzip(req_headers):
+            base_hdrs["Content-Encoding"] = "gzip"
+            return (200, "OK", "application/json; charset=utf-8", gz_b, base_hdrs)
+        return (200, "OK", "application/json; charset=utf-8", raw_b, base_hdrs)
 
     async def _resolve_role(self, user_id: int) -> str:
         uid = int(user_id)
@@ -250,15 +389,28 @@ class WebAppRouter:
     async def _build_user_bootstrap(self, tg_auth: dict[str, Any], role: str) -> dict[str, Any]:
         uid = tg_auth["user_id"]
         u_row = await self.db.get_user(uid) if hasattr(self.db, "get_user") else None
-        if u_row is None and hasattr(self.db, "upsert_user"):
-            u_row = await self.db.upsert_user(uid, tg_auth.get("username"))
+        if hasattr(self.db, "upsert_user") and (
+            u_row is None
+            or (tg_auth.get("first_name") and not u_row.get("first_name"))
+            or (tg_auth.get("last_name") and not u_row.get("last_name"))
+            or (tg_auth.get("username") and not u_row.get("username"))
+        ):
+            try:
+                u_row = await self.db.upsert_user(
+                    uid,
+                    tg_auth.get("username"),
+                    first_name=tg_auth.get("first_name"),
+                    last_name=tg_auth.get("last_name"),
+                )
+            except TypeError:
+                u_row = await self.db.upsert_user(uid, tg_auth.get("username"))
         lang = normalize_lang(
             (u_row or {}).get("language")
             or ("bn" if (tg_auth.get("language_code") or "").startswith("bn") else "en")
         )
         sub = await self.subs.get_subscription(uid, bypass_cache=True)
-        cfg = await self.subs.get_settings(bypass_cache=True)
-        flags = await self.subs.get_feature_flags(bypass_cache=True)
+        cfg = await self.subs.get_settings()
+        flags = await self.subs.get_feature_flags()
         controlled_features_public = (
             [
                 {
@@ -270,13 +422,13 @@ class WebAppRouter:
                     "effective_free": item["effective_free"],
                     "status": item["status"],
                 }
-                for item in await self.subs.get_controlled_features_status(bypass_cache=True)
+                for item in await self.subs.get_controlled_features_status()
             ]
             if hasattr(self.subs, "get_controlled_features_status")
             else []
         )
         checkout_features = (
-            await self.subs.get_checkout_premium_features(bypass_cache=True)
+            await self.subs.get_checkout_premium_features()
             if hasattr(self.subs, "get_checkout_premium_features")
             else []
         )
@@ -285,6 +437,8 @@ class WebAppRouter:
             if hasattr(self.db, "get_latest_channel_admin_application_for_user")
             else None
         )
+        if app_row and app_row.get("released_at") is not None:
+            app_row = None
         fee_dec = cfg["monthly_fee_decimal"]
         plans = [
             {
@@ -316,6 +470,7 @@ class WebAppRouter:
             "ok": True,
             "version": BOT_VERSION,
             "build_date": WEBAPP_BUILD_DATE,
+            "cache_epoch": int(getattr(self.subs, "cache_epoch", 1)),
             "user": {
                 "user_id": uid,
                 "username": tg_auth.get("username") or (u_row or {}).get("username"),
@@ -371,47 +526,50 @@ class WebAppRouter:
         m = method.upper()
         clean_path = path.rstrip("/") or "/"
 
-        # 1. Static Telegram Web App assets
+        # 1. Static Telegram Web App shell & version-busted assets (fast RAM cache + ETag/304 + gzip)
         if clean_path in ("/webapp", "/webapp/index.html"):
             if m not in ("GET", "HEAD"):
                 return _json_response(405, "Method Not Allowed", {"error": "method_not_allowed"})
-            html_file = self.static_dir / "index.html"
-            if not html_file.exists():
+            cached_html = self._get_cached_html()
+            if cached_html is None:
                 return _json_response(404, "Not Found", {"error": "webapp_not_found"})
-            data = html_file.read_bytes()
-            return (
-                200,
-                "OK",
-                "text/html; charset=utf-8",
-                data,
-                {
-                    "Cache-Control": "no-cache, no-store, must-revalidate",
-                    "Pragma": "no-cache",
-                    "Expires": "0",
-                    "X-Content-Type-Options": "nosniff",
-                    "Referrer-Policy": "no-referrer",
-                },
-            )
+            raw_b, gz_b, etag = cached_html
+            html_hdrs = {
+                "Cache-Control": "no-cache, must-revalidate",
+                "ETag": etag,
+                "Vary": "Accept-Encoding",
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+            }
+            if _etag_matches(etag, headers):
+                return (304, "Not Modified", "text/html; charset=utf-8", b"", html_hdrs)
+            if _accepts_gzip(headers):
+                html_hdrs["Content-Encoding"] = "gzip"
+                return (200, "OK", "text/html; charset=utf-8", gz_b, html_hdrs)
+            return (200, "OK", "text/html; charset=utf-8", raw_b, html_hdrs)
 
         if clean_path in ("/webapp/logo.png", "/webapp/bme_logo.png"):
             if m not in ("GET", "HEAD"):
                 return _json_response(405, "Method Not Allowed", {"error": "method_not_allowed"})
-            logo_file = self.static_dir / "bme_logo.png"
-            if not logo_file.exists():
+            cached_logo = self._get_cached_logo()
+            if cached_logo is None:
                 return _json_response(404, "Not Found", {"error": "asset_not_found"})
-            data = logo_file.read_bytes()
-            return (
-                200,
-                "OK",
-                "image/png",
-                data,
-                {
-                    "Cache-Control": "no-cache, no-store, must-revalidate",
-                    "Pragma": "no-cache",
-                    "Expires": "0",
-                    "X-Content-Type-Options": "nosniff",
-                },
+            raw_b, etag = cached_logo
+            qs_map = dict(parse_qsl(query, keep_blank_values=True))
+            has_ver = bool((qs_map.get("v") or "").strip())
+            cc_val = (
+                f"public, max-age={STATIC_LONG_CACHE_SECONDS}, immutable"
+                if has_ver
+                else f"public, max-age={STATIC_UNVERSIONED_CACHE_SECONDS}"
             )
+            logo_hdrs = {
+                "Cache-Control": cc_val,
+                "ETag": etag,
+                "X-Content-Type-Options": "nosniff",
+            }
+            if _etag_matches(etag, headers):
+                return (304, "Not Modified", "image/png", b"", logo_hdrs)
+            return (200, "OK", "image/png", raw_b, logo_hdrs)
 
         if not (clean_path == "/api/me" or clean_path.startswith("/api/webapp")):
             return _json_response(404, "Not Found", {"error": "not_found"})
@@ -456,11 +614,14 @@ class WebAppRouter:
         )
 
         # 2. Public authenticated user endpoints (/api/me, /api/webapp/me, /api/webapp/auth, /api/webapp/status)
+        # STRICT NO-CACHE: contains user auth, role, and live subscription state
         if clean_path in ("/api/me", "/api/webapp/me", "/api/webapp/auth", "/api/webapp/status"):
             if m not in ("GET", "POST"):
                 return _json_response(405, "Method Not Allowed", {"ok": False, "error": "method_not_allowed"})
             try:
-                return _json_response(200, "OK", await self._build_user_bootstrap(tg_auth, role))
+                return _json_response(
+                    200, "OK", await self._build_user_bootstrap(tg_auth, role), req_headers=headers
+                )
             except Exception as exc:  # noqa: BLE001
                 err_low = str(exc).lower()
                 if "does not exist" in err_low or "undefinedtable" in type(exc).__name__.lower():
@@ -469,23 +630,67 @@ class WebAppRouter:
                 logger.warning("WebApp bootstrap error: %s", type(exc).__name__)
                 return _json_response(500, "Internal Server Error", {"ok": False, "error": "bootstrap_error"})
 
+        # Safe short-cached API endpoints (non-sensitive feature/catalog config; instant invalidation on toggle/settings)
         if clean_path == "/api/webapp/checkout-features" and m == "GET":
-            cfg = await self.subs.get_settings(bypass_cache=True)
+            cached_resp = self._safe_cached_json_response("checkout-features", None, req_headers=headers)
+            if cached_resp is not None:
+                return cached_resp
+            cfg = await self.subs.get_settings()
             checkout_features = (
-                await self.subs.get_checkout_premium_features(bypass_cache=True)
+                await self.subs.get_checkout_premium_features()
                 if hasattr(self.subs, "get_checkout_premium_features")
                 else []
             )
-            return _json_response(
-                200,
-                "OK",
-                {
-                    "ok": True,
-                    "version": BOT_VERSION,
-                    "free_for_everyone": bool(cfg.get("free_for_everyone", False)),
-                    "checkout_features": checkout_features,
-                },
+            payload_cf = {
+                "ok": True,
+                "version": BOT_VERSION,
+                "cache_epoch": int(getattr(self.subs, "cache_epoch", 1)),
+                "free_for_everyone": bool(cfg.get("free_for_everyone", False)),
+                "checkout_features": checkout_features,
+            }
+            resp = self._safe_cached_json_response("checkout-features", payload_cf, req_headers=headers)
+            assert resp is not None
+            return resp
+
+        if clean_path == "/api/webapp/public-catalog" and m == "GET":
+            cached_resp = self._safe_cached_json_response("public-catalog", None, req_headers=headers)
+            if cached_resp is not None:
+                return cached_resp
+            cfg = await self.subs.get_settings()
+            checkout_features = (
+                await self.subs.get_checkout_premium_features()
+                if hasattr(self.subs, "get_checkout_premium_features")
+                else []
             )
+            fee_dec = cfg["monthly_fee_decimal"]
+            plans = [
+                {"id": "monthly", "months": 1, "days": 30, "amount_usdt": format_usdt_decimal(fee_dec) if fee_dec is not None else None},
+                {"id": "quarterly", "months": 3, "days": 90, "amount_usdt": format_usdt_decimal(fee_dec * 3) if fee_dec is not None else None},
+                {"id": "biannual", "months": 6, "days": 180, "amount_usdt": format_usdt_decimal(fee_dec * 6) if fee_dec is not None else None},
+                {"id": "yearly", "months": 12, "days": 365, "amount_usdt": format_usdt_decimal(fee_dec * 12) if fee_dec is not None else None},
+            ]
+            payload_cat = {
+                "ok": True,
+                "version": BOT_VERSION,
+                "build_date": WEBAPP_BUILD_DATE,
+                "cache_epoch": int(getattr(self.subs, "cache_epoch", 1)),
+                "plans": plans,
+                "custom_plans": cfg.get("custom_plans") or [],
+                "public_config": {
+                    "monthly_fee_usdt": cfg["monthly_fee_usdt"],
+                    "min_months": cfg["min_months"],
+                    "max_months": cfg["max_months"],
+                    "min_channel_subs": cfg["min_channel_subs"],
+                    "support_usernames": cfg["support_usernames"],
+                    "free_for_everyone": bool(cfg.get("free_for_everyone", False)),
+                    "channel_admins_free_enabled": bool(cfg.get("channel_admins_free_enabled", True)),
+                    "free_trial_enabled": bool(cfg.get("free_trial_enabled", False)),
+                },
+                "checkout_features": checkout_features,
+            }
+            resp = self._safe_cached_json_response("public-catalog", payload_cat, req_headers=headers)
+            assert resp is not None
+            return resp
 
         if clean_path == "/api/webapp/quote" and m == "POST":
             try:
@@ -567,13 +772,15 @@ class WebAppRouter:
 
         if clean_path == "/api/webapp/channel-admin/apply" and m == "POST":
             try:
-                raw_subs = payload.get("subs")
-                subs_arg = int(raw_subs) if raw_subs is not None and str(raw_subs).strip() != "" else None
+                # Contact Telegram username is REQUIRED from the form (never silently fallback to tg_auth!)
+                raw_contact = payload.get("contact_username")
+                if raw_contact is None:
+                    raw_contact = payload.get("username")
                 app_row = await self.subs.submit_channel_admin_application(
                     user_id=uid,
-                    username=str(payload.get("username") or tg_auth.get("username") or ""),
+                    username=str(tg_auth.get("username") or ""),
+                    contact_username=str(raw_contact or ""),
                     channel_link=str(payload.get("channel_link") or ""),
-                    subs=subs_arg,
                 )
                 return _json_response(
                     200,
@@ -584,9 +791,25 @@ class WebAppRouter:
                             "id": str(app_row["id"]),
                             "username": app_row["username"],
                             "channel_link": app_row["channel_link"],
+                            "canonical_channel_key": app_row.get("canonical_channel_key"),
                             "subs": int(app_row["subs"]),
+                            "member_count_at_submit": int(app_row.get("member_count_at_submit") or app_row["subs"]),
                             "status": app_row["status"],
                         },
+                    },
+                )
+            except ChannelApplicationError as exc:
+                sc = 429 if exc.code == "rate_limited" else (409 if exc.code == "channel_already_used" else 400)
+                rsn = "Too Many Requests" if sc == 429 else ("Conflict" if sc == 409 else "Bad Request")
+                return _json_response(
+                    sc,
+                    rsn,
+                    {
+                        "ok": False,
+                        "error": exc.code,
+                        "message_en": exc.message_en,
+                        "message_bn": exc.message_bn,
+                        **exc.extra,
                     },
                 )
             except (ValueError, TypeError) as exc:
@@ -627,8 +850,9 @@ class WebAppRouter:
                 user_stats = (
                     await self.db.get_user_stats()
                     if hasattr(self.db, "get_user_stats")
-                    else {"total_users": len(subs_list)}
+                    else {"total_users": 0}
                 )
+                total_bot_users = int(user_stats.get("total_users", 0))
                 cfg = await self.subs.get_settings(bypass_cache=True)
                 flags = await self.subs.get_feature_flags(bypass_cache=True)
                 controlled_features = (
@@ -652,7 +876,7 @@ class WebAppRouter:
                         "stats": {
                             "total_revenue_usdt": rev_stats["total_revenue_usdt"],
                             "revenue_last_7_days": rev_stats["revenue_last_7_days"],
-                            "total_bot_users": int(user_stats.get("total_users") or len(subs_list)),
+                            "total_bot_users": total_bot_users,
                             "total_premium_users": len(subs_list),
                             "active_count": len(active_rows),
                             "unlimited_count": unlim_count,
@@ -693,6 +917,77 @@ class WebAppRouter:
 
             if clean_path == "/api/webapp/admin/users" and m == "GET":
                 now_dt = datetime.now(timezone.utc)
+                qs = dict(parse_qsl(query, keep_blank_values=True))
+                search_q = qs.get("search", "").strip()
+                status_f = qs.get("filter", "all").strip().lower() or "all"
+                try:
+                    lim = max(1, min(int(qs.get("limit") or 100), 500))
+                except ValueError:
+                    lim = 100
+                try:
+                    off = max(0, int(qs.get("offset") or 0))
+                except ValueError:
+                    off = 0
+
+                if hasattr(self.db, "list_all_bot_users"):
+                    bundle = await self.db.list_all_bot_users(
+                        search=search_q,
+                        status_filter=status_f,
+                        limit=lim,
+                        offset=off,
+                        now_utc=now_dt,
+                    )
+                    users_out = []
+                    for r in bundle["users"]:
+                        sub_dict = (
+                            {
+                                "plan": r.get("plan"),
+                                "starts_at": r.get("starts_at"),
+                                "expires_at": r.get("expires_at"),
+                                "unlimited": bool(r.get("unlimited", False)),
+                                "source": r.get("source"),
+                                "status": r.get("sub_status"),
+                            }
+                            if r.get("sub_status")
+                            else None
+                        )
+                        ser = self._serialize_subscription(sub_dict, now_utc=now_dt)
+                        fn = (r.get("first_name") or "").strip()
+                        ln = (r.get("last_name") or "").strip()
+                        disp_name = f"{fn} {ln}".strip()
+                        joined_dt = r.get("created_at")
+                        users_out.append(
+                            {
+                                "user_id": int(r["user_id"]),
+                                "username": r.get("username") or None,
+                                "first_name": fn or None,
+                                "last_name": ln or None,
+                                "display_name": disp_name or None,
+                                "language": normalize_lang(r.get("language") or "en"),
+                                "is_blocked": bool(r.get("is_blocked", False)),
+                                "admin_role": r.get("admin_role"),
+                                "created_at": _iso_or_none(joined_dt),
+                                "joined_dhaka_en": format_dhaka_gift_date(joined_dt) if isinstance(joined_dt, datetime) else None,
+                                "joined_dhaka_bn": format_dhaka_gift_date(joined_dt) if isinstance(joined_dt, datetime) else None,
+                                **ser,
+                            }
+                        )
+                    return _json_response(
+                        200,
+                        "OK",
+                        {
+                            "ok": True,
+                            "role": role,
+                            "total": int(bundle["total"]),
+                            "active_total": int(bundle["active_total"]),
+                            "free_total": int(bundle["free_total"]),
+                            "filtered_total": int(bundle["filtered_total"]),
+                            "limit": lim,
+                            "offset": off,
+                            "users": users_out,
+                        },
+                    )
+
                 rows = await self.db.list_subscriptions(limit=500)
                 users_out = []
                 for s in rows:
@@ -704,7 +999,59 @@ class WebAppRouter:
                             **ser,
                         }
                     )
-                return _json_response(200, "OK", {"ok": True, "role": role, "users": users_out})
+                return _json_response(
+                    200,
+                    "OK",
+                    {"ok": True, "role": role, "total": len(users_out), "filtered_total": len(users_out), "users": users_out},
+                )
+
+            if clean_path == "/api/webapp/admin/users/gift" and m == "POST":
+                try:
+                    target_uid = payload.get("user_id")
+                    days_raw = payload.get("days")
+                    req_id = str(payload.get("request_id") or "").strip() or None
+                    is_unlim = bool(payload.get("unlimited", False))
+                    res = await self.subs.gift_premium_days(
+                        target_uid,
+                        days_raw,
+                        actor_id=uid,
+                        actor_role=role,
+                        request_id=req_id,
+                        unlimited=is_unlim,
+                    )
+                    new_exp = res.get("new_expires_at")
+                    return _json_response(
+                        200,
+                        "OK",
+                        {
+                            "ok": True,
+                            "idempotent_replay": bool(res.get("idempotent_replay", False)),
+                            "days": int(res["days"]),
+                            "old_expires_at": _iso_or_none(res.get("old_expires_at")),
+                            "new_expires_at": _iso_or_none(new_exp),
+                            "new_expiry_human": format_dhaka_gift_date(new_exp) if isinstance(new_exp, datetime) else None,
+                            "notification_delivered": bool(res.get("notification_delivered", False)),
+                            "subscription": self._serialize_subscription(res.get("subscription")),
+                        },
+                    )
+                except PermissionError as exc:
+                    return _json_response(403, "Forbidden", {"ok": False, "error": str(exc)})
+                except ChannelApplicationError as exc:
+                    sc = 429 if exc.code == "rate_limited" else 400
+                    rsn = "Too Many Requests" if sc == 429 else "Bad Request"
+                    return _json_response(
+                        sc,
+                        rsn,
+                        {
+                            "ok": False,
+                            "error": exc.code,
+                            "message_en": exc.message_en,
+                            "message_bn": exc.message_bn,
+                            **exc.extra,
+                        },
+                    )
+                except (ValueError, TypeError) as exc:
+                    return _json_response(400, "Bad Request", {"ok": False, "error": str(exc)})
 
             if clean_path == "/api/webapp/admin/users/grant" and m == "POST":
                 try:
@@ -737,19 +1084,43 @@ class WebAppRouter:
                     target_uid = int(payload.get("user_id") or 0)
                     if target_uid <= 0:
                         return _json_response(400, "Bad Request", {"ok": False, "error": "invalid_user_id"})
-                    updated = await self.subs.cancel_subscription(
+                    confirmed = bool(payload.get("confirmed", False))
+                    res = await self.subs.cancel_subscription(
                         target_uid,
                         actor_id=uid,
                         actor_role=role,
                         reason=str(payload.get("reason") or "").strip() or None,
+                        confirmed=confirmed,
+                        release_channels=True,
                     )
                     return _json_response(
                         200,
                         "OK",
-                        {"ok": True, "subscription": self._serialize_subscription(updated)},
+                        {
+                            "ok": True,
+                            "already_inactive": bool(res.get("already_inactive", False)),
+                            "was_unlimited": bool(res.get("was_unlimited", False)),
+                            "released_application_ids": list(res.get("released_application_ids") or []),
+                            "released_channels": list(res.get("released_channels") or []),
+                            "notification_delivered": bool(res.get("notification_delivered", False)),
+                            "subscription": self._serialize_subscription(res.get("subscription")),
+                        },
+                        req_headers=headers,
                     )
                 except PermissionError as exc:
                     return _json_response(403, "Forbidden", {"ok": False, "error": str(exc)})
+                except ChannelApplicationError as exc:
+                    return _json_response(
+                        400,
+                        "Bad Request",
+                        {
+                            "ok": False,
+                            "error": exc.code,
+                            "message_en": exc.message_en,
+                            "message_bn": exc.message_bn,
+                            **exc.extra,
+                        },
+                    )
 
             if clean_path == "/api/webapp/admin/applications" and m == "GET":
                 apps = await self.db.list_channel_admin_applications(limit=200)
@@ -758,15 +1129,27 @@ class WebAppRouter:
                     "OK",
                     {
                         "ok": True,
+                        "role": role,
                         "applications": [
                             {
                                 "id": str(a["id"]),
                                 "user_id": int(a["user_id"]),
-                                "username": a["username"],
+                                "username": a.get("username") or "",
+                                "contact_username": a.get("contact_username") or None,
                                 "channel_link": a["channel_link"],
+                                "canonical_channel_key": a.get("canonical_channel_key") or None,
                                 "subs": int(a["subs"]),
+                                "member_count_at_submit": (
+                                    int(a["member_count_at_submit"])
+                                    if a.get("member_count_at_submit") is not None
+                                    else int(a["subs"])
+                                ),
+                                "checked_at": _iso_or_none(a.get("checked_at")),
                                 "status": a["status"],
                                 "review_note": a.get("review_note"),
+                                "released_by": a.get("released_by"),
+                                "released_at": _iso_or_none(a.get("released_at")),
+                                "is_legacy_duplicate": bool(a.get("is_legacy_duplicate", False)),
                                 "created_at": _iso_or_none(a.get("created_at")),
                                 "reviewed_at": _iso_or_none(a.get("reviewed_at")),
                             }
@@ -798,6 +1181,72 @@ class WebAppRouter:
                     )
                 except PermissionError as exc:
                     return _json_response(403, "Forbidden", {"ok": False, "error": str(exc)})
+                except ChannelApplicationError as exc:
+                    return _json_response(
+                        400,
+                        "Bad Request",
+                        {
+                            "ok": False,
+                            "error": exc.code,
+                            "message_en": exc.message_en,
+                            "message_bn": exc.message_bn,
+                            **exc.extra,
+                        },
+                    )
+                except ValueError as exc:
+                    return _json_response(400, "Bad Request", {"ok": False, "error": str(exc)})
+
+            if clean_path == "/api/webapp/admin/applications/release" and m == "POST":
+                try:
+                    app_id = str(payload.get("application_id") or "").strip()
+                    reason = str(payload.get("reason") or "").strip()
+                    updated = await self.subs.release_channel_application(
+                        app_id, actor_id=uid, actor_role=role, reason=reason
+                    )
+                    return _json_response(
+                        200,
+                        "OK",
+                        {
+                            "ok": True,
+                            "application_id": str(updated["id"]),
+                            "canonical_channel_key": updated.get("canonical_channel_key"),
+                            "released_at": _iso_or_none(updated.get("released_at")),
+                        },
+                    )
+                except PermissionError as exc:
+                    return _json_response(403, "Forbidden", {"ok": False, "error": str(exc)})
+                except ValueError as exc:
+                    return _json_response(400, "Bad Request", {"ok": False, "error": str(exc)})
+
+            if clean_path == "/api/webapp/admin/applications/recheck" and m == "POST":
+                try:
+                    app_id = str(payload.get("application_id") or "").strip()
+                    updated = await self.subs.recheck_channel_application_members(
+                        app_id, actor_id=uid, actor_role=role
+                    )
+                    return _json_response(
+                        200,
+                        "OK",
+                        {
+                            "ok": True,
+                            "application_id": str(updated["id"]),
+                            "subs": int(updated["subs"]),
+                            "checked_at": _iso_or_none(updated.get("checked_at")),
+                        },
+                    )
+                except PermissionError as exc:
+                    return _json_response(403, "Forbidden", {"ok": False, "error": str(exc)})
+                except ChannelApplicationError as exc:
+                    return _json_response(
+                        400,
+                        "Bad Request",
+                        {
+                            "ok": False,
+                            "error": exc.code,
+                            "message_en": exc.message_en,
+                            "message_bn": exc.message_bn,
+                        },
+                    )
                 except ValueError as exc:
                     return _json_response(400, "Bad Request", {"ok": False, "error": str(exc)})
 
@@ -837,6 +1286,7 @@ class WebAppRouter:
                         confirmed=confirmed,
                         dedupe_key=dedupe_key,
                     )
+                    self.invalidate_api_cache()
                     controlled_features = await self.subs.get_controlled_features_status(bypass_cache=True)
                     checkout_features = await self.subs.get_checkout_premium_features(bypass_cache=True)
                     return _json_response(
@@ -844,9 +1294,11 @@ class WebAppRouter:
                         "OK",
                         {
                             **result,
+                            "cache_epoch": int(getattr(self.subs, "cache_epoch", 1)),
                             "controlled_features": controlled_features,
                             "checkout_features": checkout_features,
                         },
+                        req_headers=headers,
                     )
                 except PermissionError as exc:
                     return _json_response(403, "Forbidden", {"ok": False, "error": str(exc)})
@@ -862,12 +1314,14 @@ class WebAppRouter:
                     updated = await self.subs.update_settings(
                         payload, actor_id=uid, actor_role=role
                     )
+                    self.invalidate_api_cache()
                     cfg = updated["settings"]
                     return _json_response(
                         200,
                         "OK",
                         {
                             "ok": True,
+                            "cache_epoch": int(getattr(self.subs, "cache_epoch", 1)),
                             "settings": {
                                 "monthly_fee_usdt": cfg["monthly_fee_usdt"],
                                 "payment_wallet": cfg["payment_wallet"],
@@ -879,6 +1333,7 @@ class WebAppRouter:
                             },
                             "feature_flags": updated["feature_flags"],
                         },
+                        req_headers=headers,
                     )
                 except PermissionError as exc:
                     return _json_response(403, "Forbidden", {"ok": False, "error": str(exc)})
@@ -894,10 +1349,12 @@ class WebAppRouter:
                         actor_id=uid,
                         actor_role=role,
                     )
+                    self.invalidate_api_cache()
                     return _json_response(
                         200,
                         "OK",
                         {"ok": True, "plan": created["plan"], "custom_plans": created["custom_plans"]},
+                        req_headers=headers,
                     )
                 except PermissionError as exc:
                     return _json_response(403, "Forbidden", {"ok": False, "error": str(exc)})
@@ -911,7 +1368,8 @@ class WebAppRouter:
                         actor_id=uid,
                         actor_role=role,
                     )
-                    return _json_response(200, "OK", {"ok": True, "custom_plans": res["custom_plans"]})
+                    self.invalidate_api_cache()
+                    return _json_response(200, "OK", {"ok": True, "custom_plans": res["custom_plans"]}, req_headers=headers)
                 except PermissionError as exc:
                     return _json_response(403, "Forbidden", {"ok": False, "error": str(exc)})
                 except ValueError as exc:
