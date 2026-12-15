@@ -137,6 +137,18 @@ class InMemoryStore:
             "live_data": False,
             "equal_share_priority": False,
         }
+        self.alpha_tokens: dict[str, dict[str, Any]] = {}
+        self.market_cache: dict[str, dict[str, Any]] = {}
+        self.coingecko_id_map: dict[str, dict[str, Any]] = {}
+        self.user_alert_settings: dict[int, dict[str, Any]] = {}
+        self.price_alerts: dict[str, dict[str, Any]] = {}
+        self.whale_alerts: dict[str, dict[str, Any]] = {}
+        self.whale_seen_trades: set[tuple[str, int]] = set()
+        self.spike_alerts: dict[str, dict[str, Any]] = {}
+        self.unlock_reminders: dict[str, dict[str, Any]] = {}
+        self.alert_deliveries: dict[str, dict[str, Any]] = {}
+        self.details_curated: dict[str, dict[str, Any]] = {}
+        self.provider_key_health: dict[int, dict[str, Any]] = {}
 
 
 class InMemoryDatabase:
@@ -2246,6 +2258,620 @@ class InMemoryDatabase:
         targets = await self.list_non_premium_broadcast_targets(now_utc=now_utc)
         return sum(1 for u in targets if not u.get("is_blocked", False))
 
+    # ------------------------------------------------------------------
+    # Tools / Alerts / Details (v2.1.0 in-memory mirror)
+    # ------------------------------------------------------------------
+    async def upsert_alpha_tokens(
+        self, tokens: list[dict[str, Any]], *, now_utc: datetime | None = None
+    ) -> int:
+        ts = now_utc or datetime.now(timezone.utc)
+        if not tokens:
+            return 0
+        seen: set[str] = set()
+        for tk in tokens:
+            tid = str(tk.get("token_id") or "").strip()
+            if not tid:
+                continue
+            seen.add(tid)
+            prev = self.store.alpha_tokens.get(tid, {})
+            merged = dict(prev)
+            merged.update(copy.deepcopy(tk))
+            merged["token_id"] = tid
+            merged["offline"] = bool(tk.get("offline", False))
+            merged["offsell"] = bool(tk.get("offsell", False))
+            merged["online_tge"] = bool(tk.get("online_tge", False))
+            merged["online_airdrop"] = bool(tk.get("online_airdrop", False))
+            merged["last_seen_at"] = ts
+            merged["raw_updated_at"] = ts
+            self.store.alpha_tokens[tid] = merged
+        for tid, row in self.store.alpha_tokens.items():
+            if tid not in seen and not row.get("offline", False):
+                row["offline"] = True
+                row["raw_updated_at"] = ts
+        return len(seen)
+
+    async def get_alpha_token(self, token_id: str) -> dict[str, Any] | None:
+        row = self.store.alpha_tokens.get(str(token_id))
+        return copy.deepcopy(row) if row else None
+
+    async def list_alpha_tokens(self, *, include_offline: bool = True) -> list[dict[str, Any]]:
+        rows = [
+            copy.deepcopy(r)
+            for r in self.store.alpha_tokens.values()
+            if include_offline or not r.get("offline", False)
+        ]
+        rows.sort(
+            key=lambda r: (Decimal(str(r.get("volume_24h") or 0)), str(r.get("symbol") or "")),
+            reverse=True,
+        )
+        return rows
+
+    async def get_market_cache(self, cache_key: str) -> dict[str, Any] | None:
+        row = self.store.market_cache.get(str(cache_key))
+        return copy.deepcopy(row) if row else None
+
+    async def set_market_cache(
+        self,
+        cache_key: str,
+        payload: Any,
+        *,
+        source: str,
+        ttl_seconds: int,
+        now_utc: datetime | None = None,
+    ) -> None:
+        now_dt = now_utc or datetime.now(timezone.utc)
+        self.store.market_cache[str(cache_key)] = {
+            "cache_key": str(cache_key),
+            "payload": copy.deepcopy(payload),
+            "source": str(source),
+            "fetched_at": now_dt,
+            "expires_at": now_dt + timedelta(seconds=max(1, int(ttl_seconds))),
+        }
+
+    async def get_coingecko_id_map(self, token_id: str) -> dict[str, Any] | None:
+        row = self.store.coingecko_id_map.get(str(token_id))
+        return copy.deepcopy(row) if row else None
+
+    async def upsert_coingecko_id_map(
+        self,
+        *,
+        token_id: str,
+        symbol: str,
+        contract_address: str | None,
+        coingecko_id: str | None,
+        match_method: str,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        ts = now_utc or datetime.now(timezone.utc)
+        row = {
+            "token_id": str(token_id),
+            "symbol": str(symbol or ""),
+            "contract_address": contract_address,
+            "coingecko_id": coingecko_id,
+            "match_method": str(match_method),
+            "verified_at": ts,
+        }
+        self.store.coingecko_id_map[str(token_id)] = row
+        return copy.deepcopy(row)
+
+    async def get_user_alert_settings(self, user_id: int) -> dict[str, Any]:
+        row = self.store.user_alert_settings.get(int(user_id))
+        if row:
+            return copy.deepcopy(row)
+        return {
+            "user_id": int(user_id),
+            "price_alert_enabled": False,
+            "whale_alert_enabled": False,
+            "spike_alert_enabled": False,
+            "initialized": False,
+            "updated_at": None,
+        }
+
+    async def upsert_user_alert_settings(
+        self,
+        user_id: int,
+        *,
+        price_alert_enabled: bool | None = None,
+        whale_alert_enabled: bool | None = None,
+        spike_alert_enabled: bool | None = None,
+        initialized: bool | None = None,
+    ) -> dict[str, Any]:
+        cur_cfg = await self.get_user_alert_settings(user_id)
+        row = {
+            "user_id": int(user_id),
+            "price_alert_enabled": cur_cfg["price_alert_enabled"] if price_alert_enabled is None else bool(price_alert_enabled),
+            "whale_alert_enabled": cur_cfg["whale_alert_enabled"] if whale_alert_enabled is None else bool(whale_alert_enabled),
+            "spike_alert_enabled": cur_cfg["spike_alert_enabled"] if spike_alert_enabled is None else bool(spike_alert_enabled),
+            "initialized": cur_cfg.get("initialized", False) if initialized is None else bool(initialized),
+            "updated_at": datetime.now(timezone.utc),
+        }
+        self.store.user_alert_settings[int(user_id)] = row
+        return copy.deepcopy(row)
+
+    async def create_price_alert(
+        self,
+        *,
+        user_id: int,
+        token_id: str,
+        symbol: str,
+        direction: str,
+        target_price: Decimal,
+        repeat_mode: bool = False,
+        last_checked_price: Decimal | None = None,
+    ) -> dict[str, Any]:
+        aid = str(uuid.uuid4())
+        row = {
+            "id": aid,
+            "user_id": int(user_id),
+            "token_id": str(token_id),
+            "symbol": str(symbol),
+            "direction": str(direction),
+            "target_price": Decimal(str(target_price)),
+            "repeat_mode": bool(repeat_mode),
+            "armed": True,
+            "enabled": True,
+            "created_at": datetime.now(timezone.utc),
+            "triggered_at": None,
+            "last_checked_price": Decimal(str(last_checked_price)) if last_checked_price is not None else None,
+            "dedup_key": None,
+        }
+        self.store.price_alerts[aid] = row
+        return copy.deepcopy(row)
+
+    async def list_price_alerts(
+        self, *, user_id: int | None = None, enabled_only: bool = False
+    ) -> list[dict[str, Any]]:
+        out = [
+            copy.deepcopy(r)
+            for r in self.store.price_alerts.values()
+            if (user_id is None or int(r["user_id"]) == int(user_id))
+            and (not enabled_only or r.get("enabled", False))
+        ]
+        out.sort(key=lambda r: r["created_at"], reverse=True)
+        return out
+
+    async def get_price_alert(self, alert_id: str) -> dict[str, Any] | None:
+        row = self.store.price_alerts.get(str(alert_id))
+        return copy.deepcopy(row) if row else None
+
+    async def update_price_alert(
+        self,
+        alert_id: str,
+        *,
+        target_price: Decimal | None = None,
+        enabled: bool | None = None,
+        armed: bool | None = None,
+        triggered_at: Any = _TEST_UNSET,
+        last_checked_price: Any = _TEST_UNSET,
+        dedup_key: Any = _TEST_UNSET,
+    ) -> dict[str, Any] | None:
+        row = self.store.price_alerts.get(str(alert_id))
+        if not row:
+            return None
+        if target_price is not None:
+            row["target_price"] = Decimal(str(target_price))
+        if enabled is not None:
+            row["enabled"] = bool(enabled)
+        if armed is not None:
+            row["armed"] = bool(armed)
+        if triggered_at is not _TEST_UNSET:
+            row["triggered_at"] = triggered_at
+        if last_checked_price is not _TEST_UNSET:
+            row["last_checked_price"] = Decimal(str(last_checked_price)) if last_checked_price is not None else None
+        if dedup_key is not _TEST_UNSET:
+            row["dedup_key"] = dedup_key
+        return copy.deepcopy(row)
+
+    async def delete_price_alert(self, alert_id: str, *, user_id: int | None = None) -> bool:
+        row = self.store.price_alerts.get(str(alert_id))
+        if not row:
+            return False
+        if user_id is not None and int(row["user_id"]) != int(user_id):
+            return False
+        del self.store.price_alerts[str(alert_id)]
+        return True
+
+    async def create_whale_alert(
+        self,
+        *,
+        user_id: int,
+        token_id: str | None,
+        symbol: str,
+        min_amount_usdt: Decimal,
+        side: str = "both",
+    ) -> dict[str, Any]:
+        aid = str(uuid.uuid4())
+        row = {
+            "id": aid,
+            "user_id": int(user_id),
+            "token_id": token_id,
+            "symbol": str(symbol),
+            "min_amount_usdt": Decimal(str(min_amount_usdt)),
+            "side": str(side),
+            "enabled": True,
+            "last_fired_at": None,
+            "pending_count": 0,
+            "created_at": datetime.now(timezone.utc),
+        }
+        self.store.whale_alerts[aid] = row
+        return copy.deepcopy(row)
+
+    async def list_whale_alerts(
+        self, *, user_id: int | None = None, enabled_only: bool = False
+    ) -> list[dict[str, Any]]:
+        out = [
+            copy.deepcopy(r)
+            for r in self.store.whale_alerts.values()
+            if (user_id is None or int(r["user_id"]) == int(user_id))
+            and (not enabled_only or r.get("enabled", False))
+        ]
+        out.sort(key=lambda r: r["created_at"], reverse=True)
+        return out
+
+    async def get_whale_alert(self, alert_id: str) -> dict[str, Any] | None:
+        row = self.store.whale_alerts.get(str(alert_id))
+        return copy.deepcopy(row) if row else None
+
+    async def update_whale_alert(
+        self,
+        alert_id: str,
+        *,
+        min_amount_usdt: Decimal | None = None,
+        side: str | None = None,
+        enabled: bool | None = None,
+        last_fired_at: Any = _TEST_UNSET,
+        pending_count: int | None = None,
+    ) -> dict[str, Any] | None:
+        row = self.store.whale_alerts.get(str(alert_id))
+        if not row:
+            return None
+        if min_amount_usdt is not None:
+            row["min_amount_usdt"] = Decimal(str(min_amount_usdt))
+        if side is not None:
+            row["side"] = str(side)
+        if enabled is not None:
+            row["enabled"] = bool(enabled)
+        if last_fired_at is not _TEST_UNSET:
+            row["last_fired_at"] = last_fired_at
+        if pending_count is not None:
+            row["pending_count"] = int(pending_count)
+        return copy.deepcopy(row)
+
+    async def delete_whale_alert(self, alert_id: str, *, user_id: int | None = None) -> bool:
+        row = self.store.whale_alerts.get(str(alert_id))
+        if not row:
+            return False
+        if user_id is not None and int(row["user_id"]) != int(user_id):
+            return False
+        del self.store.whale_alerts[str(alert_id)]
+        return True
+
+    async def mark_whale_trade_seen(self, token_id: str, aggregate_trade_id: int) -> bool:
+        k = (str(token_id), int(aggregate_trade_id))
+        if k in self.store.whale_seen_trades:
+            return False
+        self.store.whale_seen_trades.add(k)
+        return True
+
+    async def create_spike_alert(
+        self,
+        *,
+        user_id: int,
+        token_id: str | None,
+        symbol: str,
+        min_percent: Decimal,
+        window_minutes: int = 60,
+        min_volume_multiple: Decimal = Decimal("1"),
+        direction: str = "both",
+    ) -> dict[str, Any]:
+        aid = str(uuid.uuid4())
+        row = {
+            "id": aid,
+            "user_id": int(user_id),
+            "token_id": token_id,
+            "symbol": str(symbol),
+            "min_percent": Decimal(str(min_percent)),
+            "window_minutes": int(window_minutes),
+            "min_volume_multiple": Decimal(str(min_volume_multiple)),
+            "direction": str(direction),
+            "enabled": True,
+            "last_fired_at": None,
+            "created_at": datetime.now(timezone.utc),
+        }
+        self.store.spike_alerts[aid] = row
+        return copy.deepcopy(row)
+
+    async def list_spike_alerts(
+        self, *, user_id: int | None = None, enabled_only: bool = False
+    ) -> list[dict[str, Any]]:
+        out = [
+            copy.deepcopy(r)
+            for r in self.store.spike_alerts.values()
+            if (user_id is None or int(r["user_id"]) == int(user_id))
+            and (not enabled_only or r.get("enabled", False))
+        ]
+        out.sort(key=lambda r: r["created_at"], reverse=True)
+        return out
+
+    async def get_spike_alert(self, alert_id: str) -> dict[str, Any] | None:
+        row = self.store.spike_alerts.get(str(alert_id))
+        return copy.deepcopy(row) if row else None
+
+    async def update_spike_alert(
+        self,
+        alert_id: str,
+        *,
+        min_percent: Decimal | None = None,
+        window_minutes: int | None = None,
+        min_volume_multiple: Decimal | None = None,
+        direction: str | None = None,
+        enabled: bool | None = None,
+        last_fired_at: Any = _TEST_UNSET,
+    ) -> dict[str, Any] | None:
+        row = self.store.spike_alerts.get(str(alert_id))
+        if not row:
+            return None
+        if min_percent is not None:
+            row["min_percent"] = Decimal(str(min_percent))
+        if window_minutes is not None:
+            row["window_minutes"] = int(window_minutes)
+        if min_volume_multiple is not None:
+            row["min_volume_multiple"] = Decimal(str(min_volume_multiple))
+        if direction is not None:
+            row["direction"] = str(direction)
+        if enabled is not None:
+            row["enabled"] = bool(enabled)
+        if last_fired_at is not _TEST_UNSET:
+            row["last_fired_at"] = last_fired_at
+        return copy.deepcopy(row)
+
+    async def delete_spike_alert(self, alert_id: str, *, user_id: int | None = None) -> bool:
+        row = self.store.spike_alerts.get(str(alert_id))
+        if not row:
+            return False
+        if user_id is not None and int(row["user_id"]) != int(user_id):
+            return False
+        del self.store.spike_alerts[str(alert_id)]
+        return True
+
+    async def upsert_unlock_reminder(
+        self,
+        *,
+        user_id: int,
+        curated_id: str,
+        symbol: str,
+        unlock_at: datetime,
+    ) -> dict[str, Any]:
+        dkey = f"unlock:{int(user_id)}:{str(curated_id)}:{int(unlock_at.timestamp())}"
+        for r in self.store.unlock_reminders.values():
+            if r.get("dedup_key") == dkey:
+                r["enabled"] = True
+                return copy.deepcopy(r)
+        rid = str(uuid.uuid4())
+        row = {
+            "id": rid,
+            "user_id": int(user_id),
+            "curated_id": str(curated_id),
+            "symbol": str(symbol),
+            "unlock_at": unlock_at,
+            "enabled": True,
+            "fired_at": None,
+            "dedup_key": dkey,
+            "created_at": datetime.now(timezone.utc),
+        }
+        self.store.unlock_reminders[rid] = row
+        return copy.deepcopy(row)
+
+    async def list_pending_unlock_reminders(self) -> list[dict[str, Any]]:
+        out = [
+            copy.deepcopy(r)
+            for r in self.store.unlock_reminders.values()
+            if r.get("enabled", False) and r.get("fired_at") is None
+        ]
+        out.sort(key=lambda r: r["unlock_at"])
+        return out
+
+    async def mark_unlock_reminder_fired(self, reminder_id: str, *, fired_at: datetime) -> None:
+        row = self.store.unlock_reminders.get(str(reminder_id))
+        if row:
+            row["fired_at"] = fired_at
+            row["enabled"] = False
+
+    async def has_alert_delivery(self, dedup_key: str) -> bool:
+        return str(dedup_key) in self.store.alert_deliveries
+
+    async def record_alert_delivery(
+        self,
+        *,
+        user_id: int,
+        alert_type: str,
+        dedup_key: str,
+        payload_summary: str,
+        delivery_status: str = "sent",
+        error_class: str | None = None,
+    ) -> bool:
+        dk = str(dedup_key)
+        if dk in self.store.alert_deliveries:
+            return False
+        self.store.alert_deliveries[dk] = {
+            "id": len(self.store.alert_deliveries) + 1,
+            "user_id": int(user_id),
+            "alert_type": str(alert_type),
+            "dedup_key": dk,
+            "payload_summary": str(payload_summary)[:400],
+            "sent_at": datetime.now(timezone.utc),
+            "delivery_status": str(delivery_status),
+            "error_class": error_class,
+        }
+        return True
+
+    async def get_alerts_overview_stats(self, *, now_utc: datetime | None = None) -> dict[str, int]:
+        now_dt = now_utc or datetime.now(timezone.utc)
+        since_24h = now_dt - timedelta(hours=24)
+        p_u = sum(1 for r in self.store.user_alert_settings.values() if r.get("price_alert_enabled"))
+        w_u = sum(1 for r in self.store.user_alert_settings.values() if r.get("whale_alert_enabled"))
+        s_u = sum(1 for r in self.store.user_alert_settings.values() if r.get("spike_alert_enabled"))
+        sent_24 = sum(
+            1
+            for r in self.store.alert_deliveries.values()
+            if r.get("delivery_status") == "sent" and r["sent_at"] >= since_24h
+        )
+        fail_24 = sum(
+            1
+            for r in self.store.alert_deliveries.values()
+            if r.get("delivery_status") in ("failed", "blocked") and r["sent_at"] >= since_24h
+        )
+        return {
+            "price_users": p_u,
+            "whale_users": w_u,
+            "spike_users": s_u,
+            "sent_24h": sent_24,
+            "failed_24h": fail_24,
+        }
+
+    async def create_curated_detail(
+        self,
+        *,
+        kind: str,
+        symbol: str,
+        token_name: str,
+        title_bn: str,
+        title_en: str,
+        body_json: dict[str, Any],
+        source_url: str | None,
+        starts_at: datetime | None = None,
+        ends_at: datetime | None = None,
+        published: bool = False,
+        created_by: int | None = None,
+    ) -> dict[str, Any]:
+        cid = str(uuid.uuid4())
+        now_dt = datetime.now(timezone.utc)
+        row = {
+            "id": cid,
+            "kind": str(kind),
+            "symbol": str(symbol).strip().upper(),
+            "token_name": str(token_name or "").strip(),
+            "title_bn": str(title_bn or "").strip(),
+            "title_en": str(title_en or "").strip(),
+            "body_json": copy.deepcopy(body_json or {}),
+            "source_url": (source_url or "").strip() or None,
+            "starts_at": starts_at,
+            "ends_at": ends_at,
+            "published": bool(published),
+            "created_by": created_by,
+            "updated_by": created_by,
+            "created_at": now_dt,
+            "updated_at": now_dt,
+        }
+        self.store.details_curated[cid] = row
+        return copy.deepcopy(row)
+
+    async def update_curated_detail(
+        self,
+        curated_id: str,
+        *,
+        title_bn: str | None = None,
+        title_en: str | None = None,
+        body_json: dict[str, Any] | None = None,
+        source_url: Any = _TEST_UNSET,
+        starts_at: Any = _TEST_UNSET,
+        ends_at: Any = _TEST_UNSET,
+        published: bool | None = None,
+        updated_by: int | None = None,
+    ) -> dict[str, Any] | None:
+        row = self.store.details_curated.get(str(curated_id))
+        if not row:
+            return None
+        if title_bn is not None:
+            row["title_bn"] = title_bn
+        if title_en is not None:
+            row["title_en"] = title_en
+        if body_json is not None:
+            row["body_json"] = copy.deepcopy(body_json)
+        if source_url is not _TEST_UNSET:
+            row["source_url"] = source_url
+        if starts_at is not _TEST_UNSET:
+            row["starts_at"] = starts_at
+        if ends_at is not _TEST_UNSET:
+            row["ends_at"] = ends_at
+        if published is not None:
+            row["published"] = bool(published)
+        if updated_by is not None:
+            row["updated_by"] = int(updated_by)
+        row["updated_at"] = datetime.now(timezone.utc)
+        return copy.deepcopy(row)
+
+    async def get_curated_detail(self, curated_id: str) -> dict[str, Any] | None:
+        row = self.store.details_curated.get(str(curated_id))
+        return copy.deepcopy(row) if row else None
+
+    async def list_curated_details(
+        self,
+        *,
+        kind: str | None = None,
+        symbol: str | None = None,
+        published_only: bool = True,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        out = [
+            copy.deepcopy(r)
+            for r in self.store.details_curated.values()
+            if (kind is None or r["kind"] == kind)
+            and (symbol is None or r["symbol"].lower() == str(symbol).strip().lower())
+            and (not published_only or r.get("published", False))
+        ]
+        out.sort(key=lambda r: (r.get("starts_at") or r["created_at"]), reverse=True)
+        return out[:limit]
+
+    async def upsert_provider_key_health(
+        self,
+        key_slot: int,
+        *,
+        status: str,
+        last_success_at: Any = _TEST_UNSET,
+        last_error_at: Any = _TEST_UNSET,
+        last_error_class: Any = _TEST_UNSET,
+        cooldown_until: Any = _TEST_UNSET,
+        credits_used_estimate_this_month: int | None = None,
+        month_key: str | None = None,
+    ) -> dict[str, Any]:
+        slot = int(key_slot)
+        existing = await self.get_provider_key_health(slot)
+        row = {
+            "key_slot": slot,
+            "status": str(status),
+            "last_success_at": existing["last_success_at"] if last_success_at is _TEST_UNSET else last_success_at,
+            "last_error_at": existing["last_error_at"] if last_error_at is _TEST_UNSET else last_error_at,
+            "last_error_class": existing["last_error_class"] if last_error_class is _TEST_UNSET else last_error_class,
+            "cooldown_until": existing["cooldown_until"] if cooldown_until is _TEST_UNSET else cooldown_until,
+            "credits_used_estimate_this_month": (
+                existing["credits_used_estimate_this_month"]
+                if credits_used_estimate_this_month is None
+                else int(credits_used_estimate_this_month)
+            ),
+            "month_key": existing["month_key"] if month_key is None else str(month_key),
+        }
+        self.store.provider_key_health[slot] = row
+        return copy.deepcopy(row)
+
+    async def get_provider_key_health(self, key_slot: int) -> dict[str, Any]:
+        row = self.store.provider_key_health.get(int(key_slot))
+        if row:
+            return copy.deepcopy(row)
+        return {
+            "key_slot": int(key_slot),
+            "status": "unknown",
+            "last_success_at": None,
+            "last_error_at": None,
+            "last_error_class": None,
+            "cooldown_until": None,
+            "credits_used_estimate_this_month": 0,
+            "month_key": "",
+        }
+
+    async def list_provider_key_health(self) -> list[dict[str, Any]]:
+        return [copy.deepcopy(v) for _, v in sorted(self.store.provider_key_health.items())]
+
 
 # ------------------------------------------------------------------
 # Lightweight Fake Telegram Harness for Handler & Broadcast Testing
@@ -2377,6 +3003,20 @@ class FakeMessage:
     async def reply_text(self, text: str, **kwargs: Any) -> FakeSentMessage:
         mid = _alloc_fake_msg_id()
         rec = {"chat_id": self.chat_id, "message_id": mid, "text": text, **kwargs}
+        self.replies.append(rec)
+        return FakeSentMessage(rec)
+
+    async def reply_photo(self, photo: Any, caption: str = "", **kwargs: Any) -> FakeSentMessage:
+        mid = _alloc_fake_msg_id()
+        raw_bytes = photo.getvalue() if hasattr(photo, "getvalue") else bytes(photo)
+        rec = {
+            "chat_id": self.chat_id,
+            "message_id": mid,
+            "photo": raw_bytes,
+            "caption": caption,
+            "text": caption,
+            **kwargs,
+        }
         self.replies.append(rec)
         return FakeSentMessage(rec)
 

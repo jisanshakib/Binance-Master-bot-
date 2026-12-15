@@ -1,7 +1,7 @@
 -- ============================================================================
 -- Binance Events Telegram Bot — ONE Complete Database SQL File (db/schema.sql)
 -- ============================================================================
--- Schema Version : 2.0.7
+-- Schema Version : 2.1.0
 -- Last Updated   : 2026-12-15 (baseline 2026-12-13)
 --
 -- WHAT THIS FILE IS (Simple Guide):
@@ -855,5 +855,253 @@ INSERT INTO public.feature_flags (feature, is_free) VALUES
     ('binance_alpha',             false),
     ('notifications',             false),
     ('live_data',                 false),
-    ('equal_share_priority',      false)
+    ('equal_share_priority',      false),
+    -- Tools / Alerts / Details 14 granular feature flags (v2.1.0)
+    ('tools_price',               false),
+    ('tools_chart',               false),
+    ('tools_hourly',              false),
+    ('tools_search',              false),
+    ('tools_info',                false),
+    ('tools_top_losers',          false),
+    ('alerts_price',              false),
+    ('alerts_whale',              false),
+    ('alerts_spike',              false),
+    ('details_airdrops',          false),
+    ('details_upcoming',          false),
+    ('details_project',           false),
+    ('details_backers',           false),
+    ('details_unlocks',           false)
 ON CONFLICT (feature) DO NOTHING;
+
+-- ============================================================================
+-- SECTION 6: TOOLS / ALERTS / DETAILS TABLES (v2.1.0 — Idempotent & Additive)
+-- Separate from events so the 20-day event clearing job NEVER deletes
+-- Airdrop history, curated Details, or user Alert settings.
+-- ============================================================================
+
+-- 1. Cached Binance Alpha token directory (rows flagged offline, never hard-deleted)
+CREATE TABLE IF NOT EXISTS public.alpha_tokens (
+    token_id           TEXT PRIMARY KEY,
+    alpha_id           TEXT,
+    symbol             TEXT NOT NULL,
+    name               TEXT NOT NULL DEFAULT '',
+    chain_id           TEXT,
+    chain_name         TEXT,
+    contract_address   TEXT,
+    icon_url           TEXT,
+    decimals           INTEGER,
+    denomination       NUMERIC,
+    mul_point          NUMERIC,
+    offline            BOOLEAN NOT NULL DEFAULT false,
+    offsell            BOOLEAN NOT NULL DEFAULT false,
+    listing_time       TIMESTAMPTZ,
+    price              NUMERIC,
+    percent_change_24h NUMERIC,
+    volume_24h         NUMERIC,
+    market_cap         NUMERIC,
+    fdv                NUMERIC,
+    liquidity          NUMERIC,
+    total_supply       NUMERIC,
+    circulating_supply NUMERIC,
+    holders            BIGINT,
+    price_high_24h     NUMERIC,
+    price_low_24h      NUMERIC,
+    online_tge         BOOLEAN NOT NULL DEFAULT false,
+    online_airdrop     BOOLEAN NOT NULL DEFAULT false,
+    last_seen_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    raw_updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_alpha_tokens_symbol_lower
+    ON public.alpha_tokens (lower(symbol));
+CREATE INDEX IF NOT EXISTS idx_alpha_tokens_contract_lower
+    ON public.alpha_tokens (lower(contract_address))
+    WHERE contract_address IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_alpha_tokens_alpha_id
+    ON public.alpha_tokens (alpha_id)
+    WHERE alpha_id IS NOT NULL;
+
+-- 2. Shared cross-user market cache (1,000 users = 1 upstream call inside TTL)
+CREATE TABLE IF NOT EXISTS public.market_cache (
+    cache_key  TEXT PRIMARY KEY,
+    payload    JSONB NOT NULL DEFAULT '{}'::jsonb,
+    source     TEXT NOT NULL,
+    fetched_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_market_cache_expires_at
+    ON public.market_cache (expires_at);
+
+-- 3. Verified CoinGecko ID mapping (contract_exact beats symbol_name; unmatched negative-cached)
+CREATE TABLE IF NOT EXISTS public.coingecko_id_map (
+    token_id         TEXT PRIMARY KEY,
+    symbol           TEXT NOT NULL DEFAULT '',
+    contract_address TEXT,
+    coingecko_id     TEXT,
+    match_method     TEXT NOT NULL DEFAULT 'unmatched'
+                     CHECK (match_method IN ('contract_exact', 'symbol_name', 'manual', 'unmatched')),
+    verified_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 4. Per-user Alerts master toggles (independent of event notifications & other users)
+CREATE TABLE IF NOT EXISTS public.user_alert_settings (
+    user_id             BIGINT PRIMARY KEY,
+    price_alert_enabled BOOLEAN NOT NULL DEFAULT false,
+    whale_alert_enabled BOOLEAN NOT NULL DEFAULT false,
+    spike_alert_enabled BOOLEAN NOT NULL DEFAULT false,
+    initialized         BOOLEAN NOT NULL DEFAULT false,
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 5. User-configured Price Alerts (above/below, one-shot or repeat with hysteresis)
+CREATE TABLE IF NOT EXISTS public.price_alerts (
+    id                 UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id            BIGINT NOT NULL,
+    token_id           TEXT NOT NULL,
+    symbol             TEXT NOT NULL DEFAULT '',
+    direction          TEXT NOT NULL CHECK (direction IN ('above', 'below')),
+    target_price       NUMERIC NOT NULL CHECK (target_price > 0),
+    repeat_mode        BOOLEAN NOT NULL DEFAULT false,
+    armed              BOOLEAN NOT NULL DEFAULT true,
+    enabled            BOOLEAN NOT NULL DEFAULT true,
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    triggered_at       TIMESTAMPTZ,
+    last_checked_price NUMERIC,
+    dedup_key          TEXT UNIQUE
+);
+
+CREATE INDEX IF NOT EXISTS idx_price_alerts_user
+    ON public.price_alerts (user_id, enabled, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_price_alerts_enabled_token
+    ON public.price_alerts (token_id)
+    WHERE enabled = true;
+
+-- 6. User-configured Whale Alerts + seen aggregate trades dedup table
+CREATE TABLE IF NOT EXISTS public.whale_alerts (
+    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id         BIGINT NOT NULL,
+    token_id        TEXT,
+    symbol          TEXT NOT NULL DEFAULT '',
+    min_amount_usdt NUMERIC NOT NULL CHECK (min_amount_usdt > 0),
+    side            TEXT NOT NULL DEFAULT 'both' CHECK (side IN ('buy', 'sell', 'both')),
+    enabled         BOOLEAN NOT NULL DEFAULT true,
+    last_fired_at   TIMESTAMPTZ,
+    pending_count   INTEGER NOT NULL DEFAULT 0,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_whale_alerts_user
+    ON public.whale_alerts (user_id, enabled, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_whale_alerts_enabled_token
+    ON public.whale_alerts (token_id)
+    WHERE enabled = true;
+
+CREATE TABLE IF NOT EXISTS public.whale_seen_trades (
+    token_id           TEXT NOT NULL,
+    aggregate_trade_id BIGINT NOT NULL,
+    seen_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (token_id, aggregate_trade_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_whale_seen_trades_seen_at
+    ON public.whale_seen_trades (seen_at);
+
+-- 7. User-configured Spike Alerts (restart-safe cooldown in last_fired_at)
+CREATE TABLE IF NOT EXISTS public.spike_alerts (
+    id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id             BIGINT NOT NULL,
+    token_id            TEXT,
+    symbol              TEXT NOT NULL DEFAULT '',
+    min_percent         NUMERIC NOT NULL CHECK (min_percent > 0),
+    window_minutes      INTEGER NOT NULL DEFAULT 60 CHECK (window_minutes IN (15, 60)),
+    min_volume_multiple NUMERIC NOT NULL DEFAULT 1 CHECK (min_volume_multiple >= 1),
+    direction           TEXT NOT NULL DEFAULT 'both' CHECK (direction IN ('up', 'down', 'both')),
+    enabled             BOOLEAN NOT NULL DEFAULT true,
+    last_fired_at       TIMESTAMPTZ,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_spike_alerts_user
+    ON public.spike_alerts (user_id, enabled, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_spike_alerts_enabled_token
+    ON public.spike_alerts (token_id)
+    WHERE enabled = true;
+
+-- 8. One-shot 24h Unlock Reminders (protected notification, deduped across restarts)
+CREATE TABLE IF NOT EXISTS public.unlock_reminders (
+    id         UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id    BIGINT NOT NULL,
+    curated_id UUID NOT NULL,
+    symbol     TEXT NOT NULL,
+    unlock_at  TIMESTAMPTZ NOT NULL,
+    enabled    BOOLEAN NOT NULL DEFAULT true,
+    fired_at   TIMESTAMPTZ,
+    dedup_key  TEXT UNIQUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_unlock_reminders_enabled
+    ON public.unlock_reminders (unlock_at)
+    WHERE enabled = true AND fired_at IS NULL;
+
+-- 9. Alert Deliveries (idempotent dedup log + 24h admin counts)
+CREATE TABLE IF NOT EXISTS public.alert_deliveries (
+    id              BIGSERIAL PRIMARY KEY,
+    user_id         BIGINT NOT NULL,
+    alert_type      TEXT NOT NULL CHECK (alert_type IN ('price', 'whale', 'spike', 'unlock')),
+    dedup_key       TEXT NOT NULL UNIQUE,
+    payload_summary TEXT NOT NULL DEFAULT '',
+    sent_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    delivery_status TEXT NOT NULL DEFAULT 'sent' CHECK (delivery_status IN ('sent', 'failed', 'blocked')),
+    error_class     TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_alert_deliveries_sent_at
+    ON public.alert_deliveries (sent_at DESC);
+CREATE INDEX IF NOT EXISTS idx_alert_deliveries_user
+    ON public.alert_deliveries (user_id, sent_at DESC);
+
+-- 10. Admin-Curated Details (Airdrops / Upcoming / Project notes / Backers / Unlocks)
+CREATE TABLE IF NOT EXISTS public.details_curated (
+    id         UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    kind       TEXT NOT NULL CHECK (kind IN ('airdrop', 'upcoming', 'project', 'backers', 'unlocks')),
+    symbol     TEXT NOT NULL,
+    token_name TEXT NOT NULL DEFAULT '',
+    title_bn   TEXT NOT NULL DEFAULT '',
+    title_en   TEXT NOT NULL DEFAULT '',
+    body_json  JSONB NOT NULL DEFAULT '{}'::jsonb,
+    source_url TEXT,
+    starts_at  TIMESTAMPTZ,
+    ends_at    TIMESTAMPTZ,
+    published  BOOLEAN NOT NULL DEFAULT false,
+    created_by BIGINT,
+    updated_by BIGINT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_details_curated_kind_pub
+    ON public.details_curated (kind, published, starts_at DESC, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_details_curated_symbol
+    ON public.details_curated (lower(symbol), kind, published);
+
+-- 11. Provider Key Health (NEVER stores any key value or fragment!)
+CREATE TABLE IF NOT EXISTS public.provider_key_health (
+    key_slot                        INTEGER PRIMARY KEY CHECK (key_slot IN (1, 2, 3)),
+    status                          TEXT NOT NULL DEFAULT 'unknown'
+                                    CHECK (status IN ('ok', 'rate_limited', 'quota_exhausted', 'auth_failed', 'unknown')),
+    last_success_at                 TIMESTAMPTZ,
+    last_error_at                   TIMESTAMPTZ,
+    last_error_class                TEXT,
+    cooldown_until                  TIMESTAMPTZ,
+    credits_used_estimate_this_month INTEGER NOT NULL DEFAULT 0,
+    month_key                       TEXT NOT NULL DEFAULT ''
+);
+
+-- Idempotent default section kill switches (owner can disable Tools / Alerts / Details independently)
+INSERT INTO public.premium_settings (key, value_json) VALUES
+    ('kill_tools',   '{"value": false}'::jsonb),
+    ('kill_alerts',  '{"value": false}'::jsonb),
+    ('kill_details', '{"value": false}'::jsonb)
+ON CONFLICT (key) DO NOTHING;

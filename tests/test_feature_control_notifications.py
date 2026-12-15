@@ -255,8 +255,8 @@ async def _seed_all_event_types(db: InMemoryDatabase) -> dict[str, dict[str, Any
 # 1. Exact 10-Feature Catalog, Schema v2.0.3 & Template Lock Verification
 # =====================================================================
 def test_v203_catalog_schema_and_locked_templates() -> None:
-    assert BOT_VERSION == "2.0.7"
-    assert len(CONTROLLED_FEATURES) == 10
+    assert BOT_VERSION == "2.1.0"
+    assert len(CONTROLLED_FEATURES) == 24
     assert CONTROLLED_FEATURE_KEYS == (
         "spot_tournament",
         "web3_defi",
@@ -268,10 +268,24 @@ def test_v203_catalog_schema_and_locked_templates() -> None:
         "leaderboard_notifications",
         "new_event_notifications",
         "join_guides",
+        "tools_price",
+        "tools_chart",
+        "tools_hourly",
+        "tools_search",
+        "tools_info",
+        "tools_top_losers",
+        "alerts_price",
+        "alerts_whale",
+        "alerts_spike",
+        "details_airdrops",
+        "details_upcoming",
+        "details_project",
+        "details_backers",
+        "details_unlocks",
     )
 
     sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 2.0.7" in sql[:400]
+    assert "Schema Version : 2.1.0" in sql[:400]
     assert "'feature_toggle'" in sql
     for key in CONTROLLED_FEATURE_KEYS:
         assert f"'{key}'" in sql
@@ -280,7 +294,7 @@ def test_v203_catalog_schema_and_locked_templates() -> None:
     assert "feature-control-card" in html
     assert "feature-toggle-sheet" in html
     assert "/api/webapp/admin/features/toggle" in html
-    assert "BME WebApp v2.0.7" in html
+    assert "BME WebApp v2.1.0" in html
 
     # Verify locked BN & EN templates for ALL 10 features
     for key in CONTROLLED_FEATURE_KEYS:
@@ -808,13 +822,13 @@ async def test_v204_checkout_feature_list_server_driven_bn_en_auto_updates() -> 
         assert st_off == 200
         d_off = json.loads(b_off)
         assert key not in [f["key"] for f in d_off["checkout_features"]]
-        assert len(d_off["checkout_features"]) == 9
+        assert len(d_off["checkout_features"]) == len(CONTROLLED_FEATURE_KEYS) - 1
 
         # Live GET /api/webapp/checkout-features (EN user) immediately hides freed feature
         st_cf, _, _, b_cf, _ = await router.handle("GET", "/api/webapp/checkout-features", "", en_hdr, b"")
         assert st_cf == 200
         live_keys = [f["key"] for f in json.loads(b_cf)["checkout_features"]]
-        assert key not in live_keys and len(live_keys) == 9
+        assert key not in live_keys and len(live_keys) == len(CONTROLLED_FEATURE_KEYS) - 1
 
         # Live POST /api/webapp/auth (BN user) also hides freed feature
         st_bn, _, _, b_bn, _ = await router.handle("POST", "/api/webapp/auth", "", bn_hdr, b"{}")

@@ -42,8 +42,17 @@ from bot.ui import (
 
 logger = logging.getLogger(__name__)
 
-# Public user screens that accept explicit numeric input (Spot Reward & Alpha Effective Volume Calculators)
+# Public user screens that accept explicit numeric/text input (Calculators + Tools/Alerts)
 USER_TEXT_INPUT_SCREENS = frozenset({"spot_calc_input", "alpha_calc_vol"})
+TAD_INPUT_SCREENS = frozenset(
+    {
+        "tad_search_input",
+        "tad_price_alert_target_input",
+        "tad_whale_amount_input",
+        "tad_spike_pct_input",
+        "tad_spike_mult_input",
+    }
+)
 
 # Admin screens that explicitly accept free-text input from verified admins/owner
 ADMIN_TEXT_INPUT_SCREENS = frozenset(
@@ -52,6 +61,7 @@ ADMIN_TEXT_INPUT_SCREENS = frozenset(
         "adm_edit_value",
         "adm_after1000_input",
         "adm_evid_input",
+        "adm_curated_add_input",
         "wiz_title_bn",
         "wiz_title_en",
         "wiz_start_at",
@@ -273,6 +283,16 @@ async def build_main_menu_layout(
         rows.append([label])
         bmap[label] = {"action": "cat", "category_id": int(cat["id"])}
 
+    # New 3 main destinations beside the 3 event sectors: Tools, Alerts, Details (v2.1.0; NO AI Advisor)
+    tools_lbl = t(lang, "home_tools")
+    alerts_lbl = t(lang, "home_alerts")
+    details_lbl = t(lang, "home_details")
+    rows.append([tools_lbl, alerts_lbl])
+    rows.append([details_lbl])
+    bmap[tools_lbl] = {"action": "tad_tools_menu"}
+    bmap[alerts_lbl] = {"action": "tad_alerts_menu"}
+    bmap[details_lbl] = {"action": "tad_details_menu"}
+
     calc_lbl = t(lang, "btn_reward_calculator")
     rows.append([calc_lbl])
     bmap[calc_lbl] = {"action": "calc_home", "page": 0}
@@ -397,6 +417,19 @@ async def build_dynamic_nonpremium_menu_layout(
         label = mark_locked_label(f"{icon} {name}", is_locked=not is_free)
         rows.append([label])
         bmap[label] = {"action": "cat", "category_id": int(cat["id"])}
+
+    # 1b. Tools, Alerts, Details (visible to non-premium; marked 🔒 if all child features are locked)
+    tools_free = is_feature_free_in_flags(flags, "tools")
+    alerts_free = is_feature_free_in_flags(flags, "alerts")
+    details_free = is_feature_free_in_flags(flags, "details")
+    tools_lbl = mark_locked_label(t(norm, "home_tools"), is_locked=not tools_free)
+    alerts_lbl = mark_locked_label(t(norm, "home_alerts"), is_locked=not alerts_free)
+    details_lbl = mark_locked_label(t(norm, "home_details"), is_locked=not details_free)
+    rows.append([tools_lbl, alerts_lbl])
+    rows.append([details_lbl])
+    bmap[tools_lbl] = {"action": "tad_tools_menu"}
+    bmap[alerts_lbl] = {"action": "tad_alerts_menu"}
+    bmap[details_lbl] = {"action": "tad_details_menu"}
 
     # 2. Reward Calculator (marked 🔒 if Premium, normal if Free)
     calc_free = is_feature_free_in_flags(flags, "calculators")
@@ -904,15 +937,44 @@ async def dispatch_text_message(
     if session is not None:
         bmap = session.get("button_map") or {}
         action_obj = bmap.get(text)
+        if not isinstance(action_obj, dict):
+            # Cross-language tolerance if user switched BN<->EN while holding an existing keyboard (Section 17.2)
+            for key_name in (
+                "home_tools", "home_alerts", "home_details",
+                "tools_price", "tools_chart", "tools_hourly", "tools_search", "tools_info", "tools_top",
+                "alerts_price", "alerts_whale", "alerts_spike", "alerts_mine",
+                "details_airdrops", "details_upcoming", "details_project", "details_backers", "details_unlocks",
+                "common_back", "common_home", "common_cancel", "common_refresh",
+            ):
+                en_l, bn_l = t("en", key_name), t("bn", key_name)
+                if text == en_l and bn_l in bmap:
+                    action_obj = bmap[bn_l]
+                    break
+                if text == bn_l and en_l in bmap:
+                    action_obj = bmap[en_l]
+                    break
         if isinstance(action_obj, dict) and action_obj.get("action"):
             await _execute_mapped_action(update, context, session, action_obj)
             return
 
-        # 2. Explicit free-text input screen for active admin wizard/edit/appoint flows
+        # 2. Explicit free-text input screen for active admin wizard/edit/appoint/curated flows
         if session.get("screen") in ADMIN_TEXT_INPUT_SCREENS:
             from bot.handlers import admin as admin_handlers
 
             await admin_handlers.handle_admin_text_input(update, context, session)
+            return
+
+        # 2a. Explicit free-text input screen for Tools/Alerts flows (Search, Price/Whale/Spike thresholds)
+        if session.get("screen") in TAD_INPUT_SCREENS:
+            role_check = await resolve_user_role(context, user_id, update=update)
+            if role_check in ("owner", "admin"):
+                from bot.handlers import admin as admin_handlers
+
+                await admin_handlers.show_admin_menu(update, context)
+                return
+            from bot.handlers import tools_alerts_details as tad_handlers
+
+            await tad_handlers.handle_tad_text_input(update, context, session)
             return
 
         # 2b. Explicit numeric input screen for Spot Reward / Alpha Effective Volume Calculators (public only!)
@@ -1002,6 +1064,12 @@ async def _execute_mapped_action(
     # Strict role separation: owner/admin NEVER enter public user menu/categories
     if role in ("owner", "admin"):
         await admin_handlers.show_admin_menu(update, context)
+        return
+
+    if act.startswith("tad_"):
+        from bot.handlers import tools_alerts_details as tad_handlers
+
+        await tad_handlers.handle_tad_action(update, context, session, action_obj)
         return
 
     db = context.bot_data["db"]

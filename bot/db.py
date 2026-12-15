@@ -4024,3 +4024,889 @@ class Database:
             )
             row = await cur.fetchone()
             return int((row or {}).get("cnt") or 0)
+
+    # ------------------------------------------------------------------
+    # Tools / Alerts / Details (v2.1.0 — Alpha tokens, cache, alerts, curated, health)
+    # ------------------------------------------------------------------
+    async def upsert_alpha_tokens(
+        self, tokens: list[dict[str, Any]], *, now_utc: datetime | None = None
+    ) -> int:
+        """Upsert Binance Alpha tokens and mark unseen previously-online rows offline (never hard-delete)."""
+        ts = now_utc or datetime.now(timezone.utc)
+        if not tokens:
+            return 0
+        seen_ids: list[str] = []
+        async with self._tx() as conn:
+            for tk in tokens:
+                tid = str(tk.get("token_id") or "").strip()
+                if not tid:
+                    continue
+                seen_ids.append(tid)
+                await conn.execute(
+                    """
+                    INSERT INTO alpha_tokens (
+                        token_id, alpha_id, symbol, name, chain_id, chain_name,
+                        contract_address, icon_url, decimals, denomination, mul_point,
+                        offline, offsell, listing_time, price, percent_change_24h,
+                        volume_24h, market_cap, fdv, liquidity, total_supply,
+                        circulating_supply, holders, price_high_24h, price_low_24h,
+                        online_tge, online_airdrop, last_seen_at, raw_updated_at
+                    )
+                    VALUES (
+                        %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s,
+                        %s, %s, %s, %s
+                    )
+                    ON CONFLICT (token_id) DO UPDATE SET
+                        alpha_id = COALESCE(EXCLUDED.alpha_id, alpha_tokens.alpha_id),
+                        symbol = EXCLUDED.symbol,
+                        name = EXCLUDED.name,
+                        chain_id = EXCLUDED.chain_id,
+                        chain_name = EXCLUDED.chain_name,
+                        contract_address = COALESCE(EXCLUDED.contract_address, alpha_tokens.contract_address),
+                        icon_url = COALESCE(EXCLUDED.icon_url, alpha_tokens.icon_url),
+                        decimals = COALESCE(EXCLUDED.decimals, alpha_tokens.decimals),
+                        denomination = COALESCE(EXCLUDED.denomination, alpha_tokens.denomination),
+                        mul_point = COALESCE(EXCLUDED.mul_point, alpha_tokens.mul_point),
+                        offline = EXCLUDED.offline,
+                        offsell = EXCLUDED.offsell,
+                        listing_time = COALESCE(EXCLUDED.listing_time, alpha_tokens.listing_time),
+                        price = COALESCE(EXCLUDED.price, alpha_tokens.price),
+                        percent_change_24h = EXCLUDED.percent_change_24h,
+                        volume_24h = EXCLUDED.volume_24h,
+                        market_cap = EXCLUDED.market_cap,
+                        fdv = EXCLUDED.fdv,
+                        liquidity = EXCLUDED.liquidity,
+                        total_supply = EXCLUDED.total_supply,
+                        circulating_supply = EXCLUDED.circulating_supply,
+                        holders = EXCLUDED.holders,
+                        price_high_24h = EXCLUDED.price_high_24h,
+                        price_low_24h = EXCLUDED.price_low_24h,
+                        online_tge = EXCLUDED.online_tge,
+                        online_airdrop = EXCLUDED.online_airdrop,
+                        last_seen_at = EXCLUDED.last_seen_at,
+                        raw_updated_at = EXCLUDED.raw_updated_at
+                    """,
+                    (
+                        tid,
+                        tk.get("alpha_id"),
+                        str(tk.get("symbol") or ""),
+                        str(tk.get("name") or ""),
+                        tk.get("chain_id"),
+                        tk.get("chain_name"),
+                        tk.get("contract_address"),
+                        tk.get("icon_url"),
+                        tk.get("decimals"),
+                        tk.get("denomination"),
+                        tk.get("mul_point"),
+                        bool(tk.get("offline", False)),
+                        bool(tk.get("offsell", False)),
+                        tk.get("listing_time"),
+                        tk.get("price"),
+                        tk.get("percent_change_24h"),
+                        tk.get("volume_24h"),
+                        tk.get("market_cap"),
+                        tk.get("fdv"),
+                        tk.get("liquidity"),
+                        tk.get("total_supply"),
+                        tk.get("circulating_supply"),
+                        tk.get("holders"),
+                        tk.get("price_high_24h"),
+                        tk.get("price_low_24h"),
+                        bool(tk.get("online_tge", False)),
+                        bool(tk.get("online_airdrop", False)),
+                        ts,
+                        ts,
+                    ),
+                )
+            if seen_ids:
+                await conn.execute(
+                    """
+                    UPDATE alpha_tokens
+                    SET offline = true, raw_updated_at = %s
+                    WHERE offline = false AND token_id != ALL(%s)
+                    """,
+                    (ts, seen_ids),
+                )
+        return len(seen_ids)
+
+    async def get_alpha_token(self, token_id: str) -> dict[str, Any] | None:
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM alpha_tokens WHERE token_id = %s",
+                (str(token_id),),
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def list_alpha_tokens(self, *, include_offline: bool = True) -> list[dict[str, Any]]:
+        where = "" if include_offline else "WHERE offline = false"
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                f"SELECT * FROM alpha_tokens {where} ORDER BY COALESCE(volume_24h, 0) DESC, symbol ASC"
+            )
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def get_market_cache(self, cache_key: str) -> dict[str, Any] | None:
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM market_cache WHERE cache_key = %s",
+                (str(cache_key),),
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def set_market_cache(
+        self,
+        cache_key: str,
+        payload: Any,
+        *,
+        source: str,
+        ttl_seconds: int,
+        now_utc: datetime | None = None,
+    ) -> None:
+        now_dt = now_utc or datetime.now(timezone.utc)
+        exp_dt = now_dt + timedelta(seconds=max(1, int(ttl_seconds)))
+        async with self._tx() as conn:
+            await conn.execute(
+                """
+                INSERT INTO market_cache (cache_key, payload, source, fetched_at, expires_at)
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (cache_key) DO UPDATE SET
+                    payload = EXCLUDED.payload,
+                    source = EXCLUDED.source,
+                    fetched_at = EXCLUDED.fetched_at,
+                    expires_at = EXCLUDED.expires_at
+                """,
+                (str(cache_key), Jsonb(payload), str(source), now_dt, exp_dt),
+            )
+
+    async def get_coingecko_id_map(self, token_id: str) -> dict[str, Any] | None:
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM coingecko_id_map WHERE token_id = %s",
+                (str(token_id),),
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def upsert_coingecko_id_map(
+        self,
+        *,
+        token_id: str,
+        symbol: str,
+        contract_address: str | None,
+        coingecko_id: str | None,
+        match_method: str,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        ts = now_utc or datetime.now(timezone.utc)
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                """
+                INSERT INTO coingecko_id_map (token_id, symbol, contract_address, coingecko_id, match_method, verified_at)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                ON CONFLICT (token_id) DO UPDATE SET
+                    symbol = EXCLUDED.symbol,
+                    contract_address = EXCLUDED.contract_address,
+                    coingecko_id = EXCLUDED.coingecko_id,
+                    match_method = EXCLUDED.match_method,
+                    verified_at = EXCLUDED.verified_at
+                RETURNING *
+                """,
+                (str(token_id), str(symbol or ""), contract_address, coingecko_id, str(match_method), ts),
+            )
+            return dict(await cur.fetchone())
+
+    async def get_user_alert_settings(self, user_id: int) -> dict[str, Any]:
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM user_alert_settings WHERE user_id = %s",
+                (int(user_id),),
+            )
+            row = await cur.fetchone()
+            if row:
+                return dict(row)
+        return {
+            "user_id": int(user_id),
+            "price_alert_enabled": False,
+            "whale_alert_enabled": False,
+            "spike_alert_enabled": False,
+            "initialized": False,
+            "updated_at": None,
+        }
+
+    async def upsert_user_alert_settings(
+        self,
+        user_id: int,
+        *,
+        price_alert_enabled: bool | None = None,
+        whale_alert_enabled: bool | None = None,
+        spike_alert_enabled: bool | None = None,
+        initialized: bool | None = None,
+    ) -> dict[str, Any]:
+        cur_cfg = await self.get_user_alert_settings(user_id)
+        p_on = cur_cfg["price_alert_enabled"] if price_alert_enabled is None else bool(price_alert_enabled)
+        w_on = cur_cfg["whale_alert_enabled"] if whale_alert_enabled is None else bool(whale_alert_enabled)
+        s_on = cur_cfg["spike_alert_enabled"] if spike_alert_enabled is None else bool(spike_alert_enabled)
+        init_v = cur_cfg.get("initialized", False) if initialized is None else bool(initialized)
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                """
+                INSERT INTO user_alert_settings (
+                    user_id, price_alert_enabled, whale_alert_enabled, spike_alert_enabled, initialized, updated_at
+                )
+                VALUES (%s, %s, %s, %s, %s, now())
+                ON CONFLICT (user_id) DO UPDATE SET
+                    price_alert_enabled = EXCLUDED.price_alert_enabled,
+                    whale_alert_enabled = EXCLUDED.whale_alert_enabled,
+                    spike_alert_enabled = EXCLUDED.spike_alert_enabled,
+                    initialized = EXCLUDED.initialized,
+                    updated_at = now()
+                RETURNING *
+                """,
+                (int(user_id), p_on, w_on, s_on, init_v),
+            )
+            return dict(await cur.fetchone())
+
+    async def create_price_alert(
+        self,
+        *,
+        user_id: int,
+        token_id: str,
+        symbol: str,
+        direction: str,
+        target_price: Decimal,
+        repeat_mode: bool = False,
+        last_checked_price: Decimal | None = None,
+    ) -> dict[str, Any]:
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                """
+                INSERT INTO price_alerts (
+                    user_id, token_id, symbol, direction, target_price,
+                    repeat_mode, armed, enabled, last_checked_price
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, true, true, %s)
+                RETURNING *
+                """,
+                (int(user_id), str(token_id), str(symbol), str(direction), target_price, bool(repeat_mode), last_checked_price),
+            )
+            return dict(await cur.fetchone())
+
+    async def list_price_alerts(
+        self, *, user_id: int | None = None, enabled_only: bool = False
+    ) -> list[dict[str, Any]]:
+        parts: list[str] = []
+        params: list[Any] = []
+        if user_id is not None:
+            parts.append("user_id = %s")
+            params.append(int(user_id))
+        if enabled_only:
+            parts.append("enabled = true")
+        where = f"WHERE {' AND '.join(parts)}" if parts else ""
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                f"SELECT * FROM price_alerts {where} ORDER BY created_at DESC",
+                tuple(params),
+            )
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def get_price_alert(self, alert_id: str | UUID) -> dict[str, Any] | None:
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM price_alerts WHERE id = %s::uuid",
+                (_to_uuid_str(alert_id),),
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def update_price_alert(
+        self,
+        alert_id: str | UUID,
+        *,
+        target_price: Decimal | None = None,
+        enabled: bool | None = None,
+        armed: bool | None = None,
+        triggered_at: Any = _UNSET,
+        last_checked_price: Any = _UNSET,
+        dedup_key: Any = _UNSET,
+    ) -> dict[str, Any] | None:
+        sets: list[str] = []
+        params: list[Any] = []
+        if target_price is not None:
+            sets.append("target_price = %s")
+            params.append(target_price)
+        if enabled is not None:
+            sets.append("enabled = %s")
+            params.append(bool(enabled))
+        if armed is not None:
+            sets.append("armed = %s")
+            params.append(bool(armed))
+        if triggered_at is not _UNSET:
+            sets.append("triggered_at = %s")
+            params.append(triggered_at)
+        if last_checked_price is not _UNSET:
+            sets.append("last_checked_price = %s")
+            params.append(last_checked_price)
+        if dedup_key is not _UNSET:
+            sets.append("dedup_key = %s")
+            params.append(dedup_key)
+        if not sets:
+            return await self.get_price_alert(alert_id)
+        params.append(_to_uuid_str(alert_id))
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                f"UPDATE price_alerts SET {', '.join(sets)} WHERE id = %s::uuid RETURNING *",
+                tuple(params),
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def delete_price_alert(self, alert_id: str | UUID, *, user_id: int | None = None) -> bool:
+        async with self._tx() as conn:
+            if user_id is not None:
+                cur = await conn.execute(
+                    "DELETE FROM price_alerts WHERE id = %s::uuid AND user_id = %s",
+                    (_to_uuid_str(alert_id), int(user_id)),
+                )
+            else:
+                cur = await conn.execute(
+                    "DELETE FROM price_alerts WHERE id = %s::uuid",
+                    (_to_uuid_str(alert_id),),
+                )
+            return cur.rowcount > 0
+
+    async def create_whale_alert(
+        self,
+        *,
+        user_id: int,
+        token_id: str | None,
+        symbol: str,
+        min_amount_usdt: Decimal,
+        side: str = "both",
+    ) -> dict[str, Any]:
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                """
+                INSERT INTO whale_alerts (user_id, token_id, symbol, min_amount_usdt, side, enabled)
+                VALUES (%s, %s, %s, %s, %s, true)
+                RETURNING *
+                """,
+                (int(user_id), token_id, str(symbol), min_amount_usdt, str(side)),
+            )
+            return dict(await cur.fetchone())
+
+    async def list_whale_alerts(
+        self, *, user_id: int | None = None, enabled_only: bool = False
+    ) -> list[dict[str, Any]]:
+        parts: list[str] = []
+        params: list[Any] = []
+        if user_id is not None:
+            parts.append("user_id = %s")
+            params.append(int(user_id))
+        if enabled_only:
+            parts.append("enabled = true")
+        where = f"WHERE {' AND '.join(parts)}" if parts else ""
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                f"SELECT * FROM whale_alerts {where} ORDER BY created_at DESC",
+                tuple(params),
+            )
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def get_whale_alert(self, alert_id: str | UUID) -> dict[str, Any] | None:
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM whale_alerts WHERE id = %s::uuid",
+                (_to_uuid_str(alert_id),),
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def update_whale_alert(
+        self,
+        alert_id: str | UUID,
+        *,
+        min_amount_usdt: Decimal | None = None,
+        side: str | None = None,
+        enabled: bool | None = None,
+        last_fired_at: Any = _UNSET,
+        pending_count: int | None = None,
+    ) -> dict[str, Any] | None:
+        sets: list[str] = []
+        params: list[Any] = []
+        if min_amount_usdt is not None:
+            sets.append("min_amount_usdt = %s")
+            params.append(min_amount_usdt)
+        if side is not None:
+            sets.append("side = %s")
+            params.append(str(side))
+        if enabled is not None:
+            sets.append("enabled = %s")
+            params.append(bool(enabled))
+        if last_fired_at is not _UNSET:
+            sets.append("last_fired_at = %s")
+            params.append(last_fired_at)
+        if pending_count is not None:
+            sets.append("pending_count = %s")
+            params.append(int(pending_count))
+        if not sets:
+            return await self.get_whale_alert(alert_id)
+        params.append(_to_uuid_str(alert_id))
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                f"UPDATE whale_alerts SET {', '.join(sets)} WHERE id = %s::uuid RETURNING *",
+                tuple(params),
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def delete_whale_alert(self, alert_id: str | UUID, *, user_id: int | None = None) -> bool:
+        async with self._tx() as conn:
+            if user_id is not None:
+                cur = await conn.execute(
+                    "DELETE FROM whale_alerts WHERE id = %s::uuid AND user_id = %s",
+                    (_to_uuid_str(alert_id), int(user_id)),
+                )
+            else:
+                cur = await conn.execute(
+                    "DELETE FROM whale_alerts WHERE id = %s::uuid",
+                    (_to_uuid_str(alert_id),),
+                )
+            return cur.rowcount > 0
+
+    async def mark_whale_trade_seen(self, token_id: str, aggregate_trade_id: int) -> bool:
+        """Return True if newly inserted (first time seen), False if already processed."""
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                """
+                INSERT INTO whale_seen_trades (token_id, aggregate_trade_id, seen_at)
+                VALUES (%s, %s, now())
+                ON CONFLICT (token_id, aggregate_trade_id) DO NOTHING
+                RETURNING aggregate_trade_id
+                """,
+                (str(token_id), int(aggregate_trade_id)),
+            )
+            return (await cur.fetchone()) is not None
+
+    async def create_spike_alert(
+        self,
+        *,
+        user_id: int,
+        token_id: str | None,
+        symbol: str,
+        min_percent: Decimal,
+        window_minutes: int = 60,
+        min_volume_multiple: Decimal = Decimal("1"),
+        direction: str = "both",
+    ) -> dict[str, Any]:
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                """
+                INSERT INTO spike_alerts (
+                    user_id, token_id, symbol, min_percent, window_minutes,
+                    min_volume_multiple, direction, enabled
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, true)
+                RETURNING *
+                """,
+                (
+                    int(user_id),
+                    token_id,
+                    str(symbol),
+                    min_percent,
+                    int(window_minutes),
+                    min_volume_multiple,
+                    str(direction),
+                ),
+            )
+            return dict(await cur.fetchone())
+
+    async def list_spike_alerts(
+        self, *, user_id: int | None = None, enabled_only: bool = False
+    ) -> list[dict[str, Any]]:
+        parts: list[str] = []
+        params: list[Any] = []
+        if user_id is not None:
+            parts.append("user_id = %s")
+            params.append(int(user_id))
+        if enabled_only:
+            parts.append("enabled = true")
+        where = f"WHERE {' AND '.join(parts)}" if parts else ""
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                f"SELECT * FROM spike_alerts {where} ORDER BY created_at DESC",
+                tuple(params),
+            )
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def get_spike_alert(self, alert_id: str | UUID) -> dict[str, Any] | None:
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM spike_alerts WHERE id = %s::uuid",
+                (_to_uuid_str(alert_id),),
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def update_spike_alert(
+        self,
+        alert_id: str | UUID,
+        *,
+        min_percent: Decimal | None = None,
+        window_minutes: int | None = None,
+        min_volume_multiple: Decimal | None = None,
+        direction: str | None = None,
+        enabled: bool | None = None,
+        last_fired_at: Any = _UNSET,
+    ) -> dict[str, Any] | None:
+        sets: list[str] = []
+        params: list[Any] = []
+        if min_percent is not None:
+            sets.append("min_percent = %s")
+            params.append(min_percent)
+        if window_minutes is not None:
+            sets.append("window_minutes = %s")
+            params.append(int(window_minutes))
+        if min_volume_multiple is not None:
+            sets.append("min_volume_multiple = %s")
+            params.append(min_volume_multiple)
+        if direction is not None:
+            sets.append("direction = %s")
+            params.append(str(direction))
+        if enabled is not None:
+            sets.append("enabled = %s")
+            params.append(bool(enabled))
+        if last_fired_at is not _UNSET:
+            sets.append("last_fired_at = %s")
+            params.append(last_fired_at)
+        if not sets:
+            return await self.get_spike_alert(alert_id)
+        params.append(_to_uuid_str(alert_id))
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                f"UPDATE spike_alerts SET {', '.join(sets)} WHERE id = %s::uuid RETURNING *",
+                tuple(params),
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def delete_spike_alert(self, alert_id: str | UUID, *, user_id: int | None = None) -> bool:
+        async with self._tx() as conn:
+            if user_id is not None:
+                cur = await conn.execute(
+                    "DELETE FROM spike_alerts WHERE id = %s::uuid AND user_id = %s",
+                    (_to_uuid_str(alert_id), int(user_id)),
+                )
+            else:
+                cur = await conn.execute(
+                    "DELETE FROM spike_alerts WHERE id = %s::uuid",
+                    (_to_uuid_str(alert_id),),
+                )
+            return cur.rowcount > 0
+
+    async def upsert_unlock_reminder(
+        self,
+        *,
+        user_id: int,
+        curated_id: str | UUID,
+        symbol: str,
+        unlock_at: datetime,
+    ) -> dict[str, Any]:
+        dkey = f"unlock:{int(user_id)}:{_to_uuid_str(curated_id)}:{int(unlock_at.timestamp())}"
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                """
+                INSERT INTO unlock_reminders (user_id, curated_id, symbol, unlock_at, enabled, dedup_key)
+                VALUES (%s, %s::uuid, %s, %s, true, %s)
+                ON CONFLICT (dedup_key) DO UPDATE SET enabled = true
+                RETURNING *
+                """,
+                (int(user_id), _to_uuid_str(curated_id), str(symbol), unlock_at, dkey),
+            )
+            return dict(await cur.fetchone())
+
+    async def list_pending_unlock_reminders(self) -> list[dict[str, Any]]:
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM unlock_reminders WHERE enabled = true AND fired_at IS NULL ORDER BY unlock_at ASC"
+            )
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def mark_unlock_reminder_fired(self, reminder_id: str | UUID, *, fired_at: datetime) -> None:
+        async with self._tx() as conn:
+            await conn.execute(
+                "UPDATE unlock_reminders SET fired_at = %s, enabled = false WHERE id = %s::uuid",
+                (fired_at, _to_uuid_str(reminder_id)),
+            )
+
+    async def has_alert_delivery(self, dedup_key: str) -> bool:
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                "SELECT 1 FROM alert_deliveries WHERE dedup_key = %s LIMIT 1",
+                (str(dedup_key),),
+            )
+            return (await cur.fetchone()) is not None
+
+    async def record_alert_delivery(
+        self,
+        *,
+        user_id: int,
+        alert_type: str,
+        dedup_key: str,
+        payload_summary: str,
+        delivery_status: str = "sent",
+        error_class: str | None = None,
+    ) -> bool:
+        """Insert idempotent delivery record; returns True if inserted, False on duplicate dedup_key."""
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                """
+                INSERT INTO alert_deliveries (
+                    user_id, alert_type, dedup_key, payload_summary, sent_at, delivery_status, error_class
+                )
+                VALUES (%s, %s, %s, %s, now(), %s, %s)
+                ON CONFLICT (dedup_key) DO NOTHING
+                RETURNING id
+                """,
+                (int(user_id), str(alert_type), str(dedup_key), str(payload_summary)[:400], str(delivery_status), error_class),
+            )
+            return (await cur.fetchone()) is not None
+
+    async def get_alerts_overview_stats(self, *, now_utc: datetime | None = None) -> dict[str, int]:
+        now_dt = now_utc or datetime.now(timezone.utc)
+        since_24h = now_dt - timedelta(hours=24)
+        async with self._tx() as conn:
+            u_cur = await conn.execute(
+                """
+                SELECT
+                    COUNT(*) FILTER (WHERE price_alert_enabled = true)::int AS price_users,
+                    COUNT(*) FILTER (WHERE whale_alert_enabled = true)::int AS whale_users,
+                    COUNT(*) FILTER (WHERE spike_alert_enabled = true)::int AS spike_users
+                FROM user_alert_settings
+                """
+            )
+            u_row = dict(await u_cur.fetchone() or {})
+            d_cur = await conn.execute(
+                """
+                SELECT
+                    COUNT(*) FILTER (WHERE delivery_status = 'sent' AND sent_at >= %s)::int AS sent_24h,
+                    COUNT(*) FILTER (WHERE delivery_status IN ('failed', 'blocked') AND sent_at >= %s)::int AS failed_24h
+                FROM alert_deliveries
+                """,
+                (since_24h, since_24h),
+            )
+            d_row = dict(await d_cur.fetchone() or {})
+            return {
+                "price_users": int(u_row.get("price_users") or 0),
+                "whale_users": int(u_row.get("whale_users") or 0),
+                "spike_users": int(u_row.get("spike_users") or 0),
+                "sent_24h": int(d_row.get("sent_24h") or 0),
+                "failed_24h": int(d_row.get("failed_24h") or 0),
+            }
+
+    async def create_curated_detail(
+        self,
+        *,
+        kind: str,
+        symbol: str,
+        token_name: str,
+        title_bn: str,
+        title_en: str,
+        body_json: dict[str, Any],
+        source_url: str | None,
+        starts_at: datetime | None = None,
+        ends_at: datetime | None = None,
+        published: bool = False,
+        created_by: int | None = None,
+    ) -> dict[str, Any]:
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                """
+                INSERT INTO details_curated (
+                    kind, symbol, token_name, title_bn, title_en, body_json,
+                    source_url, starts_at, ends_at, published, created_by, updated_by
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING *
+                """,
+                (
+                    str(kind),
+                    str(symbol).strip().upper(),
+                    str(token_name or "").strip(),
+                    str(title_bn or "").strip(),
+                    str(title_en or "").strip(),
+                    Jsonb(body_json or {}),
+                    (source_url or "").strip() or None,
+                    starts_at,
+                    ends_at,
+                    bool(published),
+                    created_by,
+                    created_by,
+                ),
+            )
+            return dict(await cur.fetchone())
+
+    async def update_curated_detail(
+        self,
+        curated_id: str | UUID,
+        *,
+        title_bn: str | None = None,
+        title_en: str | None = None,
+        body_json: dict[str, Any] | None = None,
+        source_url: Any = _UNSET,
+        starts_at: Any = _UNSET,
+        ends_at: Any = _UNSET,
+        published: bool | None = None,
+        updated_by: int | None = None,
+    ) -> dict[str, Any] | None:
+        sets = ["updated_at = now()"]
+        params: list[Any] = []
+        if title_bn is not None:
+            sets.append("title_bn = %s")
+            params.append(title_bn)
+        if title_en is not None:
+            sets.append("title_en = %s")
+            params.append(title_en)
+        if body_json is not None:
+            sets.append("body_json = %s")
+            params.append(Jsonb(body_json))
+        if source_url is not _UNSET:
+            sets.append("source_url = %s")
+            params.append(source_url)
+        if starts_at is not _UNSET:
+            sets.append("starts_at = %s")
+            params.append(starts_at)
+        if ends_at is not _UNSET:
+            sets.append("ends_at = %s")
+            params.append(ends_at)
+        if published is not None:
+            sets.append("published = %s")
+            params.append(bool(published))
+        if updated_by is not None:
+            sets.append("updated_by = %s")
+            params.append(int(updated_by))
+        params.append(_to_uuid_str(curated_id))
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                f"UPDATE details_curated SET {', '.join(sets)} WHERE id = %s::uuid RETURNING *",
+                tuple(params),
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def get_curated_detail(self, curated_id: str | UUID) -> dict[str, Any] | None:
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM details_curated WHERE id = %s::uuid",
+                (_to_uuid_str(curated_id),),
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def list_curated_details(
+        self,
+        *,
+        kind: str | None = None,
+        symbol: str | None = None,
+        published_only: bool = True,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        parts: list[str] = []
+        params: list[Any] = []
+        if kind:
+            parts.append("kind = %s")
+            params.append(str(kind))
+        if symbol:
+            parts.append("lower(symbol) = %s")
+            params.append(str(symbol).strip().lower())
+        if published_only:
+            parts.append("published = true")
+        where = f"WHERE {' AND '.join(parts)}" if parts else ""
+        params.append(max(1, min(int(limit), 500)))
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                f"""
+                SELECT * FROM details_curated
+                {where}
+                ORDER BY COALESCE(starts_at, created_at) DESC, created_at DESC
+                LIMIT %s
+                """,
+                tuple(params),
+            )
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def upsert_provider_key_health(
+        self,
+        key_slot: int,
+        *,
+        status: str,
+        last_success_at: Any = _UNSET,
+        last_error_at: Any = _UNSET,
+        last_error_class: Any = _UNSET,
+        cooldown_until: Any = _UNSET,
+        credits_used_estimate_this_month: int | None = None,
+        month_key: str | None = None,
+    ) -> dict[str, Any]:
+        slot = int(key_slot)
+        existing = await self.get_provider_key_health(slot)
+        ls = existing.get("last_success_at") if last_success_at is _UNSET else last_success_at
+        le = existing.get("last_error_at") if last_error_at is _UNSET else last_error_at
+        lec = existing.get("last_error_class") if last_error_class is _UNSET else last_error_class
+        cd = existing.get("cooldown_until") if cooldown_until is _UNSET else cooldown_until
+        cr = (
+            existing.get("credits_used_estimate_this_month", 0)
+            if credits_used_estimate_this_month is None
+            else int(credits_used_estimate_this_month)
+        )
+        mk = existing.get("month_key", "") if month_key is None else str(month_key)
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                """
+                INSERT INTO provider_key_health (
+                    key_slot, status, last_success_at, last_error_at, last_error_class,
+                    cooldown_until, credits_used_estimate_this_month, month_key
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (key_slot) DO UPDATE SET
+                    status = EXCLUDED.status,
+                    last_success_at = EXCLUDED.last_success_at,
+                    last_error_at = EXCLUDED.last_error_at,
+                    last_error_class = EXCLUDED.last_error_class,
+                    cooldown_until = EXCLUDED.cooldown_until,
+                    credits_used_estimate_this_month = EXCLUDED.credits_used_estimate_this_month,
+                    month_key = EXCLUDED.month_key
+                RETURNING *
+                """,
+                (slot, str(status), ls, le, lec, cd, cr, mk),
+            )
+            return dict(await cur.fetchone())
+
+    async def get_provider_key_health(self, key_slot: int) -> dict[str, Any]:
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM provider_key_health WHERE key_slot = %s",
+                (int(key_slot),),
+            )
+            row = await cur.fetchone()
+            if row:
+                return dict(row)
+        return {
+            "key_slot": int(key_slot),
+            "status": "unknown",
+            "last_success_at": None,
+            "last_error_at": None,
+            "last_error_class": None,
+            "cooldown_until": None,
+            "credits_used_estimate_this_month": 0,
+            "month_key": "",
+        }
+
+    async def list_provider_key_health(self) -> list[dict[str, Any]]:
+        async with self._tx() as conn:
+            cur = await conn.execute("SELECT * FROM provider_key_health ORDER BY key_slot ASC")
+            return [dict(r) for r in await cur.fetchall()]

@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-BOT_VERSION = "2.0.7"
+BOT_VERSION = "2.1.0"
 WEBAPP_BUILD_DATE = "2026-12-15"
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_LEADERBOARD_PROBE_SECONDS = 300
@@ -75,6 +75,12 @@ class Settings(BaseModel):
     gemini_api_key: str = Field(default="")
     gemini_model: str = Field(default=DEFAULT_GEMINI_MODEL)
     coingecko_api_key: str = Field(default="")
+    coingecko_api_key_1: str = Field(default="")
+    coingecko_api_key_2: str = Field(default="")
+    coingecko_api_key_3: str = Field(default="")
+    backers_provider_api_key: str = Field(default="")
+    unlocks_provider_api_key: str = Field(default="")
+    upcoming_provider_api_key: str = Field(default="")
     tz: str = Field(default="Asia/Dhaka")
     log_level: str = Field(default="INFO")
     single_screen_enabled: bool = Field(default=True)
@@ -95,6 +101,8 @@ class Settings(BaseModel):
     legacy_leaderboard_poll_env_value: str | None = Field(default=None)
     defi_onchain_poll_seconds: int = Field(default=900, ge=60)
     web3_poll_seconds: int = Field(default=600, ge=60)
+    alerts_poll_seconds: int = Field(default=60, ge=15)
+    whale_poll_seconds: int = Field(default=30, ge=15)
     heartbeat_seconds: int = Field(default=300, ge=30)
 
     @field_validator("leaderboard_probe_seconds", mode="before")
@@ -241,13 +249,35 @@ class Settings(BaseModel):
             raise ValueError("db_pool_min must be <= db_pool_max")
         return self
 
+    def coingecko_key_slots(self) -> dict[int, str]:
+        """Return configured CoinGecko key slots {1..3} without exposing keys in logs."""
+        slots: dict[int, str] = {}
+        k1 = (self.coingecko_api_key_1 or self.coingecko_api_key or "").strip()
+        k2 = (self.coingecko_api_key_2 or "").strip()
+        k3 = (self.coingecko_api_key_3 or "").strip()
+        if k1:
+            slots[1] = k1
+        if k2:
+            slots[2] = k2
+        if k3:
+            slots[3] = k3
+        return slots
+
     def secrets_for_redaction(self) -> list[str]:
         """Return raw secret strings that must never appear in logs or exports."""
         items: list[str] = [self.bot_token, self.database_url]
-        if self.gemini_api_key:
-            items.append(self.gemini_api_key)
-        if self.coingecko_api_key:
-            items.append(self.coingecko_api_key)
+        for secret_val in (
+            self.gemini_api_key,
+            self.coingecko_api_key,
+            self.coingecko_api_key_1,
+            self.coingecko_api_key_2,
+            self.coingecko_api_key_3,
+            self.backers_provider_api_key,
+            self.unlocks_provider_api_key,
+            self.upcoming_provider_api_key,
+        ):
+            if secret_val:
+                items.append(secret_val)
         for url in (self.eth_rpc_url, self.bsc_rpc_url):
             if url:
                 items.append(url)
@@ -276,9 +306,10 @@ class SecretRedactingFilter(logging.Filter):
     _TOKEN_RE = re.compile(r"\b\d{6,15}:[A-Za-z0-9_-]{25,}\b")
     _DB_URI_RE = re.compile(r"(postgres(?:ql)?://[^:\s/@]+:)([^@\s/]+)(@)")
     _GEMINI_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b")
+    _COINGECKO_KEY_RE = re.compile(r"\bCG-[0-9A-Za-z_-]{16,}\b")
     _BEARER_RE = re.compile(r"(?i)(\bBearer\s+)([A-Za-z0-9._~+/-]{12,}=*)")
     _KV_SECRET_RE = re.compile(
-        r"""(?i)(["']?\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|bot[_-]?token|gemini[_-]?api[_-]?key|private[_-]?key|seed[_-]?phrase|token)\b["']?\s*[=:]\s*["']?)([^\s,;\"'&}\]]+)"""
+        r"""(?i)(["']?\b(?:password|passwd|pwd|secret|api[_-]?key|x-cg-demo-api-key|access[_-]?token|bot[_-]?token|gemini[_-]?api[_-]?key|private[_-]?key|seed[_-]?phrase|token)\b["']?\s*[=:]\s*["']?)([^\s,;\"'&}\]]+)"""
     )
 
     def __init__(self, secrets: Iterable[str] = ()) -> None:
@@ -293,6 +324,7 @@ class SecretRedactingFilter(logging.Filter):
         out = self._TOKEN_RE.sub("[REDACTED_BOT_TOKEN]", out)
         out = self._DB_URI_RE.sub(r"\1[REDACTED]\3", out)
         out = self._GEMINI_KEY_RE.sub("[REDACTED_API_KEY]", out)
+        out = self._COINGECKO_KEY_RE.sub("[REDACTED_CG_KEY]", out)
         out = self._BEARER_RE.sub(r"\1[REDACTED]", out)
         out = self._KV_SECRET_RE.sub(r"\1[REDACTED]", out)
         return out
@@ -422,6 +454,12 @@ def load_settings(env_file: str | None = ".env") -> Settings:
         gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
         gemini_model=os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL,
         coingecko_api_key=os.getenv("COINGECKO_API_KEY", "").strip(),
+        coingecko_api_key_1=os.getenv("COINGECKO_API_KEY_1", "").strip(),
+        coingecko_api_key_2=os.getenv("COINGECKO_API_KEY_2", "").strip(),
+        coingecko_api_key_3=os.getenv("COINGECKO_API_KEY_3", "").strip(),
+        backers_provider_api_key=os.getenv("BACKERS_PROVIDER_API_KEY", "").strip(),
+        unlocks_provider_api_key=os.getenv("UNLOCKS_PROVIDER_API_KEY", "").strip(),
+        upcoming_provider_api_key=os.getenv("UPCOMING_PROVIDER_API_KEY", "").strip(),
         leaderboard_probe_seconds=lb_probe,
         legacy_leaderboard_poll_env_value=legacy_poll_raw,
         tz=os.getenv("TZ", "Asia/Dhaka").strip() or "Asia/Dhaka",

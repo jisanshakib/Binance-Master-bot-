@@ -358,6 +358,8 @@ async def show_admin_menu(
         err_lbl = t(lang, "btn_admin_error_logs")
         cat_vis_lbl = t(lang, "btn_admin_cat_visibility")
         feat_ctrl_lbl = t(lang, "btn_admin_feature_control")
+        src_health_lbl = t(lang, "btn_admin_source_health")
+        curated_lbl = t(lang, "btn_admin_curated_details")
         stats_lbl = t(lang, "btn_admin_stats")
         lang_lbl = t(lang, "btn_panel_lang")
 
@@ -366,6 +368,7 @@ async def show_admin_menu(
             [all_ev_lbl, rev_lbl],
             [add_lbl, err_lbl],
             [cat_vis_lbl, feat_ctrl_lbl],
+            [src_health_lbl, curated_lbl],
         ]
         bmap: dict[str, dict[str, Any]] = {
             evid_lbl: {"action": "adm_evid_list", "page": 0},
@@ -375,6 +378,8 @@ async def show_admin_menu(
             err_lbl: {"action": "adm_err_home"},
             cat_vis_lbl: {"action": "adm_cat_vis"},
             feat_ctrl_lbl: {"action": "adm_feat_list"},
+            src_health_lbl: {"action": "adm_source_health"},
+            curated_lbl: {"action": "adm_curated_menu"},
             stats_lbl: {"action": "adm_stats"},
             lang_lbl: {"action": "adm_lang"},
         }
@@ -382,9 +387,11 @@ async def show_admin_menu(
         if is_owner:
             scan_lbl = t(lang, "btn_owner_scan_all")
             mng_lbl = t(lang, "btn_admin_manage_admins")
-            rows.append([scan_lbl])
+            kill_lbl = t(lang, "btn_admin_kill_switches")
+            rows.append([scan_lbl, kill_lbl])
             rows.append([mng_lbl])
             bmap[scan_lbl] = {"action": "adm_scan_all"}
+            bmap[kill_lbl] = {"action": "adm_kill_switches"}
             bmap[mng_lbl] = {"action": "adm_admins"}
 
         rows.append([stats_lbl, lang_lbl])
@@ -507,8 +514,21 @@ async def _dispatch_admin_action(
     act: str,
 ) -> None:
 
-    if act == "adm_menu":
+    if act in ("adm_menu", "adm_home"):
         await show_admin_menu(update, context)
+    elif act in (
+        "adm_source_health",
+        "adm_kill_switches",
+        "adm_kill_toggle",
+        "adm_curated_menu",
+        "adm_curated_list",
+        "adm_curated_item",
+        "adm_curated_toggle_pub",
+        "adm_curated_add_start",
+    ):
+        from bot.handlers import tools_alerts_details as tad_handlers
+
+        await tad_handlers.handle_admin_tad_action(update, context, session, action_obj)
     elif act == "adm_stats":
         await _show_admin_stats(update, context)
     elif act == "adm_cat_vis":
@@ -778,6 +798,10 @@ async def handle_admin_text_input(
             await _admin_after_1000_receive(update, context, session)
         elif screen == "adm_evid_input":
             await _event_id_receive_input(update, context, session)
+        elif screen == "adm_curated_add_input":
+            from bot.handlers import tools_alerts_details as tad_handlers
+
+            await tad_handlers.handle_admin_curated_text_input(update, context, session)
         elif screen == "wiz_title_bn":
             await _wiz_receive_title_bn(update, context, session)
         elif screen == "wiz_title_en":

@@ -364,6 +364,177 @@ CONTROLLED_FEATURES: tuple[dict[str, Any], ...] = (
         "legacy_key": None,
         "kind": "tool",
     },
+    # Tools (6 features — v2.1.0; NO AI Advisor)
+    {
+        "key": "tools_price",
+        "name_en": "Tools: Price",
+        "name_bn": "টুলস: দাম (Price)",
+        "benefits_en": "• Instant Binance Alpha & Spot token prices with 24h range, volume & liquidity",
+        "benefits_bn": "• তাৎক্ষণিক বাইন্যান্স আলফা ও স্পট টোকেনের দাম, ২৪ ঘণ্টা পরিসর ও ভলিউম",
+        "category_key": "tools",
+        "subcategory_key": None,
+        "event_type": None,
+        "legacy_key": None,
+        "kind": "tool",
+    },
+    {
+        "key": "tools_chart",
+        "name_en": "Tools: Chart",
+        "name_bn": "টুলস: চার্ট (Chart)",
+        "benefits_en": "• Live candlestick chart images (15m / 1h / 4h / 1d) in Dhaka time",
+        "benefits_bn": "• ঢাকা সময়ে লাইভ ক্যান্ডেলস্টিক চার্ট (15m / 1h / 4h / 1d)",
+        "category_key": "tools",
+        "subcategory_key": None,
+        "event_type": None,
+        "legacy_key": None,
+        "kind": "tool",
+    },
+    {
+        "key": "tools_hourly",
+        "name_en": "Tools: Hourly Volume",
+        "name_bn": "টুলস: ঘণ্টার Volume",
+        "benefits_en": "• 24-hour bar breakdown with busiest hour & median multiple detection",
+        "benefits_bn": "• শেষ ২৪ ঘণ্টার ঘণ্টা অনুযায়ী ভলিউম বার ও অস্বাভাবিক ভলিউম হিসাব",
+        "category_key": "tools",
+        "subcategory_key": None,
+        "event_type": None,
+        "legacy_key": None,
+        "kind": "tool",
+    },
+    {
+        "key": "tools_search",
+        "name_en": "Tools: Search",
+        "name_bn": "টুলস: খুঁজুন (Search)",
+        "benefits_en": "• Fast token lookup by symbol, name or contract address across chains",
+        "benefits_bn": "• নাম, সিম্বল বা কন্ট্রাক্ট অ্যাড্রেস দিয়ে দ্রুত টোকেন খোঁজা",
+        "category_key": "tools",
+        "subcategory_key": None,
+        "event_type": None,
+        "legacy_key": None,
+        "kind": "tool",
+    },
+    {
+        "key": "tools_info",
+        "name_en": "Tools: Info",
+        "name_bn": "টুলস: তথ্য (Info)",
+        "benefits_en": "• Full contract address, chain, supply, holders, liquidity & explorer links",
+        "benefits_bn": "• সম্পূর্ণ কন্ট্রাক্ট, চেইন, সাপ্লাই, হোল্ডার, লিকুইডিটি ও এক্সপ্লোরার লিংক",
+        "category_key": "tools",
+        "subcategory_key": None,
+        "event_type": None,
+        "legacy_key": None,
+        "kind": "tool",
+    },
+    {
+        "key": "tools_top_losers",
+        "name_en": "Tools: Top/Losers",
+        "name_bn": "টুলস: Top/Losers",
+        "benefits_en": "• Top 5 Gainers & Top 5 Losers (24h) filtered for real trading volume",
+        "benefits_bn": "• ২৪ ঘণ্টার শীর্ষ ৫ গেইনার ও শীর্ষ ৫ লুজার (বাস্তব ভলিউম ফিল্টারসহ)",
+        "category_key": "tools",
+        "subcategory_key": None,
+        "event_type": None,
+        "legacy_key": None,
+        "kind": "tool",
+    },
+    # Alerts (3 features — v2.1.0)
+    {
+        "key": "alerts_price",
+        "name_en": "Alerts: Price Alert",
+        "name_bn": "অ্যালার্ট: Price Alert",
+        "benefits_en": "• Custom above/below price alerts with crossing detection & optional repeat",
+        "benefits_bn": "• নিজের টার্গেট দামে উপরে/নিচে গেলে তাৎক্ষণিক Price Alert",
+        "category_key": "alerts",
+        "subcategory_key": None,
+        "event_type": None,
+        "legacy_key": None,
+        "kind": "notification",
+    },
+    {
+        "key": "alerts_whale",
+        "name_en": "Alerts: Whale Alert",
+        "name_bn": "অ্যালার্ট: Whale Alert",
+        "benefits_en": "• Custom big-trade (buy/sell) alerts in USDT with anti-spam summaries",
+        "benefits_bn": "• নিজের নির্ধারিত USDT পরিমাণের বড় কেনা/বেচা হলে Whale Alert",
+        "category_key": "alerts",
+        "subcategory_key": None,
+        "event_type": None,
+        "legacy_key": None,
+        "kind": "notification",
+    },
+    {
+        "key": "alerts_spike",
+        "name_en": "Alerts: Spike Alert",
+        "name_bn": "অ্যালার্ট: Spike Alert",
+        "benefits_en": "• Custom sudden percent-move + volume-multiple alerts (15m / 1h)",
+        "benefits_bn": "• হঠাৎ % পরিবর্তন ও ভলিউম বৃদ্ধি হলে তাৎক্ষণিক Spike Alert",
+        "category_key": "alerts",
+        "subcategory_key": None,
+        "event_type": None,
+        "legacy_key": None,
+        "kind": "notification",
+    },
+    # Details (5 features — v2.1.0)
+    {
+        "key": "details_airdrops",
+        "name_en": "Details: Airdrops",
+        "name_bn": "ডিটেইলস: Airdrop",
+        "benefits_en": "• Verified Binance Alpha airdrop history with dates, amounts & official links",
+        "benefits_bn": "• যাচাইকৃত বাইন্যান্স আলফা এয়ারড্রপ ইতিহাস, পরিমাণ ও অফিসিয়াল লিংক",
+        "category_key": "details",
+        "subcategory_key": None,
+        "event_type": None,
+        "legacy_key": None,
+        "kind": "browse",
+    },
+    {
+        "key": "details_upcoming",
+        "name_en": "Details: Upcoming",
+        "name_bn": "ডিটেইলস: আসন্ন (Upcoming)",
+        "benefits_en": "• Upcoming TGE, token sale & first-listing schedule in Dhaka time",
+        "benefits_bn": "• আসন্ন TGE, টোকেন সেল ও ফার্স্ট লিস্টিং সময়সূচী (ঢাকা সময়)",
+        "category_key": "details",
+        "subcategory_key": None,
+        "event_type": None,
+        "legacy_key": None,
+        "kind": "browse",
+    },
+    {
+        "key": "details_project",
+        "name_en": "Details: Project",
+        "name_bn": "ডিটেইলস: Project",
+        "benefits_en": "• Verified project description, categories, supply basics & official links",
+        "benefits_bn": "• যাচাইকৃত প্রজেক্ট বিবরণ, বিভাগ, সাপ্লাই ও অফিসিয়াল লিংক",
+        "category_key": "details",
+        "subcategory_key": None,
+        "event_type": None,
+        "legacy_key": None,
+        "kind": "browse",
+    },
+    {
+        "key": "details_backers",
+        "name_en": "Details: Backers",
+        "name_bn": "ডিটেইলস: Backers",
+        "benefits_en": "• Source-verified VC backers, funding rounds & lead investors",
+        "benefits_bn": "• সূত্র-যাচাইকৃত ভিসি ব্যাকার, ফান্ডিং রাউন্ড ও লিড ইনভেস্টর তথ্য",
+        "category_key": "details",
+        "subcategory_key": None,
+        "event_type": None,
+        "legacy_key": None,
+        "kind": "browse",
+    },
+    {
+        "key": "details_unlocks",
+        "name_en": "Details: Unlocks",
+        "name_bn": "ডিটেইলস: Unlock",
+        "benefits_en": "• Source-verified token unlock dates, circulating % & optional 24h reminders",
+        "benefits_bn": "• সূত্র-যাচাইকৃত টোকেন আনলক তারিখ, সাপ্লাই % ও ২৪ ঘণ্টা আগের রিমাইন্ডার",
+        "category_key": "details",
+        "subcategory_key": None,
+        "event_type": None,
+        "legacy_key": None,
+        "kind": "browse",
+    },
 )
 
 CONTROLLED_FEATURE_KEYS: tuple[str, ...] = tuple(f["key"] for f in CONTROLLED_FEATURES)
@@ -383,6 +554,22 @@ CATEGORY_KEY_TO_FEATURES: dict[str, tuple[str, ...]] = {
     "binance_internal": ("spot_tournament",),
     "binance_web3": ("web3_defi", "web3_booster", "web3_pre_tge"),
     "binance_alpha": ("alpha_points", "alpha_trading"),
+    "tools": (
+        "tools_price",
+        "tools_chart",
+        "tools_hourly",
+        "tools_search",
+        "tools_info",
+        "tools_top_losers",
+    ),
+    "alerts": ("alerts_price", "alerts_whale", "alerts_spike"),
+    "details": (
+        "details_airdrops",
+        "details_upcoming",
+        "details_project",
+        "details_backers",
+        "details_unlocks",
+    ),
 }
 
 ALL_FEATURE_KEYS: tuple[str, ...] = (
@@ -854,6 +1041,9 @@ class SubscriptionService:
             "free_for_everyone": bool(raw.get("free_for_everyone", False)),
             "channel_admins_free_enabled": bool(raw.get("channel_admins_free_enabled", True)),
             "free_trial_enabled": bool(raw.get("free_trial_enabled", False)),
+            "kill_tools": bool(raw.get("kill_tools", False)),
+            "kill_alerts": bool(raw.get("kill_alerts", False)),
+            "kill_details": bool(raw.get("kill_details", False)),
         }
         self._settings_cache = (now, out)
         return dict(out)
@@ -925,6 +1115,40 @@ class SubscriptionService:
             return True
         flags = await self.get_feature_flags()
         return is_feature_free_in_flags(flags, feature_key)
+
+    async def is_section_killed(self, section: str, *, bypass_cache: bool = False) -> bool:
+        """Return True if the owner disabled Tools, Alerts, or Details via section kill switch."""
+        sec = str(section or "").strip().lower()
+        if sec not in ("tools", "alerts", "details"):
+            return False
+        cfg = await self.get_settings(bypass_cache=bypass_cache)
+        return bool(cfg.get(f"kill_{sec}", False))
+
+    async def set_section_killed(
+        self,
+        section: str,
+        killed: bool,
+        *,
+        actor_id: int,
+        actor_role: str,
+    ) -> bool:
+        """Owner-only maintenance kill switch for Tools, Alerts, or Details."""
+        if actor_role != "owner":
+            raise PermissionError("owner_only_setting")
+        sec = str(section or "").strip().lower()
+        if sec not in ("tools", "alerts", "details"):
+            raise ValueError("unknown_section")
+        key = f"kill_{sec}"
+        await self.db.set_premium_setting(key, bool(killed), updated_by=int(actor_id))
+        self.invalidate_settings()
+        if hasattr(self.db, "log_audit"):
+            await self.db.log_audit(
+                int(actor_id),
+                "section_kill_switch",
+                None,
+                {"section": sec, "killed": bool(killed)},
+            )
+        return bool(killed)
 
     async def has_any_free_browse_feature(
         self,
@@ -1868,6 +2092,9 @@ class SubscriptionService:
             "free_for_everyone",
             "channel_admins_free_enabled",
             "free_trial_enabled",
+            "kill_tools",
+            "kill_alerts",
+            "kill_details",
         }
         if actor_role != "owner" and any(k in payload for k in owner_only_keys):
             raise PermissionError("owner_only_setting")
@@ -1902,7 +2129,14 @@ class SubscriptionService:
             await self.db.set_premium_setting("support_usernames", clean_list, updated_by=int(actor_id))
             changes["support_usernames"] = clean_list
 
-        for bool_key in ("free_for_everyone", "channel_admins_free_enabled", "free_trial_enabled"):
+        for bool_key in (
+            "free_for_everyone",
+            "channel_admins_free_enabled",
+            "free_trial_enabled",
+            "kill_tools",
+            "kill_alerts",
+            "kill_details",
+        ):
             if bool_key in payload:
                 bval = bool(payload[bool_key])
                 await self.db.set_premium_setting(bool_key, bval, updated_by=int(actor_id))

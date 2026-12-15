@@ -428,6 +428,27 @@ def build_application(
             translation_service=translation_service,
         )
 
+        from bot.services.alerts_engine import AlertsEngine
+        from bot.services.market_data import MarketDataService
+
+        market_data = MarketDataService(
+            db=db,
+            http_client=price_http_client,
+            coingecko_keys=settings.coingecko_key_slots(),
+            price_service=price_service,
+            gemini=gemini,
+            backers_provider_key=settings.backers_provider_api_key,
+            unlocks_provider_key=settings.unlocks_provider_api_key,
+            upcoming_provider_key=settings.upcoming_provider_api_key,
+        )
+        alerts_engine = AlertsEngine(
+            db=db,
+            bot=app.bot,
+            market_data=market_data,
+            subscription_service=subscription_service,
+            cache=cache,
+        )
+
         app.bot_data["settings"] = settings
         app.bot_data["db"] = db
         app.bot_data["cache"] = cache
@@ -435,6 +456,8 @@ def build_application(
         app.bot_data["error_log"] = error_log
         app.bot_data["gemini"] = gemini
         app.bot_data["price_service"] = price_service
+        app.bot_data["market_data"] = market_data
+        app.bot_data["alerts_engine"] = alerts_engine
         app.bot_data["explanation_service"] = explanation_service
         app.bot_data["translation_service"] = translation_service
         app.bot_data["notifier"] = notifier
@@ -520,6 +543,38 @@ def build_application(
             "interval",
             seconds=60,
             id="lifecycle",
+            max_instances=1,
+            coalesce=True,
+        )
+        async def _run_price_spike_unlock_alerts() -> None:
+            try:
+                await alerts_engine.check_price_alerts()
+                await alerts_engine.check_spike_alerts()
+                await alerts_engine.check_unlock_reminders()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Alerts engine 60s cycle failed: %s", type(exc).__name__)
+
+        async def _run_whale_alerts() -> None:
+            try:
+                await alerts_engine.check_whale_alerts()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Whale alerts cycle failed: %s", type(exc).__name__)
+
+        scheduler.add_job(
+            _run_price_spike_unlock_alerts,
+            "interval",
+            seconds=settings.alerts_poll_seconds,
+            jitter=5,
+            id="alerts_price_spike_unlock",
+            max_instances=1,
+            coalesce=True,
+        )
+        scheduler.add_job(
+            _run_whale_alerts,
+            "interval",
+            seconds=settings.whale_poll_seconds,
+            jitter=3,
+            id="alerts_whale",
             max_instances=1,
             coalesce=True,
         )

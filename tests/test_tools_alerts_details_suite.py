@@ -1,0 +1,968 @@
+"""v2.1.0 Full Batch Acceptance & Load Tests (T1-T18): Tools, Alerts & Details."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from bot.cache import BotCache
+from bot.config import BOT_VERSION, SecretRedactingFilter
+from bot.handlers import start as start_handlers
+from bot.handlers import tools_alerts_details as tad
+from bot.i18n import STRINGS, t
+from bot.services.alerts_engine import (
+    AlertsEngine,
+    classify_agg_trade,
+    evaluate_spike_from_klines,
+)
+from bot.services.events import EventService
+from bot.services.market_data import (
+    MarketDataService,
+    format_compact_usd,
+    format_percent_signed,
+    format_token_price,
+    verify_translation_preserves_numbers_and_urls,
+)
+from bot.services.subscription import CONTROLLED_FEATURE_KEYS, SubscriptionService
+from bot.ui import is_protected_notification_message
+from tests.conftest import (
+    FakeBot,
+    FakeContext,
+    FakeUpdate,
+    InMemoryDatabase,
+    InMemoryStore,
+    extract_button_texts,
+    tap_button,
+)
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+OWNER_ID = 980001
+ADMIN_ID = 980002
+USER_BN = 980010
+USER_EN = 980011
+USER_PREM = 980012
+FAKE_CG_KEY_1 = "CG-SECRET-TEST-KEY-SLOT-1-ABCDEF"
+FAKE_CG_KEY_2 = "CG-SECRET-TEST-KEY-SLOT-2-GHIJKL"
+
+
+def _fixture_alpha_tokens() -> list[dict[str, Any]]:
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    future_ms = int((datetime.now(timezone.utc) + timedelta(days=5)).timestamp() * 1000)
+    return [
+        {
+            "tokenId": "tok_predict",
+            "alphaId": "ALPHA_1297",
+            "symbol": "PREDICT",
+            "name": "Predict",
+            "chainId": "56",
+            "chainName": "BSC",
+            "contractAddress": "0x8888cef3923385c7f90ade66d09f41fb16668888",
+            "decimals": 18,
+            "price": "0.71759",
+            "percentChange24h": "8.69",
+            "volume24h": "7750000",
+            "marketCap": "114810000",
+            "fdv": "717590000",
+            "liquidity": "1030000",
+            "totalSupply": "1000000000",
+            "circulatingSupply": "160000000",
+            "holders": "20987",
+            "priceHigh24h": "0.92081",
+            "priceLow24h": "0.64326",
+            "offline": False,
+            "offsell": False,
+            "onlineAirdrop": True,
+            "listingTime": now_ms - 86400_000,
+        },
+        {
+            "tokenId": "tok_strn_bsc",
+            "alphaId": "ALPHA_1300",
+            "symbol": "STRN",
+            "name": "StarNet",
+            "chainId": "56",
+            "chainName": "BSC",
+            "contractAddress": "0x1111222233334444555566667777888899990000",
+            "decimals": 18,
+            "price": "0.05757440668103457",
+            "percentChange24h": "-9.89",
+            "volume24h": "15060121.01",
+            "marketCap": "9211904",
+            "fdv": "57574400",
+            "liquidity": "1200000",
+            "totalSupply": "1000000000",
+            "circulatingSupply": "160000000",
+            "holders": "14200",
+            "priceHigh24h": "0.064",
+            "priceLow24h": "0.052",
+            "offline": False,
+            "offsell": False,
+            "listingTime": now_ms - 86400_000,
+        },
+        {
+            "tokenId": "tok_strn_sol",
+            "alphaId": "ALPHA_1301",
+            "symbol": "STRN",
+            "name": "StarNet Sol",
+            "chainId": "CT_501",
+            "chainName": "Solana",
+            "contractAddress": "So11111111111111111111111111111111111111112",
+            "decimals": 9,
+            "price": "0.000012345678",
+            "percentChange24h": "0",
+            "volume24h": "500000",
+            "marketCap": "1200000",
+            "fdv": "5000000",
+            "liquidity": "100000",
+            "totalSupply": "1000000000",
+            "circulatingSupply": "200000000",
+            "holders": "3000",
+            "offline": False,
+            "offsell": False,
+        },
+        # Dead low-volume +900% token that MUST be excluded from Top 5 Gainers (Section 7.6)
+        {
+            "tokenId": "tok_dead_pump",
+            "alphaId": "ALPHA_9999",
+            "symbol": "DEAD900",
+            "name": "Dead Pump",
+            "chainId": "56",
+            "chainName": "BSC",
+            "contractAddress": "0xdead000000000000000000000000000000000000",
+            "price": "1.20",
+            "percentChange24h": "900.00",
+            "volume24h": "3.00",
+            "offline": False,
+            "offsell": False,
+        },
+        # Extra liquid tokens so we have > 5 gainers and > 5 losers
+        *[
+            {
+                "tokenId": f"tok_g_{i}",
+                "alphaId": f"ALPHA_200{i}",
+                "symbol": f"GAIN{i}",
+                "name": f"Gainer {i}",
+                "chainId": "56",
+                "chainName": "BSC",
+                "contractAddress": f"0xaa0000000000000000000000000000000000000{i}",
+                "price": str(1 + i),
+                "percentChange24h": str(10 + i * 5),
+                "volume24h": str(2_000_000 + i * 500_000),
+                "liquidity": "500000",
+                "offline": False,
+                "offsell": False,
+            }
+            for i in range(1, 7)
+        ],
+        *[
+            {
+                "tokenId": f"tok_l_{i}",
+                "alphaId": f"ALPHA_300{i}",
+                "symbol": f"LOSE{i}",
+                "name": f"Loser {i}",
+                "chainId": "56",
+                "chainName": "BSC",
+                "contractAddress": f"0xbb0000000000000000000000000000000000000{i}",
+                "price": "0.42",
+                "percentChange24h": str(-(5 + i * 4)),
+                "volume24h": str(1_500_000 + i * 200_000),
+                "liquidity": "400000",
+                "offline": False,
+                "offsell": False,
+            }
+            for i in range(1, 7)
+        ],
+        {
+            "tokenId": "tok_future_tge",
+            "alphaId": "ALPHA_4000",
+            "symbol": "FUTTGE",
+            "name": "Future TGE",
+            "chainId": "56",
+            "chainName": "BSC",
+            "contractAddress": "0xcc00000000000000000000000000000000000001",
+            "price": "0.10",
+            "percentChange24h": "0",
+            "volume24h": "500",
+            "onlineTge": True,
+            "listingTime": future_ms,
+            "offline": False,
+            "offsell": False,
+        },
+    ]
+
+
+def _fixture_klines(
+    count: int = 25,
+    *,
+    base_vol: float = 200_000.0,
+    latest_complete_vol: float = 700_000.0,
+    current_vol: float = 300_000.0,
+    base_price: float = 0.0500,
+    last_close: float = 0.0530,
+    now_utc: datetime | None = None,
+) -> list[list[Any]]:
+    now_dt = now_utc or datetime.now(timezone.utc)
+    # Align last candle so it's currently in progress (closeTime > now)
+    cur_open = now_dt.replace(minute=0, second=0, microsecond=0)
+    rows: list[list[Any]] = []
+    for i in range(count):
+        hours_ago = (count - 1) - i
+        ot = cur_open - timedelta(hours=hours_ago)
+        ct = ot + timedelta(hours=1) - timedelta(milliseconds=1)
+        if i == count - 1:
+            qv = current_vol
+            op, cl = last_close, last_close
+        elif i == count - 2:
+            qv = latest_complete_vol
+            op, cl = base_price, last_close
+        else:
+            qv = base_vol
+            op, cl = base_price, base_price
+        hi = max(op, cl) * 1.01
+        lo = min(op, cl) * 0.99
+        rows.append(
+            [
+                int(ot.timestamp() * 1000),
+                f"{op:.6f}",
+                f"{hi:.6f}",
+                f"{lo:.6f}",
+                f"{cl:.6f}",
+                "100000",
+                int(ct.timestamp() * 1000),
+                f"{qv:.2f}",
+                50,
+            ]
+        )
+    return rows
+
+
+def _make_mock_http_client(
+    *,
+    tokens_fn=None,
+    klines_fn=None,
+    agg_trades_fn=None,
+    cg_handler=None,
+) -> httpx.AsyncClient:
+    def _handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "/alpha/all/token/list" in url:
+            data = tokens_fn() if tokens_fn else _fixture_alpha_tokens()
+            return httpx.Response(200, json={"code": "000000", "data": data})
+        if "/alpha-trade/klines" in url:
+            iv = request.url.params.get("interval", "1h")
+            data = klines_fn(iv) if klines_fn else _fixture_klines()
+            return httpx.Response(200, json={"code": "000000", "data": data})
+        if "/alpha-trade/agg-trades" in url:
+            data = agg_trades_fn(request) if agg_trades_fn else []
+            return httpx.Response(200, json={"code": "000000", "data": data})
+        if "/alpha-trade/ticker" in url:
+            return httpx.Response(200, json={"code": "000000", "data": {"lastPrice": "0.05757", "quoteVolume": "15060121"}})
+        if "api.coingecko.com" in url:
+            if cg_handler:
+                return cg_handler(request)
+            return httpx.Response(404, json={"error": "not found"})
+        return httpx.Response(404, json={"error": "not found"})
+
+    return httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+
+
+async def _build_ctx(
+    *,
+    premium_enabled: bool = False,
+    http_client: httpx.AsyncClient | None = None,
+    cg_keys: dict[int, str] | None = None,
+    gemini: Any | None = None,
+) -> tuple[InMemoryDatabase, FakeBot, MarketDataService, AlertsEngine, SubscriptionService, FakeContext]:
+    store = InMemoryStore()
+    db = InMemoryDatabase(store)
+    await db.ensure_owner(OWNER_ID)
+    await db.upsert_user(OWNER_ID, "owner_bme")
+    await db.set_user_language(OWNER_ID, "en")
+    await db.upsert_user(ADMIN_ID, "admin_bme")
+    await db.add_admin(OWNER_ID, ADMIN_ID, "admin_bme")
+    await db.upsert_user(USER_BN, "user_bn")
+    await db.set_user_language(USER_BN, "bn")
+    await db.upsert_user(USER_EN, "user_en")
+    await db.set_user_language(USER_EN, "en")
+    await db.upsert_user(USER_PREM, "user_prem")
+    await db.set_user_language(USER_PREM, "en")
+
+    bot = FakeBot()
+    cache = BotCache()
+    sub_svc = SubscriptionService(
+        db=db,
+        premium_enabled=premium_enabled,
+        webapp_url="https://bme.example.com/webapp",
+        bot=bot,
+        owner_telegram_id=OWNER_ID,
+        cache=cache,
+    )
+    await sub_svc.grant_subscription(USER_PREM, days=30, actor_id=OWNER_ID, actor_role="owner")
+    client = http_client or _make_mock_http_client()
+    md = MarketDataService(
+        db=db,
+        http_client=client,
+        coingecko_keys=cg_keys if cg_keys is not None else {1: FAKE_CG_KEY_1},
+        gemini=gemini,
+    )
+    engine = AlertsEngine(
+        db=db,
+        bot=bot,
+        market_data=md,
+        subscription_service=sub_svc,
+        cache=cache,
+    )
+    ctx = FakeContext(
+        bot=bot,
+        bot_data={
+            "db": db,
+            "cache": cache,
+            "subscription_service": sub_svc,
+            "market_data": md,
+            "alerts_engine": engine,
+            "owner_telegram_id": OWNER_ID,
+        },
+    )
+    return db, bot, md, engine, sub_svc, ctx
+
+
+# =============================================================================
+# T1, T2, T3, T4, T5: HOME MENU, ZERO INLINE BUTTONS, BN/EN, STALE SCREEN, SINGLE-SCREEN
+# =============================================================================
+
+
+@pytest.mark.asyncio
+async def test_t1_t2_home_menu_bn_en_no_ai_advisor_and_zero_inline_buttons():
+    _, _, _, _, _, ctx = await _build_ctx(premium_enabled=False)
+
+    # BN home menu
+    u_bn = FakeUpdate(user_id=USER_BN, text="/menu")
+    await start_handlers.menu_command(u_bn, ctx)
+    bn_btns = extract_button_texts(u_bn.effective_message.replies[-1]["reply_markup"])
+    assert "টুলস" in bn_btns and "অ্যালার্ট" in bn_btns and "ডিটেইলস" in bn_btns
+    assert all("ai advisor" not in b.lower() for b in bn_btns)
+    assert hasattr(u_bn.effective_message.replies[-1]["reply_markup"], "keyboard")
+
+    # EN home menu
+    u_en = FakeUpdate(user_id=USER_EN, text="/menu")
+    await start_handlers.menu_command(u_en, ctx)
+    en_btns = extract_button_texts(u_en.effective_message.replies[-1]["reply_markup"])
+    assert "Tools" in en_btns and "Alerts" in en_btns and "Details" in en_btns
+    assert all("ai advisor" not in b.lower() for b in en_btns)
+
+    # T2 static proof: ZERO InlineKeyboardMarkup / InlineKeyboardButton anywhere in tools_alerts_details.py
+    src = (REPO_ROOT / "bot" / "handlers" / "tools_alerts_details.py").read_text(encoding="utf-8")
+    assert "InlineKeyboardMarkup" not in src
+    assert "InlineKeyboardButton" not in src
+    assert "ai_advisor" not in src.lower()
+
+    # T3: verify all Section 17 i18n keys exist in BOTH BN and EN
+    sec17_keys = [
+        "home_tools", "home_alerts", "home_details",
+        "tools_price", "tools_chart", "tools_hourly", "tools_search", "tools_info", "tools_top",
+        "alerts_price", "alerts_whale", "alerts_spike", "alerts_mine",
+        "details_airdrops", "details_upcoming", "details_project", "details_backers", "details_unlocks",
+        "common_back", "common_home", "common_cancel", "common_refresh", "common_next", "common_prev",
+        "pick_type_token", "alert_new", "alert_on", "alert_off", "alert_edit", "alert_delete",
+        "price_above", "price_below", "whale_buy", "whale_sell", "whale_both",
+        "spike_up", "spike_down", "spike_both", "set_price_alert", "unlock_remind",
+    ]
+    for k in sec17_keys:
+        assert k in STRINGS["en"] and k in STRINGS["bn"], f"Missing i18n key {k}"
+
+
+@pytest.mark.asyncio
+async def test_t4_t5_stale_screen_blocked_and_protected_alert_never_deleted():
+    db, bot, _, engine, _, ctx = await _build_ctx(premium_enabled=False)
+
+    # Open Home -> Tools -> Price -> pick PREDICT
+    u = FakeUpdate(user_id=USER_EN, text="/menu")
+    await start_handlers.menu_command(u, ctx)
+    await tap_button(USER_EN, "Tools", ctx)
+    r_tools = await tap_button(USER_EN, "💲 Price", ctx)
+    assert "Choose a token" in r_tools["text"]
+
+    # T4: Sending a stale button from an old screen (e.g. "🚀 Top/Losers" while in token picker)
+    # must NOT execute Top/Losers — resets safely to Home!
+    r_stale = await tap_button(USER_EN, "🚀 Top/Losers", ctx)
+    assert "Top 5 Gainers" not in r_stale["text"]
+
+    # T5: Fire a real Price Alert -> verify it is registered protected, then navigate screens -> NEVER deleted!
+    await db.upsert_user_alert_settings(USER_EN, price_alert_enabled=True, initialized=True)
+    await db.create_price_alert(
+        user_id=USER_EN,
+        token_id="tok_predict",
+        symbol="PREDICT",
+        direction="above",
+        target_price=Decimal("0.70"),
+        last_checked_price=Decimal("0.65"),
+    )
+    res = await engine.check_price_alerts()
+    assert res["fired"] == 1
+    alert_mid = bot.sent_messages[-1]["message_id"]
+    assert is_protected_notification_message(USER_EN, alert_mid)
+
+    # Navigate several screens (single-screen deletes older nav screens)
+    await tap_button(USER_EN, "Tools", ctx)
+    await tap_button(USER_EN, "🚀 Top/Losers", ctx)
+    await tap_button(USER_EN, "⬅️ Back", ctx)
+    deleted_ids = {mid for _, mid in bot.deleted_messages}
+    assert alert_mid not in deleted_ids
+
+
+# =============================================================================
+# T6: PREMIUM GATING FOR ALL 14 NEW FEATURES
+# =============================================================================
+
+
+@pytest.mark.asyncio
+async def test_t6_premium_gating_locks_non_premium_and_flips_cleanly():
+    _, bot, _, _, sub_svc, ctx = await _build_ctx(premium_enabled=True)
+
+    # All 14 feature keys must be registered in CONTROLLED_FEATURE_KEYS
+    for fk in (
+        "tools_price", "tools_chart", "tools_hourly", "tools_search", "tools_info", "tools_top_losers",
+        "alerts_price", "alerts_whale", "alerts_spike",
+        "details_airdrops", "details_upcoming", "details_project", "details_backers", "details_unlocks",
+    ):
+        assert fk in CONTROLLED_FEATURE_KEYS
+
+    # Non-premium user sees lock marks on Tools/Alerts/Details; tapping Top/Losers shows prompt & leaks NO data
+    u_en = FakeUpdate(user_id=USER_EN, text="/menu")
+    await start_handlers.menu_command(u_en, ctx)
+    btns_locked = extract_button_texts(u_en.effective_message.replies[0]["reply_markup"])
+    assert "Tools 🔒" in btns_locked
+
+    await tap_button(USER_EN, "Tools 🔒", ctx)
+    r_denied = await tap_button(USER_EN, "🚀 Top/Losers 🔒", ctx)
+    assert "Premium Feature Locked" in r_denied["text"]
+    assert "GAIN6" not in r_denied["text"]  # zero locked data leaked!
+
+    # Premium user sees NO lock marks and accesses Top/Losers immediately
+    u_pr = FakeUpdate(user_id=USER_PREM, text="/menu")
+    await start_handlers.menu_command(u_pr, ctx)
+    btns_prem = extract_button_texts(u_pr.effective_message.replies[-1]["reply_markup"])
+    assert "Tools" in btns_prem and "Tools 🔒" not in btns_prem
+    await tap_button(USER_PREM, "Tools", ctx)
+    r_ok = await tap_button(USER_PREM, "🚀 Top/Losers", ctx)
+    assert "Top 5 Gainers" in r_ok["text"]
+
+    # Owner flips tools_top_losers -> Free -> broadcast fires, Plans checkout excludes it, non-premium opens it!
+    tog = await sub_svc.toggle_feature_access(
+        "tools_top_losers", True, actor_id=OWNER_ID, actor_role="owner", confirmed=True
+    )
+    assert tog["changed"] is True and tog["sent"] >= 1
+    checkout = await sub_svc.get_checkout_premium_features(bypass_cache=True)
+    assert not any(f["key"] == "tools_top_losers" for f in checkout)
+
+    u_en2 = FakeUpdate(user_id=USER_EN, text="/menu")
+    await start_handlers.menu_command(u_en2, ctx)
+    btns_after = extract_button_texts(u_en2.effective_message.replies[0]["reply_markup"])
+    assert "Tools" in btns_after  # unlocked because a child tool is Free!
+    await tap_button(USER_EN, "Tools", ctx)
+    r_free_ok = await tap_button(USER_EN, "🚀 Top/Losers", ctx)
+    assert "Top 5 Gainers" in r_free_ok["text"]
+
+
+# =============================================================================
+# T7, T8, T9: SHARED CACHE, COINGECKO KEY POOL ROTATION, ZERO KEY LEAK
+# =============================================================================
+
+
+@pytest.mark.asyncio
+async def test_t7_t8_t9_shared_cache_coingecko_rotation_and_zero_key_leak(caplog):
+    cg_calls = {"slot1": 0, "slot2": 0}
+    mode = {"slot1_status": 429}
+
+    def _cg_handler(request: httpx.Request) -> httpx.Response:
+        k = request.headers.get("x-cg-demo-api-key", "")
+        if k == FAKE_CG_KEY_1:
+            cg_calls["slot1"] += 1
+            if mode["slot1_status"] == 429:
+                return httpx.Response(429, headers={"Retry-After": "60"}, json={"error": "rate limit"})
+            if mode["slot1_status"] == "quota":
+                return httpx.Response(429, json={"error": "monthly quota exceeded"})
+        if k == FAKE_CG_KEY_2:
+            cg_calls["slot2"] += 1
+            if mode["slot1_status"] == "all_down":
+                return httpx.Response(429, json={"error": "rate limit"})
+            return httpx.Response(
+                200,
+                json={
+                    "id": "predict-token",
+                    "name": "Predict",
+                    "description": {"en": "Predict is a decentralized prediction market with 160M circulating supply."},
+                    "categories": ["Prediction Market"],
+                    "links": {
+                        "homepage": ["https://predict.example.com"],
+                        "twitter_screen_name": "predict_io",
+                    },
+                },
+            )
+        return httpx.Response(401, json={"error": "unauthorized"})
+
+    client = _make_mock_http_client(cg_handler=_cg_handler)
+    db, _, md, _, _, ctx = await _build_ctx(
+        http_client=client,
+        cg_keys={1: FAKE_CG_KEY_1, 2: FAKE_CG_KEY_2},
+    )
+
+    # T7: 100 simultaneous Alpha token-list lookups inside 60s TTL -> ONE upstream call!
+    results = await asyncio.gather(*(md.get_alpha_token_list() for _ in range(100)))
+    assert len(results) == 100 and all(len(r.data) > 5 for r in results)
+    assert md.upstream_calls["alpha_list"] == 1
+
+    # T8: Simulated 429 on slot 1 rotates automatically to slot 2 and succeeds!
+    with caplog.at_level(logging.DEBUG):
+        tk = (await md.get_token_by_id("tok_predict"))[0]
+        assert tk is not None
+        detail1 = await md.get_verified_coingecko_detail(tk)
+        assert detail1 is not None and detail1["coingecko_id"] == "predict-token"
+        assert cg_calls["slot1"] == 1 and cg_calls["slot2"] == 1
+
+        # Second call inside 24h TTL uses cache -> ZERO extra CoinGecko calls!
+        detail2 = await md.get_verified_coingecko_detail(tk)
+        assert detail2 is not None and cg_calls["slot2"] == 1
+
+        # Simulated all keys down -> stale cache still returned!
+        md._cg_detail_cache["predict-token"] = (
+            datetime.now(timezone.utc) - timedelta(days=2),
+            detail1,
+        )
+        mode["slot1_status"] = "all_down"
+        stale_det = await md.get_verified_coingecko_detail(tk)
+        assert stale_det is not None and stale_det["stale"] is True
+
+    # Zero-key boot works cleanly & Binance features keep working!
+    _, _, md_zero, _, _, _ = await _build_ctx(cg_keys={})
+    assert md_zero.cg_pool.has_any_key is False
+    g, l, _, _ = await md_zero.get_top_gainers_losers()
+    assert len(g) == 5 and len(l) == 5
+
+    # T9: Secret safety — fixture keys MUST NEVER appear in logs, DB health, or Admin Source Health!
+    u_own = FakeUpdate(user_id=OWNER_ID, text="/admin")
+    await tad.show_admin_source_health(u_own, ctx)
+    admin_txt = u_own.effective_message.replies[-1]["text"]
+    redactor = SecretRedactingFilter([FAKE_CG_KEY_1, FAKE_CG_KEY_2])
+    assert FAKE_CG_KEY_1 not in admin_txt and FAKE_CG_KEY_2 not in admin_txt
+    assert FAKE_CG_KEY_1[:8] not in admin_txt
+    for rec in caplog.records:
+        assert FAKE_CG_KEY_1 not in rec.getMessage()
+        assert FAKE_CG_KEY_2 not in rec.getMessage()
+    for row in await db.list_provider_key_health():
+        assert FAKE_CG_KEY_1 not in str(row) and FAKE_CG_KEY_2 not in str(row)
+    assert "[REDACTED]" in redactor._redact(f"x-cg-demo-api-key={FAKE_CG_KEY_1}")
+
+
+# =============================================================================
+# T10: WORKED EXAMPLES & TOOLS 7.1-7.6 FIXTURES
+# =============================================================================
+
+
+@pytest.mark.asyncio
+async def test_t10_formatting_worked_examples_and_all_6_tools():
+    # Section 19 exact worked formatting examples
+    assert format_token_price("0.05757440668103457") == "$0.05757"
+    assert format_token_price("0.000012345678") == "$0.00001235"
+    assert format_token_price("1234.5678") == "$1,234.57"
+    assert format_compact_usd("15060121.01") == "$15.06M"
+    assert format_percent_signed("-9.89", with_arrow=True) == "▼ -9.89%"
+    assert format_percent_signed("+8.69", with_arrow=True) == "▲ +8.69%"
+    assert format_percent_signed("0", with_arrow=True) == "0.00%"  # NO arrow for exact 0!
+
+    seen_intervals: list[str] = []
+
+    def _klines_fn(iv: str):
+        seen_intervals.append(iv)
+        return _fixture_klines(base_vol=200_000.0, latest_complete_vol=700_000.0, current_vol=300_000.0)
+
+    db, _, md, _, _, ctx = await _build_ctx(http_client=_make_mock_http_client(klines_fn=_klines_fn))
+
+    # 7.1 Price card (Alpha only — no Spot pair => no Spot line)
+    u = FakeUpdate(user_id=USER_EN, text="/menu")
+    await start_handlers.menu_command(u, ctx)
+    await tad.show_price_card(u, ctx, "tok_strn_bsc")
+    p_txt = u.effective_message.replies[-1]["text"]
+    assert "$0.05757" in p_txt and "Alpha price" in p_txt and "Spot price" not in p_txt
+
+    # 7.2 Chart (valid PNG + exact interval mapping + cache reuse)
+    await tad.show_chart_view(u, ctx, "tok_strn_bsc", "1d")
+    assert seen_intervals[-1] == "1d"
+    assert u.effective_message.replies[-1]["photo"][:4] == b"\x89PNG"
+    calls_before = md.upstream_calls["alpha_klines"]
+    await tad.show_chart_view(u, ctx, "tok_strn_bsc", "1d")
+    assert md.upstream_calls["alpha_klines"] == calls_before  # cached!
+
+    # 7.3 Hourly Volume: median=200k, latest_complete=700k => 3.5x normal; current incomplete separated!
+    tk_strn = (await md.get_token_by_id("tok_strn_bsc"))[0]
+    png_h, metrics_h, _, _ = await md.get_hourly_volume_package(tk_strn)
+    assert png_h is not None and png_h[:4] == b"\x89PNG"
+    assert len(metrics_h["bars"]) == 24
+    assert metrics_h["current_incomplete"] is not None
+    assert metrics_h["multiple"] == Decimal("3.5")
+
+    # Unit-mismatch guard: 1000x inflated kline quoteVolume scales cleanly instead of showing billions!
+    huge_klines = _fixture_klines(base_vol=200_000_000_000.0, latest_complete_vol=700_000_000_000.0)
+    kl_m = [
+        {
+            "open_time_ms": r[0],
+            "close_time_ms": r[6],
+            "open_time_dt": datetime.fromtimestamp(r[0] / 1000, tz=timezone.utc),
+            "close_time_dt": datetime.fromtimestamp(r[6] / 1000, tz=timezone.utc),
+            "open": Decimal(r[1]),
+            "high": Decimal(r[2]),
+            "low": Decimal(r[3]),
+            "close": Decimal(r[4]),
+            "volume": Decimal(r[5]),
+            "quote_volume": Decimal(r[7]),
+        }
+        for r in huge_klines
+    ]
+    mismatch_m = md.compute_hourly_volume_metrics(tk_strn, kl_m)
+    assert mismatch_m["unit_adjusted"] is True
+    assert mismatch_m["latest_complete"]["volume_usd"] < Decimal("10000000")
+
+    # 7.4 Search: exact symbol beats substring, contract exact works, duplicate symbols show both chains, 0 CG calls!
+    cg_before = md.upstream_calls["coingecko"]
+    m_sym, _, _ = await md.search_alpha_tokens("STRN")
+    assert len(m_sym) == 2 and {x["chain_name"] for x in m_sym} == {"BSC", "Solana"}
+    m_con, _, _ = await md.search_alpha_tokens("0x8888cef3923385c7f90ade66d09f41fb16668888")
+    assert len(m_con) == 1 and m_con[0]["token_id"] == "tok_predict"
+    assert md.upstream_calls["coingecko"] == cg_before
+
+    # 7.5 Info: byte-exact contract + unverified symbol-only CoinGecko match attaches NO links/description!
+    await db.upsert_coingecko_id_map(
+        token_id="tok_predict",
+        symbol="PREDICT",
+        contract_address=None,
+        coingecko_id="wrong-coin",
+        match_method="symbol_name",  # unverified!
+    )
+    await tad.show_info_card(u, ctx, "tok_predict")
+    info_txt = u.effective_message.replies[-1]["text"]
+    assert "0x8888cef3923385c7f90ade66d09f41fb16668888" in info_txt
+    assert "CoinGecko" not in info_txt
+
+    # 7.6 Top/Losers: dead $3 +900% token excluded, strictly 5 + 5!
+    gainers, losers, _, _ = await md.get_top_gainers_losers()
+    assert len(gainers) == 5 and len(losers) == 5
+    assert all(x["symbol"] != "DEAD900" for x in gainers)
+    assert gainers[0]["symbol"] == "GAIN6" and losers[0]["symbol"] == "LOSE6"
+
+
+# =============================================================================
+# T11, T12, T13: PRICE, WHALE & SPIKE ALERT ENGINES
+# =============================================================================
+
+
+@pytest.mark.asyncio
+async def test_t11_price_alert_crossing_below_repeat_hysteresis_and_restart_dedup():
+    cur_price = {"p": "0.0690"}
+
+    def _tokens_fn():
+        rows = _fixture_alpha_tokens()
+        for r in rows:
+            if r["tokenId"] == "tok_strn_bsc":
+                r["price"] = cur_price["p"]
+        return rows
+
+    db, bot, md, engine, _, _ = await _build_ctx(http_client=_make_mock_http_client(tokens_fn=_tokens_fn))
+    await db.upsert_user_alert_settings(USER_EN, price_alert_enabled=True, initialized=True)
+    await db.upsert_user_alert_settings(USER_BN, price_alert_enabled=True, initialized=True)
+
+    # 1. Above crossing (worked example: 0.0690 -> 0.0699 -> 0.0702 fires once on 3rd check!)
+    al_up = await db.create_price_alert(
+        user_id=USER_EN, token_id="tok_strn_bsc", symbol="STRN",
+        direction="above", target_price=Decimal("0.0700"), last_checked_price=Decimal("0.05757"),
+    )
+    # 2. Repeat mode with hysteresis
+    al_rep = await db.create_price_alert(
+        user_id=USER_BN, token_id="tok_strn_bsc", symbol="STRN",
+        direction="above", target_price=Decimal("0.0700"), repeat_mode=True, last_checked_price=Decimal("0.05757"),
+    )
+
+    md._alpha_list_cache = None
+    assert (await engine.check_price_alerts())["fired"] == 0
+    cur_price["p"] = "0.0699"
+    md._alpha_list_cache = None
+    assert (await engine.check_price_alerts())["fired"] == 0
+    cur_price["p"] = "0.0702"
+    md._alpha_list_cache = None
+    assert (await engine.check_price_alerts())["fired"] == 2  # EN one-shot + BN repeat
+
+    # One-shot is now disabled; repeat stays armed=False while price remains above target!
+    assert (await db.get_price_alert(al_up["id"]))["enabled"] is False
+    assert (await db.get_price_alert(al_rep["id"]))["armed"] is False
+    cur_price["p"] = "0.0705"
+    md._alpha_list_cache = None
+    assert (await engine.check_price_alerts())["fired"] == 0  # hysteresis prevents spam!
+
+    # Price drops below hysteresis band (0.0700 * 0.995 = 0.06965) -> re-arms!
+    cur_price["p"] = "0.0690"
+    md._alpha_list_cache = None
+    await engine.check_price_alerts()
+    assert (await db.get_price_alert(al_rep["id"]))["armed"] is True
+
+    # Disable repeat alert before testing isolated below-direction alert
+    await db.update_price_alert(al_rep["id"], enabled=False)
+    cur_price["p"] = "2.10"
+    al_dn = await db.create_price_alert(
+        user_id=USER_EN, token_id="tok_strn_bsc", symbol="STRN",
+        direction="below", target_price=Decimal("2.00"), last_checked_price=Decimal("2.50"),
+    )
+    md._alpha_list_cache = None
+    assert (await engine.check_price_alerts())["fired"] == 0
+    cur_price["p"] = "1.98"
+    md._alpha_list_cache = None
+    assert (await engine.check_price_alerts())["fired"] == 1
+    assert "fell below" in bot.sent_messages[-1]["text"]
+
+    # Restart dedup: re-enabling same alert with same dedup key does NOT double-send!
+    await db.update_price_alert(al_dn["id"], enabled=True, last_checked_price=Decimal("2.05"))
+    md._alpha_list_cache = None
+    assert (await engine.check_price_alerts())["fired"] == 0
+
+
+@pytest.mark.asyncio
+async def test_t12_whale_alert_direction_thresholds_seen_dedup_and_cooldown_summary():
+    # Worked example: p=0.0573, q=500000 => $28,650; m=False => BUY, m=True => SELL
+    tr_buy = classify_agg_trade({"a": 1001, "p": "0.0573", "q": "500000", "m": False, "T": 1765800000000})
+    tr_sell = classify_agg_trade({"a": 1002, "p": "0.0573", "q": "500000", "m": True, "T": 1765800001000})
+    assert tr_buy is not None and tr_buy["side"] == "buy" and tr_buy["value_usd"] == Decimal("28650.0000")
+    assert tr_sell is not None and tr_sell["side"] == "sell"
+
+    trades_batch = {"rows": [{"a": 1001, "p": "0.0573", "q": "500000", "m": False, "T": 1765800000000}]}
+    db, bot, _, engine, _, _ = await _build_ctx(
+        http_client=_make_mock_http_client(agg_trades_fn=lambda req: trades_batch["rows"])
+    )
+    await db.upsert_user_alert_settings(USER_EN, whale_alert_enabled=True, initialized=True)
+    await db.upsert_user_alert_settings(USER_BN, whale_alert_enabled=True, initialized=True)
+
+    # User EN: $10k buy-only; User BN: $50k both
+    await db.create_whale_alert(user_id=USER_EN, token_id="tok_strn_bsc", symbol="STRN", min_amount_usdt=Decimal("10000"), side="buy")
+    await db.create_whale_alert(user_id=USER_BN, token_id="tok_strn_bsc", symbol="STRN", min_amount_usdt=Decimal("50000"), side="both")
+
+    t0 = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
+    res1 = await engine.check_whale_alerts(now_utc=t0)
+    assert res1["fired"] == 1  # ONLY User EN ($10k buy-only) alerted!
+    assert bot.sent_messages[-1]["chat_id"] == USER_EN
+    assert "buy" in bot.sent_messages[-1]["text"]
+
+    # Same aggregate trade id after restart -> deduped (0 fired)!
+    engine._last_agg_id_by_token.clear()
+    assert (await engine.check_whale_alerts(now_utc=t0 + timedelta(seconds=10)))["fired"] == 0
+
+    # Two new big buys inside 5-min cooldown -> buffered (pending_count=2), then 1 summary alert after cooldown!
+    trades_batch["rows"] = [
+        {"a": 1003, "p": "0.0573", "q": "500000", "m": False, "T": 1765800060000},
+        {"a": 1004, "p": "0.0573", "q": "500000", "m": False, "T": 1765800090000},
+    ]
+    assert (await engine.check_whale_alerts(now_utc=t0 + timedelta(minutes=2)))["fired"] == 0
+
+    trades_batch["rows"] = [{"a": 1005, "p": "0.0573", "q": "500000", "m": False, "T": 1765800400000}]
+    res_after = await engine.check_whale_alerts(now_utc=t0 + timedelta(minutes=6))
+    assert res_after["fired"] == 1
+    assert "Plus 2 more big trades" in bot.sent_messages[-1]["text"]
+
+
+@pytest.mark.asyncio
+async def test_t13_spike_alert_both_conditions_direction_cooldown_and_short_history():
+    # Worked example: 0.0500 -> 0.0530 (+6.0%), vol 900k vs median 250k = 3.6x
+    kl = _fixture_klines(count=12, base_vol=250_000.0, latest_complete_vol=250_000.0, current_vol=900_000.0, base_price=0.0500, last_close=0.0530)
+    # Adjust penultimate close to 0.0500 and last close to 0.0530
+    kl[-2][4] = "0.050000"
+    kl[-1][4] = "0.053000"
+    kl[-1][7] = "900000.00"
+    db, bot, _, engine, _, _ = await _build_ctx(http_client=_make_mock_http_client(klines_fn=lambda iv: kl))
+    await db.upsert_user_alert_settings(USER_EN, spike_alert_enabled=True, initialized=True)
+    await db.upsert_user_alert_settings(USER_BN, spike_alert_enabled=True, initialized=True)
+
+    # 1. 5% + 3x up-only -> FIRES
+    await db.create_spike_alert(user_id=USER_EN, token_id="tok_strn_bsc", symbol="STRN", min_percent=Decimal("5"), window_minutes=60, min_volume_multiple=Decimal("3"), direction="up")
+    # 2. 5% + 4x up-only -> DOES NOT FIRE (3.6x < 4x)
+    await db.create_spike_alert(user_id=USER_EN, token_id="tok_strn_bsc", symbol="STRN", min_percent=Decimal("5"), window_minutes=60, min_volume_multiple=Decimal("4"), direction="up")
+    # 3. 5% + 3x down-only -> DOES NOT FIRE (move is up!)
+    await db.create_spike_alert(user_id=USER_BN, token_id="tok_strn_bsc", symbol="STRN", min_percent=Decimal("5"), window_minutes=60, min_volume_multiple=Decimal("3"), direction="down")
+    # 4. 5% + 1x (price-only) -> FIRES
+    await db.create_spike_alert(user_id=USER_BN, token_id="tok_strn_bsc", symbol="STRN", min_percent=Decimal("5"), window_minutes=60, min_volume_multiple=Decimal("1"), direction="both")
+
+    t0 = datetime(2026, 12, 15, 14, 0, tzinfo=timezone.utc)
+    res = await engine.check_spike_alerts(now_utc=t0)
+    assert res["fired"] == 2
+    # Cooldown prevents repeat firing 10 minutes later
+    assert (await engine.check_spike_alerts(now_utc=t0 + timedelta(minutes=10)))["fired"] == 0
+    # Insufficient candle history (<6) returns None honestly
+    assert evaluate_spike_from_klines([]) is None
+
+
+# =============================================================================
+# T14 & T15: DETAILS HONESTY, 20-DAY RETENTION SAFETY, ADMIN CURATION & KILL SWITCHES
+# =============================================================================
+
+
+@pytest.mark.asyncio
+async def test_t14_t15_details_honesty_unlock_math_translation_guard_and_admin_controls():
+    class _FakeGemini:
+        def __init__(self, output: str):
+            self.output = output
+            self.calls = 0
+
+        async def translate_text_bn(self, text: str) -> str:
+            self.calls += 1
+            return self.output
+
+    good_gem = _FakeGemini("Predict হলো একটি বিকেন্দ্রীকৃত মার্কেট যার 160M circulating supply রয়েছে।")
+    db, bot, md, engine, sub_svc, ctx = await _build_ctx(gemini=good_gem)
+
+    # 1. Project BN translation cache + number-altering translation rejected!
+    d1, fb1 = await md.get_project_description_for_lang("predict-token", "Predict has 160M supply.", "bn")
+    assert fb1 is False and "160M" in d1 and good_gem.calls == 1
+    d2, _ = await md.get_project_description_for_lang("predict-token", "Predict has 160M supply.", "bn")
+    assert d2 == d1 and good_gem.calls == 1  # cached!
+    assert verify_translation_preserves_numbers_and_urls("Supply is 160M", "সাপ্লাই হলো 999M") is False
+
+    # 2. Airdrop history survives 20-day event clearing job + missing amount omitted!
+    old_dt = datetime.now(timezone.utc) - timedelta(days=45)
+    air = await db.create_curated_detail(
+        kind="airdrop", symbol="OLDTKN", token_name="Old Token",
+        title_bn="OLDTKN", title_en="OLDTKN", body_json={},
+        source_url="https://www.binance.com/en/support/announcement/123",
+        starts_at=old_dt, published=True, created_by=OWNER_ID,
+    )
+    ev_svc = EventService(db=db, notifier=None)  # type: ignore[arg-type]
+    await ev_svc.run_retention_cleanup()
+    assert await db.get_curated_detail(air["id"]) is not None  # survived 20-day event retention!
+
+    # 3. Upcoming: past dropped automatically, soonest-first, undated last!
+    now_dt = datetime(2026, 12, 15, 18, 0, tzinfo=timezone.utc)
+    await db.create_curated_detail(
+        kind="upcoming", symbol="PAST", token_name="Past", title_bn="Past", title_en="Past",
+        body_json={"type": "TGE"}, source_url="https://www.binance.com/1",
+        starts_at=now_dt - timedelta(hours=2), published=True, created_by=OWNER_ID,
+    )
+    await db.create_curated_detail(
+        kind="upcoming", symbol="SOON", token_name="Soon", title_bn="Soon", title_en="Soon",
+        body_json={"type": "TGE"}, source_url="https://www.binance.com/2",
+        starts_at=now_dt + timedelta(hours=10), published=True, created_by=OWNER_ID,
+    )
+    await db.create_curated_detail(
+        kind="upcoming", symbol="UNDATED", token_name="Undated", title_bn="Undated", title_en="Undated",
+        body_json={"type": "First Listing"}, source_url="https://www.binance.com/3",
+        starts_at=None, published=True, created_by=OWNER_ID,
+    )
+    up_list = await tad._collect_upcoming_entries(db, md, now_utc=now_dt)
+    syms_up = [x["symbol"] for x in up_list]
+    assert "PAST" not in syms_up
+    assert syms_up[0] == "SOON" and syms_up[-1] == "UNDATED"
+
+    # 4. Backers empty state (ZERO invented names!) vs Curated publish requires https:// source URL!
+    u_en = FakeUpdate(user_id=USER_EN, text="/menu")
+    await tad.show_backers_card(u_en, ctx, "tok_strn_bsc")
+    empty_b_txt = u_en.effective_message.replies[-1]["text"]
+    assert "not available yet" in empty_b_txt and "Binance Labs" not in empty_b_txt
+
+    draft_no_url = await db.create_curated_detail(
+        kind="backers", symbol="STRN", token_name="StarNet", title_bn="STRN", title_en="STRN",
+        body_json={"rounds": [{"round": "Seed", "date": "Mar 2026", "amount": "2500000", "lead_investors": ["Fund A"]}]},
+        source_url=None, published=False, created_by=OWNER_ID,
+    )
+    ok_pub, msg_pub = await tad.publish_curated_detail_checked(db, draft_no_url["id"], actor_id=OWNER_ID, publish=True)
+    assert ok_pub is False and "https://" in msg_pub
+
+    await db.update_curated_detail(draft_no_url["id"], source_url="https://www.binance.com/en/support/announcement/seed")
+    ok_pub2, _ = await tad.publish_curated_detail_checked(db, draft_no_url["id"], actor_id=OWNER_ID, publish=True)
+    assert ok_pub2 is True
+    await tad.show_backers_card(u_en, ctx, "tok_strn_bsc")
+    assert "Fund A" in u_en.effective_message.replies[-1]["text"]
+
+    # Unpublish removes card immediately!
+    await tad.publish_curated_detail_checked(db, draft_no_url["id"], actor_id=OWNER_ID, publish=False)
+    await tad.show_backers_card(u_en, ctx, "tok_strn_bsc")
+    assert "Fund A" not in u_en.effective_message.replies[-1]["text"]
+
+    # 5. Unlocks worked math: 10,000,000 * $0.0575744 => ~$575,744 estimated, 6.25% of 160M + past skipped + 24h reminder!
+    future_unlock_dt = now_dt + timedelta(hours=12)
+    cur_un = await db.create_curated_detail(
+        kind="unlocks", symbol="STRN", token_name="StarNet", title_bn="STRN", title_en="STRN",
+        body_json={
+            "unlocks": [
+                {"date": (now_dt - timedelta(days=3)).isoformat(), "amount": "5000000", "allocation": "Old"},
+                {"date": future_unlock_dt.isoformat(), "amount": "10000000", "allocation": "Investors"},
+            ]
+        },
+        source_url="https://www.binance.com/en/support/announcement/unlock",
+        published=True, created_by=OWNER_ID,
+    )
+    await tad.show_unlocks_card(u_en, ctx, "tok_strn_bsc", now_utc=now_dt)
+    un_txt = u_en.effective_message.replies[-1]["text"]
+    assert "6.25%" in un_txt and "estimated" in un_txt and "Investors" in un_txt and "Old" not in un_txt
+
+    # 24h unlock reminder fires once & dedups across restart
+    await db.upsert_unlock_reminder(user_id=USER_EN, curated_id=cur_un["id"], symbol="STRN", unlock_at=future_unlock_dt)
+    assert (await engine.check_unlock_reminders(now_utc=now_dt))["fired"] == 1
+    assert (await engine.check_unlock_reminders(now_utc=now_dt))["fired"] == 0
+
+    # 6. T15: Owner Kill Switch disables Tools without affecting Event sectors; non-admin rejected!
+    with pytest.raises(PermissionError):
+        await sub_svc.set_section_killed("tools", True, actor_id=ADMIN_ID, actor_role="admin")
+    await sub_svc.set_section_killed("tools", True, actor_id=OWNER_ID, actor_role="owner")
+    await tad.show_tools_menu(u_en, ctx)
+    assert "temporarily unavailable" in u_en.effective_message.replies[-1]["text"]
+    await sub_svc.set_section_killed("tools", False, actor_id=OWNER_ID, actor_role="owner")
+
+
+# =============================================================================
+# T16, T17, T18: VERSION/SCHEMA, REPO < 100 FILES, LOAD SANITY (1,000 USERS / 5,000 ALERTS)
+# =============================================================================
+
+
+@pytest.mark.asyncio
+async def test_t16_t17_t18_version_file_cap_and_5000_alerts_load_sanity():
+    assert BOT_VERSION == "2.1.0"
+    sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
+    assert "Schema Version : 2.1.0" in sql[:400]
+    for tbl in (
+        "alpha_tokens", "market_cache", "coingecko_id_map", "user_alert_settings",
+        "price_alerts", "whale_alerts", "whale_seen_trades", "spike_alerts",
+        "unlock_reminders", "alert_deliveries", "details_curated", "provider_key_health",
+    ):
+        assert f"CREATE TABLE IF NOT EXISTS public.{tbl}" in sql
+
+    # T17: Repo file count under 100
+    all_files = [
+        p for p in REPO_ROOT.rglob("*")
+        if p.is_file()
+        and not any(part in (".venv", ".git", ".pytest_cache", "__pycache__") for part in p.parts)
+    ]
+    assert len(all_files) < 100, f"Repo exceeded 100-file cap: {len(all_files)}"
+
+    # T18: Load sanity — 1,000 users / 5,000 Price Alerts complete 1 cycle well inside 60s with ONE Binance call!
+    db, _, md, engine, _, _ = await _build_ctx(premium_enabled=False)
+    for u_idx in range(1000):
+        uid = 500_000 + u_idx
+        await db.upsert_user(uid, f"u{u_idx}")
+        await db.upsert_user_alert_settings(uid, price_alert_enabled=True, initialized=True)
+        for j in range(5):
+            await db.create_price_alert(
+                user_id=uid,
+                token_id="tok_predict",
+                symbol="PREDICT",
+                direction="above",
+                target_price=Decimal(f"{10 + j}.00"),
+                last_checked_price=Decimal("0.70"),
+            )
+
+    t_start = time.monotonic()
+    stats = await engine.check_price_alerts()
+    elapsed = time.monotonic() - t_start
+    assert stats["checked"] == 5000
+    assert stats["fired"] == 0
+    assert md.upstream_calls["alpha_list"] == 1  # ONE shared upstream call for 5,000 alerts!
+    assert elapsed < 10.0  # completes in a fraction of the 60s cadence!
