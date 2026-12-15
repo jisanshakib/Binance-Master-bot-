@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import os
 import re
@@ -650,6 +651,7 @@ async def show_screen(
     prefer_edit: bool = False,
     delete_user_message: bool = True,
     now_utc: datetime | None = None,
+    photo_bytes: bytes | None = None,
 ) -> Any:
     """Single-screen navigation (switchable via SINGLE_SCREEN_ENABLED env kill-switch).
 
@@ -663,17 +665,41 @@ async def show_screen(
     user_id = update.effective_user.id
     error_log = context.bot_data.get("error_log") if hasattr(context, "bot_data") else None
 
-    # Kill-switch: classic multi-message ReplyKeyboard mode (no edit, no delete, no screen tracking)
-    if not is_single_screen_enabled(context):
-        kb = build_reply_keyboard(rows, one_time=one_time)
-        sent_msg = await send_html_reply_safe(
+    async def _send_reply_with_optional_photo(kb_markup: ReplyKeyboardMarkup) -> Any:
+        if photo_bytes and hasattr(update.effective_message, "reply_photo"):
+            cap = text[:1020] + "…" if len(text) > 1024 else text
+            buf = io.BytesIO(photo_bytes)
+            buf.name = "chart.png"
+            try:
+                return await update.effective_message.reply_photo(
+                    photo=buf,
+                    caption=cap,
+                    parse_mode=parse_mode,
+                    reply_markup=kb_markup,
+                )
+            except BadRequest:
+                plain_cap = strip_html_to_plain_text(cap)[:1024]
+                buf2 = io.BytesIO(photo_bytes)
+                buf2.name = "chart.png"
+                return await update.effective_message.reply_photo(
+                    photo=buf2,
+                    caption=plain_cap,
+                    parse_mode=None,
+                    reply_markup=kb_markup,
+                )
+        return await send_html_reply_safe(
             update.effective_message,
             text,
             parse_mode=parse_mode,
-            reply_markup=kb,
+            reply_markup=kb_markup,
             error_log=error_log,
             component="telegram",
         )
+
+    # Kill-switch: classic multi-message ReplyKeyboard mode (no edit, no delete, no screen tracking)
+    if not is_single_screen_enabled(context):
+        kb = build_reply_keyboard(rows, one_time=one_time)
+        sent_msg = await _send_reply_with_optional_photo(kb)
         session = await db.save_user_session(
             user_id,
             screen=screen,
@@ -698,7 +724,7 @@ async def show_screen(
     async with _get_user_screen_lock(user_id):
         # Optional edit-in-place path (only possible when ReplyKeyboard does not change;
         # Telegram editMessageText cannot attach or modify ReplyKeyboardMarkup).
-        if prefer_edit and not is_slash_cmd and not one_time and bot is not None and hasattr(bot, "edit_message_text"):
+        if prefer_edit and not photo_bytes and not is_slash_cmd and not one_time and bot is not None and hasattr(bot, "edit_message_text"):
             prev_session = await _load_raw_user_session(db, user_id, cache)
             prev_mid, prev_sent_at, extra_msgs, prev_screen, prev_rows = _extract_screen_tracking(
                 prev_session
@@ -764,14 +790,7 @@ async def show_screen(
 
         # Standard single-screen transition: send new screen FIRST, persist & atomically fetch previous ID, then delete old
         kb = build_reply_keyboard(rows, one_time=one_time)
-        sent_msg = await send_html_reply_safe(
-            update.effective_message,
-            text,
-            parse_mode=parse_mode,
-            reply_markup=kb,
-            error_log=error_log,
-            component="telegram",
-        )
+        sent_msg = await _send_reply_with_optional_photo(kb)
         new_mid = _extract_sent_message_id(sent_msg)
         new_sent_at = now_dt if new_mid is not None else None
 
