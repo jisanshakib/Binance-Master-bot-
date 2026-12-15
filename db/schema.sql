@@ -1,7 +1,7 @@
 -- ============================================================================
 -- Binance Events Telegram Bot — ONE Complete Database SQL File (db/schema.sql)
 -- ============================================================================
--- Schema Version : 2.0.4
+-- Schema Version : 2.0.5
 -- Last Updated   : 2026-12-15 (baseline 2026-12-13)
 --
 -- WHAT THIS FILE IS (Simple Guide):
@@ -577,7 +577,7 @@ WHERE s_pre.key = 'pre_tge'
   AND lower(d_en.title) NOT LIKE '%booster%';
 
 -- ============================================================================
--- SECTION 5: BME PREMIUM SUBSCRIPTION SYSTEM (v2.0.4 — Idempotent & Live-Safe)
+-- SECTION 5: BME PREMIUM SUBSCRIPTION SYSTEM (v2.0.5 — Idempotent & Live-Safe)
 -- Creates/alters tables BEFORE attaching FKs guarded via information_schema +
 -- pg_constraint DO blocks so both fresh DBs and existing live DBs run cleanly.
 -- ============================================================================

@@ -13,6 +13,8 @@ from bot.handlers.start import (
     show_language_choice,
 )
 from bot.i18n import normalize_lang, t
+from bot.security import resolve_user_role
+from bot.services.subscription import mark_locked_label
 from bot.ui import show_screen
 
 SUBSCRIPTION_CATEGORIES: tuple[tuple[str, str, str, str], ...] = (
@@ -30,13 +32,22 @@ def format_subscription_toggle_button(
 
 
 def _build_settings_rows_and_map(
-    lang: str, notif_on: bool
+    lang: str,
+    notif_on: bool,
+    *,
+    lock_notifications: bool = False,
 ) -> tuple[list[list[str]], dict[str, dict[str, Any]]]:
     notif_state = t(lang, "notif_on") if notif_on else t(lang, "notif_off")
     profile_lbl = t(lang, "btn_profile")
     lang_lbl = t(lang, "btn_change_lang")
-    notif_lbl = t(lang, "btn_toggle_notif", notif_state=notif_state)
-    subs_lbl = t(lang, "btn_notif_subscription")
+    notif_lbl = mark_locked_label(
+        t(lang, "btn_toggle_notif", notif_state=notif_state),
+        is_locked=lock_notifications,
+    )
+    subs_lbl = mark_locked_label(
+        t(lang, "btn_notif_subscription"),
+        is_locked=lock_notifications,
+    )
     about_lbl = t(lang, "btn_about")
     back_lbl = t(lang, "btn_back")
     main_lbl = t(lang, "btn_main_menu")
@@ -61,6 +72,17 @@ def _build_settings_rows_and_map(
     return rows, bmap
 
 
+async def _should_lock_notifications_in_settings(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> bool:
+    sub_svc = context.bot_data.get("subscription_service")
+    if sub_svc is None or not getattr(sub_svc, "premium_enabled", False) or not update.effective_user:
+        return False
+    uid = int(update.effective_user.id)
+    role = await resolve_user_role(context, uid, update=update)
+    return not await sub_svc.has_feature_access(uid, "notifications", role=role)
+
+
 async def show_settings(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
@@ -71,7 +93,8 @@ async def show_settings(
     lang = normalize_lang(user["language"])
     notif_on = bool(user.get("notifications_on", True))
     notif_state = t(lang, "notif_on") if notif_on else t(lang, "notif_off")
-    rows, bmap = _build_settings_rows_and_map(lang, notif_on)
+    lock_notif = await _should_lock_notifications_in_settings(update, context)
+    rows, bmap = _build_settings_rows_and_map(lang, notif_on, lock_notifications=lock_notif)
     await show_screen(
         update,
         context,
@@ -99,7 +122,8 @@ async def toggle_notifications(
         cache.set_user(update.effective_user.id, updated)
     lang = normalize_lang(updated.get("language"))
     notif_state = t(lang, "notif_on") if new_val else t(lang, "notif_off")
-    rows, bmap = _build_settings_rows_and_map(lang, new_val)
+    lock_notif = await _should_lock_notifications_in_settings(update, context)
+    rows, bmap = _build_settings_rows_and_map(lang, new_val, lock_notifications=lock_notif)
     await show_screen(
         update,
         context,
@@ -143,13 +167,22 @@ async def show_notification_subscriptions(
     lang = normalize_lang(user["language"])
     visible_keys = await _get_visible_category_keys(context)
 
+    sub_svc = context.bot_data.get("subscription_service")
+    uid = int(update.effective_user.id)
+    role = await resolve_user_role(context, uid, update=update)
+    prem_on = sub_svc is not None and getattr(sub_svc, "premium_enabled", False)
+
     rows: list[list[str]] = []
     bmap: dict[str, dict[str, Any]] = {}
     for cat_key, col_name, icon, disp_name in SUBSCRIPTION_CATEGORIES:
         if cat_key not in visible_keys:
             continue
         enabled = bool(user.get(col_name, True))
-        btn_lbl = format_subscription_toggle_button(icon, disp_name, enabled)
+        cat_locked = prem_on and not await sub_svc.has_feature_access(uid, cat_key, role=role)
+        btn_lbl = mark_locked_label(
+            format_subscription_toggle_button(icon, disp_name, enabled),
+            is_locked=cat_locked,
+        )
         rows.append([btn_lbl])
         bmap[btn_lbl] = {
             "action": "settings_sub_toggle",
@@ -159,8 +192,12 @@ async def show_notification_subscriptions(
     # Separate independent Alpha Claim Alert toggle (v1.9.0) — hidden if Binance Alpha category is hidden
     if "binance_alpha" in visible_keys:
         alpha_claim_on = bool(user.get("sub_alpha_claim", True))
-        alpha_claim_lbl = format_subscription_toggle_button(
-            "🎁", t(lang, "alpha_claim_sub_label"), alpha_claim_on
+        alpha_locked = prem_on and not await sub_svc.has_feature_access(uid, "alpha_points", role=role)
+        alpha_claim_lbl = mark_locked_label(
+            format_subscription_toggle_button(
+                "🎁", t(lang, "alpha_claim_sub_label"), alpha_claim_on
+            ),
+            is_locked=alpha_locked,
         )
         rows.append([alpha_claim_lbl])
         bmap[alpha_claim_lbl] = {"action": "settings_alpha_claim_toggle"}

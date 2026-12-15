@@ -1023,11 +1023,11 @@ async def test_public_typed_label_and_demoted_admin_strictly_blocked() -> None:
 
 def test_schema_sql_category_visibility_idempotent_and_version_bumped() -> None:
     """Verify db/schema.sql has idempotent categories.is_visible + notifications_log.suppressed without resetting visibility on upsert."""
-    assert BOT_VERSION == "2.0.4"
-    assert HealthState().build_payload()["version"] == "2.0.4"
+    assert BOT_VERSION == "2.0.5"
+    assert HealthState().build_payload()["version"] == "2.0.5"
 
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 2.0.4" in raw_sql
+    assert "Schema Version : 2.0.5" in raw_sql
     assert re.search(
         r"ALTER\s+TABLE\s+public\.categories\s+ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+is_visible\s+boolean\s+NOT\s+NULL\s+DEFAULT\s+true",
         raw_sql,
@@ -1834,10 +1834,10 @@ async def test_9_10_11_12_user_msg_delete_protected_notifs_48h_failure_calculato
     assert bot.deleted_messages == []
 
     # Version 1.21.0 & single db/schema.sql check
-    assert BOT_VERSION == "2.0.4"
-    assert HealthState().build_payload()["version"] == "2.0.4"
+    assert BOT_VERSION == "2.0.5"
+    assert HealthState().build_payload()["version"] == "2.0.5"
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 2.0.4" in raw_sql[:400]
+    assert "Schema Version : 2.0.5" in raw_sql[:400]
     assert "'pending_review'" in raw_sql
     assert "idx_events_needs_review_subcat_created" in raw_sql
     assert "flagged before reason tracking" in raw_sql
@@ -2750,10 +2750,10 @@ async def test_restart_persistence_rapid_taps_zero_orphans_and_rate_limit_cleanu
 
 
 def test_version_1110_and_single_schema_sql_retention_and_screen_columns() -> None:
-    assert BOT_VERSION == "2.0.4"
-    assert HealthState().build_payload()["version"] == "2.0.4"
+    assert BOT_VERSION == "2.0.5"
+    assert HealthState().build_payload()["version"] == "2.0.5"
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 2.0.4" in raw_sql[:400]
+    assert "Schema Version : 2.0.5" in raw_sql[:400]
     assert "CREATE TABLE IF NOT EXISTS public.event_retention_tombstones" in raw_sql
     assert "screen_message_id bigint" in raw_sql
     assert "screen_message_sent_at timestamptz" in raw_sql
@@ -3654,12 +3654,12 @@ async def test_v1190_running_to_ended_kept_visible_20_days_then_cleared_and_tomb
 
 
 def test_v1190_version_and_single_schema_sql() -> None:
-    assert BOT_VERSION == "2.0.4"
-    assert HealthState().build_payload()["version"] == "2.0.4"
+    assert BOT_VERSION == "2.0.5"
+    assert HealthState().build_payload()["version"] == "2.0.5"
     sql_files = list((REPO_ROOT / "db").glob("*.sql"))
     assert len(sql_files) == 1 and sql_files[0].name == "schema.sql"
     raw_sql = sql_files[0].read_text(encoding="utf-8")
-    assert "Schema Version : 2.0.4" in raw_sql[:400]
+    assert "Schema Version : 2.0.5" in raw_sql[:400]
 
 
 @pytest.mark.asyncio

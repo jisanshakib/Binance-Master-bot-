@@ -255,7 +255,7 @@ async def _seed_all_event_types(db: InMemoryDatabase) -> dict[str, dict[str, Any
 # 1. Exact 10-Feature Catalog, Schema v2.0.3 & Template Lock Verification
 # =====================================================================
 def test_v203_catalog_schema_and_locked_templates() -> None:
-    assert BOT_VERSION == "2.0.4"
+    assert BOT_VERSION == "2.0.5"
     assert len(CONTROLLED_FEATURES) == 10
     assert CONTROLLED_FEATURE_KEYS == (
         "spot_tournament",
@@ -271,7 +271,7 @@ def test_v203_catalog_schema_and_locked_templates() -> None:
     )
 
     sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 2.0.4" in sql[:400]
+    assert "Schema Version : 2.0.5" in sql[:400]
     assert "'feature_toggle'" in sql
     for key in CONTROLLED_FEATURE_KEYS:
         assert f"'{key}'" in sql
@@ -280,7 +280,7 @@ def test_v203_catalog_schema_and_locked_templates() -> None:
     assert "feature-control-card" in html
     assert "feature-toggle-sheet" in html
     assert "/api/webapp/admin/features/toggle" in html
-    assert "BME WebApp v2.0.4" in html
+    assert "BME WebApp v2.0.5" in html
 
     # Verify locked BN & EN templates for ALL 10 features
     for key in CONTROLLED_FEATURE_KEYS:
@@ -464,102 +464,162 @@ async def test_v203_bot_menu_visibility_and_server_gating_all_10_features(lang: 
     events = await _seed_all_event_types(db)
     uid = USER_BN if lang == "bn" else USER_EN
 
-    # Baseline: ALL features Premium -> exact 2-button locked menu!
+    # Baseline: ALL features Premium -> ALL buttons visible on Home, Premium ones marked 🔒!
     upd0 = FakeUpdate(user_id=uid, username="u", text="/menu")
     await start_handlers.menu_command(upd0, ctx)
     sess0 = await db.get_user_session(uid)
     assert sess0["screen"] == "nonpremium_menu"
-    assert len(sess0["keyboard_rows"]) == 2
+    labels0 = [b for row in sess0["keyboard_rows"] for b in row]
+    assert any("🏦" in l and "🔒" in l for l in labels0)
+    assert any("🌐" in l and "🔒" in l for l in labels0)
+    assert any("⚡" in l and "🔒" in l for l in labels0)
+    assert any(t(lang, "btn_reward_calculator") in l and "🔒" in l for l in labels0)
 
-    # 1. Spot Tournament toggle Free -> Binance Internal appears; Web3/Alpha/Calculator stay hidden!
+    # Tapping locked Binance Internal -> blocked server-side, prompt + inline WebApp button, ZERO event leak!
+    locked_internal_btn = next(l for l in labels0 if "🏦" in l)
+    upd_blk = FakeUpdate(user_id=uid, username="u", text=locked_internal_btn)
+    await start_handlers.dispatch_text_message(upd_blk, ctx)
+    assert (await db.get_user_session(uid))["screen"] == "nonpremium_menu"
+    assert not any("Spot Tournament S99" in r["text"] or "স্পট টুর্নামেন্ট S99" in r["text"] for r in upd_blk.effective_message.replies)
+    assert any(
+        getattr(r.get("reply_markup"), "inline_keyboard", None)
+        and r["reply_markup"].inline_keyboard[0][0].web_app.url == WEBAPP_URL
+        for r in upd_blk.effective_message.replies
+    )
+
+    # 1. Spot Tournament toggle Free -> Binance Internal loses 🔒 immediately; Web3/Alpha/Calculator KEEP 🔒!
     await sub_svc.toggle_feature_access("spot_tournament", True, actor_id=OWNER_ID, actor_role="owner", confirmed=True, cache=cache)
     upd1 = FakeUpdate(user_id=uid, username="u", text="/menu")
     await start_handlers.menu_command(upd1, ctx)
     sess1 = await db.get_user_session(uid)
     labels1 = [b for row in sess1["keyboard_rows"] for b in row]
-    internal_btn = next(lbl for lbl, act in sess1["button_map"].items() if act.get("action") == "cat")
-    assert "🏦" in internal_btn
-    assert not any("🌐" in l for l in labels1)
-    assert not any("⚡" in l for l in labels1)
-    assert t(lang, "btn_reward_calculator") not in labels1
+    internal_btn = next(l for l in labels1 if "🏦" in l)
+    assert "🔒" not in internal_btn
+    assert any("🌐" in l and "🔒" in l for l in labels1)
+    assert any("⚡" in l and "🔒" in l for l in labels1)
+    assert f"{t(lang, 'btn_reward_calculator')} 🔒" in labels1
 
     # Enter Spot -> Subcategory -> Spot Event Detail:
-    # Because join_guides=False & calculators=False, NEITHER Join Guide nor Reward Calculator button appears!
+    # Because join_guides=False & calculators=False, BOTH buttons ARE visible AND marked 🔒!
     await tap_button(uid, internal_btn, ctx)
     sess_cat = await db.get_user_session(uid)
     spot_sub_btn = next(lbl for lbl, act in sess_cat["button_map"].items() if act.get("action") == "sub")
+    assert "🔒" not in spot_sub_btn
     await tap_button(uid, spot_sub_btn, ctx)
     sess_sub = await db.get_user_session(uid)
     ev_btn = next(lbl for lbl, act in sess_sub["button_map"].items() if act.get("action") == "ev")
     await tap_button(uid, ev_btn, ctx)
     sess_det = await db.get_user_session(uid)
     det_labels = [b for row in sess_det["keyboard_rows"] for b in row]
-    assert t(lang, "btn_how_to_join_guide") not in det_labels
-    assert t(lang, "btn_reward_calculator") not in det_labels
+    assert f"{t(lang, 'btn_how_to_join_guide')} 🔒" in det_labels
+    assert f"{t(lang, 'btn_reward_calculator')} 🔒" in det_labels
 
-    # 2. Unlock join_guides + calculators -> BOTH buttons now appear on event detail & Calculator appears on Home!
+    # Tapping locked Join Guide on event detail -> blocked server-side, ZERO guide leak!
+    upd_glk = FakeUpdate(user_id=uid, username="u", text=f"{t(lang, 'btn_how_to_join_guide')} 🔒")
+    await start_handlers.dispatch_text_message(upd_glk, ctx)
+    assert (await db.get_user_session(uid))["screen"] == "nonpremium_menu"
+    assert any("🔒" in r["text"] for r in upd_glk.effective_message.replies)
+    assert not any("Step 1: Register" in r["text"] or "ধাপ ১" in r["text"] for r in upd_glk.effective_message.replies)
+
+    # 2. Unlock join_guides + calculators -> BOTH buttons immediately lose 🔒!
     await sub_svc.toggle_feature_access("join_guides", True, actor_id=OWNER_ID, actor_role="owner", confirmed=True, cache=cache)
     await sub_svc.toggle_feature_access("calculators", True, actor_id=OWNER_ID, actor_role="owner", confirmed=True, cache=cache)
-    await tap_button(uid, t(lang, "btn_refresh"), ctx)
+    await tap_button(uid, internal_btn, ctx)
+    await tap_button(uid, spot_sub_btn, ctx)
+    await tap_button(uid, ev_btn, ctx)
     sess_det2 = await db.get_user_session(uid)
     det_labels2 = [b for row in sess_det2["keyboard_rows"] for b in row]
     assert t(lang, "btn_how_to_join_guide") in det_labels2
     assert t(lang, "btn_reward_calculator") in det_labels2
+    assert not any("🔒" in l for l in det_labels2)
 
     # Tapping Join Guide succeeds when join_guides=True (returns friendly join guide text!)
     guide_reply = await tap_button(uid, t(lang, "btn_how_to_join_guide"), ctx)
     assert (await db.get_user_session(uid))["screen"] == "event_detail"
     assert ("Spot Tournament S99" in guide_reply["text"]) or ("স্পট টুর্নামেন্ট S99" in guide_reply["text"])
 
-    # Now LOCK join_guides -> direct stale tap is blocked server-side!
+    # Now LOCK join_guides -> direct stale unlocked tap is blocked server-side!
     await sub_svc.toggle_feature_access("join_guides", False, actor_id=OWNER_ID, actor_role="owner", confirmed=True, cache=cache)
     await tap_button(uid, t(lang, "btn_how_to_join_guide"), ctx)
     assert (await db.get_user_session(uid))["screen"] == "nonpremium_menu"
 
-    # 3. Granular Web3 gating: unlock ONLY web3_defi (keep web3_booster & web3_pre_tge locked)
+    # 3. Granular Web3 visible-locked: unlock ONLY web3_defi -> ALL 3 subcats visible, DeFi normal, Booster & Pre-TGE 🔒!
     await sub_svc.toggle_feature_access("web3_defi", True, actor_id=ADMIN_ID, actor_role="admin", confirmed=True, cache=cache)
     upd_w3 = FakeUpdate(user_id=uid, username="u", text="/menu")
     await start_handlers.menu_command(upd_w3, ctx)
     sess_m = await db.get_user_session(uid)
     web3_btn = next(lbl for lbl, act in sess_m["button_map"].items() if "🌐" in lbl)
+    assert "🔒" not in web3_btn
     await tap_button(uid, web3_btn, ctx)
     sess_w3 = await db.get_user_session(uid)
     w3_subs = [lbl for lbl, act in sess_w3["button_map"].items() if act.get("action") == "sub"]
-    assert len(w3_subs) == 1 and "DeFi" in w3_subs[0]
+    assert len(w3_subs) == 3
+    unlocked_w3 = [s for s in w3_subs if "🔒" not in s]
+    locked_w3 = [s for s in w3_subs if "🔒" in s]
+    assert len(unlocked_w3) == 1 and "DeFi" in unlocked_w3[0]
+    assert len(locked_w3) == 2
 
-    # Unlock web3_booster & web3_pre_tge one by one -> appear in Web3 category immediately!
+    # Tapping a locked Web3 subcategory (Booster 🔒) -> blocked server-side, ZERO Booster event leak!
+    upd_blk_b = FakeUpdate(user_id=uid, username="u", text=locked_w3[0])
+    await start_handlers.dispatch_text_message(upd_blk_b, ctx)
+    assert (await db.get_user_session(uid))["screen"] == "nonpremium_menu"
+    assert not any("Booster Quest W1" in r["text"] or "বুস্টার কোয়েস্ট W1" in r["text"] for r in upd_blk_b.effective_message.replies)
+
+    # Unlock web3_booster & web3_pre_tge -> locks disappear immediately!
     await sub_svc.toggle_feature_access("web3_booster", True, actor_id=ADMIN_ID, actor_role="admin", confirmed=True, cache=cache)
-    await tap_button(uid, t(lang, "btn_main_menu"), ctx)
-    sess_m2 = await db.get_user_session(uid)
-    await tap_button(uid, next(l for l in sess_m2["button_map"] if "🌐" in l), ctx)
-    assert len([a for a in (await db.get_user_session(uid))["button_map"].values() if a.get("action") == "sub"]) == 2
-
     await sub_svc.toggle_feature_access("web3_pre_tge", True, actor_id=ADMIN_ID, actor_role="admin", confirmed=True, cache=cache)
-    await tap_button(uid, t(lang, "btn_main_menu"), ctx)
-    sess_m3 = await db.get_user_session(uid)
-    await tap_button(uid, next(l for l in sess_m3["button_map"] if "🌐" in l), ctx)
-    assert len([a for a in (await db.get_user_session(uid))["button_map"].values() if a.get("action") == "sub"]) == 3
+    await tap_button(uid, web3_btn, ctx)
+    w3_subs_all_free = [lbl for lbl, act in (await db.get_user_session(uid))["button_map"].items() if act.get("action") == "sub"]
+    assert len(w3_subs_all_free) == 3 and not any("🔒" in s for s in w3_subs_all_free)
 
-    # 4. Granular Alpha gating: unlock ONLY alpha_points -> Alpha shows ONLY Alpha Points; unlock alpha_trading -> shows both!
+    # 4. Granular Alpha visible-locked: unlock ONLY alpha_points -> Alpha shows BOTH subcats (Points normal, Trading 🔒)!
     await sub_svc.toggle_feature_access("alpha_points", True, actor_id=OWNER_ID, actor_role="owner", confirmed=True, cache=cache)
     await tap_button(uid, t(lang, "btn_main_menu"), ctx)
     sess_ma = await db.get_user_session(uid)
-    await tap_button(uid, next(l for l in sess_ma["button_map"] if "⚡" in l), ctx)
-    assert len([a for a in (await db.get_user_session(uid))["button_map"].values() if a.get("action") == "sub"]) == 1
+    alpha_btn = next(l for l in sess_ma["button_map"] if "⚡" in l)
+    assert "🔒" not in alpha_btn
+    await tap_button(uid, alpha_btn, ctx)
+    a_subs = [lbl for lbl, act in (await db.get_user_session(uid))["button_map"].items() if act.get("action") == "sub"]
+    assert len(a_subs) == 2
+    assert len([s for s in a_subs if "🔒" not in s]) == 1
+    assert len([s for s in a_subs if "🔒" in s]) == 1
 
     await sub_svc.toggle_feature_access("alpha_trading", True, actor_id=OWNER_ID, actor_role="owner", confirmed=True, cache=cache)
     await tap_button(uid, t(lang, "btn_main_menu"), ctx)
     sess_ma2 = await db.get_user_session(uid)
     await tap_button(uid, next(l for l in sess_ma2["button_map"] if "⚡" in l), ctx)
-    assert len([a for a in (await db.get_user_session(uid))["button_map"].values() if a.get("action") == "sub"]) == 2
+    a_subs2 = [lbl for lbl, act in (await db.get_user_session(uid))["button_map"].items() if act.get("action") == "sub"]
+    assert len(a_subs2) == 2 and not any("🔒" in s for s in a_subs2)
 
-    # 5. Notification features free -> Settings button appears on non-premium home menu!
-    await sub_svc.toggle_feature_access("leaderboard_notifications", True, actor_id=OWNER_ID, actor_role="owner", confirmed=True, cache=cache)
+    # 5. Settings visible-locked: open Settings BEFORE unlocking notifications -> Notification buttons carry 🔒 & block on tap!
     await tap_button(uid, t(lang, "btn_main_menu"), ctx)
-    sess_mn = await db.get_user_session(uid)
-    assert t(lang, "btn_settings") in [b for row in sess_mn["keyboard_rows"] for b in row]
     await tap_button(uid, t(lang, "btn_settings"), ctx)
-    assert (await db.get_user_session(uid))["screen"] == "settings"
+    sess_set_lk = await db.get_user_session(uid)
+    assert sess_set_lk["screen"] == "settings"
+    notif_btn_lk = next(lbl for lbl, act in sess_set_lk["button_map"].items() if act.get("action") == "settings_toggle_notif")
+    subs_btn_lk = next(lbl for lbl, act in sess_set_lk["button_map"].items() if act.get("action") == "settings_subs")
+    assert "🔒" in notif_btn_lk and "🔒" in subs_btn_lk
+    await tap_button(uid, notif_btn_lk, ctx)
+    assert (await db.get_user_session(uid))["screen"] == "nonpremium_menu"
+
+    # Unlock leaderboard_notifications -> Settings notification buttons lose 🔒 immediately!
+    await sub_svc.toggle_feature_access("leaderboard_notifications", True, actor_id=OWNER_ID, actor_role="owner", confirmed=True, cache=cache)
+    await tap_button(uid, t(lang, "btn_settings"), ctx)
+    sess_set_free = await db.get_user_session(uid)
+    notif_btn_free = next(lbl for lbl, act in sess_set_free["button_map"].items() if act.get("action") == "settings_toggle_notif")
+    subs_btn_free = next(lbl for lbl, act in sess_set_free["button_map"].items() if act.get("action") == "settings_subs")
+    assert "🔒" not in notif_btn_free and "🔒" not in subs_btn_free
+
+    # 6. Active Premium user sees ZERO 🔒 markers on Home, Category, Event Detail & Settings!
+    upd_p = FakeUpdate(user_id=USER_PREM, username="prem_vip", text="/menu")
+    await start_handlers.menu_command(upd_p, ctx)
+    sess_p = await db.get_user_session(USER_PREM)
+    assert sess_p["screen"] == "main_menu"
+    assert not any("🔒" in b for row in sess_p["keyboard_rows"] for b in row)
+    await tap_button(USER_PREM, t("en", "btn_settings"), ctx)
+    sess_p_set = await db.get_user_session(USER_PREM)
+    assert sess_p_set["screen"] == "settings"
+    assert not any("🔒" in b for row in sess_p_set["keyboard_rows"] for b in row)
     _ = events
 
 

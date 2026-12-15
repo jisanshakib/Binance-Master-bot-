@@ -288,6 +288,95 @@ def render_feature_toggle_broadcast(
     return text, None
 
 
+LOCK_MARKER = "🔒"
+
+
+def mark_locked_label(label: str, is_locked: bool) -> str:
+    """Append 🔒 marker beside a ReplyKeyboard button label when locked (free stays normal)."""
+    clean = str(label or "")
+    if not is_locked:
+        return clean
+    if LOCK_MARKER in clean:
+        return clean
+    return f"{clean} {LOCK_MARKER}"
+
+
+_CATEGORY_DISPLAY_META: dict[str, tuple[str, str, str, str]] = {
+    "binance_internal": (
+        "Binance Internal",
+        "বাইন্যান্স ইন্টারনাল",
+        "• Spot Trading Tournaments, full rank tables & proportional pool breakdown",
+        "• স্পট ট্রেডিং টুর্নামেন্ট, সম্পূর্ণ র‍্যাংক টেবিল ও রিওয়ার্ড হিসাব",
+    ),
+    "binance_web3": (
+        "Binance Web3",
+        "বাইন্যান্স Web3",
+        "• Web3 DeFi vaults, Booster campaigns & Pre-TGE events",
+        "• Web3 DeFi ভল্ট, বুস্টার ক্যাম্পেইন ও Pre-TGE ইভেন্ট",
+    ),
+    "binance_alpha": (
+        "Binance Alpha",
+        "বাইন্যান্স আলফা",
+        "• Alpha Points drops, live thresholds & Alpha Trading competitions",
+        "• আলফা পয়েন্টস ড্রপ, লাইভ থ্রেশহোল্ড ও আলফা ট্রেডিং কম্পিটিশন",
+    ),
+    "notifications": (
+        "Live Notifications",
+        "লাইভ নোটিফিকেশন",
+        "• Instant new event & Spot leaderboard alerts directly in Telegram",
+        "• নতুন ইভেন্ট ও স্পট লিডারবোর্ড আপডেটের তাৎক্ষণিক অ্যালার্ট",
+    ),
+    "live_data": (
+        "Live Leaderboard",
+        "লাইভ লিডারবোর্ড",
+        "• Live Spot Tournament Top-10 leaderboard & pool volume updates",
+        "• লাইভ স্পট টুর্নামেন্ট টপ-১০ লিডারবোর্ড ও পুল আপডেট",
+    ),
+}
+
+
+def render_locked_feature_prompt(
+    feature_key: str | None,
+    lang: str,
+    *,
+    webapp_url: str = "",
+) -> tuple[str, InlineKeyboardMarkup | None]:
+    """Render BN/EN Premium prompt + inline WebApp button when a non-premium user taps a locked button."""
+    norm = normalize_lang(lang)
+    fk = str(feature_key or "").strip()
+    spec = CONTROLLED_FEATURE_MAP.get(fk)
+    if spec is not None:
+        fname = spec["name_bn"] if norm == "bn" else spec["name_en"]
+        benefits = spec["benefits_bn"] if norm == "bn" else spec["benefits_en"]
+    elif fk in _CATEGORY_DISPLAY_META:
+        en_n, bn_n, en_b, bn_b = _CATEGORY_DISPLAY_META[fk]
+        fname = bn_n if norm == "bn" else en_n
+        benefits = bn_b if norm == "bn" else en_b
+    else:
+        fname = "BME প্রিমিয়াম" if norm == "bn" else "BME Premium"
+        benefits = (
+            "• সব বাইন্যান্স ইভেন্ট, লাইভ লিডারবোর্ড, ক্যালকুলেটর ও তাৎক্ষণিক অ্যালার্ট"
+            if norm == "bn"
+            else "• All Binance events, live leaderboards, calculators & instant alerts"
+        )
+
+    if norm == "bn":
+        text = (
+            f"🔒 <b>প্রিমিয়াম ফিচার লক করা — {escape(fname)}</b>\n\n"
+            f"{escape(benefits)}\n\n"
+            f"👑 এই ফিচারটি আনলক করতে <b>BME Premium</b> চালু করুন — নিচের বাটনে ট্যাপ করুন।"
+        )
+        btn_lbl = "⚡ প্রিমিয়াম আনলক করুন"
+    else:
+        text = (
+            f"🔒 <b>Premium Feature Locked — {escape(fname)}</b>\n\n"
+            f"{escape(benefits)}\n\n"
+            f"👑 Upgrade to <b>BME Premium</b> to unlock instant access — tap below."
+        )
+        btn_lbl = "⚡ Unlock BME Premium"
+    return text, build_webapp_inline_markup(btn_lbl, webapp_url)
+
+
 def normalize_evm_address(raw: str) -> str | None:
     s = (raw or "").strip()
     if not ETH_ADDR_RE.match(s):

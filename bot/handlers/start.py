@@ -30,6 +30,8 @@ from bot.services.subscription import (
     build_webapp_inline_markup,
     compute_days_left,
     is_feature_free_in_flags,
+    mark_locked_label,
+    render_locked_feature_prompt,
 )
 from bot.ui import (
     load_user_session,
@@ -355,19 +357,22 @@ async def build_dynamic_nonpremium_menu_layout(
     sub_svc: Any | None = None,
     cache: Any | None = None,
 ) -> tuple[list[list[str]], dict[str, dict[str, Any]]]:
-    """Build non-premium ReplyKeyboard: exact 2 buttons when all features are Premium,
-    plus any individually unlocked Free categories / Reward Calculator / Settings buttons.
+    """Build visible-locked non-premium ReplyKeyboard (v2.0.5):
+    - Shows ALL visible categories, Reward Calculator, Settings, Premium Benefits & Profile.
+    - Every Premium (locked) feature is marked with 🔒 beside its button label (BN & EN).
+    - Every Free (unlocked) feature appears normal with NO lock marker.
+    - All locked buttons are still strictly server-side gated on tap (zero data leak).
     """
     norm = normalize_lang(lang)
-    base_rows, base_bmap = build_nonpremium_menu_layout(norm)
-    if sub_svc is None or not hasattr(sub_svc, "get_feature_flags"):
-        return base_rows, base_bmap
-
-    flags = await sub_svc.get_feature_flags()
+    flags: dict[str, bool] = (
+        await sub_svc.get_feature_flags()
+        if sub_svc is not None and hasattr(sub_svc, "get_feature_flags")
+        else {}
+    )
     rows: list[list[str]] = []
     bmap: dict[str, dict[str, Any]] = {}
 
-    # 1. Unlocked visible categories (only if at least one feature inside that category is Free)
+    # 1. ALL visible categories (locked ones marked 🔒, free ones normal)
     categories: list[dict[str, Any]] | None = None
     if cache is not None:
         hit, cached = cache.get_categories()
@@ -382,35 +387,34 @@ async def build_dynamic_nonpremium_menu_layout(
         if not cat.get("is_visible", True):
             continue
         cat_key = str(cat.get("key") or "")
-        if not is_feature_free_in_flags(flags, cat_key):
-            continue
+        is_free = is_feature_free_in_flags(flags, cat_key)
         name = cat["name_bn"] if norm == "bn" else cat["name_en"]
         icon = {
             "binance_internal": "🏦",
             "binance_web3": "🌐",
             "binance_alpha": "⚡",
         }.get(cat_key, "📂")
-        label = f"{icon} {name}"
+        label = mark_locked_label(f"{icon} {name}", is_locked=not is_free)
         rows.append([label])
         bmap[label] = {"action": "cat", "category_id": int(cat["id"])}
 
-    # 2. Reward Calculator button when 'calculators' is Free
-    if is_feature_free_in_flags(flags, "calculators"):
-        calc_lbl = t(norm, "btn_reward_calculator")
-        rows.append([calc_lbl])
-        bmap[calc_lbl] = {"action": "calc_home", "page": 0}
+    # 2. Reward Calculator (marked 🔒 if Premium, normal if Free)
+    calc_free = is_feature_free_in_flags(flags, "calculators")
+    calc_lbl = mark_locked_label(t(norm, "btn_reward_calculator"), is_locked=not calc_free)
+    rows.append([calc_lbl])
+    bmap[calc_lbl] = {"action": "calc_home", "page": 0}
 
-    # 3. Settings button when either notification feature is Free
-    if is_feature_free_in_flags(flags, "notifications"):
-        settings_lbl = t(norm, "btn_settings")
-        rows.append([settings_lbl])
-        bmap[settings_lbl] = {"action": "settings_open"}
+    # 3. Settings (always accessible for Language/Profile/About; notification rows inside carry 🔒 if locked)
+    settings_lbl = t(norm, "btn_settings")
+    rows.append([settings_lbl])
+    bmap[settings_lbl] = {"action": "settings_open"}
 
-    if not rows:
-        return base_rows, base_bmap
-
-    rows.extend(base_rows)
-    bmap.update(base_bmap)
+    # 4. Direct Premium Benefits + Profile shortcuts
+    benefits_lbl = t(norm, "btn_view_premium_benefits")
+    profile_lbl = t(norm, "btn_profile")
+    rows.append([benefits_lbl, profile_lbl])
+    bmap[benefits_lbl] = {"action": "nonprem_benefits"}
+    bmap[profile_lbl] = {"action": "profile_open"}
     return rows, bmap
 
 
@@ -546,10 +550,9 @@ async def show_nonpremium_menu(
     prefix_note: str | None = None,
     show_benefits_prompt: bool = False,
     is_gate_denial: bool = False,
+    feature_key: str | None = None,
 ) -> None:
-    """Show the non-premium menu: exact 2 buttons when all features are Premium,
-    or dynamically includes any individually toggled Free features + Benefits & Profile.
-    """
+    """Show visible-locked non-premium Home menu (all buttons visible; premium marked 🔒)."""
     norm = normalize_lang(lang)
     db = context.bot_data.get("db")
     cache = context.bot_data.get("cache")
@@ -570,7 +573,13 @@ async def show_nonpremium_menu(
         lang=norm,
     )
     if show_benefits_prompt:
-        await send_premium_prompt(update, context, norm, is_gate_denial=is_gate_denial)
+        await send_premium_prompt(
+            update,
+            context,
+            norm,
+            is_gate_denial=is_gate_denial,
+            feature_key=feature_key,
+        )
 
 
 async def show_profile(
@@ -640,14 +649,18 @@ async def send_premium_prompt(
     lang: str,
     *,
     is_gate_denial: bool = False,
+    feature_key: str | None = None,
 ) -> None:
     """Send persuasive BN/EN Premium prompt with inline WebApp button (sole approved inline exception)."""
     if not update.effective_message or not update.effective_user:
         return
     norm = normalize_lang(lang)
     webapp_url = _get_webapp_url(context)
-    text = t(norm, "premium_gate_denied" if is_gate_denial else "premium_pitch_message")
-    markup = build_webapp_inline_markup(t(norm, "btn_open_premium_webapp"), webapp_url)
+    if is_gate_denial:
+        text, markup = render_locked_feature_prompt(feature_key, norm, webapp_url=webapp_url)
+    else:
+        text = t(norm, "premium_pitch_message")
+        markup = build_webapp_inline_markup(t(norm, "btn_open_premium_webapp"), webapp_url)
     sent = await update.effective_message.reply_text(
         text,
         parse_mode=ParseMode.HTML,
@@ -664,7 +677,7 @@ async def check_premium_access_or_prompt(
     *,
     role: str = "public",
 ) -> bool:
-    """Strict server-side feature gate; replaces stale menu with 2-button non-premium menu + WebApp prompt."""
+    """Strict server-side feature gate; refreshes visible-locked menu + sends locked prompt & WebApp button."""
     sub_svc = context.bot_data.get("subscription_service")
     if sub_svc is None or not getattr(sub_svc, "premium_enabled", False):
         return True
@@ -678,7 +691,12 @@ async def check_premium_access_or_prompt(
     user = await get_cached_user(context, user_id)
     lang = normalize_lang((user or {}).get("language") or "en")
     await show_nonpremium_menu(
-        update, context, lang, show_benefits_prompt=True, is_gate_denial=True
+        update,
+        context,
+        lang,
+        show_benefits_prompt=True,
+        is_gate_denial=True,
+        feature_key=feature_key,
     )
     return False
 
@@ -1088,46 +1106,36 @@ async def _execute_mapped_action(
             update, context, str(action_obj["event_id"])
         )
         return
-    if act in (
-        "settings_open",
-        "settings_toggle_notif",
-        "settings_subs",
-        "settings_sub_toggle",
-        "settings_alpha_claim_toggle",
-        "settings_about",
-    ):
-        if await is_non_premium_locked(context, user_id, role=role):
-            sub_svc_cur = context.bot_data.get("subscription_service")
-            has_notif_free = (
-                sub_svc_cur is not None
-                and await sub_svc_cur.has_feature_access(user_id, "notifications", role=role)
-            )
-            if not has_notif_free:
-                user_row = await get_cached_user(context, user_id)
-                lang_cur = normalize_lang((user_row or {}).get("language") or "en")
-                await show_nonpremium_menu(
-                    update, context, lang_cur, show_benefits_prompt=True, is_gate_denial=True
-                )
-                return
     if act == "settings_open":
         await settings_handlers.show_settings(update, context)
         return
+    if act == "settings_about":
+        await settings_handlers.show_about(update, context)
+        return
     if act == "settings_toggle_notif":
+        if not await check_premium_access_or_prompt(update, context, "notifications", role=role):
+            return
         await settings_handlers.toggle_notifications(update, context)
         return
     if act == "settings_subs":
+        if not await check_premium_access_or_prompt(update, context, "notifications", role=role):
+            return
         await settings_handlers.show_notification_subscriptions(update, context)
         return
     if act == "settings_sub_toggle":
-        await settings_handlers.toggle_category_subscription(
-            update, context, str(action_obj.get("category_key") or "")
-        )
+        if not await check_premium_access_or_prompt(update, context, "notifications", role=role):
+            return
+        cat_k = str(action_obj.get("category_key") or "")
+        if cat_k and not await check_premium_access_or_prompt(update, context, cat_k, role=role):
+            return
+        await settings_handlers.toggle_category_subscription(update, context, cat_k)
         return
     if act == "settings_alpha_claim_toggle":
+        if not await check_premium_access_or_prompt(update, context, "notifications", role=role):
+            return
+        if not await check_premium_access_or_prompt(update, context, "alpha_points", role=role):
+            return
         await settings_handlers.toggle_alpha_claim_subscription(update, context)
-        return
-    if act == "settings_about":
-        await settings_handlers.show_about(update, context)
         return
 
     # Unknown action -> safely reset to Public Main Menu

@@ -418,7 +418,7 @@ async def test_v200_permissions_unlimited_owner_only_channel_admin_flow_and_live
         async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=5.0) as client:
             # Health endpoint untouched
             r_h = await client.get("/healthz")
-            assert r_h.status_code == 200 and r_h.json()["version"] == "2.0.4"
+            assert r_h.status_code == 200 and r_h.json()["version"] == "2.0.5"
 
             # Static Web App HTML + transparent BME logo PNG served cleanly with no-cache headers
             r_html = await client.get("/webapp")
@@ -507,10 +507,10 @@ async def test_v200_permissions_unlimited_owner_only_channel_admin_flow_and_live
 
 def test_v200_schema_sql_contains_all_premium_tables_and_version() -> None:
     """Confirm single idempotent db/schema.sql includes all 5 premium tables + tx_hash UNIQUE + v2.0.1."""
-    assert BOT_VERSION == "2.0.4"
-    assert HealthState().build_payload()["version"] == "2.0.4"
+    assert BOT_VERSION == "2.0.5"
+    assert HealthState().build_payload()["version"] == "2.0.5"
     sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 2.0.4" in sql[:400]
+    assert "Schema Version : 2.0.5" in sql[:400]
     for tbl in (
         "public.subscriptions",
         "public.payments",
@@ -595,7 +595,7 @@ async def test_v201_real_initdata_large_headers_api_me_roles_and_unset_fee_place
             assert r_me.status_code == 200
             me_data = r_me.json()
             assert me_data["ok"] is True
-            assert me_data["version"] == "2.0.4"
+            assert me_data["version"] == "2.0.5"
             assert me_data["build_date"] == "2026-12-15"
             assert me_data["user"]["role"] == "owner"
             assert me_data["public_config"]["monthly_fee_usdt"] == ""
@@ -972,53 +972,62 @@ async def test_v201_nonpremium_two_buttons_profile_states_typed_block_and_expiry
         },
     )
 
-    # 1. Non-premium EN user: /start -> English -> EXACT 2 reply buttons!
+    # 1. Non-premium EN user: /start -> English -> ALL buttons visible, Premium features marked 🔒!
     u_en = FakeUpdate(USER_A, username="free_en", text="/start")
     await start_handlers.start_command(u_en, ctx)
     u_pick_en = FakeUpdate(USER_A, username="free_en", text=BTN_LANG_EN)
     await start_handlers.dispatch_text_message(u_pick_en, ctx)
     sess_en = await db.get_user_session(USER_A)
     assert sess_en is not None and sess_en["screen"] == "nonpremium_menu"
-    assert sess_en["keyboard_rows"] == [["View Premium Benefits"], ["Profile"]]
+    flat_en = [b for row in sess_en["keyboard_rows"] for b in row]
+    assert "🏦 Binance Internal 🔒" in flat_en
+    assert "🌐 Binance Web3 🔒" in flat_en
+    assert "⚡ Binance Alpha 🔒" in flat_en
+    assert "🧮 Reward Calculator 🔒" in flat_en
+    assert "View Premium Benefits" in flat_en and "Profile" in flat_en
 
-    # Tapping "View Premium Benefits" keeps exact 2 buttons + sends benefits pitch + inline WebApp button
+    # Tapping "View Premium Benefits" keeps visible-locked menu + sends benefits pitch + inline WebApp button
     u_ben = FakeUpdate(USER_A, username="free_en", text="View Premium Benefits")
     await start_handlers.dispatch_text_message(u_ben, ctx)
-    assert (await db.get_user_session(USER_A))["keyboard_rows"] == [["View Premium Benefits"], ["Profile"]]
+    assert "🏦 Binance Internal 🔒" in [b for row in (await db.get_user_session(USER_A))["keyboard_rows"] for b in row]
     assert any(
         getattr(r.get("reply_markup"), "inline_keyboard", None)
         and r["reply_markup"].inline_keyboard[0][0].web_app.url == "https://bme.example.com/webapp"
         for r in u_ben.effective_message.replies
     )
 
-    # Tapping "Profile" with NO subscription -> clearly "No active subscription", Unlimited: No, exact 2 buttons!
+    # Tapping "Profile" with NO subscription -> clearly "No active subscription", Unlimited: No!
     u_prof = FakeUpdate(USER_A, username="free_en", text="Profile")
     await start_handlers.dispatch_text_message(u_prof, ctx)
     prof_screen = u_prof.effective_message.replies[0]["text"]
     assert "No active subscription" in prof_screen
     assert "Unlimited: <b>No</b>" in prof_screen
-    assert (await db.get_user_session(USER_A))["keyboard_rows"] == [["View Premium Benefits"], ["Profile"]]
+    assert "🏦 Binance Internal 🔒" in [b for row in (await db.get_user_session(USER_A))["keyboard_rows"] for b in row]
 
-    # Typed premium button label from non-premium -> blocked server-side, returns 2-button menu, zero leak!
-    for typed_lbl in ("🏦 Binance Internal", "🧮 Reward Calculator", "⚙️ Profile / Settings"):
+    # Tapping locked button OR typing unlocked premium button label -> blocked server-side, zero leak!
+    for typed_lbl in ("🏦 Binance Internal 🔒", "🏦 Binance Internal", "🧮 Reward Calculator", "🧮 Reward Calculator 🔒"):
         u_typed = FakeUpdate(USER_A, username="free_en", text=typed_lbl)
         await start_handlers.dispatch_text_message(u_typed, ctx)
-        assert (await db.get_user_session(USER_A))["keyboard_rows"] == [["View Premium Benefits"], ["Profile"]]
+        assert (await db.get_user_session(USER_A))["screen"] == "nonpremium_menu"
         assert any("Premium Feature Locked" in r["text"] for r in u_typed.effective_message.replies)
 
-    # 2. Non-premium BN user: exact 2 Bangla buttons!
+    # 2. Non-premium BN user: ALL Bangla buttons visible, Premium features marked 🔒!
     await db.upsert_user(USER_B, "free_bn")
     await db.set_user_language(USER_B, "bn")
     u_bn_menu = FakeUpdate(USER_B, username="free_bn", text="/menu")
     await start_handlers.menu_command(u_bn_menu, ctx)
     sess_bn = await db.get_user_session(USER_B)
-    assert sess_bn is not None and sess_bn["keyboard_rows"] == [["প্রিমিয়াম সুবিধা দেখুন"], ["প্রোফাইল"]]
+    flat_bn = [b for row in sess_bn["keyboard_rows"] for b in row]
+    assert sess_bn is not None
+    assert "প্রিমিয়াম সুবিধা দেখুন" in flat_bn and "প্রোফাইল" in flat_bn
+    assert any("🏦" in b and "🔒" in b for b in flat_bn)
+    assert any("🧮" in b and "🔒" in b for b in flat_bn)
 
     u_bn_prof = FakeUpdate(USER_B, username="free_bn", text="প্রোফাইল")
     await start_handlers.dispatch_text_message(u_bn_prof, ctx)
     assert "কোনো সক্রিয় সাবস্ক্রিপশন নেই" in u_bn_prof.effective_message.replies[0]["text"]
     assert "আনলিমিটেড: <b>না</b>" in u_bn_prof.effective_message.replies[0]["text"]
-    assert (await db.get_user_session(USER_B))["keyboard_rows"] == [["প্রিমিয়াম সুবিধা দেখুন"], ["প্রোফাইল"]]
+    assert "প্রিমিয়াম সুবিধা দেখুন" in [b for row in (await db.get_user_session(USER_B))["keyboard_rows"] for b in row]
 
     # 3. Profile rendering for active+expiring (3d left -> Renew button!), unlimited (Yes, no renew), expired
     now_dt = datetime.now(timezone.utc)
@@ -1076,7 +1085,7 @@ async def test_v201_nonpremium_two_buttons_profile_states_typed_block_and_expiry
     await start_handlers.dispatch_text_message(u_stale, ctx)
     sess_after_exp = await db.get_user_session(USER_A)
     assert sess_after_exp is not None and sess_after_exp["screen"] == "nonpremium_menu"
-    assert sess_after_exp["keyboard_rows"] == [["View Premium Benefits"], ["Profile"]]
+    assert "🏦 Binance Internal 🔒" in [b for row in sess_after_exp["keyboard_rows"] for b in row]
     assert any("Premium Feature Locked" in r["text"] for r in u_stale.effective_message.replies)
 
     # 5. Owner and Admin menus remain completely unchanged!
