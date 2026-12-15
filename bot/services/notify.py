@@ -439,7 +439,10 @@ class NotificationService:
                 gated_users: list[dict[str, Any]] = []
                 for u_row in users:
                     if await self.subscription_service.has_notification_access(
-                        int(u_row["id"]), cat_key
+                        int(u_row["id"]),
+                        cat_key,
+                        kind=kind,
+                        event_type=event.get("event_type"),
                     ):
                         gated_users.append(u_row)
                 users = gated_users

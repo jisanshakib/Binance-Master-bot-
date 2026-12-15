@@ -129,6 +129,7 @@ def validate_telegram_init_data(
         "user_id": int(raw_uid),
         "username": str(user_obj.get("username") or "").strip() or None,
         "first_name": str(user_obj.get("first_name") or "").strip(),
+        "last_name": str(user_obj.get("last_name") or "").strip(),
         "language_code": str(user_obj.get("language_code") or "").strip().lower(),
         "auth_date": auth_ts,
     }
@@ -211,24 +212,35 @@ class WebAppRouter:
                 "plan": None,
                 "unlimited": False,
                 "days_left": 0,
+                "total_days": 0,
                 "starts_at": None,
+                "starts_dhaka_en": None,
+                "starts_dhaka_bn": None,
                 "expires_at": None,
                 "expires_dhaka_en": None,
                 "expires_dhaka_bn": None,
                 "source": None,
             }
+        starts = sub.get("starts_at")
         exp = sub.get("expires_at")
         is_unlim = bool(sub.get("unlimited"))
         is_active = sub.get("status") == "active" and (
             is_unlim or (isinstance(exp, datetime) and ensure_utc(exp) > now_dt)
         )
+        total_days = 0
+        if isinstance(starts, datetime) and isinstance(exp, datetime):
+            diff_d = int(round((ensure_utc(exp) - ensure_utc(starts)).total_seconds() / 86400.0))
+            total_days = max(1, diff_d)
         return {
             "active": is_active,
             "status": "active" if is_active else (sub.get("status") or "expired"),
             "plan": sub.get("plan"),
             "unlimited": is_unlim,
             "days_left": None if is_unlim else compute_days_left(sub, now_utc=now_dt),
-            "starts_at": _iso_or_none(sub.get("starts_at")),
+            "total_days": None if is_unlim else total_days,
+            "starts_at": _iso_or_none(starts),
+            "starts_dhaka_en": format_dhaka_event_datetime(starts, "en") if isinstance(starts, datetime) else None,
+            "starts_dhaka_bn": format_dhaka_event_datetime(starts, "bn") if isinstance(starts, datetime) else None,
             "expires_at": _iso_or_none(exp),
             "expires_dhaka_en": format_dhaka_event_datetime(exp, "en") if isinstance(exp, datetime) else None,
             "expires_dhaka_bn": format_dhaka_event_datetime(exp, "bn") if isinstance(exp, datetime) else None,
@@ -245,8 +257,29 @@ class WebAppRouter:
             or ("bn" if (tg_auth.get("language_code") or "").startswith("bn") else "en")
         )
         sub = await self.subs.get_subscription(uid, bypass_cache=True)
-        cfg = await self.subs.get_settings()
-        flags = await self.subs.get_feature_flags()
+        cfg = await self.subs.get_settings(bypass_cache=True)
+        flags = await self.subs.get_feature_flags(bypass_cache=True)
+        controlled_features_public = (
+            [
+                {
+                    "key": item["key"],
+                    "name_en": item["name_en"],
+                    "name_bn": item["name_bn"],
+                    "kind": item["kind"],
+                    "is_free": item["is_free"],
+                    "effective_free": item["effective_free"],
+                    "status": item["status"],
+                }
+                for item in await self.subs.get_controlled_features_status(bypass_cache=True)
+            ]
+            if hasattr(self.subs, "get_controlled_features_status")
+            else []
+        )
+        checkout_features = (
+            await self.subs.get_checkout_premium_features(bypass_cache=True)
+            if hasattr(self.subs, "get_checkout_premium_features")
+            else []
+        )
         app_row = (
             await self.db.get_latest_channel_admin_application_for_user(uid)
             if hasattr(self.db, "get_latest_channel_admin_application_for_user")
@@ -287,12 +320,14 @@ class WebAppRouter:
                 "user_id": uid,
                 "username": tg_auth.get("username") or (u_row or {}).get("username"),
                 "first_name": tg_auth.get("first_name") or "",
+                "last_name": tg_auth.get("last_name") or "",
                 "language": lang,
                 "role": role,
             },
             "premium_enabled": self.subs.premium_enabled,
             "subscription": self._serialize_subscription(sub),
             "plans": plans,
+            "custom_plans": cfg.get("custom_plans") or [],
             "public_config": {
                 "monthly_fee_usdt": cfg["monthly_fee_usdt"],
                 "payment_wallet": cfg["payment_wallet"],
@@ -302,8 +337,13 @@ class WebAppRouter:
                 "max_months": cfg["max_months"],
                 "min_channel_subs": cfg["min_channel_subs"],
                 "support_usernames": cfg["support_usernames"],
+                "free_for_everyone": bool(cfg.get("free_for_everyone", False)),
+                "channel_admins_free_enabled": bool(cfg.get("channel_admins_free_enabled", True)),
+                "free_trial_enabled": bool(cfg.get("free_trial_enabled", False)),
             },
             "feature_flags": flags,
+            "controlled_features": controlled_features_public,
+            "checkout_features": checkout_features,
             "channel_application": (
                 {
                     "id": str(app_row["id"]),
@@ -429,13 +469,33 @@ class WebAppRouter:
                 logger.warning("WebApp bootstrap error: %s", type(exc).__name__)
                 return _json_response(500, "Internal Server Error", {"ok": False, "error": "bootstrap_error"})
 
+        if clean_path == "/api/webapp/checkout-features" and m == "GET":
+            cfg = await self.subs.get_settings(bypass_cache=True)
+            checkout_features = (
+                await self.subs.get_checkout_premium_features(bypass_cache=True)
+                if hasattr(self.subs, "get_checkout_premium_features")
+                else []
+            )
+            return _json_response(
+                200,
+                "OK",
+                {
+                    "ok": True,
+                    "version": BOT_VERSION,
+                    "free_for_everyone": bool(cfg.get("free_for_everyone", False)),
+                    "checkout_features": checkout_features,
+                },
+            )
+
         if clean_path == "/api/webapp/quote" and m == "POST":
             try:
                 months_val = payload.get("months")
                 days_val = payload.get("days")
+                plan_id_val = str(payload.get("plan_id") or "").strip() or None
                 q = await self.subs.quote_subscription(
                     months=int(months_val) if months_val is not None else None,
                     days=int(days_val) if days_val is not None else None,
+                    plan_id=plan_id_val,
                 )
                 return _json_response(
                     200,
@@ -443,6 +503,7 @@ class WebAppRouter:
                     {
                         "ok": True,
                         "plan": q["plan"],
+                        "plan_id": q.get("plan_id"),
                         "months": q["months"],
                         "days": q["days"],
                         "monthly_fee_usdt": q["monthly_fee_usdt"],
@@ -455,6 +516,7 @@ class WebAppRouter:
         if clean_path == "/api/webapp/payment/verify" and m == "POST":
             months_val = payload.get("months")
             days_val = payload.get("days")
+            plan_id_val = str(payload.get("plan_id") or "").strip() or None
             try:
                 m_int = int(months_val) if months_val is not None else None
                 d_int = int(days_val) if days_val is not None else None
@@ -466,6 +528,7 @@ class WebAppRouter:
                 tx_hash=str(payload.get("tx_hash") or ""),
                 months=m_int,
                 days=d_int,
+                plan_id=plan_id_val,
             )
             status_code = (
                 200
@@ -504,11 +567,13 @@ class WebAppRouter:
 
         if clean_path == "/api/webapp/channel-admin/apply" and m == "POST":
             try:
+                raw_subs = payload.get("subs")
+                subs_arg = int(raw_subs) if raw_subs is not None and str(raw_subs).strip() != "" else None
                 app_row = await self.subs.submit_channel_admin_application(
                     user_id=uid,
                     username=str(payload.get("username") or tg_auth.get("username") or ""),
                     channel_link=str(payload.get("channel_link") or ""),
-                    subs=int(payload.get("subs") or 0),
+                    subs=subs_arg,
                 )
                 return _json_response(
                     200,
@@ -554,8 +619,28 @@ class WebAppRouter:
                 apps = await self.db.list_channel_admin_applications(limit=100)
                 pending_apps = [a for a in apps if a.get("status") == "pending"]
                 payments = await self.db.list_recent_payments(limit=30)
+                rev_stats = (
+                    await self.db.get_payment_revenue_stats(now_utc=now_dt)
+                    if hasattr(self.db, "get_payment_revenue_stats")
+                    else {"total_revenue_usdt": "0.00", "revenue_last_7_days": []}
+                )
+                user_stats = (
+                    await self.db.get_user_stats()
+                    if hasattr(self.db, "get_user_stats")
+                    else {"total_users": len(subs_list)}
+                )
                 cfg = await self.subs.get_settings(bypass_cache=True)
                 flags = await self.subs.get_feature_flags(bypass_cache=True)
+                controlled_features = (
+                    await self.subs.get_controlled_features_status(bypass_cache=True, now_utc=now_dt)
+                    if hasattr(self.subs, "get_controlled_features_status")
+                    else []
+                )
+                affected_non_prem = (
+                    int(controlled_features[0]["affected_users"])
+                    if controlled_features
+                    else 0
+                )
                 return _json_response(
                     200,
                     "OK",
@@ -565,19 +650,29 @@ class WebAppRouter:
                         "version": BOT_VERSION,
                         "build_date": WEBAPP_BUILD_DATE,
                         "stats": {
+                            "total_revenue_usdt": rev_stats["total_revenue_usdt"],
+                            "revenue_last_7_days": rev_stats["revenue_last_7_days"],
+                            "total_bot_users": int(user_stats.get("total_users") or len(subs_list)),
                             "total_premium_users": len(subs_list),
                             "active_count": len(active_rows),
                             "unlimited_count": unlim_count,
                             "expiring_soon_count": expiring_soon,
                             "pending_channel_apps": len(pending_apps),
+                            "affected_non_premium_users": affected_non_prem,
                         },
                         "settings": {
                             "monthly_fee_usdt": cfg["monthly_fee_usdt"],
                             "payment_wallet": cfg["payment_wallet"],
                             "support_usernames": cfg["support_usernames"],
                             "min_channel_subs": cfg["min_channel_subs"],
+                            "free_for_everyone": bool(cfg.get("free_for_everyone", False)),
+                            "channel_admins_free_enabled": bool(cfg.get("channel_admins_free_enabled", True)),
+                            "free_trial_enabled": bool(cfg.get("free_trial_enabled", False)),
+                            "custom_plans": cfg.get("custom_plans") or [],
                         },
                         "feature_flags": flags,
+                        "controlled_features": controlled_features,
+                        "affected_non_premium_users": affected_non_prem,
                         "recent_payments": [
                             {
                                 "id": str(p.get("id") or ""),
@@ -706,6 +801,62 @@ class WebAppRouter:
                 except ValueError as exc:
                     return _json_response(400, "Bad Request", {"ok": False, "error": str(exc)})
 
+            if clean_path == "/api/webapp/admin/features" and m == "GET":
+                controlled_features = await self.subs.get_controlled_features_status(bypass_cache=True)
+                flags = await self.subs.get_feature_flags(bypass_cache=True)
+                affected_non_prem = (
+                    int(controlled_features[0]["affected_users"])
+                    if controlled_features
+                    else 0
+                )
+                return _json_response(
+                    200,
+                    "OK",
+                    {
+                        "ok": True,
+                        "role": role,
+                        "affected_non_premium_users": affected_non_prem,
+                        "feature_flags": flags,
+                        "controlled_features": controlled_features,
+                    },
+                )
+
+            if clean_path == "/api/webapp/admin/features/toggle" and m == "POST":
+                try:
+                    feat_key = str(payload.get("feature") or "").strip()
+                    if "is_free" not in payload:
+                        return _json_response(400, "Bad Request", {"ok": False, "error": "is_free_required"})
+                    target_free = bool(payload.get("is_free"))
+                    confirmed = bool(payload.get("confirmed", False))
+                    dedupe_key = str(payload.get("dedupe_key") or "").strip() or None
+                    result = await self.subs.toggle_feature_access(
+                        feat_key,
+                        target_free,
+                        actor_id=uid,
+                        actor_role=role,
+                        confirmed=confirmed,
+                        dedupe_key=dedupe_key,
+                    )
+                    controlled_features = await self.subs.get_controlled_features_status(bypass_cache=True)
+                    checkout_features = await self.subs.get_checkout_premium_features(bypass_cache=True)
+                    return _json_response(
+                        200,
+                        "OK",
+                        {
+                            **result,
+                            "controlled_features": controlled_features,
+                            "checkout_features": checkout_features,
+                        },
+                    )
+                except PermissionError as exc:
+                    return _json_response(403, "Forbidden", {"ok": False, "error": str(exc)})
+                except ValueError as exc:
+                    err_code = str(exc)
+                    extra: dict[str, Any] = {}
+                    if err_code == "confirmation_required":
+                        extra["affected_users"] = await self.subs.count_affected_users_for_feature_toggle()
+                    return _json_response(400, "Bad Request", {"ok": False, "error": err_code, **extra})
+
             if clean_path == "/api/webapp/admin/settings" and m == "POST":
                 try:
                     updated = await self.subs.update_settings(
@@ -721,10 +872,46 @@ class WebAppRouter:
                                 "monthly_fee_usdt": cfg["monthly_fee_usdt"],
                                 "payment_wallet": cfg["payment_wallet"],
                                 "support_usernames": cfg["support_usernames"],
+                                "free_for_everyone": bool(cfg.get("free_for_everyone", False)),
+                                "channel_admins_free_enabled": bool(cfg.get("channel_admins_free_enabled", True)),
+                                "free_trial_enabled": bool(cfg.get("free_trial_enabled", False)),
+                                "custom_plans": cfg.get("custom_plans") or [],
                             },
                             "feature_flags": updated["feature_flags"],
                         },
                     )
+                except PermissionError as exc:
+                    return _json_response(403, "Forbidden", {"ok": False, "error": str(exc)})
+                except ValueError as exc:
+                    return _json_response(400, "Bad Request", {"ok": False, "error": str(exc)})
+
+            if clean_path == "/api/webapp/admin/plans/create" and m == "POST":
+                try:
+                    created = await self.subs.create_custom_plan(
+                        name=str(payload.get("name") or ""),
+                        months=int(payload.get("months") or 0),
+                        price_usdt=payload.get("price_usdt"),
+                        actor_id=uid,
+                        actor_role=role,
+                    )
+                    return _json_response(
+                        200,
+                        "OK",
+                        {"ok": True, "plan": created["plan"], "custom_plans": created["custom_plans"]},
+                    )
+                except PermissionError as exc:
+                    return _json_response(403, "Forbidden", {"ok": False, "error": str(exc)})
+                except (ValueError, TypeError) as exc:
+                    return _json_response(400, "Bad Request", {"ok": False, "error": str(exc)})
+
+            if clean_path == "/api/webapp/admin/plans/delete" and m == "POST":
+                try:
+                    res = await self.subs.delete_custom_plan(
+                        str(payload.get("plan_id") or ""),
+                        actor_id=uid,
+                        actor_role=role,
+                    )
+                    return _json_response(200, "OK", {"ok": True, "custom_plans": res["custom_plans"]})
                 except PermissionError as exc:
                     return _json_response(403, "Forbidden", {"ok": False, "error": str(exc)})
                 except ValueError as exc:

@@ -1811,6 +1811,41 @@ class InMemoryDatabase:
             out.append(m)
         return out
 
+    async def get_payment_revenue_stats(
+        self, *, now_utc: datetime | None = None
+    ) -> dict[str, Any]:
+        now_dt = now_utc or datetime.now(timezone.utc)
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=timezone.utc)
+        dhaka_offset = timedelta(hours=6)
+        dhaka_today = (now_dt + dhaka_offset).date()
+        day_dates = [dhaka_today - timedelta(days=i) for i in range(6, -1, -1)]
+        by_day: dict[Any, Decimal] = {}
+        total_rev = Decimal("0")
+        for p in self.store.payments.values():
+            amt = Decimal(str(p.get("amount") or "0"))
+            total_rev += amt
+            vt = p.get("verified_at")
+            if isinstance(vt, datetime):
+                vt_utc = vt if vt.tzinfo else vt.replace(tzinfo=timezone.utc)
+                d_day = (vt_utc + dhaka_offset).date()
+                by_day[d_day] = by_day.get(d_day, Decimal("0")) + amt
+        en_days = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+        bn_days = ("সোম", "মঙ্গল", "বুধ", "বৃহঃ", "শুক্র", "শনি", "রবি")
+        series = [
+            {
+                "date": d.isoformat(),
+                "day_en": en_days[d.weekday()],
+                "day_bn": bn_days[d.weekday()],
+                "amount_usdt": f"{by_day.get(d, Decimal('0')):.2f}",
+            }
+            for d in day_dates
+        ]
+        return {
+            "total_revenue_usdt": f"{total_rev:.2f}",
+            "revenue_last_7_days": series,
+        }
+
     async def create_channel_admin_application(
         self,
         *,
@@ -1889,6 +1924,44 @@ class InMemoryDatabase:
 
     async def set_feature_flag(self, feature: str, is_free: bool, *, updated_by: int | None = None) -> None:
         self.store.feature_flags[str(feature)] = bool(is_free)
+
+    async def list_non_premium_broadcast_targets(
+        self, *, now_utc: datetime | None = None
+    ) -> list[dict[str, Any]]:
+        now_dt = now_utc or datetime.now(timezone.utc)
+        out: list[dict[str, Any]] = []
+        for uid, u in sorted(self.store.users.items()):
+            if uid in self.store.admins:
+                continue
+            sub = self.store.subscriptions.get(uid)
+            is_prem = False
+            if sub and sub.get("status") == "active":
+                if sub.get("unlimited"):
+                    is_prem = True
+                else:
+                    exp = sub.get("expires_at")
+                    if isinstance(exp, datetime):
+                        exp_utc = exp if exp.tzinfo else exp.replace(tzinfo=timezone.utc)
+                        if exp_utc > now_dt:
+                            is_prem = True
+            if is_prem:
+                continue
+            out.append(
+                {
+                    "id": int(uid),
+                    "username": u.get("username"),
+                    "language": u.get("language") or "en",
+                    "notifications_on": bool(u.get("notifications_on", True)),
+                    "is_blocked": bool(u.get("is_blocked", False)),
+                }
+            )
+        return out
+
+    async def count_non_premium_affected_users(
+        self, *, now_utc: datetime | None = None
+    ) -> int:
+        targets = await self.list_non_premium_broadcast_targets(now_utc=now_utc)
+        return sum(1 for u in targets if not u.get("is_blocked", False))
 
 
 # ------------------------------------------------------------------

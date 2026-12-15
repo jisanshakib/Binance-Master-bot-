@@ -357,6 +357,7 @@ async def show_admin_menu(
         add_lbl = t(lang, "btn_admin_manual_add")
         err_lbl = t(lang, "btn_admin_error_logs")
         cat_vis_lbl = t(lang, "btn_admin_cat_visibility")
+        feat_ctrl_lbl = t(lang, "btn_admin_feature_control")
         stats_lbl = t(lang, "btn_admin_stats")
         lang_lbl = t(lang, "btn_panel_lang")
 
@@ -364,7 +365,7 @@ async def show_admin_menu(
             [evid_lbl],
             [all_ev_lbl, rev_lbl],
             [add_lbl, err_lbl],
-            [cat_vis_lbl],
+            [cat_vis_lbl, feat_ctrl_lbl],
         ]
         bmap: dict[str, dict[str, Any]] = {
             evid_lbl: {"action": "adm_evid_list", "page": 0},
@@ -373,6 +374,7 @@ async def show_admin_menu(
             add_lbl: {"action": "wiz_start"},
             err_lbl: {"action": "adm_err_home"},
             cat_vis_lbl: {"action": "adm_cat_vis"},
+            feat_ctrl_lbl: {"action": "adm_feat_list"},
             stats_lbl: {"action": "adm_stats"},
             lang_lbl: {"action": "adm_lang"},
         }
@@ -514,6 +516,22 @@ async def _dispatch_admin_action(
     elif act == "adm_cat_toggle":
         await _admin_toggle_category_visibility(
             update, context, int(action_obj["category_id"])
+        )
+    elif act == "adm_feat_list":
+        await _show_admin_feature_control(update, context)
+    elif act == "adm_feat_ask":
+        await _show_admin_feature_confirm(
+            update,
+            context,
+            feature_key=str(action_obj["feature"]),
+            target_free=bool(action_obj["target_free"]),
+        )
+    elif act == "adm_feat_apply":
+        await _apply_admin_feature_toggle(
+            update,
+            context,
+            feature_key=str(action_obj["feature"]),
+            target_free=bool(action_obj["target_free"]),
         )
     elif act == "adm_events":
         await _show_admin_events_filter(update, context)
@@ -5847,6 +5865,164 @@ async def _wiz_go_to_step(
         lang=lang,
         state_json={"wiz": _serialize_wiz(wiz)},
     )
+
+
+async def _show_admin_feature_control(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    prefix_note: str | None = None,
+) -> None:
+    """Owner/Admin Feature Free/Premium control screen listing all 10 features + affected user count."""
+    db = context.bot_data["db"]
+    sub_svc = context.bot_data.get("subscription_service")
+    lang = await _get_admin_lang(db, update.effective_user.id, cache=context.bot_data.get("cache"))
+    if sub_svc is None or not hasattr(sub_svc, "get_controlled_features_status"):
+        await show_admin_menu(update, context, prefix_note="⚠️ Subscription service unavailable.")
+        return
+
+    items = await sub_svc.get_controlled_features_status(bypass_cache=True)
+    affected = int(items[0]["affected_users"]) if items else 0
+    rows: list[list[str]] = []
+    bmap: dict[str, dict[str, Any]] = {}
+    for item in items:
+        fname = item["name_bn"] if lang == "bn" else item["name_en"]
+        is_free = bool(item["is_free"])
+        badge = "🔓 Free" if is_free else "🔒 Premium"
+        lbl = f"{badge} • {fname}"
+        rows.append([lbl])
+        bmap[lbl] = {
+            "action": "adm_feat_ask",
+            "feature": item["key"],
+            "target_free": not is_free,
+        }
+
+    back_lbl = t(lang, "btn_back")
+    panel_lbl = t(lang, "btn_admin_panel")
+    rows.append([back_lbl, panel_lbl])
+    bmap[back_lbl] = {"action": "adm_menu"}
+    bmap[panel_lbl] = {"action": "adm_menu"}
+
+    body = t(
+        lang,
+        "admin_feat_header",
+        affected=to_bn_digits(affected) if lang == "bn" else str(affected),
+    )
+    if prefix_note:
+        body = f"{prefix_note}\n\n{body}"
+    await show_screen(
+        update,
+        context,
+        screen="adm_feat_list",
+        text=body,
+        rows=rows,
+        button_map=bmap,
+        lang=lang,
+    )
+
+
+async def _show_admin_feature_confirm(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    feature_key: str,
+    target_free: bool,
+) -> None:
+    """Confirmation step before changing a feature between Free and Premium."""
+    from bot.services.subscription import CONTROLLED_FEATURE_MAP
+
+    db = context.bot_data["db"]
+    sub_svc = context.bot_data.get("subscription_service")
+    lang = await _get_admin_lang(db, update.effective_user.id, cache=context.bot_data.get("cache"))
+    spec = CONTROLLED_FEATURE_MAP.get(feature_key)
+    if spec is None or sub_svc is None:
+        await _show_admin_feature_control(update, context)
+        return
+
+    affected = await sub_svc.count_affected_users_for_feature_toggle()
+    fname = spec["name_bn"] if lang == "bn" else spec["name_en"]
+    from_state = "🔓 Free" if not target_free else "🔒 Premium"
+    to_state = "🔓 Free" if target_free else "🔒 Premium"
+    if lang == "bn":
+        preview = f"🔓 {fname} এখন Free" if target_free else f"🔒 {fname} এখন Premium"
+    else:
+        preview = f"🔓 {fname} is now Free" if target_free else f"🔒 {fname} is now Premium"
+
+    confirm_lbl = t(lang, "btn_admin_feat_confirm")
+    cancel_lbl = t(lang, "btn_cancel")
+    rows = [[confirm_lbl], [cancel_lbl]]
+    bmap = {
+        confirm_lbl: {
+            "action": "adm_feat_apply",
+            "feature": feature_key,
+            "target_free": bool(target_free),
+        },
+        cancel_lbl: {"action": "adm_feat_list"},
+    }
+    text = t(
+        lang,
+        "admin_feat_confirm",
+        feature=escape(fname),
+        from_state=from_state,
+        to_state=to_state,
+        affected=to_bn_digits(affected) if lang == "bn" else str(affected),
+        preview=escape(preview),
+    )
+    await show_screen(
+        update,
+        context,
+        screen="adm_feat_confirm",
+        text=text,
+        rows=rows,
+        button_map=bmap,
+        lang=lang,
+    )
+
+
+async def _apply_admin_feature_toggle(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    feature_key: str,
+    target_free: bool,
+) -> None:
+    """Execute confirmed feature toggle, audit log, instant cache invalidation & broadcast."""
+    from bot.services.subscription import CONTROLLED_FEATURE_MAP
+
+    db = context.bot_data["db"]
+    cache = context.bot_data.get("cache")
+    sub_svc = context.bot_data.get("subscription_service")
+    uid = int(update.effective_user.id)
+    role = await resolve_user_role(context, uid, update=update)
+    lang = await _get_admin_lang(db, uid, cache=cache)
+    spec = CONTROLLED_FEATURE_MAP.get(feature_key)
+    if spec is None or sub_svc is None:
+        await _show_admin_feature_control(update, context)
+        return
+
+    res = await sub_svc.toggle_feature_access(
+        feature_key,
+        bool(target_free),
+        actor_id=uid,
+        actor_role=role,
+        confirmed=True,
+        cache=cache,
+    )
+    fname = spec["name_bn"] if lang == "bn" else spec["name_en"]
+    to_state = "🔓 Free" if target_free else "🔒 Premium"
+    if not res.get("changed"):
+        note = t(lang, "admin_feat_noop")
+    else:
+        note = t(
+            lang,
+            "admin_feat_done",
+            feature=escape(fname),
+            to_state=to_state,
+            sent=to_bn_digits(res["sent"]) if lang == "bn" else str(res["sent"]),
+            skipped=to_bn_digits(res["skipped"]) if lang == "bn" else str(res["skipped"]),
+            failed=to_bn_digits(res["failed"]) if lang == "bn" else str(res["failed"]),
+        )
+    await _show_admin_feature_control(update, context, prefix_note=note)
 
 
 def register_admin_handlers(app: Application) -> None:

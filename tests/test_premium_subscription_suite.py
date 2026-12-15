@@ -418,7 +418,7 @@ async def test_v200_permissions_unlimited_owner_only_channel_admin_flow_and_live
         async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=5.0) as client:
             # Health endpoint untouched
             r_h = await client.get("/healthz")
-            assert r_h.status_code == 200 and r_h.json()["version"] == "2.0.1"
+            assert r_h.status_code == 200 and r_h.json()["version"] == "2.0.4"
 
             # Static Web App HTML + transparent BME logo PNG served cleanly with no-cache headers
             r_html = await client.get("/webapp")
@@ -507,10 +507,10 @@ async def test_v200_permissions_unlimited_owner_only_channel_admin_flow_and_live
 
 def test_v200_schema_sql_contains_all_premium_tables_and_version() -> None:
     """Confirm single idempotent db/schema.sql includes all 5 premium tables + tx_hash UNIQUE + v2.0.1."""
-    assert BOT_VERSION == "2.0.1"
-    assert HealthState().build_payload()["version"] == "2.0.1"
+    assert BOT_VERSION == "2.0.4"
+    assert HealthState().build_payload()["version"] == "2.0.4"
     sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 2.0.1" in sql[:400]
+    assert "Schema Version : 2.0.4" in sql[:400]
     for tbl in (
         "public.subscriptions",
         "public.payments",
@@ -595,7 +595,7 @@ async def test_v201_real_initdata_large_headers_api_me_roles_and_unset_fee_place
             assert r_me.status_code == 200
             me_data = r_me.json()
             assert me_data["ok"] is True
-            assert me_data["version"] == "2.0.1"
+            assert me_data["version"] == "2.0.4"
             assert me_data["build_date"] == "2026-12-15"
             assert me_data["user"]["role"] == "owner"
             assert me_data["public_config"]["monthly_fee_usdt"] == ""
@@ -1091,3 +1091,178 @@ async def test_v201_nonpremium_two_buttons_profile_states_typed_block_and_expiry
     u_adm = FakeUpdate(ADMIN_ID, username="admin_bme", text="/start")
     await start_handlers.start_command(u_adm, ctx)
     assert (await db.get_user_session(ADMIN_ID))["screen"] == "admin_menu"
+
+
+@pytest.mark.asyncio
+async def test_v202_pdf_webapp_unlimited_plans_revenue_toggles_and_locked_design() -> None:
+    """v2.0.2 PDF WebApp Design Implementation:
+    1. Unlimited custom plan creation (6+ plans, zero cap), quoting by plan_id, & BSC verify against custom plan price.
+    2. Real DB revenue totals + 7-day Asia/Dhaka bar chart series on /api/webapp/admin/overview (0.00 when empty).
+    3. Owner-only Free access toggles (free_for_everyone, channel_admins_free_enabled, free_trial_enabled).
+    4. 2-field PDF Admin Priority Plan submission (subs omitted -> pending for admin review; explicit <5000 still rejected).
+    5. Static proof: locked #bme-splash untouched, transparent /webapp/bme_logo.png everywhere (no placeholder logo),
+       Binance dark #181A20/#1E2329/#F0B90B theme, 3-tab public nav (payment after Subscribe only), 4-tab admin nav,
+       all 19 PDF screens & BN+EN labels present, zero hardcoded fake wallet/username/fee.
+    """
+    db = InMemoryDatabase()
+    bot = FakeBot()
+    await db.ensure_owner(OWNER_ID)
+    await db.add_admin(OWNER_ID, ADMIN_ID, "admin_bme")
+    await db.upsert_user(USER_A, "trader_a")
+    await db.set_user_language(USER_A, "en")
+
+    sub_svc = SubscriptionService(db=db, premium_enabled=True, bot=bot, owner_telegram_id=OWNER_ID)
+    verifier = PaymentVerifyService(
+        db,
+        sub_svc,
+        rpc_call=_make_mock_rpc(amount_usdt="18.00", tx_timestamp=NOW_REF - timedelta(minutes=2)),
+        receipt_retry_delays=(),
+    )
+    router = WebAppRouter(
+        db=db,
+        bot_token=TEST_BOT_TOKEN,
+        owner_telegram_id=OWNER_ID,
+        subscription_service=sub_svc,
+        payment_verifier=verifier,
+    )
+
+    good_owner = _make_init_data(OWNER_ID, username="owner_bme")
+    good_admin = _make_init_data(ADMIN_ID, username="admin_bme")
+    good_user = _make_init_data(USER_A, username="trader_a")
+
+    server = HealthServer(HealthState(db=db), host="127.0.0.1", port=0, webapp_router=router)
+    port = await server.start()
+    try:
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=5.0) as client:
+            # 0. Empty DB revenue stats must be exact "0.00" + 7 days (never invented)
+            r_ov0 = await client.get("/api/webapp/admin/overview", headers={"X-Telegram-Init-Data": good_owner})
+            assert r_ov0.status_code == 200
+            st0 = r_ov0.json()["stats"]
+            assert st0["total_revenue_usdt"] == "0.00"
+            assert len(st0["revenue_last_7_days"]) == 7
+
+            # Configure fee + wallet
+            r_cfg = await client.post(
+                "/api/webapp/admin/settings",
+                headers={"X-Telegram-Init-Data": good_owner},
+                json={"monthly_fee_usdt": "10", "payment_wallet": OWNER_WALLET, "support_usernames": ["@bme_ops"]},
+            )
+            assert r_cfg.status_code == 200
+
+            # 1. Unlimited plan creation: create 6 custom plans -> ZERO cap!
+            created_ids: list[str] = []
+            for idx in range(1, 7):
+                rc = await client.post(
+                    "/api/webapp/admin/plans/create",
+                    headers={"X-Telegram-Init-Data": good_owner},
+                    json={"name": f"Promo {idx}M", "months": idx + 1, "price_usdt": str(18 + idx)},
+                )
+                assert rc.status_code == 200 and rc.json()["ok"] is True
+                created_ids.append(rc.json()["plan"]["id"])
+            assert len(created_ids) == 6
+
+            # Create specific 2M $18.00 plan, quote by plan_id, verify payment on-chain!
+            r_cp = await client.post(
+                "/api/webapp/admin/plans/create",
+                headers={"X-Telegram-Init-Data": good_admin},
+                json={"name": "2 Months Deal", "months": 2, "price_usdt": "18.00"},
+            )
+            assert r_cp.status_code == 200
+            deal_id = r_cp.json()["plan"]["id"]
+
+            rq = await client.post(
+                "/api/webapp/quote",
+                headers={"X-Telegram-Init-Data": good_user},
+                json={"plan_id": deal_id},
+            )
+            assert rq.status_code == 200 and rq.json()["required_amount_usdt"] == "18" and rq.json()["days"] == 60
+
+            rv = await client.post(
+                "/api/webapp/payment/verify",
+                headers={"X-Telegram-Init-Data": good_user},
+                json={
+                    "sender_wallet": SENDER_WALLET,
+                    "tx_hash": "0x" + "9" * 64,
+                    "months": 2,
+                    "plan_id": deal_id,
+                },
+            )
+            assert rv.status_code == 200 and rv.json()["ok"] is True and rv.json()["days_granted"] == 60
+            assert rv.json()["subscription"]["starts_dhaka_en"] is not None
+            assert rv.json()["subscription"]["total_days"] == 60
+
+            # Revenue stats now reflect exact 18.00 USDT!
+            r_ov1 = await client.get("/api/webapp/admin/overview", headers={"X-Telegram-Init-Data": good_owner})
+            assert r_ov1.status_code == 200
+            assert r_ov1.json()["stats"]["total_revenue_usdt"] == "18.00"
+            assert sum(Decimal(d["amount_usdt"]) for d in r_ov1.json()["stats"]["revenue_last_7_days"]) == Decimal("18.00")
+
+            # Delete a custom plan cleanly
+            rd = await client.post(
+                "/api/webapp/admin/plans/delete",
+                headers={"X-Telegram-Init-Data": good_owner},
+                json={"plan_id": created_ids[0]},
+            )
+            assert rd.status_code == 200 and len(rd.json()["custom_plans"]) == 6
+
+            # 2. Owner-only free access toggles
+            r_adm_tog = await client.post(
+                "/api/webapp/admin/settings",
+                headers={"X-Telegram-Init-Data": good_admin},
+                json={"free_for_everyone": True},
+            )
+            assert r_adm_tog.status_code == 403 and r_adm_tog.json()["error"] == "owner_only_setting"
+
+            r_own_tog = await client.post(
+                "/api/webapp/admin/settings",
+                headers={"X-Telegram-Init-Data": good_owner},
+                json={"free_for_everyone": True, "free_trial_enabled": True, "channel_admins_free_enabled": True},
+            )
+            assert r_own_tog.status_code == 200
+            assert r_own_tog.json()["settings"]["free_for_everyone"] is True
+            assert await sub_svc.has_feature_access(USER_B, "binance_internal", now_utc=NOW_REF) is True
+
+            # 3. 2-field PDF Channel Admin submission (subs omitted -> pending, never invented)
+            r_ch2 = await client.post(
+                "/api/webapp/channel-admin/apply",
+                headers={"X-Telegram-Init-Data": good_user},
+                json={"username": "@trader_a", "channel_link": "https://t.me/my_signals_bd"},
+            )
+            assert r_ch2.status_code == 200
+            assert r_ch2.json()["application"]["status"] == "pending"
+            assert r_ch2.json()["application"]["subs"] == 0
+
+            # 4. Static HTML fidelity & security checks
+            html = (await client.get("/webapp")).text
+            for must_have in (
+                'id="bme-splash"',
+                "@keyframes bmeDotWave",
+                'src="/webapp/bme_logo.png"',
+                "--bg: #181A20;",
+                "--card: #1E2329;",
+                "--yellow: #F0B90B;",
+                "BROWSER RESTRICTED",
+                "Admin Priority Plan",
+                "অ্যাডমিন প্রায়োরিটি প্ল্যান",
+                "Free vs Premium",
+                "ফ্রি বনাম প্রিমিয়াম",
+                "Pay with USDT",
+                "USDT দিয়ে পেমেন্ট",
+                "Verifying payment",
+                "Payment verified",
+                "Verification failed",
+                "Go to Profile",
+                'id="page-profile"',
+                'id="page-channels"',
+                "Revenue · last 7 days",
+                "Pending channel applications",
+                "Create as many plans as you need. There is no limit.",
+                '["plans", "support", "profile"]',
+                '["admin", "users", "channels", "settings"]',
+            ):
+                assert must_have in html, f"Missing PDF WebApp element: {must_have!r}"
+            # Never hardcode fake support admins from PDF mockup!
+            for fake_pdf_token in ("@bme_admin", "@bme_payments", "@bme_help", "0xA11CE", "8,940.00"):
+                assert fake_pdf_token not in html, f"Hardcoded PDF mockup token {fake_pdf_token!r} leaked into HTML!"
+    finally:
+        await server.stop()

@@ -3409,6 +3409,60 @@ class Database:
             rows = await cur.fetchall()
             return [dict(r) for r in rows]
 
+    async def get_payment_revenue_stats(
+        self, *, now_utc: datetime | None = None
+    ) -> dict[str, Any]:
+        """Compute exact total USDT revenue & last-7-days daily Dhaka totals from public.payments."""
+        now_dt = now_utc or datetime.now(timezone.utc)
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=timezone.utc)
+        dhaka_offset = timedelta(hours=6)
+        dhaka_today = (now_dt + dhaka_offset).date()
+        day_dates = [dhaka_today - timedelta(days=i) for i in range(6, -1, -1)]
+        since_utc = datetime(
+            day_dates[0].year, day_dates[0].month, day_dates[0].day, tzinfo=timezone.utc
+        ) - dhaka_offset
+
+        async with self._tx() as conn:
+            tcur = await conn.execute(
+                "SELECT COALESCE(SUM(amount), 0) AS total_rev FROM payments"
+            )
+            trow = await tcur.fetchone()
+            total_rev = Decimal(str((trow or {}).get("total_rev") or "0"))
+
+            dcur = await conn.execute(
+                """
+                SELECT ((verified_at AT TIME ZONE 'Asia/Dhaka')::date) AS d_day,
+                       COALESCE(SUM(amount), 0) AS day_sum
+                FROM payments
+                WHERE verified_at >= %s
+                GROUP BY d_day
+                """,
+                (since_utc,),
+            )
+            by_day: dict[Any, Decimal] = {}
+            for r in await dcur.fetchall():
+                by_day[r["d_day"]] = Decimal(str(r["day_sum"] or "0"))
+
+        en_days = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+        bn_days = ("সোম", "মঙ্গল", "বুধ", "বৃহঃ", "শুক্র", "শনি", "রবি")
+        series: list[dict[str, Any]] = []
+        for d in day_dates:
+            amt = by_day.get(d, Decimal("0"))
+            wd = d.weekday()
+            series.append(
+                {
+                    "date": d.isoformat(),
+                    "day_en": en_days[wd],
+                    "day_bn": bn_days[wd],
+                    "amount_usdt": f"{amt:.2f}",
+                }
+            )
+        return {
+            "total_revenue_usdt": f"{total_rev:.2f}",
+            "revenue_last_7_days": series,
+        }
+
     async def create_channel_admin_application(
         self,
         *,
@@ -3550,3 +3604,51 @@ class Database:
                 """,
                 (str(feature), bool(is_free), updated_by),
             )
+
+    async def list_non_premium_broadcast_targets(
+        self, *, now_utc: datetime | None = None
+    ) -> list[dict[str, Any]]:
+        """Return all non-admin users who do NOT have an active Premium subscription."""
+        now_dt = now_utc or datetime.now(timezone.utc)
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                """
+                SELECT u.id, u.username, COALESCE(u.language, 'en') AS language,
+                       u.notifications_on, u.is_blocked
+                FROM users u
+                LEFT JOIN admins a ON a.user_id = u.id
+                LEFT JOIN subscriptions s ON s.user_id = u.id
+                WHERE a.user_id IS NULL
+                  AND NOT (
+                      s.status = 'active'
+                      AND (s.unlimited = true OR (s.expires_at IS NOT NULL AND s.expires_at > %s))
+                  )
+                ORDER BY u.id
+                """,
+                (now_dt,),
+            )
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def count_non_premium_affected_users(
+        self, *, now_utc: datetime | None = None
+    ) -> int:
+        """Count active (non-blocked) non-admin, non-premium users affected by a feature Free/Premium toggle."""
+        now_dt = now_utc or datetime.now(timezone.utc)
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                """
+                SELECT COUNT(*)::int AS cnt
+                FROM users u
+                LEFT JOIN admins a ON a.user_id = u.id
+                LEFT JOIN subscriptions s ON s.user_id = u.id
+                WHERE a.user_id IS NULL
+                  AND COALESCE(u.is_blocked, false) = false
+                  AND NOT (
+                      s.status = 'active'
+                      AND (s.unlimited = true OR (s.expires_at IS NOT NULL AND s.expires_at > %s))
+                  )
+                """,
+                (now_dt,),
+            )
+            row = await cur.fetchone()
+            return int((row or {}).get("cnt") or 0)

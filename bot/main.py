@@ -346,6 +346,7 @@ def build_application(
             webapp_url=settings.webapp_url,
             bot=app.bot,
             owner_telegram_id=settings.owner_telegram_id,
+            cache=cache,
         )
         payment_verifier = PaymentVerifyService(
             db=db,

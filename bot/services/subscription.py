@@ -7,6 +7,7 @@ import logging
 import math
 import re
 import time
+import uuid
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -16,6 +17,7 @@ from typing import Any, Awaitable, Callable
 import httpx
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 from telegram.constants import ParseMode
+from telegram.error import Forbidden, RetryAfter, TelegramError
 
 from bot.formatting import ensure_utc, escape, format_dhaka_event_datetime
 from bot.i18n import normalize_lang
@@ -60,15 +62,230 @@ TELEGRAM_CHANNEL_LINK_RE = re.compile(
 )
 USERNAME_RE = re.compile(r"^@?[A-Za-z][A-Za-z0-9_]{2,31}$")
 
+# Canonical 10 Granular Controlled Features (v2.0.3)
+CONTROLLED_FEATURES: tuple[dict[str, Any], ...] = (
+    {
+        "key": "spot_tournament",
+        "name_en": "Binance Internal Spot",
+        "name_bn": "বাইন্যান্স ইন্টারনাল স্পট",
+        "benefits_en": "• Live Spot Trading Tournaments, full rank tables & proportional pool breakdown",
+        "benefits_bn": "• লাইভ স্পট ট্রেডিং টুর্নামেন্ট, সম্পূর্ণ র‍্যাংক টেবিল ও রিওয়ার্ড হিসাব",
+        "category_key": "binance_internal",
+        "subcategory_key": "spot_trading_tournament",
+        "event_type": "spot_tournament",
+        "legacy_key": "binance_internal",
+        "kind": "browse",
+    },
+    {
+        "key": "web3_defi",
+        "name_en": "Binance Web3 DeFi",
+        "name_bn": "বাইন্যান্স Web3 DeFi",
+        "benefits_en": "• Web3 DeFi vaults, on-chain participant estimates, APY & redemption rules",
+        "benefits_bn": "• Web3 DeFi ভল্ট, অন-চেইন অংশগ্রহণকারী হিসাব, APY ও রিডেম্পশন নিয়ম",
+        "category_key": "binance_web3",
+        "subcategory_key": "defi_event",
+        "event_type": "defi",
+        "legacy_key": "binance_web3",
+        "kind": "browse",
+    },
+    {
+        "key": "web3_booster",
+        "name_en": "Booster",
+        "name_bn": "বুস্টার (Booster)",
+        "benefits_en": "• Binance Wallet Booster campaigns, quest lists, vesting & claim schedules",
+        "benefits_bn": "• বাইন্যান্স ওয়ালেট বুস্টার ক্যাম্পেইন, কোয়েস্ট তালিকা ও ক্লেইম সময়সূচী",
+        "category_key": "binance_web3",
+        "subcategory_key": "booster_campaign",
+        "event_type": "booster",
+        "legacy_key": "binance_web3",
+        "kind": "browse",
+    },
+    {
+        "key": "web3_pre_tge",
+        "name_en": "Pre-TGE",
+        "name_bn": "Pre-TGE",
+        "benefits_en": "• Pre-TGE campaigns, commit windows, Alpha Points thresholds & allocations",
+        "benefits_bn": "• Pre-TGE ক্যাম্পেইন, কমিট সময়সীমা, আলফা পয়েন্টস শর্ত ও অ্যালোকেশন",
+        "category_key": "binance_web3",
+        "subcategory_key": "pre_tge",
+        "event_type": "pre_tge",
+        "legacy_key": "binance_web3",
+        "kind": "browse",
+    },
+    {
+        "key": "alpha_points",
+        "name_en": "Alpha Points",
+        "name_bn": "আলফা পয়েন্টস",
+        "benefits_en": "• Alpha Points airdrops, live threshold drops, claim windows & rules",
+        "benefits_bn": "• আলফা পয়েন্টস এয়ারড্রপ, লাইভ থ্রেশহোল্ড ড্রপ ও ক্লেইম সময়সীমা",
+        "category_key": "binance_alpha",
+        "subcategory_key": "alpha_points_events",
+        "event_type": "alpha_points",
+        "legacy_key": "binance_alpha",
+        "kind": "browse",
+    },
+    {
+        "key": "alpha_trading",
+        "name_en": "Alpha Trading",
+        "name_bn": "আলফা ট্রেডিং",
+        "benefits_en": "• Alpha Trading Competitions, Early Bird boost multipliers & round details",
+        "benefits_bn": "• আলফা ট্রেডিং কম্পিটিশন, আর্লি বার্ড বুস্ট মাল্টিপ্লায়ার ও রাউন্ড তথ্য",
+        "category_key": "binance_alpha",
+        "subcategory_key": "alpha_trading_competition",
+        "event_type": "alpha_trading",
+        "legacy_key": "binance_alpha",
+        "kind": "browse",
+    },
+    {
+        "key": "calculators",
+        "name_en": "Reward Calculator",
+        "name_bn": "রিওয়ার্ড ক্যালকুলেটর",
+        "benefits_en": "• Spot Reward Calculator & Alpha Effective Volume Calculator with live data",
+        "benefits_bn": "• স্পট রিওয়ার্ড ক্যালকুলেটর ও আলফা ইফেক্টিভ ভলিউম ক্যালকুলেটর",
+        "category_key": None,
+        "subcategory_key": None,
+        "event_type": None,
+        "legacy_key": None,
+        "kind": "tool",
+    },
+    {
+        "key": "leaderboard_notifications",
+        "name_en": "Leaderboard Notifications",
+        "name_bn": "লিডারবোর্ড নোটিফিকেশন",
+        "benefits_en": "• Instant alerts whenever Spot Tournament leaderboards update",
+        "benefits_bn": "• স্পট টুর্নামেন্ট লিডারবোর্ড আপডেট হওয়ার সাথে সাথে তাৎক্ষণিক অ্যালার্ট",
+        "category_key": None,
+        "subcategory_key": None,
+        "event_type": None,
+        "legacy_key": "notifications",
+        "kind": "notification",
+    },
+    {
+        "key": "new_event_notifications",
+        "name_en": "New Event Notifications",
+        "name_bn": "নতুন ইভেন্ট নোটিফিকেশন",
+        "benefits_en": "• Instant alerts for new Binance events, reminders & key milestones",
+        "benefits_bn": "• নতুন বাইন্যান্স ইভেন্ট, রিমাইন্ডার ও গুরুত্বপূর্ণ আপডেটের তাৎক্ষণিক অ্যালার্ট",
+        "category_key": None,
+        "subcategory_key": None,
+        "event_type": None,
+        "legacy_key": "notifications",
+        "kind": "notification",
+    },
+    {
+        "key": "join_guides",
+        "name_en": "Join Guides",
+        "name_bn": "জয়েন গাইড",
+        "benefits_en": "• Friendly step-by-step BN/EN join guides & rule breakdowns for every event",
+        "benefits_bn": "• প্রতিটি ইভেন্টের সহজ বাংলা/ইংরেজি জয়েন গাইড ও নিয়ম ব্যাখ্যা",
+        "category_key": None,
+        "subcategory_key": None,
+        "event_type": None,
+        "legacy_key": None,
+        "kind": "tool",
+    },
+)
+
+CONTROLLED_FEATURE_KEYS: tuple[str, ...] = tuple(f["key"] for f in CONTROLLED_FEATURES)
+CONTROLLED_FEATURE_MAP: dict[str, dict[str, Any]] = {f["key"]: f for f in CONTROLLED_FEATURES}
+
+SUBCATEGORY_KEY_TO_FEATURE: dict[str, str] = {
+    str(f["subcategory_key"]): str(f["key"])
+    for f in CONTROLLED_FEATURES
+    if f.get("subcategory_key")
+}
+EVENT_TYPE_TO_FEATURE: dict[str, str] = {
+    str(f["event_type"]): str(f["key"])
+    for f in CONTROLLED_FEATURES
+    if f.get("event_type")
+}
+CATEGORY_KEY_TO_FEATURES: dict[str, tuple[str, ...]] = {
+    "binance_internal": ("spot_tournament",),
+    "binance_web3": ("web3_defi", "web3_booster", "web3_pre_tge"),
+    "binance_alpha": ("alpha_points", "alpha_trading"),
+}
+
 ALL_FEATURE_KEYS: tuple[str, ...] = (
+    *CONTROLLED_FEATURE_KEYS,
     "binance_internal",
     "binance_web3",
     "binance_alpha",
-    "calculators",
     "notifications",
     "live_data",
     "equal_share_priority",
 )
+
+
+def is_feature_free_in_flags(flags: dict[str, bool], feature_key: str) -> bool:
+    """Resolve granular + legacy parent/child feature flags deterministically."""
+    fk = str(feature_key or "").strip()
+    if not fk:
+        return False
+    if flags.get(fk, False):
+        return True
+    spec = CONTROLLED_FEATURE_MAP.get(fk)
+    if spec is not None:
+        legacy_k = spec.get("legacy_key")
+        if legacy_k and flags.get(str(legacy_k), False):
+            return True
+        return False
+    if fk in CATEGORY_KEY_TO_FEATURES:
+        return any(flags.get(child, False) for child in CATEGORY_KEY_TO_FEATURES[fk])
+    if fk == "notifications":
+        return bool(
+            flags.get("leaderboard_notifications", False)
+            or flags.get("new_event_notifications", False)
+        )
+    if fk == "live_data":
+        return bool(flags.get("spot_tournament", False) or flags.get("binance_internal", False))
+    return False
+
+
+def render_feature_toggle_broadcast(
+    feature_key: str,
+    is_free: bool,
+    lang: str,
+    *,
+    webapp_url: str = "",
+) -> tuple[str, InlineKeyboardMarkup | None]:
+    """Render locked BN/EN broadcast template for feature Free/Premium lock & unlock."""
+    spec = CONTROLLED_FEATURE_MAP.get(feature_key)
+    if spec is None:
+        raise ValueError(f"unknown_feature:{feature_key}")
+    norm = normalize_lang(lang)
+    feat_name = spec["name_bn"] if norm == "bn" else spec["name_en"]
+    benefits = spec["benefits_bn"] if norm == "bn" else spec["benefits_en"]
+    if not is_free:
+        # Locked template: 🔒 Feature এখন Premium + benefits + Premium button
+        if norm == "bn":
+            text = (
+                f"🔒 <b>{escape(feat_name)} এখন Premium</b>\n\n"
+                f"{escape(benefits)}\n\n"
+                f"✨ সব প্রিমিয়াম সুবিধা আনলক করতে নিচের বাটনে ট্যাপ করুন।"
+            )
+            btn_lbl = "⚡ প্রিমিয়াম আনলক করুন"
+        else:
+            text = (
+                f"🔒 <b>{escape(feat_name)} is now Premium</b>\n\n"
+                f"{escape(benefits)}\n\n"
+                f"✨ Tap below to unlock full BME Premium access."
+            )
+            btn_lbl = "⚡ Unlock BME Premium"
+        return text, build_webapp_inline_markup(btn_lbl, webapp_url)
+    # Unlocked template: 🔓 Feature এখন Free + use now
+    if norm == "bn":
+        text = (
+            f"🔓 <b>{escape(feat_name)} এখন Free</b>\n\n"
+            f"{escape(benefits)}\n\n"
+            f"🚀 এখনই ব্যবহার করুন! /menu চাপুন।"
+        )
+    else:
+        text = (
+            f"🔓 <b>{escape(feat_name)} is now Free</b>\n\n"
+            f"{escape(benefits)}\n\n"
+            f"🚀 Use it now! Tap /menu to get started."
+        )
+    return text, None
 
 
 def normalize_evm_address(raw: str) -> str | None:
@@ -106,6 +323,41 @@ def normalize_support_usernames(raw: Any) -> list[str]:
             seen.add(low)
             items.append(cleaned)
     return items
+
+
+def normalize_custom_plans(raw: Any) -> list[dict[str, Any]]:
+    """Normalize unlimited owner/admin-created custom plans from settings JSON."""
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        pid = str(item.get("id") or "").strip()
+        name = str(item.get("name") or "").strip()
+        if not pid or not name or pid in seen_ids:
+            continue
+        try:
+            months = int(item.get("months") or 0)
+            price = Decimal(str(item.get("price_usdt") or "").strip())
+        except (InvalidOperation, TypeError, ValueError):
+            continue
+        if months < 1 or months > 120 or price <= 0 or price > Decimal("100000"):
+            continue
+        days = int(item.get("days") or (365 if months == 12 else months * DAYS_PER_MONTH))
+        seen_ids.add(pid)
+        out.append(
+            {
+                "id": pid,
+                "name": name[:60],
+                "months": months,
+                "days": max(1, days),
+                "price_usdt": f"{price.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP):.2f}",
+                "is_custom": True,
+            }
+        )
+    return out
 
 
 def format_usdt_decimal(val: Decimal) -> str:
@@ -178,17 +430,23 @@ class SubscriptionService:
         webapp_url: str = "",
         bot: Any | None = None,
         owner_telegram_id: int | None = None,
+        cache: Any | None = None,
         cache_ttl_seconds: float = CACHE_TTL_SECONDS,
+        broadcast_rate_per_second: int = 25,
     ) -> None:
         self.db = db
         self.premium_enabled = bool(premium_enabled)
         self.webapp_url = (webapp_url or "").strip()
         self.bot = bot
         self.owner_telegram_id = int(owner_telegram_id) if owner_telegram_id else None
+        self.cache = cache
         self._cache_ttl = max(1.0, float(cache_ttl_seconds))
+        self._broadcast_rate_per_second = max(1, min(int(broadcast_rate_per_second), 28))
         self._sub_cache: dict[int, tuple[float, dict[str, Any] | None]] = {}
         self._flags_cache: tuple[float, dict[str, bool]] | None = None
         self._settings_cache: tuple[float, dict[str, Any]] | None = None
+        self._in_flight_feature_toggles: set[tuple[str, bool]] = set()
+        self._recent_feature_dedupes: set[str] = set()
 
     def invalidate_user(self, user_id: int) -> None:
         self._sub_cache.pop(int(user_id), None)
@@ -228,6 +486,10 @@ class SubscriptionService:
             "min_months": int(raw.get("min_months") or MIN_SUB_MONTHS),
             "max_months": int(raw.get("max_months") or MAX_SUB_MONTHS),
             "min_channel_subs": int(raw.get("min_channel_subs") or MIN_CHANNEL_ADMIN_SUBS),
+            "custom_plans": normalize_custom_plans(raw.get("custom_plans") or []),
+            "free_for_everyone": bool(raw.get("free_for_everyone", False)),
+            "channel_admins_free_enabled": bool(raw.get("channel_admins_free_enabled", True)),
+            "free_trial_enabled": bool(raw.get("free_trial_enabled", False)),
         }
         self._settings_cache = (now, out)
         return dict(out)
@@ -294,8 +556,38 @@ class SubscriptionService:
                 pass
         if await self.is_user_premium(user_id, now_utc=now_utc):
             return True
+        cfg = await self.get_settings()
+        if cfg.get("free_for_everyone"):
+            return True
         flags = await self.get_feature_flags()
-        return bool(flags.get(feature_key, False))
+        return is_feature_free_in_flags(flags, feature_key)
+
+    async def has_any_free_browse_feature(
+        self,
+        *,
+        bypass_cache: bool = False,
+    ) -> bool:
+        """True if free_for_everyone or at least one user-facing bot menu feature is currently Free."""
+        cfg = await self.get_settings(bypass_cache=bypass_cache)
+        if cfg.get("free_for_everyone"):
+            return True
+        flags = await self.get_feature_flags(bypass_cache=bypass_cache)
+        menu_keys = (
+            "spot_tournament",
+            "web3_defi",
+            "web3_booster",
+            "web3_pre_tge",
+            "alpha_points",
+            "alpha_trading",
+            "calculators",
+            "leaderboard_notifications",
+            "new_event_notifications",
+            "binance_internal",
+            "binance_web3",
+            "binance_alpha",
+            "notifications",
+        )
+        return any(is_feature_free_in_flags(flags, k) for k in menu_keys)
 
     async def has_notification_access(
         self,
@@ -304,8 +596,10 @@ class SubscriptionService:
         *,
         role: str | None = None,
         now_utc: datetime | None = None,
+        kind: str | None = None,
+        event_type: str | None = None,
     ) -> bool:
-        """Strict server-side notification gate: requires premium OR (notifications free AND category free)."""
+        """Strict server-side notification gate across both notification type and event feature."""
         if not self.premium_enabled:
             return True
         if role in ("owner", "admin"):
@@ -314,18 +608,371 @@ class SubscriptionService:
             return True
         if await self.is_user_premium(user_id, now_utc=now_utc):
             return True
+        cfg = await self.get_settings()
+        if cfg.get("free_for_everyone"):
+            return True
         flags = await self.get_feature_flags()
-        if not flags.get("notifications", False):
+
+        # 1. Check notification-channel feature gate (Leaderboard vs New Event vs legacy 'notifications')
+        norm_kind = str(kind or "").strip().lower()
+        if norm_kind in ("leaderboard", "final_leaderboard"):
+            kind_ok = is_feature_free_in_flags(flags, "leaderboard_notifications")
+        elif norm_kind:
+            kind_ok = is_feature_free_in_flags(flags, "new_event_notifications")
+        else:
+            kind_ok = is_feature_free_in_flags(flags, "notifications")
+        if not kind_ok:
             return False
+
+        # 2. Check specific event-type feature gate (falls back to category_key when event_type omitted)
+        norm_et = str(event_type or "").strip().lower()
+        if norm_et and norm_et in EVENT_TYPE_TO_FEATURE:
+            return is_feature_free_in_flags(flags, EVENT_TYPE_TO_FEATURE[norm_et])
         if category_key in ALL_FEATURE_KEYS:
-            return bool(flags.get(category_key, False))
+            return is_feature_free_in_flags(flags, category_key)
         return True
 
-    async def quote_subscription(
-        self, *, months: int | None = None, days: int | None = None
+    async def count_affected_users_for_feature_toggle(
+        self, *, now_utc: datetime | None = None
+    ) -> int:
+        """Return exact count of active non-premium public users affected by a feature Free/Premium toggle."""
+        if hasattr(self.db, "count_non_premium_affected_users"):
+            return int(await self.db.count_non_premium_affected_users(now_utc=now_utc))
+        if hasattr(self.db, "list_non_premium_broadcast_targets"):
+            rows = await self.db.list_non_premium_broadcast_targets(now_utc=now_utc)
+            return sum(1 for r in rows if not r.get("is_blocked", False))
+        return 0
+
+    async def get_controlled_features_status(
+        self,
+        *,
+        bypass_cache: bool = False,
+        now_utc: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return all 10 controlled features with live Free/Premium status and exact affected user count."""
+        flags = await self.get_feature_flags(bypass_cache=bypass_cache)
+        cfg = await self.get_settings(bypass_cache=bypass_cache)
+        free_all = bool(cfg.get("free_for_everyone", False))
+        affected = await self.count_affected_users_for_feature_toggle(now_utc=now_utc)
+        out: list[dict[str, Any]] = []
+        for spec in CONTROLLED_FEATURES:
+            key = str(spec["key"])
+            eff_free = bool(free_all or is_feature_free_in_flags(flags, key))
+            raw_free = bool(flags.get(key, False))
+            out.append(
+                {
+                    "key": key,
+                    "name_en": spec["name_en"],
+                    "name_bn": spec["name_bn"],
+                    "benefits_en": spec["benefits_en"],
+                    "benefits_bn": spec["benefits_bn"],
+                    "kind": spec["kind"],
+                    "is_free": raw_free,
+                    "effective_free": eff_free,
+                    "status": "free" if raw_free else "premium",
+                    "affected_users": affected,
+                }
+            )
+        return out
+
+    async def get_checkout_premium_features(
+        self,
+        *,
+        bypass_cache: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Return server-driven list of ONLY currently Premium features for Plans & Checkout.
+
+        Free features are strictly excluded. Immediately reflects admin Free <-> Premium toggles.
+        """
+        cfg = await self.get_settings(bypass_cache=bypass_cache)
+        if cfg.get("free_for_everyone", False):
+            return []
+        flags = await self.get_feature_flags(bypass_cache=bypass_cache)
+        out: list[dict[str, Any]] = []
+        for spec in CONTROLLED_FEATURES:
+            key = str(spec["key"])
+            if is_feature_free_in_flags(flags, key):
+                continue
+            out.append(
+                {
+                    "key": key,
+                    "name_en": spec["name_en"],
+                    "name_bn": spec["name_bn"],
+                    "benefits_en": spec["benefits_en"],
+                    "benefits_bn": spec["benefits_bn"],
+                    "kind": spec["kind"],
+                    "status": "premium",
+                }
+            )
+        return out
+
+    async def _send_feature_notice_one(
+        self,
+        user_id: int,
+        text: str,
+        reply_markup: InlineKeyboardMarkup | None,
+        counters: dict[str, int],
+        *,
+        cache: Any | None = None,
+    ) -> str:
+        """Deliver one protected feature toggle notice with 429 retry-once and 403 block handling."""
+        if self.bot is None:
+            return "skipped"
+        try:
+            sent_msg = await self.bot.send_message(
+                chat_id=int(user_id),
+                text=text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=reply_markup,
+                disable_web_page_preview=True,
+            )
+            mark_protected_notification_message(int(user_id), sent_msg)
+            return "sent"
+        except RetryAfter as exc:
+            counters["retried_429"] += 1
+            raw_delay = getattr(exc, "retry_after", 0.5)
+            delay = (
+                raw_delay.total_seconds()
+                if isinstance(raw_delay, timedelta)
+                else float(raw_delay)
+            )
+            await asyncio.sleep(min(max(0.01, delay), 30.0))
+            try:
+                sent_msg = await self.bot.send_message(
+                    chat_id=int(user_id),
+                    text=text,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=reply_markup,
+                    disable_web_page_preview=True,
+                )
+                mark_protected_notification_message(int(user_id), sent_msg)
+                return "sent"
+            except Forbidden:
+                counters["blocked_403"] += 1
+                if hasattr(self.db, "mark_user_blocked"):
+                    await self.db.mark_user_blocked(int(user_id))
+                eff_cache = cache or self.cache
+                if eff_cache is not None and hasattr(eff_cache, "invalidate_user"):
+                    eff_cache.invalidate_user(int(user_id))
+                return "blocked"
+            except (TelegramError, Exception) as retry_err:  # noqa: BLE001
+                logger.warning("Feature toggle retry failed for user_id=%s: %s", user_id, retry_err)
+                return "failed"
+        except Forbidden:
+            counters["blocked_403"] += 1
+            if hasattr(self.db, "mark_user_blocked"):
+                await self.db.mark_user_blocked(int(user_id))
+            eff_cache = cache or self.cache
+            if eff_cache is not None and hasattr(eff_cache, "invalidate_user"):
+                eff_cache.invalidate_user(int(user_id))
+            return "blocked"
+        except (TelegramError, Exception) as exc:  # noqa: BLE001
+            logger.warning("Feature toggle send failed for user_id=%s: %s", user_id, exc)
+            return "failed"
+
+    async def toggle_feature_access(
+        self,
+        feature_key: str,
+        is_free: bool,
+        *,
+        actor_id: int,
+        actor_role: str,
+        confirmed: bool = False,
+        cache: Any | None = None,
+        dedupe_key: str | None = None,
+        now_utc: datetime | None = None,
     ) -> dict[str, Any]:
-        """Compute exact required USDT amount (fee x duration, zero hidden charges)."""
+        """Toggle one of the 10 controlled features Free <-> Premium with confirmation,
+        audit log, instant cache invalidation, and rate-limited BN/EN protected broadcast.
+        """
+        if actor_role not in ("owner", "admin"):
+            raise PermissionError("admin_required")
+        fk = str(feature_key or "").strip()
+        if fk not in CONTROLLED_FEATURE_MAP:
+            raise ValueError("unknown_feature")
+        if not confirmed:
+            raise ValueError("confirmation_required")
+
+        target_free = bool(is_free)
+        eff_cache = cache or self.cache
+        flags_before = await self.get_feature_flags(bypass_cache=True)
+        prev_free = bool(flags_before.get(fk, False))
+        affected_count = await self.count_affected_users_for_feature_toggle(now_utc=now_utc)
+
+        # Dedupe: no-op state or duplicate explicit dedupe_key or concurrent in-flight toggle
+        norm_dedupe = str(dedupe_key or "").strip()
+        if norm_dedupe and norm_dedupe in self._recent_feature_dedupes:
+            return {
+                "ok": True,
+                "changed": False,
+                "deduped": True,
+                "feature": fk,
+                "previous_is_free": prev_free,
+                "is_free": prev_free,
+                "affected_users": affected_count,
+                "sent": 0,
+                "failed": 0,
+                "skipped": 0,
+                "blocked_403": 0,
+                "retried_429": 0,
+                "feature_flags": flags_before,
+            }
+        flight_key = (fk, target_free)
+        if prev_free == target_free or flight_key in self._in_flight_feature_toggles:
+            return {
+                "ok": True,
+                "changed": False,
+                "deduped": True,
+                "feature": fk,
+                "previous_is_free": prev_free,
+                "is_free": prev_free,
+                "affected_users": affected_count,
+                "sent": 0,
+                "failed": 0,
+                "skipped": 0,
+                "blocked_403": 0,
+                "retried_429": 0,
+                "feature_flags": flags_before,
+            }
+
+        self._in_flight_feature_toggles.add(flight_key)
+        try:
+            # 1. Persist flag change
+            await self.db.set_feature_flag(fk, target_free, updated_by=int(actor_id))
+
+            # 2. Instant cache invalidation (SubscriptionService + BotCache)
+            self.invalidate_flags()
+            if eff_cache is not None and hasattr(eff_cache, "invalidate_all"):
+                eff_cache.invalidate_all()
+
+            # 3. Audit log (always recorded on every toggle)
+            if hasattr(self.db, "log_audit"):
+                await self.db.log_audit(
+                    int(actor_id),
+                    "feature_access_toggle",
+                    None,
+                    {
+                        "feature": fk,
+                        "previous_is_free": prev_free,
+                        "is_free": target_free,
+                        "status": "free" if target_free else "premium",
+                        "affected_users": affected_count,
+                        "actor_role": actor_role,
+                    },
+                )
+
+            # 4. Rate-limited, deduped, protected BN/EN broadcast to non-premium users
+            sent = 0
+            failed = 0
+            skipped = 0
+            counters = {"blocked_403": 0, "retried_429": 0}
+
+            targets = (
+                await self.db.list_non_premium_broadcast_targets(now_utc=now_utc)
+                if hasattr(self.db, "list_non_premium_broadcast_targets")
+                else []
+            )
+            deliverable: list[dict[str, Any]] = []
+            for row in targets:
+                if row.get("is_blocked", False) or not row.get("notifications_on", True):
+                    skipped += 1
+                else:
+                    deliverable.append(row)
+
+            rendered_by_lang: dict[str, tuple[str, InlineKeyboardMarkup | None]] = {}
+            for lang_code in ("bn", "en"):
+                rendered_by_lang[lang_code] = render_feature_toggle_broadcast(
+                    fk, target_free, lang_code, webapp_url=self.webapp_url
+                )
+
+            if deliverable and self.bot is not None:
+                batch_size = self._broadcast_rate_per_second
+                sem = asyncio.Semaphore(batch_size)
+
+                async def _send_wrapped(u_row: dict[str, Any]) -> str:
+                    uid = int(u_row["id"])
+                    u_lang = normalize_lang(u_row.get("language") or "en")
+                    txt, markup = rendered_by_lang[u_lang]
+                    async with sem:
+                        return await self._send_feature_notice_one(
+                            uid, txt, markup, counters, cache=eff_cache
+                        )
+
+                for start_i in range(0, len(deliverable), batch_size):
+                    batch = deliverable[start_i : start_i + batch_size]
+                    t0 = asyncio.get_running_loop().time()
+                    results = await asyncio.gather(*(_send_wrapped(u) for u in batch))
+                    for res in results:
+                        if res == "sent":
+                            sent += 1
+                        elif res in ("blocked", "skipped"):
+                            skipped += 1
+                        else:
+                            failed += 1
+                    if start_i + batch_size < len(deliverable):
+                        elapsed = asyncio.get_running_loop().time() - t0
+                        if elapsed < 1.0:
+                            await asyncio.sleep(1.0 - elapsed)
+            elif deliverable and self.bot is None:
+                skipped += len(deliverable)
+
+            if norm_dedupe:
+                self._recent_feature_dedupes.add(norm_dedupe)
+                if len(self._recent_feature_dedupes) > 500:
+                    self._recent_feature_dedupes.clear()
+
+            # 5. Best-effort notifications_log record (safe on unmigrated live DBs)
+            if hasattr(self.db, "log_notification"):
+                log_key = norm_dedupe or f"feature_toggle:{fk}:{'free' if target_free else 'premium'}:{int(time.time())}"
+                try:
+                    await self.db.log_notification(None, "feature_toggle", log_key, sent, failed)
+                except Exception as log_exc:  # noqa: BLE001
+                    logger.debug("feature_toggle notifications_log skipped: %s", log_exc)
+
+            updated_flags = await self.get_feature_flags(bypass_cache=True)
+            return {
+                "ok": True,
+                "changed": True,
+                "deduped": False,
+                "feature": fk,
+                "previous_is_free": prev_free,
+                "is_free": target_free,
+                "status": "free" if target_free else "premium",
+                "affected_users": affected_count,
+                "sent": sent,
+                "failed": failed,
+                "skipped": skipped,
+                "blocked_403": counters["blocked_403"],
+                "retried_429": counters["retried_429"],
+                "feature_flags": updated_flags,
+            }
+        finally:
+            self._in_flight_feature_toggles.discard(flight_key)
+
+    async def quote_subscription(
+        self,
+        *,
+        months: int | None = None,
+        days: int | None = None,
+        plan_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Compute exact required USDT amount (custom plan or fee x duration, zero hidden charges)."""
         cfg = await self.get_settings()
+        if plan_id:
+            clean_pid = str(plan_id).strip()
+            for cp in cfg.get("custom_plans") or []:
+                if cp["id"] == clean_pid:
+                    req = Decimal(cp["price_usdt"]).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                    return {
+                        "plan": cp["name"],
+                        "plan_id": cp["id"],
+                        "months": int(cp["months"]),
+                        "days": int(cp["days"]),
+                        "monthly_fee_usdt": cfg["monthly_fee_usdt"] or format_usdt_decimal(req),
+                        "required_amount_usdt": format_usdt_decimal(req),
+                        "required_amount_decimal": req,
+                    }
+
         monthly_fee: Decimal | None = cfg["monthly_fee_decimal"]
         if monthly_fee is None:
             raise ValueError("fee_not_configured")
@@ -495,7 +1142,14 @@ class SubscriptionService:
         if actor_role not in ("owner", "admin"):
             raise PermissionError("admin_required")
 
-        owner_only_keys = {"payment_wallet", "support_usernames", "feature_flags"}
+        owner_only_keys = {
+            "payment_wallet",
+            "support_usernames",
+            "feature_flags",
+            "free_for_everyone",
+            "channel_admins_free_enabled",
+            "free_trial_enabled",
+        }
         if actor_role != "owner" and any(k in payload for k in owner_only_keys):
             raise PermissionError("owner_only_setting")
 
@@ -529,6 +1183,12 @@ class SubscriptionService:
             await self.db.set_premium_setting("support_usernames", clean_list, updated_by=int(actor_id))
             changes["support_usernames"] = clean_list
 
+        for bool_key in ("free_for_everyone", "channel_admins_free_enabled", "free_trial_enabled"):
+            if bool_key in payload:
+                bval = bool(payload[bool_key])
+                await self.db.set_premium_setting(bool_key, bval, updated_by=int(actor_id))
+                changes[bool_key] = bval
+
         if "feature_flags" in payload:
             ff = payload["feature_flags"]
             if not isinstance(ff, dict):
@@ -550,13 +1210,80 @@ class SubscriptionService:
             "feature_flags": await self.get_feature_flags(bypass_cache=True),
         }
 
+    async def create_custom_plan(
+        self,
+        *,
+        name: str,
+        months: int,
+        price_usdt: Any,
+        actor_id: int,
+        actor_role: str,
+    ) -> dict[str, Any]:
+        """Create a new custom subscription plan (unlimited — zero cap on plan count)."""
+        if actor_role not in ("owner", "admin"):
+            raise PermissionError("admin_required")
+        clean_name = (name or "").strip()
+        if not clean_name or len(clean_name) > 60:
+            raise ValueError("Plan name must be between 1 and 60 characters.")
+        try:
+            m_int = int(months)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Months must be a whole number (1 or more).") from exc
+        if m_int < 1 or m_int > 120:
+            raise ValueError("Months must be between 1 and 120.")
+        try:
+            p_dec = Decimal(str(price_usdt).strip())
+        except (InvalidOperation, ValueError) as exc:
+            raise ValueError("Price must be a positive USDT amount.") from exc
+        if p_dec <= 0 or p_dec > Decimal("100000"):
+            raise ValueError("Price must be between 0.01 and 100,000 USDT.")
+
+        cfg = await self.get_settings(bypass_cache=True)
+        existing: list[dict[str, Any]] = list(cfg.get("custom_plans") or [])
+        new_plan = {
+            "id": f"custom_{uuid.uuid4().hex[:10]}",
+            "name": clean_name,
+            "months": m_int,
+            "days": 365 if m_int == 12 else m_int * DAYS_PER_MONTH,
+            "price_usdt": f"{p_dec.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP):.2f}",
+            "is_custom": True,
+        }
+        existing.append(new_plan)
+        await self.db.set_premium_setting("custom_plans", existing, updated_by=int(actor_id))
+        self.invalidate_settings()
+        if hasattr(self.db, "log_audit"):
+            await self.db.log_audit(int(actor_id), "custom_plan_create", None, new_plan)
+        return {"plan": new_plan, "custom_plans": existing}
+
+    async def delete_custom_plan(
+        self,
+        plan_id: str,
+        *,
+        actor_id: int,
+        actor_role: str,
+    ) -> dict[str, Any]:
+        """Remove a custom subscription plan by id."""
+        if actor_role not in ("owner", "admin"):
+            raise PermissionError("admin_required")
+        pid = str(plan_id or "").strip()
+        cfg = await self.get_settings(bypass_cache=True)
+        existing: list[dict[str, Any]] = list(cfg.get("custom_plans") or [])
+        remaining = [p for p in existing if p["id"] != pid]
+        if len(remaining) == len(existing):
+            raise ValueError("plan_not_found")
+        await self.db.set_premium_setting("custom_plans", remaining, updated_by=int(actor_id))
+        self.invalidate_settings()
+        if hasattr(self.db, "log_audit"):
+            await self.db.log_audit(int(actor_id), "custom_plan_delete", None, {"plan_id": pid})
+        return {"custom_plans": remaining}
+
     async def submit_channel_admin_application(
         self,
         *,
         user_id: int,
         username: str,
         channel_link: str,
-        subs: int,
+        subs: int | None = None,
     ) -> dict[str, Any]:
         clean_user = (username or "").strip().lstrip("@")
         if not clean_user or not USERNAME_RE.match(clean_user):
@@ -566,14 +1293,29 @@ class SubscriptionService:
             raise ValueError("invalid_channel_link")
         if not clean_link.lower().startswith("http"):
             clean_link = "https://" + clean_link
-        try:
-            subs_int = int(subs)
-        except (TypeError, ValueError) as exc:
-            raise ValueError("invalid_subs") from exc
         cfg = await self.get_settings()
+        if not cfg.get("channel_admins_free_enabled", True):
+            raise ValueError("channel_admin_plan_disabled")
         min_subs = int(cfg.get("min_channel_subs") or MIN_CHANNEL_ADMIN_SUBS)
-        if subs_int < min_subs:
-            raise ValueError(f"min_subs_required:{min_subs}")
+        if subs is not None:
+            try:
+                subs_int = int(subs)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("invalid_subs") from exc
+            if subs_int < min_subs:
+                raise ValueError(f"min_subs_required:{min_subs}")
+        else:
+            subs_int = 0
+            # Best-effort live subscriber lookup via Telegram Bot API for public t.me/<handle> (never invented!)
+            if self.bot is not None and hasattr(self.bot, "get_chat_member_count"):
+                m_slug = re.search(r"(?:t\.me|telegram\.me)/([A-Za-z][A-Za-z0-9_]{3,})$", clean_link, re.IGNORECASE)
+                if m_slug:
+                    try:
+                        cnt = await self.bot.get_chat_member_count("@" + m_slug.group(1))
+                        if isinstance(cnt, int) and cnt > 0:
+                            subs_int = cnt
+                    except Exception:  # noqa: BLE001
+                        subs_int = 0
         existing = await self.db.get_latest_channel_admin_application_for_user(int(user_id))
         if existing and existing.get("status") == "pending":
             raise ValueError("application_already_pending")
@@ -946,6 +1688,7 @@ class PaymentVerifyService:
         tx_hash: str,
         months: int | None = None,
         days: int | None = None,
+        plan_id: str | None = None,
         now_utc: datetime | None = None,
     ) -> PaymentVerifyOutcome:
         """Verify USDT (BSC) transfer on-chain (no tx age limit, 0.02 USDT tolerance) and activate atomically."""
@@ -972,6 +1715,7 @@ class PaymentVerifyService:
                 tx_hash=tx_hash,
                 months=months,
                 days=days,
+                plan_id=plan_id,
                 now_utc=now_utc,
             )
         finally:
@@ -987,6 +1731,7 @@ class PaymentVerifyService:
         tx_hash: str,
         months: int | None = None,
         days: int | None = None,
+        plan_id: str | None = None,
         now_utc: datetime | None = None,
     ) -> PaymentVerifyOutcome:
         if not self._check_rate_limit(uid):
@@ -1016,7 +1761,7 @@ class PaymentVerifyService:
             )
 
         try:
-            quote = await self.subs.quote_subscription(months=months, days=days)
+            quote = await self.subs.quote_subscription(months=months, days=days, plan_id=plan_id)
         except ValueError as exc:
             if "fee_not_configured" in str(exc):
                 return PaymentVerifyOutcome(

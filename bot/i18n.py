@@ -360,6 +360,26 @@ STRINGS: dict[str, dict[str, str]] = {
         "btn_owner_scan_all": "🔍 Check All Events & Add",
         "btn_admin_error_logs": "🧾 Error Logs",
         "btn_admin_cat_visibility": "👁️ Category Visibility",
+        "btn_admin_feature_control": "🎛️ Feature Free/Premium",
+        "admin_feat_header": (
+            "🎛️ <b>Feature Free / Premium Control</b>\n\n"
+            "Affected non-premium users: <b>{affected}</b>\n"
+            "Tap any feature below to toggle between 🔓 Free and 🔒 Premium (with confirmation):"
+        ),
+        "admin_feat_confirm": (
+            "⚠️ <b>Confirm Feature Access Change</b>\n\n"
+            "• Feature: <b>{feature}</b>\n"
+            "• Change: <b>{from_state}</b> → <b>{to_state}</b>\n"
+            "• Affected non-premium users: <b>{affected}</b>\n"
+            "• Broadcast: <b>{preview}</b>\n\n"
+            "Confirm to update access immediately and notify affected users?"
+        ),
+        "btn_admin_feat_confirm": "✅ Confirm & Notify",
+        "admin_feat_done": (
+            "✅ <b>Updated: {feature} → {to_state}</b>\n"
+            "📣 Broadcast report — Sent: <b>{sent}</b> | Skipped: <b>{skipped}</b> | Failed: <b>{failed}</b>"
+        ),
+        "admin_feat_noop": "ℹ️ No change needed — feature already in that state.",
         "cat_vis_state_showing": "🟢 Showing",
         "cat_vis_state_hidden": "🔴 Hidden",
         "admin_cat_vis_header": (
@@ -1184,6 +1204,26 @@ STRINGS: dict[str, dict[str, str]] = {
         "btn_owner_scan_all": "🔍 সব ইভেন্ট চেক করে যোগ করো",
         "btn_admin_error_logs": "🧾 এরর লগ",
         "btn_admin_cat_visibility": "👁️ ক্যাটাগরি দেখানো-লুকানো",
+        "btn_admin_feature_control": "🎛️ ফিচার ফ্রি/প্রিমিয়াম",
+        "admin_feat_header": (
+            "🎛️ <b>ফিচার ফ্রি / প্রিমিয়াম কন্ট্রোল</b>\n\n"
+            "প্রভাবিত নন-প্রিমিয়াম ইউজার: <b>{affected}</b>\n"
+            "যেকোনো ফিচারে ট্যাপ করে 🔓 Free বা 🔒 Premium পরিবর্তন করুন (কনফার্মেশনসহ):"
+        ),
+        "admin_feat_confirm": (
+            "⚠️ <b>ফিচার পরিবর্তন নিশ্চিত করুন</b>\n\n"
+            "• ফিচার: <b>{feature}</b>\n"
+            "• পরিবর্তন: <b>{from_state}</b> → <b>{to_state}</b>\n"
+            "• প্রভাবিত নন-প্রিমিয়াম ইউজার: <b>{affected}</b>\n"
+            "• নোটিফিকেশন: <b>{preview}</b>\n\n"
+            "নিশ্চিত করলে সাথে সাথে অ্যাক্সেস আপডেট ও নোটিফিকেশন পাঠানো হবে।"
+        ),
+        "btn_admin_feat_confirm": "✅ নিশ্চিত ও নোটিফাই করুন",
+        "admin_feat_done": (
+            "✅ <b>আপডেট হয়েছে: {feature} → {to_state}</b>\n"
+            "📣 ব্রডকাস্ট রিপোর্ট — পাঠানো হয়েছে: <b>{sent}</b> | স্কিপ: <b>{skipped}</b> | ব্যর্থ: <b>{failed}</b>"
+        ),
+        "admin_feat_noop": "ℹ️ কোনো পরিবর্তন প্রয়োজন হয়নি — ফিচারটি ইতিমধ্যেই ওই অবস্থায় আছে।",
         "cat_vis_state_showing": "🟢 দেখানো হচ্ছে",
         "cat_vis_state_hidden": "🔴 লুকানো",
         "admin_cat_vis_header": (

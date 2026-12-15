@@ -1,8 +1,8 @@
 -- ============================================================================
 -- Binance Events Telegram Bot — ONE Complete Database SQL File (db/schema.sql)
 -- ============================================================================
--- Schema Version : 2.0.1
--- Last Updated   : 2026-12-14 (baseline 2026-12-13)
+-- Schema Version : 2.0.4
+-- Last Updated   : 2026-12-15 (baseline 2026-12-13)
 --
 -- WHAT THIS FILE IS (Simple Guide):
 --   This is the ONLY SQL file you need for the bot's Supabase PostgreSQL database.
@@ -164,7 +164,8 @@ CREATE TABLE IF NOT EXISTS public.notifications_log (
             'alpha_claim_live', 'alpha_claim_phase', 'alpha_claim_ending',
             'defi_equal_share_update',
             'booster_slots_low', 'booster_slots_full', 'booster_claim_ending',
-            'pre_tge_commit_started', 'pre_tge_commit_ended', 'pre_tge_allocation'
+            'pre_tge_commit_started', 'pre_tge_commit_ended', 'pre_tge_allocation',
+            'feature_toggle'
         )
     ),
     dedupe_key text,
@@ -393,7 +394,8 @@ ALTER TABLE public.notifications_log
             'alpha_claim_live', 'alpha_claim_phase', 'alpha_claim_ending',
             'defi_equal_share_update',
             'booster_slots_low', 'booster_slots_full', 'booster_claim_ending',
-            'pre_tge_commit_started', 'pre_tge_commit_ended', 'pre_tge_allocation'
+            'pre_tge_commit_started', 'pre_tge_commit_ended', 'pre_tge_allocation',
+            'feature_toggle'
         )
     );
 
@@ -575,7 +577,7 @@ WHERE s_pre.key = 'pre_tge'
   AND lower(d_en.title) NOT LIKE '%booster%';
 
 -- ============================================================================
--- SECTION 5: BME PREMIUM SUBSCRIPTION SYSTEM (v2.0.1 — Idempotent & Live-Safe)
+-- SECTION 5: BME PREMIUM SUBSCRIPTION SYSTEM (v2.0.4 — Idempotent & Live-Safe)
 -- Creates/alters tables BEFORE attaching FKs guarded via information_schema +
 -- pg_constraint DO blocks so both fresh DBs and existing live DBs run cleanly.
 -- ============================================================================
@@ -709,11 +711,15 @@ CREATE INDEX IF NOT EXISTS idx_channel_apps_user_created
 -- Idempotent default premium settings (monthly_fee_usdt stays empty until owner sets it!)
 INSERT INTO public.premium_settings (key, value_json) VALUES
     ('monthly_fee_usdt', '{"value": ""}'::jsonb),
-    ('payment_wallet',   '{"value": ""}'::jsonb),
-    ('support_usernames','{"value": []}'::jsonb),
-    ('min_months',       '{"value": 1}'::jsonb),
-    ('max_months',       '{"value": 12}'::jsonb),
-    ('min_channel_subs', '{"value": 5000}'::jsonb)
+    ('payment_wallet', '{"value": ""}'::jsonb),
+    ('support_usernames', '{"value": []}'::jsonb),
+    ('min_months', '{"value": 1}'::jsonb),
+    ('max_months', '{"value": 12}'::jsonb),
+    ('min_channel_subs', '{"value": 5000}'::jsonb),
+    ('custom_plans', '{"value": []}'::jsonb),
+    ('free_for_everyone', '{"value": false}'::jsonb),
+    ('channel_admins_free_enabled', '{"value": true}'::jsonb),
+    ('free_trial_enabled', '{"value": false}'::jsonb)
 ON CONFLICT (key) DO NOTHING;
 
 -- Clear legacy v2.0.0 auto-seeded '5' ONLY if never explicitly set by an owner/admin
@@ -723,13 +729,22 @@ WHERE key = 'monthly_fee_usdt'
   AND updated_by IS NULL
   AND value_json = '{"value": "5"}'::jsonb;
 
--- Idempotent default feature flags (owner alone can flip free vs premium anytime)
+-- Idempotent default feature flags (owner/admin can toggle Free vs Premium anytime)
 INSERT INTO public.feature_flags (feature, is_free) VALUES
-    ('binance_internal',     false),
-    ('binance_web3',         false),
-    ('binance_alpha',        false),
-    ('calculators',          false),
-    ('notifications',        false),
-    ('live_data',            false),
-    ('equal_share_priority', false)
+    ('spot_tournament',           false),
+    ('web3_defi',                 false),
+    ('web3_booster',              false),
+    ('web3_pre_tge',              false),
+    ('alpha_points',              false),
+    ('alpha_trading',             false),
+    ('calculators',               false),
+    ('leaderboard_notifications', false),
+    ('new_event_notifications',   false),
+    ('join_guides',               false),
+    ('binance_internal',          false),
+    ('binance_web3',              false),
+    ('binance_alpha',             false),
+    ('notifications',             false),
+    ('live_data',                 false),
+    ('equal_share_priority',      false)
 ON CONFLICT (feature) DO NOTHING;

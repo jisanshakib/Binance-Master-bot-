@@ -28,12 +28,15 @@ from bot.formatting import (
     render_event_join_guide_view,
 )
 from bot.handlers.start import (
+    check_premium_access_or_prompt,
     get_cached_categories,
     get_cached_user,
     show_language_choice,
     show_main_menu,
 )
 from bot.i18n import normalize_lang, t
+from bot.security import resolve_user_role
+from bot.services.subscription import SUBCATEGORY_KEY_TO_FEATURE
 from bot.services.calculator import (
     CALCULATOR_SESSION_TTL_SECONDS,
     calculate_alpha_effective_volume_single,
@@ -100,6 +103,21 @@ async def show_category(
         return
 
     subcats = await _get_cached_subcategories(context, cat_id)
+    sub_svc = context.bot_data.get("subscription_service")
+    if sub_svc is not None and getattr(sub_svc, "premium_enabled", False) and update.effective_user:
+        uid = int(update.effective_user.id)
+        role = await resolve_user_role(context, uid, update=update)
+        if role not in ("owner", "admin"):
+            allowed_subcats: list[dict[str, Any]] = []
+            for sub in subcats:
+                sub_feat = SUBCATEGORY_KEY_TO_FEATURE.get(str(sub.get("key") or ""), str(cat.get("key") or ""))
+                if await sub_svc.has_feature_access(uid, sub_feat, role=role):
+                    allowed_subcats.append(sub)
+            subcats = allowed_subcats
+            if not subcats:
+                await check_premium_access_or_prompt(update, context, str(cat.get("key") or "spot_tournament"), role=role)
+                return
+
     cat_name = cat["name_bn"] if lang == "bn" else cat["name_en"]
 
     rows: list[list[str]] = []
@@ -283,6 +301,8 @@ def _build_detail_rows_and_map(
     subcategory_id: int,
     *,
     event_type: str = "",
+    show_join_guide: bool = True,
+    show_calculator: bool = True,
 ) -> tuple[list[list[str]], dict[str, dict[str, Any]]]:
     guide_lbl = t(lang, "btn_how_to_join_guide")
     off_lbl = t(lang, "btn_official_link")
@@ -291,20 +311,22 @@ def _build_detail_rows_and_map(
     back_lbl = t(lang, "btn_back")
     main_lbl = t(lang, "btn_main_menu")
 
-    rows: list[list[str]] = [[guide_lbl]]
-    bmap: dict[str, dict[str, Any]] = {
-        guide_lbl: {"action": "ev_guide", "event_id": event_id},
-    }
+    rows: list[list[str]] = []
+    bmap: dict[str, dict[str, Any]] = {}
+    if show_join_guide:
+        rows.append([guide_lbl])
+        bmap[guide_lbl] = {"action": "ev_guide", "event_id": event_id}
     # Reward Calculator is strictly Binance Internal (Spot Trading Tournament) ONLY;
     # Alpha Trading gets its own Effective Volume Calculator (never promises rank/cutoff).
-    if event_type == "spot_tournament":
-        calc_lbl = t(lang, "btn_reward_calculator")
-        rows.append([calc_lbl])
-        bmap[calc_lbl] = {"action": "ev_calc", "event_id": event_id}
-    elif event_type == "alpha_trading":
-        alpha_calc_lbl = t(lang, "btn_alpha_volume_calc")
-        rows.append([alpha_calc_lbl])
-        bmap[alpha_calc_lbl] = {"action": "alpha_calc", "event_id": event_id}
+    if show_calculator:
+        if event_type == "spot_tournament":
+            calc_lbl = t(lang, "btn_reward_calculator")
+            rows.append([calc_lbl])
+            bmap[calc_lbl] = {"action": "ev_calc", "event_id": event_id}
+        elif event_type == "alpha_trading":
+            alpha_calc_lbl = t(lang, "btn_alpha_volume_calc")
+            rows.append([alpha_calc_lbl])
+            bmap[alpha_calc_lbl] = {"action": "alpha_calc", "event_id": event_id}
 
     rows.extend(
         [
@@ -362,6 +384,14 @@ async def show_event_detail(
     db = context.bot_data["db"]
     cache = context.bot_data.get("cache")
     price_service = context.bot_data.get("price_service")
+    sub_svc = context.bot_data.get("subscription_service")
+    show_join_guide = True
+    show_calculator = True
+    if sub_svc is not None and getattr(sub_svc, "premium_enabled", False) and update.effective_user:
+        uid = int(update.effective_user.id)
+        role = await resolve_user_role(context, uid, update=update)
+        show_join_guide = await sub_svc.has_feature_access(uid, "join_guides", role=role)
+        show_calculator = await sub_svc.has_feature_access(uid, "calculators", role=role)
 
     if not is_refresh and cache is not None:
         hit, cached_payload = cache.get_rendered_detail(event_id, lang)
@@ -371,6 +401,8 @@ async def show_event_detail(
                 event_id,
                 cached_payload["subcategory_id"],
                 event_type=str(cached_payload.get("event_type") or ""),
+                show_join_guide=show_join_guide,
+                show_calculator=show_calculator,
             )
             # Re-render fresh from cached raw data so live countdown is NEVER frozen by cache (0 DB reads!)
             if "event" in cached_payload and "detail" in cached_payload:
@@ -496,6 +528,8 @@ async def show_event_detail(
         event_id,
         int(event["subcategory_id"]),
         event_type=str(event.get("event_type") or ""),
+        show_join_guide=show_join_guide,
+        show_calculator=show_calculator,
     )
     body = f"{prefix_note}\n\n{text}" if prefix_note else text
     await show_screen(
