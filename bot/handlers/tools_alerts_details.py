@@ -2709,19 +2709,39 @@ async def show_admin_source_health(update: Update, context: ContextTypes.DEFAULT
     engine = context.bot_data.get("alerts_engine")
     al_stats = await db.get_alerts_overview_stats() if hasattr(db, "get_alerts_overview_stats") else {}
 
+    def _fmt_ts(dt: datetime | None) -> str:
+        return dt.strftime("%H:%M UTC") if isinstance(dt, datetime) else "never"
+
     lines = [
-        "🩺 <b>Source Health & Alerts Overview</b>",
+        "🩺 <b>Source Health &amp; Alerts Overview</b>",
         "",
-        f"• Binance Alpha Tokens: <b>{ba['token_count']}</b> (last ok: {ba['last_list_ok'].strftime('%H:%M UTC') if ba['last_list_ok'] else 'never'})",
+        f"• Binance Alpha Tokens: <b>{ba['token_count']}</b> (list ok: {_fmt_ts(ba.get('last_list_ok'))})",
+        (
+            f"• Alpha Sub-feeds: ticker={_fmt_ts(ba.get('last_ticker_ok'))} · "
+            f"klines={_fmt_ts(ba.get('last_klines_ok'))} · agg={_fmt_ts(ba.get('last_agg_ok'))}"
+        ),
         f"• Unit Discrepancies Flagged: <b>{ba['unit_discrepancies']}</b>",
-        "",
-        "<b>CoinGecko Key Slots (secret-free):</b>",
     ]
+    if hasattr(db, "list_checker_states"):
+        try:
+            cstates = await db.list_checker_states()
+            ann = next((c for c in cstates if c.get("checker_name") == "announcements"), None)
+            if ann:
+                ann_status = "err" if ann.get("consecutive_failures") else "ok"
+                lines.append(
+                    f"• Announcement Pipeline: <b>{ann_status}</b> (last ok: {_fmt_ts(ann.get('last_success_at'))})"
+                )
+        except Exception:  # noqa: BLE001
+            pass
+
+    lines.extend(["", "<b>CoinGecko Key Slots (secret-free):</b>"])
     for sl in snap["coingecko_slots"]:
         cfg_txt = "yes" if sl["configured"] else "no"
         warn_txt = f" ⚠️ {sl['warning']}" if sl.get("warning") else ""
+        ok_txt = _fmt_ts(sl.get("last_success_at"))
         lines.append(
-            f"• Slot {sl['slot']}: configured={cfg_txt} · status={sl['status']} · est_credits={sl['credits_used_estimate']}/10,000{warn_txt}"
+            f"• Slot {sl['slot']}: configured={cfg_txt} · status={sl['status']} · "
+            f"last_ok={ok_txt} · est_credits={sl['credits_used_estimate']}/10,000{warn_txt}"
         )
 
     lines.append("")
@@ -2733,7 +2753,22 @@ async def show_admin_source_health(update: Update, context: ContextTypes.DEFAULT
         f"• Last 24h Deliveries: Sent={al_stats.get('sent_24h', 0)} · Failed/Blocked={al_stats.get('failed_24h', 0)}"
     )
     if engine is not None:
-        lines.append(f"• Whale Watched Tokens: <b>{engine.watched_whale_tokens_count}</b>")
+        now_utc = datetime.now(timezone.utc)
+        last_runs = [
+            dt
+            for dt in (
+                getattr(engine, "last_price_run_at", None),
+                getattr(engine, "last_whale_run_at", None),
+                getattr(engine, "last_spike_run_at", None),
+            )
+            if isinstance(dt, datetime)
+        ]
+        latest_run = max(last_runs) if last_runs else None
+        lag_txt = f"{max(0, int((now_utc - latest_run).total_seconds()))}s" if latest_run else "n/a"
+        lines.append(
+            f"• Alerts Checker: last_run={_fmt_ts(latest_run)} · lag={lag_txt} · "
+            f"Whale Watched Tokens=<b>{engine.watched_whale_tokens_count}</b>"
+        )
 
     b_ref = t(lang, "common_refresh")
     b_back = t(lang, "common_back")
