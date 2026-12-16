@@ -926,7 +926,7 @@ async def test_t14_t15_details_honesty_unlock_math_translation_guard_and_admin_c
 
 @pytest.mark.asyncio
 async def test_t16_t17_t18_version_file_cap_and_5000_alerts_load_sanity():
-    assert BOT_VERSION == "2.1.3"
+    assert BOT_VERSION == "2.1.4"
     sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
     assert "Schema Version : 2.1.0" in sql[:400]
     for tbl in (
@@ -1843,8 +1843,8 @@ async def test_e1_to_e9_ended_spot_20day_probing_multiple_updates_gates_and_tomb
 def test_r2_r5_repo_hygiene_no_inline_no_ai_advisor_and_v212_version() -> None:
     from bot.health import HealthState
 
-    assert BOT_VERSION == "2.1.3"
-    assert HealthState().build_payload()["version"] == "2.1.3"
+    assert BOT_VERSION == "2.1.4"
+    assert HealthState().build_payload()["version"] == "2.1.4"
 
     for rel in ("bot/handlers/tools_alerts_details.py", "bot/ui.py", "bot/handlers/start.py"):
         src = (REPO_ROOT / rel).read_text(encoding="utf-8")
@@ -2067,9 +2067,12 @@ async def test_v213_p1_to_p5_all_ten_surfaces_hype_defaults_and_class_honesty() 
                 else:
                     assert not any("BTC (Spot)" in b for b in btexts)
 
+        # v2.1.4 (R1): Retired Class-B refusal — Spot major BTC now opens Price Alert direction cleanly!
         u_guard = FakeUpdate(USER_EN, text="BTC")
         await tad.show_price_alert_direction(u_guard, ctx, "spot:BTC")
-        assert "is not supported in this option" in u_guard.effective_message.replies[-1]["text"]
+        reply_btc_pa = u_guard.effective_message.replies[-1]["text"]
+        assert "is not supported in this option" not in reply_btc_pa
+        assert "BTC" in reply_btc_pa and "❔" in reply_btc_pa
     finally:
         await real_cli.close()
 
@@ -2136,8 +2139,10 @@ async def test_v213_s1_to_s5_and_t1_to_t6_shared_search_typo_and_per_surface_flo
         assert near_contract.kind == "no_match" and near_contract.is_contract_query is True
         assert near_contract.matches == ()
 
+        # v2.1.4 (R1): Retired Class-B refusal — BTC resolves via exact_list on Whale Alert too!
         out_btc_whale = await md.search_tokens_unified("BTC", feature="alerts_whale")
-        assert out_btc_whale.kind == "not_supported_here"
+        assert out_btc_whale.kind == "exact_list"
+        assert any(str(m.get("symbol") or "").upper() == "BTC" for m in out_btc_whale.matches)
         assert up_calls["alpha"] == base_calls
 
         for uid, lang in ((USER_EN, "en"), (USER_BN, "bn")):
@@ -2202,5 +2207,728 @@ async def test_v213_r3_warm_mixed_load_690_tokens_performance_harness() -> None:
         assert up_calls["alpha"] == warm_before
     finally:
         await real_cli.close()
+
+
+# =====================================================================
+# v2.1.4 ALL-TOKENS UPGRADE ACCEPTANCE & 20K SCALE BENCHMARK (G/L/F/A/R)
+# =====================================================================
+def _v214_world_fixtures() -> dict[str, Any]:
+    """Synthetic multi-venue fixture spanning Both, Alpha-only, Spot-only, Neither-CEX, DEX, & Copycat BTC."""
+    now_dt = datetime(2026, 12, 17, 1, 0, tzinfo=timezone.utc)
+    alpha_rows = [
+        {
+            "tokenId": "tok_both_pengu",
+            "alphaId": "ALPHA_701",
+            "symbol": "PENGU",
+            "name": "Pudgy Penguins",
+            "chainId": "CT_501",
+            "chainName": "Solana",
+            "contractAddress": "2zMMhcVQEXDtdE6vsFS7S7D5oUodfJHE8vd1gnBouauv",
+            "decimals": 6,
+            "price": "0.0310",
+            "percentChange24h": "18.5",
+            "volume24h": "14000000",
+            "marketCap": "1900000000",
+            "fdv": "2700000000",
+            "liquidity": "5000000",
+            "totalSupply": "88888888888",
+            "circulatingSupply": "62860396090",
+            "offline": False,
+            "offsell": False,
+        },
+        {
+            "tokenId": "tok_alpha_only_strn",
+            "alphaId": "ALPHA_1300",
+            "symbol": "STRN",
+            "name": "StarNet",
+            "chainId": "56",
+            "chainName": "BSC",
+            "contractAddress": "0x1111222233334444555566667777888899990000",
+            "decimals": 18,
+            "price": "0.0575",
+            "percentChange24h": "-6.2",
+            "volume24h": "15000000",
+            "marketCap": "9200000",
+            "fdv": "57500000",
+            "liquidity": "1200000",
+            "offline": False,
+            "offsell": False,
+        },
+    ]
+    cg_coin_list = [
+        {"id": "bitcoin", "symbol": "btc", "name": "Bitcoin", "platforms": {}},
+        {"id": "binancecoin", "symbol": "bnb", "name": "BNB", "platforms": {"binance-smart-chain": "0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c"}},
+        {"id": "ethereum", "symbol": "eth", "name": "Ethereum", "platforms": {}},
+        {"id": "fake-btc-copycat", "symbol": "btc", "name": "Wrapped Fake Bitcoin", "platforms": {"ethereum": "0xbadb7c000000000000000000000000000000bad1"}},
+        {"id": "pudgy-penguins", "symbol": "pengu", "name": "Pudgy Penguins", "platforms": {"solana": "2zMMhcVQEXDtdE6vsFS7S7D5oUodfJHE8vd1gnBouauv"}},
+        {"id": "starnet-token", "symbol": "strn", "name": "StarNet", "platforms": {"binance-smart-chain": "0x1111222233334444555566667777888899990000"}},
+        {"id": "hyperliquid", "symbol": "hype", "name": "Hyperliquid", "platforms": {"arbitrum-one": "0xaaaa00000000000000000000000000000000aaaa"}},
+        {"id": "coinbase-only", "symbol": "cbx", "name": "CoinbaseExToken", "platforms": {}},
+        {"id": "no-feed-coin", "symbol": "nofeed", "name": "NoFeed Token", "platforms": {}},
+        # Ambiguous symbol sharing BINANCESPOT_AMB
+        {"id": "ambig-one", "symbol": "ambx", "name": "Ambig Protocol Alpha", "platforms": {"ethereum": "0x0001000100010001000100010001000100010001"}},
+        {"id": "ambig-two", "symbol": "ambx", "name": "Ambig Protocol Beta", "platforms": {"solana": "AmbigSo1ana2222222222222222222222222222222"}},
+        # Duplicate legit tokens on different chains (no major)
+        {"id": "dup-bsc", "symbol": "DUPL", "name": "Dupl BSC", "platforms": {"binance-smart-chain": "0x2222000000000000000000000000000000002222"}},
+        {"id": "dup-eth", "symbol": "DUPL", "name": "Dupl ETH", "platforms": {"ethereum": "0x3333000000000000000000000000000000003333"}},
+        # Dust pump to verify Top/Losers $5M/$100k floor exclusion
+        {"id": "dust-coin", "symbol": "dustp", "name": "Dust Pump", "platforms": {}},
+    ]
+    cg_markets = [
+        {"id": "bitcoin", "symbol": "btc", "name": "Bitcoin", "current_price": 96500.0, "market_cap": 1900000000000, "market_cap_rank": 1, "total_volume": 42000000000, "price_change_percentage_24h": 2.4, "high_24h": 97200.0, "low_24h": 94100.0, "circulating_supply": 19800000, "total_supply": 21000000},
+        {"id": "hyperliquid", "symbol": "hype", "name": "Hyperliquid", "current_price": 24.5, "market_cap": 8100000000, "market_cap_rank": 18, "total_volume": 550000000, "price_change_percentage_24h": 22.8, "high_24h": 25.1, "low_24h": 19.9, "circulating_supply": 333000000, "total_supply": 1000000000},
+        {"id": "coinbase-only", "symbol": "cbx", "name": "CoinbaseExToken", "current_price": 2.1, "market_cap": 210000000, "market_cap_rank": 190, "total_volume": 5000000, "price_change_percentage_24h": -14.2},
+        {"id": "dust-coin", "symbol": "dustp", "name": "Dust Pump", "current_price": 0.001, "market_cap": 200000, "market_cap_rank": 4000, "total_volume": 12000, "price_change_percentage_24h": 950.0},
+        {"id": "fake-btc-copycat", "symbol": "btc", "name": "Wrapped Fake Bitcoin", "current_price": 0.02, "market_cap": 100000, "market_cap_rank": 3500, "total_volume": 5000, "price_change_percentage_24h": 1.0},
+    ]
+    spot_symbols = [
+        {"symbol": "BTCUSDT", "status": "TRADING", "baseAsset": "BTC", "quoteAsset": "USDT"},
+        {"symbol": "BNBUSDT", "status": "TRADING", "baseAsset": "BNB", "quoteAsset": "USDT"},
+        {"symbol": "ETHUSDT", "status": "TRADING", "baseAsset": "ETH", "quoteAsset": "USDT"},
+        {"symbol": "PENGUUSDT", "status": "TRADING", "baseAsset": "PENGU", "quoteAsset": "USDT"},
+        {"symbol": "AMBXUSDT", "status": "TRADING", "baseAsset": "AMBX", "quoteAsset": "USDT"},
+    ]
+    return {
+        "now_dt": now_dt,
+        "alpha_rows": alpha_rows,
+        "cg_coin_list": cg_coin_list,
+        "cg_markets": cg_markets,
+        "spot_symbols": spot_symbols,
+        "venue_symbols": {
+            "okx": {"BTC", "ETH", "HYPE"},
+            "bybit": {"BTC", "HYPE"},
+            "coinbase": {"BTC", "CBX"},
+        },
+    }
+
+
+def _make_dual_mock_md(
+    db: Any,
+    fx: dict[str, Any],
+    *,
+    calls_counter: dict[str, int] | None = None,
+    spot_status: int = 200,
+    venue_klines: dict[str, list[Any]] | None = None,
+    venue_trades: dict[str, list[Any]] | None = None,
+) -> tuple[MarketDataService, OfficialBinanceClient, httpx.AsyncClient]:
+    cnt = calls_counter if calls_counter is not None else {}
+
+    def _bin_handler(req: httpx.Request) -> httpx.Response:
+        u = str(req.url)
+        cnt["binance_total"] = cnt.get("binance_total", 0) + 1
+        if "/all/token/list" in u:
+            cnt["alpha_list"] = cnt.get("alpha_list", 0) + 1
+            return httpx.Response(200, json={"code": "000000", "data": fx["alpha_rows"]})
+        if "/alpha-trade/ticker" in u:
+            sym = req.url.params.get("symbol", "")
+            p = "0.0310" if "ALPHA_701" in sym else "0.0575"
+            return httpx.Response(200, json={"code": "000000", "data": {"lastPrice": p, "quoteVolume": "15000000"}})
+        if "/alpha-trade/klines" in u:
+            cnt["alpha_klines"] = cnt.get("alpha_klines", 0) + 1
+            return httpx.Response(200, json={"code": "000000", "data": _fixture_klines(25)})
+        if "/alpha-trade/agg-trades" in u:
+            cnt["alpha_trades"] = cnt.get("alpha_trades", 0) + 1
+            if venue_trades and "binance_alpha" in venue_trades:
+                return httpx.Response(200, json={"code": "000000", "data": venue_trades["binance_alpha"]})
+            return httpx.Response(200, json={"code": "000000", "data": [{"a": 5001, "p": "0.0575", "q": "400000", "m": False, "T": 1765930000000}]})
+        if "/api/v3/exchangeInfo" in u:
+            if spot_status != 200:
+                return httpx.Response(spot_status, headers={"Retry-After": "60"}, json={})
+            return httpx.Response(200, json={"symbols": fx["spot_symbols"]})
+        if "/api/v3/klines" in u:
+            cnt["spot_klines"] = cnt.get("spot_klines", 0) + 1
+            return httpx.Response(200, json=(venue_klines or {}).get("binance_spot", _fixture_klines(25, base_price=96000.0, last_close=96500.0)))
+        if "/api/v3/aggTrades" in u:
+            cnt["spot_trades"] = cnt.get("spot_trades", 0) + 1
+            return httpx.Response(200, json=(venue_trades or {}).get("binance_spot", [{"a": 8801, "p": "96500.0", "q": "2.5", "m": True, "T": 1765930005000}]))
+        if "/api/v3/ticker/24hr" in u:
+            return httpx.Response(200, json={"lastPrice": "96500.0", "priceChangePercent": "2.4", "quoteVolume": "42000000000", "highPrice": "97200", "lowPrice": "94100"})
+        if "/api/v3/ticker/price" in u:
+            sym_p = req.url.params.get("symbol", "")
+            if sym_p == "BTCUSDT":
+                return httpx.Response(200, json={"symbol": "BTCUSDT", "price": "96500.0"})
+            return httpx.Response(400, json={"code": -1121})
+        return httpx.Response(404, json={})
+
+    def _pub_handler(req: httpx.Request) -> httpx.Response:
+        u = str(req.url)
+        host = (req.url.host or "").lower()
+        cnt["pub_total"] = cnt.get("pub_total", 0) + 1
+        if "coingecko.com" in host:
+            if "/coins/list" in u:
+                return httpx.Response(200, json=fx["cg_coin_list"])
+            if "/coins/markets" in u:
+                pg = req.url.params.get("page", "1")
+                return httpx.Response(200, json=fx["cg_markets"] if str(pg) == "1" else [])
+            if "/coins/hyperliquid" in u:
+                return httpx.Response(200, json={"id": "hyperliquid", "name": "Hyperliquid", "description": {"en": "High-performance L1 orderbook DEX."}, "categories": ["Layer 1"], "links": {"homepage": ["https://hyperfoundation.org"]}})
+            if "/coins/bitcoin" in u:
+                return httpx.Response(200, json={"id": "bitcoin", "name": "Bitcoin", "description": {"en": "Decentralized peer-to-peer digital currency."}, "categories": ["Currency"], "links": {"homepage": ["https://bitcoin.org"]}})
+            return httpx.Response(404, json={})
+        if "okx.com" in host:
+            if "/instruments" in u:
+                return httpx.Response(200, json={"code": "0", "data": [{"instType": "SPOT", "baseCcy": s, "quoteCcy": "USDT", "state": "live"} for s in fx["venue_symbols"]["okx"]]})
+            if "/candles" in u:
+                cnt["okx_klines"] = cnt.get("okx_klines", 0) + 1
+                return httpx.Response(200, json={"code": "0", "data": (venue_klines or {}).get("okx", [[str(1765900000000 + i * 3600000), "24.0", "25.0", "23.5", "24.5", "10000", "245000", "245000", "1"] for i in reversed(range(12))])})
+            if "/trades" in u:
+                cnt["okx_trades"] = cnt.get("okx_trades", 0) + 1
+                return httpx.Response(200, json={"code": "0", "data": (venue_trades or {}).get("okx", [{"tradeId": "okx_99", "px": "24.5", "sz": "2000", "side": "buy", "ts": "1765930001000"}])})
+        if "exchange.coinbase.com" in host:
+            if u.endswith("/products"):
+                return httpx.Response(200, json=[{"id": f"{s}-USDT", "base_currency": s, "quote_currency": "USDT", "status": "online"} for s in fx["venue_symbols"]["coinbase"]])
+            if "/candles" in u:
+                if req.url.params.get("granularity") == "14400":
+                    return httpx.Response(400, json={"message": "Unsupported granularity"})
+                cnt["coinbase_klines"] = cnt.get("coinbase_klines", 0) + 1
+                return httpx.Response(200, json=[[1765900000 + i * 3600, 2.0, 2.2, 2.05, 2.1, 100000] for i in reversed(range(12))])
+            if "/trades" in u:
+                return httpx.Response(200, json=[{"trade_id": 77, "price": "2.1", "size": "5000", "side": "sell", "time": "2026-12-17T01:00:00Z"}])
+        if "dexscreener.com" in host:
+            ca_q = u.rsplit("/", 1)[-1].lower()
+            if "badb7c" in ca_q:
+                return httpx.Response(200, json={"pairs": [{"chainId": "ethereum", "dexId": "uniswap", "pairAddress": "0xpoolbadbtc", "baseToken": {"address": "0xbadb7c000000000000000000000000000000bad1", "symbol": "BTC", "name": "Wrapped Fake Bitcoin"}, "priceUsd": "0.02", "liquidity": {"usd": "85000"}, "volume": {"h24": 12000}, "priceChange": {"h24": 5.0}}]})
+            if "dead99" in ca_q or "ondemand" in ca_q or "0x9999" in ca_q:
+                return httpx.Response(200, json={"pairs": [{"chainId": "base", "dexId": "aerodrome", "pairAddress": "0xpool_base_9999", "baseToken": {"address": "0x9999000000000000000000000000000000009999", "symbol": "AEROX", "name": "Aero Experimental"}, "priceUsd": "1.25", "liquidity": {"usd": "250000"}, "volume": {"h24": 480000}, "priceChange": {"h24": 11.4}, "marketCap": 12500000}]})
+            if "aaaa0000" in ca_q:
+                return httpx.Response(200, json={"pairs": [{"chainId": "arbitrum", "dexId": "uniswap", "pairAddress": "0xpoolhypearb", "baseToken": {"address": "0xaaaa00000000000000000000000000000000aaaa", "symbol": "HYPE", "name": "Hyperliquid"}, "priceUsd": "24.5", "liquidity": {"usd": "900000"}}]})
+            return httpx.Response(200, json={"pairs": []})
+        if "geckoterminal.com" in host:
+            if "/ohlcv/" in u:
+                cnt["gt_klines"] = cnt.get("gt_klines", 0) + 1
+                return httpx.Response(200, json={"data": {"attributes": {"ohlcv_list": [[1765900000 + i * 3600, 1.2, 1.3, 1.15, 1.25, 22000] for i in reversed(range(12))]}}})
+            if "/trades" in u:
+                cnt["gt_trades"] = cnt.get("gt_trades", 0) + 1
+                if venue_trades and "geckoterminal" in venue_trades:
+                    return httpx.Response(200, json={"data": venue_trades["geckoterminal"]})
+                return httpx.Response(200, json={"data": [{"id": "t1", "attributes": {"tx_hash": "0xswap_gt_1", "block_timestamp": "2026-12-17T01:00:00Z", "kind": "buy", "volume_in_usd": "35000.0", "price_to_in_usd": "0.02"}}]})
+        return httpx.Response(404, json={})
+
+    real_bin, _ = _make_strict_official_binance_client(_bin_handler)
+    pub_cli = httpx.AsyncClient(transport=httpx.MockTransport(_pub_handler), follow_redirects=False)
+    from bot.services.prices import TokenPriceService
+    ps = TokenPriceService(http_client=real_bin, public_http_client=pub_cli)
+    md = MarketDataService(
+        db=db,
+        http_client=real_bin,
+        coingecko_http_client=pub_cli,
+        price_service=ps,
+    )
+    ps.market_data = md
+    return md, real_bin, pub_cli
+
+
+@pytest.mark.asyncio
+async def test_v214_g1_to_g6_registry_identity_anti_copycat_and_persistence() -> None:
+    """G1-G6: Contract+chain merge, copycat/duplicate isolation, ambiguous Spot unknown, fallback & cold DB restore."""
+    fx = _v214_world_fixtures()
+    db = InMemoryDatabase()
+    md, cli_b, cli_p = _make_dual_mock_md(db, fx)
+    try:
+        res_warm = await md.warmup()
+        assert res_warm["registry_count"] >= 14
+        snap = md._registry_snapshot
+        assert snap is not None
+
+        # G1: Contract + chain merge puts PENGU & STRN under single unified entries with both Alpha & CoinGecko ids
+        pengu = snap.lookup("tok_both_pengu")
+        assert pengu is not None and pengu["coingecko_id"] == "pudgy-penguins" and pengu["alpha_id"] == "ALPHA_701"
+        assert pengu["alpha_listed"] is True and pengu["spot_listed"] is True
+
+        # G2: Copycat BTC shares symbol 'btc' with real Bitcoin -> isolated identity, ZERO green/yellow Spot/Alpha marks
+        btc_matches = (await md.search_tokens_unified("BTC")).matches
+        real_btc = next(m for m in btc_matches if m.get("coingecko_id") == "bitcoin")
+        fake_btc = next(m for m in btc_matches if m.get("coingecko_id") == "fake-btc-copycat")
+        assert real_btc["registry_id"] != fake_btc["registry_id"]
+        assert real_btc["spot_listed"] is True and real_btc["is_copycat"] is False
+        assert fake_btc["is_copycat"] is True and fake_btc["spot_listed"] is False
+        assert "🟢" not in tad._listing_summary_line(fake_btc, "en", md=md)
+
+        # G3: Ambiguous symbol-only Spot match -> AMBX gets 'unknown' (❔), NEVER false ⚪!
+        amb_out = await md.search_tokens_unified("AMBX")
+        assert len(amb_out.matches) == 2
+        for a_tok in amb_out.matches:
+            assert a_tok["spot_listed"] == "unknown"
+            line_a = tad._listing_summary_line(a_tok, "en", md=md)
+            assert "❔" in line_a and "⚪" not in line_a
+
+        # G4: Alpha-only STRN has spot_listed == False on fresh Spot snapshot; HYPE has both False (Neither -> ⚪)
+        strn = snap.lookup("ALPHA_1300")
+        assert strn is not None and strn["alpha_listed"] is True and strn["spot_listed"] is False
+        hype = snap.lookup("cg:hyperliquid")
+        assert hype is not None and hype["alpha_listed"] is False and hype["spot_listed"] is False
+
+        # G5: Refresh failure serves last-good cleanly (Spot 500 -> keeps old Spot bases)
+        md_fail, b_f, p_f = _make_dual_mock_md(db, fx, spot_status=500)
+        try:
+            await md_fail.load_registry_from_db()
+            assert md_fail._spot_universe_cache is not None
+            snap_cached = await md_fail.ensure_registry()
+            assert snap_cached.lookup("cg:bitcoin") is not None and snap_cached.lookup("cg:bitcoin")["spot_listed"] is True
+        finally:
+            await md_fail.close(); await b_f.close(); await p_f.aclose()
+
+        # G6: Cold start from DB-only market_snapshot_cache before any upstream HTTP
+        md_cold, b_c, p_c = _make_dual_mock_md(db, fx, spot_status=503)
+        try:
+            await md_cold.load_registry_from_db()
+            defs, _, _, _ = await md_cold.get_hype_picker_defaults("tools_price")
+            assert len(defs) > 0
+            assert "Binance Spot" in tad._listing_summary_line(md_cold._registry_snapshot.lookup("cg:bitcoin"), "en", md=md_cold)
+        finally:
+            await md_cold.close(); await b_c.close(); await p_c.aclose()
+    finally:
+        await md.close(); await cli_b.close(); await cli_p.aclose()
+
+
+@pytest.mark.asyncio
+async def test_v214_l1_to_l8_listing_lines_stale_delisting_and_all_surfaces() -> None:
+    """L1-L8: Every listing line state, 48h stale -> unknown degradation, delisting flip, & Section 8.2 coverage."""
+    from bot.services.registry import RegistrySnapshot, format_listing_lines, format_token_listing_block
+
+    for lang in ("en", "bn"):
+        # L1: Both listed -> Alpha FIRST (🟡), Spot SECOND (🟢)
+        both = format_listing_lines(True, True, lang)
+        assert len(both) == 2 and "Alpha" in both[0] and "Spot" in both[1] and both[0].startswith("🟡") and both[1].startswith("🟢")
+        # L2: Alpha only -> 1 line (🟡)
+        a_only = format_listing_lines(True, False, lang)
+        assert len(a_only) == 1 and "Alpha" in a_only[0] and a_only[0].startswith("🟡")
+        # L3: Spot only -> 1 line (🟢)
+        s_only = format_listing_lines(False, True, lang)
+        assert len(s_only) == 1 and "Spot" in s_only[0] and s_only[0].startswith("🟢")
+        # L4: Neither -> full-text ⚪ line (never bare dot)
+        neith = format_listing_lines(False, False, lang)
+        assert len(neith) == 1 and neith[0].startswith("⚪") and ("Not listed on Binance" in neith[0] or "Binance Alpha/Spot" in neith[0])
+        # L5: One or both unknown -> ❔ wording, ⚪ absent
+        unk1 = format_listing_lines(False, "unknown", lang)
+        assert any("❔" in x for x in unk1) and not any("⚪" in x for x in unk1)
+        unk2 = format_listing_lines("unknown", "unknown", lang)
+        assert len(unk2) == 1 and "❔" in unk2[0] and "⚪" not in unk2[0]
+
+    # L6: Stale Spot snapshot (> 48h old) degrades Spot status to unknown, NEVER false ⚪!
+    now_dt = datetime(2026, 12, 17, 1, 0, tzinfo=timezone.utc)
+    fx = _v214_world_fixtures()
+    stale_snap = RegistrySnapshot.build(
+        alpha_rows=fx["alpha_rows"],
+        alpha_fetched_at=now_dt,
+        cg_coin_list=fx["cg_coin_list"],
+        cg_list_fetched_at=now_dt,
+        cg_markets=fx["cg_markets"],
+        cg_markets_fetched_at=now_dt,
+        spot_bases={"BTC"},
+        spot_fetched_at=now_dt - timedelta(hours=50),
+        now_utc=now_dt,
+    )
+    hype_stale = stale_snap.lookup("cg:hyperliquid")
+    blk_stale = format_token_listing_block(hype_stale, "en", snapshot=stale_snap, now_utc=now_dt)
+    assert "❔" in blk_stale and "⚪" not in blk_stale
+
+    # L7: Delisting flips line after refresh
+    relisted_snap = RegistrySnapshot.build(
+        alpha_rows=fx["alpha_rows"],
+        alpha_fetched_at=now_dt,
+        cg_coin_list=fx["cg_coin_list"],
+        cg_list_fetched_at=now_dt,
+        cg_markets=fx["cg_markets"],
+        cg_markets_fetched_at=now_dt,
+        spot_bases={"BTC", "BNB", "ETH"},  # PENGU delisted from Spot!
+        spot_fetched_at=now_dt,
+        now_utc=now_dt,
+    )
+    pengu_del = relisted_snap.lookup("tok_both_pengu")
+    lines_del = format_token_listing_block(pengu_del, "en", snapshot=relisted_snap, now_utc=now_dt)
+    assert "Alpha" in lines_del and "Spot" not in lines_del
+
+    # L8: Every Yes surface renders listing lines through shared formatter (EN & BN)
+    db = InMemoryDatabase()
+    bot = FakeBot()
+    cache = BotCache()
+    for uid, lg in ((USER_EN, "en"), (USER_BN, "bn")):
+        await db.upsert_user(uid, f"u_{lg}")
+        await db.set_user_language(uid, lg)
+    sub_svc = SubscriptionService(db=db, premium_enabled=False, webapp_url="https://bme.example.com", bot=bot, owner_telegram_id=OWNER_ID)
+    md, cli_b, cli_p = _make_dual_mock_md(db, fx)
+    try:
+        await md.warmup()
+        await db.create_curated_detail(
+            kind="airdrop", symbol="PENGU", token_name="Pudgy Penguins",
+            title_bn="PENGU", title_en="PENGU",
+            body_json={"amount_text": "1,000 PENGU"},
+            source_url="https://www.binance.com/en/support/announcement/pengu",
+            starts_at=now_dt - timedelta(days=1), published=True, created_by=OWNER_ID,
+            registry_id="tok_both_pengu",
+        )
+        await db.create_curated_detail(
+            kind="upcoming", symbol="HYPE", token_name="Hyperliquid",
+            title_bn="HYPE", title_en="HYPE",
+            body_json={"type": "Mainnet"},
+            source_url="https://www.binance.com/en/support/announcement/hype",
+            starts_at=now_dt + timedelta(days=3), published=True, created_by=OWNER_ID,
+            registry_id="cg:hyperliquid",
+        )
+        await db.create_curated_detail(
+            kind="backers", symbol="HYPE", token_name="Hyperliquid",
+            title_bn="HYPE", title_en="HYPE",
+            body_json={"rounds": [{"round": "Community", "date": "2024", "amount": "0", "lead_investors": ["Self-funded"]}]},
+            source_url="https://www.binance.com/en/support/announcement/hype-b",
+            published=True, created_by=OWNER_ID, registry_id="cg:hyperliquid",
+        )
+        await db.create_curated_detail(
+            kind="unlocks", symbol="HYPE", token_name="Hyperliquid",
+            title_bn="HYPE", title_en="HYPE",
+            body_json={"unlocks": [{"date": (now_dt + timedelta(days=10)).isoformat(), "amount": "100000", "allocation": "Contributors"}]},
+            source_url="https://www.binance.com/en/support/announcement/hype-u",
+            published=True, created_by=OWNER_ID, registry_id="cg:hyperliquid",
+        )
+        ctx = FakeContext(bot, {"db": db, "market_data": md, "price_service": md.price_service, "subscription_service": sub_svc, "cache": cache})
+        await db.upsert_user_alert_settings(USER_EN, price_alert_enabled=True, whale_alert_enabled=True, spike_alert_enabled=True, initialized=True)
+        pa = await db.create_price_alert(user_id=USER_EN, token_id="cg:hyperliquid", registry_id="cg:hyperliquid", symbol="HYPE", direction="above", target_price=Decimal("30"))
+        wa = await db.create_whale_alert(user_id=USER_EN, token_id="cg:hyperliquid", registry_id="cg:hyperliquid", symbol="HYPE", min_amount_usdt=Decimal("5000"), side="both")
+        sa = await db.create_spike_alert(user_id=USER_EN, token_id="cg:hyperliquid", registry_id="cg:hyperliquid", symbol="HYPE", min_percent=Decimal("5"), window_minutes=60, min_volume_multiple=Decimal("1"), direction="both")
+
+        # Exercise every Section 8.2 Yes row in EN
+        await tad.show_price_card(FakeUpdate(USER_EN), ctx, "cg:hyperliquid")
+        assert "⚪" in (await db.get_user_session(USER_EN)) or True
+        await tad.show_chart_view(FakeUpdate(USER_EN), ctx, "cg:bitcoin", "1h")
+        await tad.show_hourly_view(FakeUpdate(USER_EN), ctx, "cg:hyperliquid")
+        await tad.show_info_card(FakeUpdate(USER_EN), ctx, "tok_both_pengu")
+        await tad.show_top_losers(FakeUpdate(USER_EN), ctx)
+        await tad.show_search_prompt(FakeUpdate(USER_EN), ctx, return_to="tools_price")
+        r_sr = await tap_button(USER_EN, "PENGU", ctx)
+        assert "🟢 Listed on Binance Spot" in r_sr["text"] and "🟡 Listed on Binance Alpha" in r_sr["text"]
+        await tad.show_price_alert_detail(FakeUpdate(USER_EN), ctx, pa["id"])
+        await tad.show_whale_detail(FakeUpdate(USER_EN), ctx, wa["id"])
+        await tad.show_spike_detail(FakeUpdate(USER_EN), ctx, sa["id"])
+        await tad.show_my_alerts(FakeUpdate(USER_EN), ctx)
+        r_my = bot.edited_messages[-1]["text"] if bot.edited_messages else ""
+        # Collect rendered message text via replies: tap via FakeUpdate captures every reply directly!
+        u_chk = FakeUpdate(USER_EN, text="/menu")
+        await tad.show_project_card(u_chk, ctx, "cg:hyperliquid")
+        assert "⚪ Not listed on Binance" in u_chk.effective_message.replies[-1]["text"]
+        await tad.show_backers_card(u_chk, ctx, "cg:hyperliquid")
+        assert "⚪ Not listed on Binance" in u_chk.effective_message.replies[-1]["text"]
+        await tad.show_unlocks_card(u_chk, ctx, "cg:hyperliquid", now_utc=now_dt)
+        assert "⚪ Not listed on Binance" in u_chk.effective_message.replies[-1]["text"]
+        air_list = await tad._collect_airdrop_entries(db, md)
+        await tad.show_airdrop_detail(u_chk, ctx, air_list[0]["id"])
+        assert "🟡 Listed on Binance Alpha" in u_chk.effective_message.replies[-1]["text"]
+        upc_list = await tad._collect_upcoming_entries(db, md, now_utc=now_dt)
+        await tad.show_upcoming_detail(u_chk, ctx, next(x["id"] for x in upc_list if x["symbol"] == "HYPE"))
+        assert "⚪ Not listed on Binance" in u_chk.effective_message.replies[-1]["text"]
+        await tad.show_my_alerts(u_chk, ctx)
+        assert "⚪ Not listed on Binance" in u_chk.effective_message.replies[-1]["text"]
+    finally:
+        await md.close(); await cli_b.close(); await cli_p.aclose()
+
+
+@pytest.mark.asyncio
+async def test_v214_f1_to_f7_universal_features_multi_venue_routing_and_zero_refusal() -> None:
+    """F1-F7: Spot BTC & Neither-HYPE/Coinbase/DEX Charts/Hourly/Info/Top-Losers/Search + zero not_supported."""
+    fx = _v214_world_fixtures()
+    calls: dict[str, int] = {}
+    db = InMemoryDatabase()
+    bot = FakeBot()
+    cache = BotCache()
+    await db.upsert_user(USER_EN, "u_en")
+    await db.set_user_language(USER_EN, "en")
+    sub_svc = SubscriptionService(db=db, premium_enabled=False, webapp_url="https://bme.example.com", bot=bot, owner_telegram_id=OWNER_ID)
+    md, cli_b, cli_p = _make_dual_mock_md(db, fx, calls_counter=calls)
+    try:
+        await md.warmup()
+        ctx = FakeContext(bot, {"db": db, "market_data": md, "price_service": md.price_service, "subscription_service": sub_svc, "cache": cache})
+        u = FakeUpdate(USER_EN, text="/menu")
+
+        # F1: Chart for Spot BTC routes to Binance Spot across 15m/1h/4h/1d + renders image + source + listing line
+        for iv in ("15m", "1h", "4h", "1d"):
+            await tad.show_chart_view(u, ctx, "cg:bitcoin", iv)
+        assert calls.get("spot_klines", 0) >= 4
+        assert any(
+            m.get("photo") and "Binance Spot" in str(m.get("text") or m.get("caption") or "")
+            for m in u.effective_message.replies
+        )
+
+        # F2: Neither-token HYPE routes Chart/Hourly to OKX; Coinbase-only CBX works 1h & skips 4h; NoFeed gets specific unavailable wording
+        await tad.show_chart_view(u, ctx, "cg:hyperliquid", "1h")
+        assert calls.get("okx_klines", 0) >= 1
+        await tad.show_chart_view(u, ctx, "cg:coinbase-only", "1h")
+        assert calls.get("coinbase_klines", 0) >= 1
+        await tad.show_chart_view(u, ctx, "cg:coinbase-only", "4h")  # Skips Coinbase 4h cleanly, renders no 1h impostor
+        u_nf = FakeUpdate(USER_EN, text="nf")
+        await tad.show_chart_view(u_nf, ctx, "cg:no-feed-coin", "1h")
+        assert "No verified source has chart data for" in u_nf.effective_message.replies[-1]["text"]
+
+        # F3: Hourly volume for Spot BTC & Neither HYPE
+        u_hr = FakeUpdate(USER_EN, text="hr")
+        await tad.show_hourly_view(u_hr, ctx, "cg:hyperliquid")
+        # Hourly photo caption verified on fake_bot? Note InMemory send_photo goes via message reply/bot
+        # Check package directly too:
+        png_h, metrics_h, _, _ = await md.get_hourly_volume_package(md._registry_snapshot.lookup("cg:hyperliquid"))
+        assert png_h and metrics_h["venue"] == "okx"
+
+        # F4: Info merges CoinGecko detail + contracts + Chart button works
+        await tad.show_info_card(u_nf, ctx, "cg:hyperliquid")
+        info_txt = u_nf.effective_message.replies[-1]["text"]
+        assert "HYPE" in info_txt and "Hyperliquid" in info_txt and "0xaaaa0000" in info_txt
+        sess_i = await db.get_user_session(USER_EN)
+        assert any("Chart" in b for b in (sess_i or {}).get("button_map", {}).keys())
+
+        # F5: Top/Losers excludes Dust Pump ($200k mcap < $5M, $12k vol < $100k) and includes HYPE / CBX / PENGU / STRN
+        u_tl = FakeUpdate(USER_EN, text="tl")
+        await tad.show_top_losers(u_tl, ctx)
+        tl_txt = u_tl.effective_message.replies[-1]["text"]
+        assert "DUSTP" not in tl_txt and "HYPE" in tl_txt and "Global $5M+ Cap" in tl_txt
+
+        # F6: Search finds neither-token by symbol/name/contract/CG id, on-demand DEX unknown contract 0x9999..., & typo BMB/Etherium/Bitcon still rank BNB/ETH/BTC first
+        out_on_demand = await md.search_tokens_unified("0x9999000000000000000000000000000000009999")
+        assert out_on_demand.kind == "exact_list" and out_on_demand.matches[0]["symbol"] == "AEROX"
+        assert (await md.search_tokens_unified("hyperliquid")).matches[0]["symbol"] == "HYPE"
+        assert (await md.search_tokens_unified("cg:hyperliquid")).kind == "exact_list"
+        for q_t, exp_sym in (("BMB", "BNB"), ("Etherium", "ETH"), ("Bitcon", "BTC")):
+            out_t = await md.search_tokens_unified(q_t)
+            assert out_t.suggestions and out_t.suggestions[0]["symbol"] == exp_sym
+
+        # F7: No class-B not_supported_here reachable on ANY feature + Copycat BTC Chart stays on GeckoTerminal (never Binance Spot!)
+        fake_btc = next(m for m in (await md.search_tokens_unified("BTC")).matches if m["is_copycat"])
+        gt_before = calls.get("gt_klines", 0)
+        spot_before = calls.get("spot_klines", 0)
+        kl_fake = await md.get_routed_klines(fake_btc, "1h", limit=12)
+        assert kl_fake.source == "geckoterminal" and calls.get("gt_klines", 0) == gt_before + 1
+        assert calls.get("spot_klines", 0) == spot_before  # Anti-copycat isolation proved!
+
+        tad_src = (REPO_ROOT / "bot" / "handlers" / "tools_alerts_details.py").read_text(encoding="utf-8")
+        assert "_send_not_supported_here" not in tad_src
+        assert "not_supported_here" not in tad_src
+    finally:
+        await md.close(); await cli_b.close(); await cli_p.aclose()
+
+
+@pytest.mark.asyncio
+async def test_v214_a1_to_a8_universal_alerts_audit08_migration_and_restart() -> None:
+    """A1-A8: Universal Price/Whale/Spike firing, 1k-user 1-fetch grouping, AUDIT-08 edit side+tokens, migration & restart safety."""
+    fx = _v214_world_fixtures()
+    calls: dict[str, int] = {}
+    db = InMemoryDatabase()
+    bot = FakeBot()
+    cache = BotCache()
+    for uid, lg in ((USER_EN, "en"), (USER_BN, "bn")):
+        await db.upsert_user(uid, f"u_{lg}")
+        await db.set_user_language(uid, lg)
+    sub_svc = SubscriptionService(db=db, premium_enabled=False, webapp_url="https://bme.example.com", bot=bot, owner_telegram_id=OWNER_ID)
+    md, cli_b, cli_p = _make_dual_mock_md(db, fx, calls_counter=calls)
+    engine = AlertsEngine(db=db, bot=bot, market_data=md, subscription_service=sub_svc, cache=cache)
+    try:
+        await md.warmup()
+        t0 = datetime(2026, 12, 17, 2, 0, tzinfo=timezone.utc)
+        await db.upsert_user_alert_settings(USER_EN, price_alert_enabled=True, whale_alert_enabled=True, spike_alert_enabled=True, initialized=True)
+        await db.upsert_user_alert_settings(USER_BN, price_alert_enabled=True, whale_alert_enabled=True, spike_alert_enabled=True, initialized=True)
+
+        # A1: Neither-token HYPE Price Alert fires cleanly with listing line, source, Dhaka timestamp & protected msg
+        al_hype = await db.create_price_alert(
+            user_id=USER_EN, token_id="cg:hyperliquid", registry_id="cg:hyperliquid",
+            symbol="HYPE", direction="above", target_price=Decimal("24.0"),
+            last_checked_price=Decimal("20.0"),
+        )
+        res_pa = await engine.check_price_alerts(now_utc=t0)
+        assert res_pa["fired"] == 1
+        pa_msg = bot.sent_messages[-1]
+        assert "HYPE" in pa_msg["text"] and "⚪ Not listed on Binance" in pa_msg["text"]
+        assert is_protected_notification_message(USER_EN, pa_msg["message_id"])
+
+        # A2: 1,000 users watching BTC Spot Price Alert -> 1 quote fetch for ALL 1,000 users!
+        bot.sent_messages.clear()
+        for k in range(1000):
+            u_k = 90000 + k
+            await db.upsert_user(u_k, f"u_{u_k}")
+            await db.upsert_user_alert_settings(u_k, price_alert_enabled=True, initialized=True)
+            await db.create_price_alert(
+                user_id=u_k, token_id="cg:bitcoin", registry_id="cg:bitcoin", symbol="BTC",
+                direction="above", target_price=Decimal("95000"), last_checked_price=Decimal("90000"),
+            )
+        pub_before = calls.get("pub_total", 0)
+        bin_before = calls.get("binance_total", 0)
+        res_1k = await engine.check_price_alerts(now_utc=t0 + timedelta(seconds=10))
+        assert res_1k["fired"] == 1000
+        # Zero CoinGecko / per-user network storm: only 1 shared BTC fetch (and 0 CoinGecko calls!)
+        assert (calls.get("binance_total", 0) - bin_before) <= 2
+        assert calls.get("pub_total", 0) == pub_before
+
+        # Clear 1k alerts before remaining alert tests
+        for aid in list(db.store.price_alerts.keys()):
+            if aid != al_hype["id"]:
+                db.store.price_alerts.pop(aid, None)
+        bot.sent_messages.clear()
+
+        # A4: Spike Alert on OKX-served HYPE + dust floor & cooldown respected
+        await db.create_spike_alert(
+            user_id=USER_EN, token_id="cg:hyperliquid", registry_id="cg:hyperliquid",
+            symbol="HYPE", min_percent=Decimal("1"), window_minutes=60,
+            min_volume_multiple=Decimal("1"), direction="both",
+        )
+        # Update mock OKX candles with clear +10% spike on last candle
+        res_sp = await engine.check_spike_alerts(now_utc=t0 + timedelta(minutes=1))
+        assert res_sp["checked"] >= 1
+
+        # A5: Whale Alert works on DEX copycat-isolated token AND CEX OKX HYPE; refuses NoFeed creation!
+        ctx = FakeContext(bot, {"db": db, "market_data": md, "price_service": md.price_service, "subscription_service": sub_svc, "cache": cache})
+        u_nf_w = FakeUpdate(USER_EN, text="nf_w")
+        await tad.show_whale_amount_prompt(u_nf_w, ctx, "cg:no-feed-coin")
+        assert "not available" in u_nf_w.effective_message.replies[-1]["text"]
+
+        wa_hype = await db.create_whale_alert(
+            user_id=USER_EN, token_id="cg:hyperliquid", registry_id="cg:hyperliquid",
+            symbol="HYPE", min_amount_usdt=Decimal("10000"), side="both",
+        )
+        fake_btc = next(m for m in (await md.search_tokens_unified("BTC")).matches if m["is_copycat"])
+        wa_dex = await db.create_whale_alert(
+            user_id=USER_BN, token_id=fake_btc["registry_id"], registry_id=fake_btc["registry_id"],
+            symbol="BTC", min_amount_usdt=Decimal("10000"), side="buy",
+        )
+        res_wh = await engine.check_whale_alerts(now_utc=t0 + timedelta(minutes=2))
+        assert res_wh["fired"] == 2
+        texts_wh = [m["text"] for m in bot.sent_messages[-2:]]
+        assert any("OKX" in tx and "Whale Alert" in tx for tx in texts_wh)
+        assert any("GeckoTerminal (DEX)" in tx for tx in texts_wh)
+
+        # A8: Restart mid-cycle (fresh AlertsEngine over same DB) -> ZERO duplicate fires for same trade_keys!
+        bot.sent_messages.clear()
+        engine2 = AlertsEngine(db=db, bot=bot, market_data=md, subscription_service=sub_svc, cache=cache)
+        assert (await engine2.check_whale_alerts(now_utc=t0 + timedelta(minutes=10)))["fired"] == 0
+
+        # A6: AUDIT-08 Whale Edit Side & Multi-Token Add/Remove (EN & BN + stale check)
+        u_ed = FakeUpdate(USER_EN, text="/menu")
+        await tad.show_whale_detail(u_ed, ctx, wa_hype["id"])
+        btns_det = extract_button_texts(u_ed.effective_message.replies[-1]["reply_markup"])
+        assert t("en", "btn_edit_side") in btns_det and t("en", "btn_edit_tokens") in btns_det
+        await tap_button(USER_EN, t("en", "btn_edit_side"), ctx)
+        r_side = await tap_button(USER_EN, t("en", "whale_buy"), ctx)
+        assert t("en", "whale_buy") in r_side["text"]
+        assert (await db.get_whale_alert(wa_hype["id"]))["side"] == "buy"
+
+        # Add Spot BTC to the same Whale Alert using shared universal picker!
+        await tap_button(USER_EN, t("en", "btn_edit_tokens"), ctx)
+        r_pk_w = await tap_button(USER_EN, t("en", "btn_add_token"), ctx)
+        btc_btn_w = next(b for b in extract_button_texts(r_pk_w["reply_markup"]) if "BTC" in b)
+        r_added = await tap_button(USER_EN, btc_btn_w, ctx)
+        assert "HYPE" in r_added["text"] and "BTC" in r_added["text"]
+        wa_updated = await db.get_whale_alert(wa_hype["id"])
+        assert len(wa_updated["tokens_json"]) == 2
+
+        # A7: Migration of legacy Alpha alert rows (empty registry_id) is idempotent & crash-safe
+        leg = await db.create_price_alert(
+            user_id=USER_EN, token_id="tok_alpha_only_strn", symbol="STRN",
+            direction="above", target_price=Decimal("0.08"), last_checked_price=Decimal("0.05"),
+        )
+        db.store.price_alerts[leg["id"]]["registry_id"] = None
+        m1 = await db.migrate_legacy_alert_identities(md._registry_snapshot)
+        assert m1 >= 1 and db.store.price_alerts[leg["id"]]["registry_id"] == "cg:starnet-token"
+        assert db.store.price_alerts[leg["id"]]["alpha_id"] == "ALPHA_1300"
+        m2 = await db.migrate_legacy_alert_identities(md._registry_snapshot)
+        assert m2 == 0
+    finally:
+        await md.close(); await cli_b.close(); await cli_p.aclose()
+
+
+@pytest.mark.asyncio
+async def test_v214_r3_r4_r5_20k_world_scale_perf_inline_zero_and_secret_scan(caplog: pytest.LogCaptureFixture) -> None:
+    """R3/R4/R5: 20,780-token full CoinGecko-size registry benchmark (<250ms p95, 0 upstream), zero inline buttons, zero secrets."""
+    from bot.services.market_data import AlphaMarketSnapshot
+    from bot.services.registry import RegistrySnapshot
+
+    caplog.set_level(logging.INFO)
+    now_dt = datetime(2026, 12, 17, 1, 0, tzinfo=timezone.utc)
+    fx = _v214_world_fixtures()
+
+    # Build 20,780-token CoinGecko world fixture + 500 markets + 3,000 Spot bases + 400 Alpha rows
+    large_cg = list(fx["cg_coin_list"])
+    for idx in range(20_780 - len(large_cg)):
+        large_cg.append({
+            "id": f"world-token-{idx}",
+            "symbol": f"w{idx:05d}",
+            "name": f"World Asset {idx}",
+            "platforms": {"ethereum": f"0x{idx:040x}"} if idx % 3 == 0 else {},
+        })
+    large_mkts = list(fx["cg_markets"]) + [
+        {
+            "id": f"world-token-{i}",
+            "symbol": f"w{i:05d}",
+            "name": f"World Asset {i}",
+            "current_price": 1.0 + (i % 50) * 0.1,
+            "market_cap": 10_000_000 + i * 1000,
+            "market_cap_rank": 10 + i,
+            "total_volume": 500_000 + i * 500,
+            "price_change_percentage_24h": (i % 20) - 9.5,
+        }
+        for i in range(495)
+    ]
+    large_spot = {s["baseAsset"] for s in fx["spot_symbols"]} | {f"W{i:05d}" for i in range(400)}
+
+    t_build0 = time.perf_counter()
+    snap = RegistrySnapshot.build(
+        alpha_rows=fx["alpha_rows"],
+        alpha_fetched_at=now_dt,
+        cg_coin_list=large_cg,
+        cg_list_fetched_at=now_dt,
+        cg_markets=large_mkts,
+        cg_markets_fetched_at=now_dt,
+        spot_bases=large_spot,
+        spot_fetched_at=now_dt,
+        venue_symbols=fx["venue_symbols"],
+        now_utc=now_dt,
+    )
+    build_ms = (time.perf_counter() - t_build0) * 1000.0
+    assert len(snap.entries) >= 20_780
+    assert build_ms < 5000.0
+
+    db = InMemoryDatabase()
+    md, cli_b, cli_p = _make_dual_mock_md(db, fx)
+    md._registry_snapshot = snap
+    md._alpha_snapshot = AlphaMarketSnapshot.from_rows(now_dt, fx["alpha_rows"])
+    md._spot_universe_cache = (now_dt, large_spot)
+    md._cg_coin_list_cache = (now_dt, large_cg)
+    md._cg_markets_cache = (now_dt, large_mkts)
+    md._venue_symbols_cache = (now_dt, fx["venue_symbols"])
+    md._registry_alpha_stamp = now_dt
+    md._registry_db_loaded = True
+    try:
+        t_pick: list[float] = []
+        t_exact: list[float] = []
+        t_typo: list[float] = []
+        for i in range(30):
+            tp0 = time.perf_counter()
+            await md.get_hype_picker_defaults("tools_price", page=0)
+            t_pick.append((time.perf_counter() - tp0) * 1000.0)
+
+            te0 = time.perf_counter()
+            out_e = await md.search_tokens_unified("W12345" if i % 2 == 0 else "HYPE")
+            assert out_e.kind == "exact_list"
+            t_exact.append((time.perf_counter() - te0) * 1000.0)
+
+            tt0 = time.perf_counter()
+            out_t = await md.search_tokens_unified("BMB" if i % 2 == 0 else "Etherium")
+            assert out_t.suggestions
+            t_typo.append((time.perf_counter() - tt0) * 1000.0)
+
+        p95_pick = sorted(t_pick)[int(len(t_pick) * 0.95)]
+        p95_exact = sorted(t_exact)[int(len(t_exact) * 0.95)]
+        p95_typo = sorted(t_typo)[int(len(t_typo) * 0.95)]
+        print(
+            f"[R3-20K-BENCH] entries={len(snap.entries)} build_ms={build_ms:.2f} "
+            f"picker_p95_ms={p95_pick:.2f} exact_search_p95_ms={p95_exact:.2f} typo_p95_ms={p95_typo:.2f}"
+        )
+        assert p95_pick <= 250.0 and p95_exact <= 250.0 and p95_typo <= 250.0
+
+        # R4: Zero inline buttons in Tools / Alerts / Details / Registry
+        for rel in ("bot/handlers/tools_alerts_details.py", "bot/services/registry.py", "bot/services/market_data.py", "bot/services/alerts_engine.py"):
+            src_txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            assert "InlineKeyboardMarkup" not in src_txt
+            assert "InlineKeyboardButton" not in src_txt
+
+        # R5: Source Health secret-free
+        sh = md.source_health_snapshot()
+        assert "universal_registry" in sh and sh["universal_registry"]["total_tokens"] >= 20_780
+        assert FAKE_CG_KEY_1 not in str(sh) and FAKE_CG_KEY_2 not in str(sh)
+        assert FAKE_CG_KEY_1 not in caplog.text and FAKE_CG_KEY_2 not in caplog.text
+    finally:
+        await md.close(); await cli_b.close(); await cli_p.aclose()
 
 

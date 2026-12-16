@@ -1,8 +1,8 @@
 -- ============================================================================
 -- Binance Events Telegram Bot — ONE Complete Database SQL File (db/schema.sql)
 -- ============================================================================
--- Schema Version : 2.1.0
--- Last Updated   : 2026-12-15 (baseline 2026-12-13)
+-- Schema Version : 2.1.0 (extended for v2.1.4 universal token registry + alert identities)
+-- Last Updated   : 2026-12-17 (v2.1.4 universal token registry + alert identities; base 2.1.0 from 2026-12-13)
 --
 -- WHAT THIS FILE IS (Simple Guide):
 --   This is the ONLY SQL file you need for the bot's Supabase PostgreSQL database.
@@ -1105,3 +1105,76 @@ INSERT INTO public.premium_settings (key, value_json) VALUES
     ('kill_alerts',  '{"value": false}'::jsonb),
     ('kill_details', '{"value": false}'::jsonb)
 ON CONFLICT (key) DO NOTHING;
+
+-- ============================================================================
+-- v2.1.4 ADDITIVE SCHEMA UPGRADE (IDEMPOTENT & BACKWARD-COMPATIBLE)
+-- Safe to re-run twice; never drops/truncates/deletes existing rows.
+-- ============================================================================
+
+-- 12. Persistent L2 Market & Registry Snapshot Cache (1 JSONB row per snapshot key)
+CREATE TABLE IF NOT EXISTS public.market_snapshot_cache (
+    snapshot_key TEXT PRIMARY KEY,
+    payload_json JSONB NOT NULL,
+    item_count   INTEGER NOT NULL DEFAULT 0,
+    fetched_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 13. Non-integer Whale Trade Dedup Keys (for OKX/Bybit/MEXC/Gate/DEX trade hashes & IDs)
+CREATE TABLE IF NOT EXISTS public.whale_seen_trade_keys (
+    token_key TEXT NOT NULL,
+    trade_key TEXT NOT NULL,
+    seen_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (token_key, trade_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_whale_seen_trade_keys_seen_at
+    ON public.whale_seen_trade_keys (seen_at);
+
+-- 14. Universal Token Identity Columns on Alerts & Curated Details (additive, nullable)
+ALTER TABLE public.price_alerts
+    ADD COLUMN IF NOT EXISTS registry_id      TEXT,
+    ADD COLUMN IF NOT EXISTS coingecko_id     TEXT,
+    ADD COLUMN IF NOT EXISTS contract_address TEXT,
+    ADD COLUMN IF NOT EXISTS chain_id         TEXT,
+    ADD COLUMN IF NOT EXISTS alpha_id         TEXT,
+    ADD COLUMN IF NOT EXISTS spot_base        TEXT,
+    ADD COLUMN IF NOT EXISTS venue_hint       TEXT;
+
+ALTER TABLE public.whale_alerts
+    ADD COLUMN IF NOT EXISTS registry_id      TEXT,
+    ADD COLUMN IF NOT EXISTS coingecko_id     TEXT,
+    ADD COLUMN IF NOT EXISTS contract_address TEXT,
+    ADD COLUMN IF NOT EXISTS chain_id         TEXT,
+    ADD COLUMN IF NOT EXISTS alpha_id         TEXT,
+    ADD COLUMN IF NOT EXISTS spot_base        TEXT,
+    ADD COLUMN IF NOT EXISTS venue_hint       TEXT,
+    ADD COLUMN IF NOT EXISTS tokens_json      JSONB NOT NULL DEFAULT '[]'::jsonb;
+
+ALTER TABLE public.spike_alerts
+    ADD COLUMN IF NOT EXISTS registry_id      TEXT,
+    ADD COLUMN IF NOT EXISTS coingecko_id     TEXT,
+    ADD COLUMN IF NOT EXISTS contract_address TEXT,
+    ADD COLUMN IF NOT EXISTS chain_id         TEXT,
+    ADD COLUMN IF NOT EXISTS alpha_id         TEXT,
+    ADD COLUMN IF NOT EXISTS spot_base        TEXT,
+    ADD COLUMN IF NOT EXISTS venue_hint       TEXT;
+
+ALTER TABLE public.details_curated
+    ADD COLUMN IF NOT EXISTS registry_id      TEXT,
+    ADD COLUMN IF NOT EXISTS coingecko_id     TEXT,
+    ADD COLUMN IF NOT EXISTS contract_address TEXT,
+    ADD COLUMN IF NOT EXISTS chain_id         TEXT;
+
+CREATE INDEX IF NOT EXISTS idx_price_alerts_registry
+    ON public.price_alerts (registry_id)
+    WHERE enabled = true AND registry_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_whale_alerts_registry
+    ON public.whale_alerts (registry_id)
+    WHERE enabled = true AND registry_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_spike_alerts_registry
+    ON public.spike_alerts (registry_id)
+    WHERE enabled = true AND registry_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_details_curated_registry
+    ON public.details_curated (registry_id, kind, published)
+    WHERE registry_id IS NOT NULL;

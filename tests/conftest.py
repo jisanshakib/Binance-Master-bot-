@@ -144,6 +144,8 @@ class InMemoryStore:
         self.price_alerts: dict[str, dict[str, Any]] = {}
         self.whale_alerts: dict[str, dict[str, Any]] = {}
         self.whale_seen_trades: set[tuple[str, int]] = set()
+        self.whale_seen_trade_keys: set[tuple[str, str]] = set()
+        self.market_snapshot_cache: dict[str, dict[str, Any]] = {}
         self.spike_alerts: dict[str, dict[str, Any]] = {}
         self.unlock_reminders: dict[str, dict[str, Any]] = {}
         self.alert_deliveries: dict[str, dict[str, Any]] = {}
@@ -2398,6 +2400,13 @@ class InMemoryDatabase:
         target_price: Decimal,
         repeat_mode: bool = False,
         last_checked_price: Decimal | None = None,
+        registry_id: str | None = None,
+        coingecko_id: str | None = None,
+        contract_address: str | None = None,
+        chain_id: str | None = None,
+        alpha_id: str | None = None,
+        spot_base: str | None = None,
+        venue_hint: str | None = None,
     ) -> dict[str, Any]:
         aid = str(uuid.uuid4())
         row = {
@@ -2414,6 +2423,13 @@ class InMemoryDatabase:
             "triggered_at": None,
             "last_checked_price": Decimal(str(last_checked_price)) if last_checked_price is not None else None,
             "dedup_key": None,
+            "registry_id": registry_id or str(token_id),
+            "coingecko_id": coingecko_id,
+            "contract_address": contract_address,
+            "chain_id": chain_id,
+            "alpha_id": alpha_id,
+            "spot_base": spot_base,
+            "venue_hint": venue_hint,
         }
         self.store.price_alerts[aid] = row
         return copy.deepcopy(row)
@@ -2479,8 +2495,33 @@ class InMemoryDatabase:
         symbol: str,
         min_amount_usdt: Decimal,
         side: str = "both",
+        registry_id: str | None = None,
+        coingecko_id: str | None = None,
+        contract_address: str | None = None,
+        chain_id: str | None = None,
+        alpha_id: str | None = None,
+        spot_base: str | None = None,
+        venue_hint: str | None = None,
+        tokens_json: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         aid = str(uuid.uuid4())
+        init_tokens = copy.deepcopy(tokens_json) if tokens_json is not None else (
+            [
+                {
+                    "token_id": str(token_id),
+                    "registry_id": str(registry_id or token_id),
+                    "symbol": str(symbol),
+                    "coingecko_id": coingecko_id,
+                    "contract_address": contract_address,
+                    "chain_id": chain_id,
+                    "alpha_id": alpha_id,
+                    "spot_base": spot_base,
+                    "venue_hint": venue_hint,
+                }
+            ]
+            if token_id
+            else []
+        )
         row = {
             "id": aid,
             "user_id": int(user_id),
@@ -2492,6 +2533,14 @@ class InMemoryDatabase:
             "last_fired_at": None,
             "pending_count": 0,
             "created_at": datetime.now(timezone.utc),
+            "registry_id": registry_id or token_id,
+            "coingecko_id": coingecko_id,
+            "contract_address": contract_address,
+            "chain_id": chain_id,
+            "alpha_id": alpha_id,
+            "spot_base": spot_base,
+            "venue_hint": venue_hint,
+            "tokens_json": init_tokens,
         }
         self.store.whale_alerts[aid] = row
         return copy.deepcopy(row)
@@ -2521,6 +2570,10 @@ class InMemoryDatabase:
         enabled: bool | None = None,
         last_fired_at: Any = _TEST_UNSET,
         pending_count: int | None = None,
+        token_id: Any = _TEST_UNSET,
+        symbol: str | None = None,
+        registry_id: Any = _TEST_UNSET,
+        tokens_json: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
         row = self.store.whale_alerts.get(str(alert_id))
         if not row:
@@ -2535,6 +2588,14 @@ class InMemoryDatabase:
             row["last_fired_at"] = last_fired_at
         if pending_count is not None:
             row["pending_count"] = int(pending_count)
+        if token_id is not _TEST_UNSET:
+            row["token_id"] = token_id
+        if symbol is not None:
+            row["symbol"] = str(symbol)
+        if registry_id is not _TEST_UNSET:
+            row["registry_id"] = registry_id
+        if tokens_json is not None:
+            row["tokens_json"] = copy.deepcopy(tokens_json)
         return copy.deepcopy(row)
 
     async def delete_whale_alert(self, alert_id: str, *, user_id: int | None = None) -> bool:
@@ -2561,6 +2622,64 @@ class InMemoryDatabase:
             if await self.mark_whale_trade_seen(token_id, int(aid)):
                 fresh.add(int(aid))
         return fresh
+
+    async def mark_whale_trade_keys_seen_batch(
+        self, token_key: str, trade_keys: list[str]
+    ) -> set[str]:
+        fresh: set[str] = set()
+        for tk_key in trade_keys:
+            ks = str(tk_key).strip()
+            if not ks:
+                continue
+            k = (str(token_key), ks)
+            if k not in self.store.whale_seen_trade_keys:
+                self.store.whale_seen_trade_keys.add(k)
+                fresh.add(ks)
+        return fresh
+
+    async def save_market_snapshot(
+        self,
+        snapshot_key: str,
+        payload_json: Any,
+        *,
+        item_count: int = 0,
+        fetched_at: datetime | None = None,
+    ) -> None:
+        ts = fetched_at or datetime.now(timezone.utc)
+        self.store.market_snapshot_cache[str(snapshot_key)] = {
+            "snapshot_key": str(snapshot_key),
+            "payload_json": copy.deepcopy(payload_json),
+            "item_count": int(item_count),
+            "fetched_at": ts,
+        }
+
+    async def load_market_snapshot(self, snapshot_key: str) -> dict[str, Any] | None:
+        row = self.store.market_snapshot_cache.get(str(snapshot_key))
+        return copy.deepcopy(row) if row else None
+
+    async def migrate_legacy_alert_identities(self, registry_snapshot: Any) -> int:
+        if registry_snapshot is None:
+            return 0
+        updated = 0
+        for d in (self.store.price_alerts, self.store.whale_alerts, self.store.spike_alerts):
+            for r in d.values():
+                if not r.get("registry_id"):
+                    tid = str(r.get("token_id") or "").strip()
+                    tk = registry_snapshot.lookup(tid) if tid else None
+                    if tk is not None:
+                        r["registry_id"] = str(tk.get("registry_id") or tid)
+                        if not r.get("coingecko_id"):
+                            r["coingecko_id"] = tk.get("coingecko_id")
+                        if not r.get("contract_address"):
+                            r["contract_address"] = tk.get("contract_address")
+                        if not r.get("chain_id"):
+                            r["chain_id"] = tk.get("chain_id")
+                        if not r.get("alpha_id"):
+                            r["alpha_id"] = tk.get("alpha_id")
+                        if not r.get("spot_base"):
+                            r["spot_base"] = tk.get("spot_base")
+                        updated += 1
+        return updated
 
     async def get_users_map(self, user_ids: Iterable[int]) -> dict[int, dict[str, Any]]:
         out: dict[int, dict[str, Any]] = {}
@@ -2622,6 +2741,13 @@ class InMemoryDatabase:
         window_minutes: int = 60,
         min_volume_multiple: Decimal = Decimal("1"),
         direction: str = "both",
+        registry_id: str | None = None,
+        coingecko_id: str | None = None,
+        contract_address: str | None = None,
+        chain_id: str | None = None,
+        alpha_id: str | None = None,
+        spot_base: str | None = None,
+        venue_hint: str | None = None,
     ) -> dict[str, Any]:
         aid = str(uuid.uuid4())
         row = {
@@ -2636,6 +2762,13 @@ class InMemoryDatabase:
             "enabled": True,
             "last_fired_at": None,
             "created_at": datetime.now(timezone.utc),
+            "registry_id": registry_id or token_id,
+            "coingecko_id": coingecko_id,
+            "contract_address": contract_address,
+            "chain_id": chain_id,
+            "alpha_id": alpha_id,
+            "spot_base": spot_base,
+            "venue_hint": venue_hint,
         }
         self.store.spike_alerts[aid] = row
         return copy.deepcopy(row)
@@ -2802,6 +2935,10 @@ class InMemoryDatabase:
         ends_at: datetime | None = None,
         published: bool = False,
         created_by: int | None = None,
+        registry_id: str | None = None,
+        coingecko_id: str | None = None,
+        contract_address: str | None = None,
+        chain_id: str | None = None,
     ) -> dict[str, Any]:
         cid = str(uuid.uuid4())
         now_dt = datetime.now(timezone.utc)
@@ -2821,6 +2958,10 @@ class InMemoryDatabase:
             "updated_by": created_by,
             "created_at": now_dt,
             "updated_at": now_dt,
+            "registry_id": registry_id,
+            "coingecko_id": coingecko_id,
+            "contract_address": contract_address,
+            "chain_id": chain_id,
         }
         self.store.details_curated[cid] = row
         return copy.deepcopy(row)
@@ -2869,6 +3010,7 @@ class InMemoryDatabase:
         *,
         kind: str | None = None,
         symbol: str | None = None,
+        registry_id: str | None = None,
         published_only: bool = True,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
@@ -2876,6 +3018,7 @@ class InMemoryDatabase:
             copy.deepcopy(r)
             for r in self.store.details_curated.values()
             if (kind is None or r["kind"] == kind)
+            and (registry_id is None or str(r.get("registry_id") or "") == str(registry_id).strip())
             and (symbol is None or r["symbol"].lower() == str(symbol).strip().lower())
             and (not published_only or r.get("published", False))
         ]

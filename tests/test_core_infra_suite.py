@@ -1272,7 +1272,7 @@ async def test_optimizations_cache_lru_http_bypass_cache_health_and_schema_v1101
     assert hs.build_payload()["status"] == "ok"
 
     # 4. Version bump 1.10.1 + clean single db/schema.sql (no duplicate is_visible ALTERs + new hot indexes)
-    assert BOT_VERSION == "2.1.3"
+    assert BOT_VERSION == "2.1.4"
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
     assert "2.1.0" in raw_sql[:400]
     is_vis_alters = re.findall(
@@ -1584,8 +1584,8 @@ async def test_enforce_rate_limit_bn_en_single_notice_admin_exempt_owner_alert_p
 
 def test_rate_limiter_bounded_memory_and_schema_v110() -> None:
     """Verify idle eviction + hard cap keep both _buckets and _penalties strictly bounded, and db/schema.sql v1.10.0 is idempotent."""
-    assert BOT_VERSION == "2.1.3"
-    assert HealthState().build_payload()["version"] == "2.1.3"
+    assert BOT_VERSION == "2.1.4"
+    assert HealthState().build_payload()["version"] == "2.1.4"
 
     rl = RateLimiter(max_actions=20, window_seconds=60.0, max_tracked_users=40)
     t0 = datetime(2026, 12, 14, 10, 0, 0, tzinfo=timezone.utc)
@@ -2158,8 +2158,8 @@ def _strip_sql_comments(sql: str) -> str:
 
 def test_single_schema_sql_contains_all_tables_columns_constraints_indexes_and_header() -> None:
     """Audit code vs db/schema.sql: every required table, column, component, and unique/dedupe index is present."""
-    assert BOT_VERSION == "2.1.3"
-    assert HealthState().build_payload()["version"] == "2.1.3"
+    assert BOT_VERSION == "2.1.4"
+    assert HealthState().build_payload()["version"] == "2.1.4"
     assert SCHEMA_PATH.exists()
 
     raw_sql = SCHEMA_PATH.read_text(encoding="utf-8")
@@ -2538,8 +2538,8 @@ def test_ptb_defaults_wiring_backoff_cap_http_status_and_version_1112() -> None:
     assert "api.telegram.org" not in safe
 
     # Version 1.11.2
-    assert BOT_VERSION == "2.1.3"
-    assert HealthState().build_payload()["version"] == "2.1.3"
+    assert BOT_VERSION == "2.1.4"
+    assert HealthState().build_payload()["version"] == "2.1.4"
     assert "Schema Version : 2.1.0" in (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")[:400]
 
 
@@ -3606,8 +3606,8 @@ async def test_home_calculator_rejects_stale_ended_event_during_volume_input() -
 
 def test_schema_sql_includes_v150_performance_indexes_and_version() -> None:
     """Verify v1.5.0 version bump and the 3 new idempotent indexes in db/schema.sql."""
-    assert BOT_VERSION == "2.1.3"
-    assert HealthState().build_payload()["version"] == "2.1.3"
+    assert BOT_VERSION == "2.1.4"
+    assert HealthState().build_payload()["version"] == "2.1.4"
 
     sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
     for idx_name in (
