@@ -90,7 +90,21 @@ def _parse_user_decimal(raw: str) -> Decimal | None:
 def _get_market(context: ContextTypes.DEFAULT_TYPE) -> MarketDataService:
     md = context.bot_data.get("market_data")
     if md is None:
-        md = MarketDataService(db=context.bot_data.get("db"))
+        ps = context.bot_data.get("price_service")
+        http_cl = getattr(ps, "http", None) or context.bot_data.get("http_client")
+        cfg = context.bot_data.get("settings")
+        cg_keys = (
+            cfg.coingecko_key_slots()
+            if cfg is not None and hasattr(cfg, "coingecko_key_slots")
+            else None
+        )
+        md = MarketDataService(
+            db=context.bot_data.get("db"),
+            http_client=http_cl,
+            coingecko_keys=cg_keys,
+            price_service=ps,
+            gemini=context.bot_data.get("gemini"),
+        )
         context.bot_data["market_data"] = md
     return md
 

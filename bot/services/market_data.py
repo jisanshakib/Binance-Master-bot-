@@ -28,6 +28,7 @@ from typing import Any
 
 import httpx
 
+from bot.checkers.http_client import FetchError, OfficialBinanceClient
 from bot.formatting import DHAKA_TZ, ensure_utc, escape
 from bot.i18n import normalize_lang, to_bn_digits
 
@@ -390,22 +391,96 @@ class UpstreamResult:
 
 
 class UpstreamHttpClient:
-    """Single shared HTTP client wrapper with timeouts, GET-only retry, and error classification."""
+    """Single shared HTTP client wrapper delegating Binance traffic through OfficialBinanceClient."""
 
-    USER_AGENT = "BinanceMasterEventBot/2.1.0 (+https://t.me/BinanceMasterEventbot)"
+    USER_AGENT = "BinanceMasterEventBot/2.1.1 (+https://t.me/BinanceMasterEventbot)"
 
-    def __init__(self, http_client: httpx.AsyncClient | None = None) -> None:
+    def __init__(self, http_client: Any | None = None, *, follow_redirects: bool = True) -> None:
         self._client = http_client
+        self._owns_client = False
+        self._follow_redirects = follow_redirects
 
-    async def _get_client(self) -> httpx.AsyncClient:
+    @staticmethod
+    def _uses_official_binance_interface(client: Any) -> bool:
+        return isinstance(client, OfficialBinanceClient) or (
+            client is not None and hasattr(client, "get_json") and not hasattr(client, "get")
+        )
+
+    async def close(self) -> None:
+        if self._owns_client and self._client is not None:
+            try:
+                if hasattr(self._client, "aclose"):
+                    await self._client.aclose()
+                elif hasattr(self._client, "close"):
+                    await self._client.close()
+            finally:
+                self._client = None
+                self._owns_client = False
+
+    async def _get_client(self) -> Any:
         if self._client is not None:
             return self._client
         self._client = httpx.AsyncClient(
             timeout=httpx.Timeout(connect=6.0, read=12.0, write=8.0, pool=6.0),
             headers={"User-Agent": self.USER_AGENT, "Accept": "application/json"},
-            follow_redirects=True,
+            follow_redirects=self._follow_redirects,
         )
+        self._owns_client = True
         return self._client
+
+    @staticmethod
+    async def _get_via_official_binance_client(
+        client: Any,
+        url: str,
+        *,
+        params: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> UpstreamResult:
+        """Execute GET JSON via OfficialBinanceClient (preserving 418/429 backoff, headers & SSRF rules)."""
+        try:
+            payload = await client.get_json(
+                url,
+                params=params,
+                headers=headers,
+                bypass_cache=True,
+                raise_on_error=True,
+            )
+        except FetchError as exc:
+            sc = getattr(exc, "status_code", None)
+            ra = getattr(exc, "retry_after", None)
+            msg_low = str(exc).lower()
+            if sc in (429, 418, 403, 202):
+                return UpstreamResult(
+                    ok=False,
+                    status_code=int(sc),
+                    error_class="rate_limited",
+                    retry_after=float(ra) if ra is not None else None,
+                )
+            if sc == 401:
+                return UpstreamResult(ok=False, status_code=401, error_class="auth_failed")
+            if sc == 404:
+                return UpstreamResult(ok=False, status_code=404, error_class="not_found")
+            if sc is not None and sc >= 500:
+                return UpstreamResult(ok=False, status_code=int(sc), error_class="upstream_5xx")
+            if sc is None and (ra is not None or "backoff" in msg_low or "negative cache" in msg_low):
+                return UpstreamResult(
+                    ok=False,
+                    status_code=0,
+                    error_class="rate_limited",
+                    retry_after=float(ra) if ra is not None else 60.0,
+                )
+            if "invalid json" in msg_low or "non-object json" in msg_low:
+                return UpstreamResult(ok=False, status_code=int(sc or 0), error_class="bad_payload")
+            return UpstreamResult(ok=False, status_code=int(sc or 0), error_class="network")
+        except ValueError:
+            return UpstreamResult(ok=False, status_code=0, error_class="auth_failed")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("OfficialBinanceClient unexpected failure: %s", type(exc).__name__)
+            return UpstreamResult(ok=False, status_code=0, error_class="network")
+
+        if not isinstance(payload, (dict, list)):
+            return UpstreamResult(ok=False, status_code=200, error_class="bad_payload")
+        return UpstreamResult(ok=True, status_code=200, data=payload)
 
     async def get_json(
         self,
@@ -416,6 +491,14 @@ class UpstreamHttpClient:
         retries: int = 1,
     ) -> UpstreamResult:
         client = await self._get_client()
+        if self._uses_official_binance_interface(client):
+            return await self._get_via_official_binance_client(
+                client,
+                url,
+                params=params,
+                headers=headers,
+            )
+
         req_headers = {"User-Agent": self.USER_AGENT, "Accept": "application/json"}
         if headers:
             req_headers.update(headers)
@@ -972,7 +1055,8 @@ class MarketDataService:
         self,
         *,
         db: Any,
-        http_client: httpx.AsyncClient | None = None,
+        http_client: OfficialBinanceClient | httpx.AsyncClient | Any | None = None,
+        coingecko_http_client: httpx.AsyncClient | None = None,
         coingecko_keys: dict[int, str] | None = None,
         price_service: Any | None = None,
         gemini: Any | None = None,
@@ -982,7 +1066,19 @@ class MarketDataService:
     ) -> None:
         self.db = db
         self.http = UpstreamHttpClient(http_client)
-        self.cg_pool = CoinGeckoKeyPool(coingecko_keys or {}, self.http, db=db)
+        # OfficialBinanceClient restricts hosts to *.binance.com, so CoinGecko uses a separate httpx client
+        if coingecko_http_client is not None:
+            cg_client = coingecko_http_client
+        elif (
+            http_client is not None
+            and hasattr(http_client, "get")
+            and not UpstreamHttpClient._uses_official_binance_interface(http_client)
+        ):
+            cg_client = http_client
+        else:
+            cg_client = None
+        self._cg_http = UpstreamHttpClient(cg_client, follow_redirects=False)
+        self.cg_pool = CoinGeckoKeyPool(coingecko_keys or {}, self._cg_http, db=db)
         self.price_service = price_service
         self.gemini = gemini
         # Optional future paid provider slots (never logged or exposed)
@@ -1020,6 +1116,10 @@ class MarketDataService:
             "alpha_agg_trades": 0,
             "coingecko": 0,
         }
+
+    async def close(self) -> None:
+        await self._cg_http.close()
+        await self.http.close()
 
     # --- Token Normalization ---
     @staticmethod

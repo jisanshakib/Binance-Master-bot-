@@ -819,6 +819,7 @@ def build_application(
                 pass
         for res_name, res_obj in (
             ("gemini", app.bot_data.get("gemini")),
+            ("market_data", app.bot_data.get("market_data")),
             ("price_service", app.bot_data.get("price_service")),
             ("price_http_client", price_http_client),
             ("lb_http_client", lb_http_client),
