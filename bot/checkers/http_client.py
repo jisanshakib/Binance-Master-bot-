@@ -287,6 +287,7 @@ class OfficialBinanceClient:
         bypass_cache: bool = False,
         raise_on_error: bool = False,
         return_status: bool = False,
+        max_bytes: int | None = None,
     ) -> bytes | tuple[int, bytes] | None:
         host = self._validate_url(url)
         backoff_key = f"{host}:{urlparse(url).path}"
@@ -433,19 +434,20 @@ class OfficialBinanceClient:
 
                         resp.raise_for_status()
 
+                        eff_max_bytes = int(max_bytes) if (max_bytes is not None and max_bytes > 0) else self._max_bytes
                         cl_header = resp.headers.get("Content-Length")
-                        if cl_header and cl_header.isdigit() and int(cl_header) > self._max_bytes:
+                        if cl_header and cl_header.isdigit() and int(cl_header) > eff_max_bytes:
                             raise FetchError(
-                                f"Response from {backoff_key} exceeds max size ({self._max_bytes} bytes)"
+                                f"Response from {backoff_key} exceeds max size ({eff_max_bytes} bytes)"
                             )
 
                         chunks: list[bytes] = []
                         total = 0
                         async for chunk in resp.aiter_bytes():
                             total += len(chunk)
-                            if total > self._max_bytes:
+                            if total > eff_max_bytes:
                                 raise FetchError(
-                                    f"Streaming response from {backoff_key} exceeded {self._max_bytes} bytes"
+                                    f"Streaming response from {backoff_key} exceeded {eff_max_bytes} bytes"
                                 )
                             chunks.append(chunk)
                         body = b"".join(chunks)
@@ -524,6 +526,7 @@ class OfficialBinanceClient:
         *,
         bypass_cache: bool = False,
         raise_on_error: bool = False,
+        max_bytes: int | None = None,
     ) -> dict[str, Any] | None:
         raw = await self._request_bytes(
             url,
@@ -532,6 +535,7 @@ class OfficialBinanceClient:
             method="GET",
             bypass_cache=bypass_cache,
             raise_on_error=raise_on_error,
+            max_bytes=max_bytes,
         )
         if raw is None or not isinstance(raw, bytes):
             return None

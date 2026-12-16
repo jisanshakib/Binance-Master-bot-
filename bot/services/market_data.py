@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -33,7 +34,24 @@ from bot.checkers.http_client import FetchError, OfficialBinanceClient
 from bot.formatting import DHAKA_TZ, ensure_utc, escape
 from bot.i18n import normalize_lang, to_bn_digits
 from bot.perf import GLOBAL_PERF, get_current_tap
-from bot.services.prices import ALL_PUBLIC_SOURCES, SOURCE_STABLECOIN
+from bot.services.prices import ALL_PUBLIC_SOURCES, ALLOWED_EXTERNAL_PRICE_HOSTS, SOURCE_STABLECOIN
+from bot.services.registry import (
+    CANONICAL_MAJORS_CG_IDS,
+    GLOBAL_MOVERS_MIN_MARKET_CAP_USD,
+    GLOBAL_MOVERS_MIN_VOLUME_USD,
+    HYPE_FIRST_SCREEN_MAJORS_CAP,
+    HYPE_MAJORS,
+    HYPE_MAJOR_ALIASES,
+    HYPE_MAJOR_NAME_BY_SYM,
+    HYPE_MIN_VOLUME_USD,
+    HYPE_PICKER_FIRST_SCREEN_COUNT,
+    RegistrySnapshot,
+    VENUE_DISPLAY_LABELS,
+    format_listing_lines,
+    format_token_listing_block,
+    normalize_chain_key,
+    resolve_token_listing_states,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +65,64 @@ ALPHA_AGG_TRADES_URL = "https://www.binance.com/bapi/defi/v1/public/alpha-trade/
 ALPHA_EXCHANGE_INFO_URL = "https://www.binance.com/bapi/defi/v1/public/alpha-trade/get-exchange-info"
 
 COINGECKO_BASE_URL = "https://api.coingecko.com/api/v3"
+
+# Verified global universe & multi-venue endpoints (v2.1.4 — zero API keys required except optional CG demo key)
+BINANCE_SPOT_EXCHANGE_INFO_PRIMARY = "https://api-gcp.binance.com/api/v3/exchangeInfo"
+BINANCE_SPOT_EXCHANGE_INFO_FALLBACK = "https://data-api.binance.vision/api/v3/exchangeInfo"
+BINANCE_SPOT_KLINES_PRIMARY = "https://api-gcp.binance.com/api/v3/klines"
+BINANCE_SPOT_KLINES_FALLBACK = "https://data-api.binance.vision/api/v3/klines"
+BINANCE_SPOT_AGG_TRADES_PRIMARY = "https://api-gcp.binance.com/api/v3/aggTrades"
+BINANCE_SPOT_AGG_TRADES_FALLBACK = "https://data-api.binance.vision/api/v3/aggTrades"
+BINANCE_SPOT_24HR_PRIMARY = "https://api-gcp.binance.com/api/v3/ticker/24hr"
+BINANCE_SPOT_24HR_FALLBACK = "https://data-api.binance.vision/api/v3/ticker/24hr"
+
+OKX_INSTRUMENTS_URL = "https://www.okx.com/api/v5/public/instruments"
+OKX_KLINES_URL = "https://www.okx.com/api/v5/market/candles"
+OKX_TRADES_URL = "https://www.okx.com/api/v5/market/trades"
+
+BYBIT_INSTRUMENTS_URL = "https://api.bybit.com/v5/market/instruments-info"
+BYBIT_KLINES_URL = "https://api.bybit.com/v5/market/kline"
+BYBIT_TRADES_URL = "https://api.bybit.com/v5/market/recent-trade"
+
+MEXC_SYMBOLS_URL = "https://api.mexc.com/api/v3/defaultSymbols"
+MEXC_KLINES_URL = "https://api.mexc.com/api/v3/klines"
+MEXC_TRADES_URL = "https://api.mexc.com/api/v3/trades"
+
+GATEIO_PAIRS_URL = "https://api.gateio.ws/api/v4/spot/currency_pairs"
+GATEIO_KLINES_URL = "https://api.gateio.ws/api/v4/spot/candlesticks"
+GATEIO_TRADES_URL = "https://api.gateio.ws/api/v4/spot/trades"
+
+KUCOIN_SYMBOLS_URL = "https://api.kucoin.com/api/v1/symbols"
+KUCOIN_KLINES_URL = "https://api.kucoin.com/api/v1/market/candles"
+KUCOIN_TRADES_URL = "https://api.kucoin.com/api/v1/market/histories"
+
+BITGET_SYMBOLS_URL = "https://api.bitget.com/api/v2/spot/public/symbols"
+BITGET_KLINES_URL = "https://api.bitget.com/api/v2/spot/market/candles"
+BITGET_TRADES_URL = "https://api.bitget.com/api/v2/spot/market/fills"
+
+BINGX_SYMBOLS_URL = "https://open-api.bingx.com/openApi/spot/v1/common/symbols"
+BINGX_KLINES_URL = "https://open-api.bingx.com/openApi/spot/v2/market/kline"
+BINGX_TRADES_URL = "https://open-api.bingx.com/openApi/spot/v1/market/trades"
+
+HTX_SYMBOLS_URL = "https://api.huobi.pro/v1/common/symbols"
+HTX_KLINES_URL = "https://api.huobi.pro/market/history/kline"
+HTX_TRADES_URL = "https://api.huobi.pro/market/history/trade"
+
+COINBASE_PRODUCTS_URL = "https://api.exchange.coinbase.com/products"
+KRAKEN_ASSETS_URL = "https://api.kraken.com/0/public/AssetPairs"
+
+DEXSCREENER_TOKENS_URL = "https://api.dexscreener.com/latest/dex/tokens"
+GECKOTERMINAL_NETWORKS_URL = "https://api.geckoterminal.com/api/v2/networks"
+
+CG_COIN_LIST_TTL_SECONDS = 86_400
+CG_MARKETS_TTL_SECONDS = 3_600
+BINANCE_SPOT_UNIVERSE_TTL_SECONDS = 21_600
+CEX_UNIVERSE_TTL_SECONDS = 21_600
+DEX_POOL_CACHE_TTL_SECONDS = 1_800
+SPOT_EXCHANGE_INFO_MAX_BYTES = 26 * 1024 * 1024
+CATALOG_MAX_BYTES = 8 * 1024 * 1024
+CEX_KL_TRADES_TIMEOUT_SECONDS = 3.0
+CROSS_CHECK_MAX_DEVIATION_RATIO = Decimal("0.50")
 
 # Strict cache TTLs (Section 5 & v2.1.2 SWR + LRU caps)
 ALPHA_LIST_TTL_SECONDS = 60
@@ -127,16 +203,16 @@ HYPE_MAJOR_ALIASES: dict[str, str] = {
 }
 
 FEATURE_SUPPORT_CLASS: dict[str, str] = {
-    "tools_price": "class_a",
-    "tools_info": "class_a",
-    "tools_chart": "class_b_feed",
-    "tools_hourly": "class_b_feed",
-    "alerts_price": "class_b_alpha",
-    "alerts_whale": "class_b_feed",
-    "alerts_spike": "class_b_feed",
-    "details_project": "class_c",
-    "details_backers": "class_c",
-    "details_unlocks": "class_c",
+    "tools_price": "universal",
+    "tools_info": "universal",
+    "tools_chart": "universal",
+    "tools_hourly": "universal",
+    "alerts_price": "universal",
+    "alerts_whale": "universal",
+    "alerts_spike": "universal",
+    "details_project": "universal",
+    "details_backers": "universal",
+    "details_unlocks": "universal",
 }
 VALID_CHART_INTERVALS: dict[str, str] = {
     "15m": "15m",
@@ -467,7 +543,7 @@ class UpstreamResult:
 class UpstreamHttpClient:
     """Single shared HTTP client wrapper delegating Binance traffic through OfficialBinanceClient."""
 
-    USER_AGENT = "BinanceMasterEventBot/2.1.3 (+https://t.me/BinanceMasterEventbot)"
+    USER_AGENT = "BinanceMasterEventBot/2.1.4 (+https://t.me/BinanceMasterEventbot)"
 
     def __init__(self, http_client: Any | None = None, *, follow_redirects: bool = True) -> None:
         self._client = http_client
@@ -509,15 +585,20 @@ class UpstreamHttpClient:
         *,
         params: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
+        max_bytes: int | None = None,
     ) -> UpstreamResult:
         """Execute GET JSON via OfficialBinanceClient (preserving 418/429 backoff, headers & SSRF rules)."""
         try:
+            extra_kw: dict[str, Any] = {}
+            if max_bytes is not None:
+                extra_kw["max_bytes"] = int(max_bytes)
             payload = await client.get_json(
                 url,
                 params=params,
                 headers=headers,
                 bypass_cache=True,
                 raise_on_error=True,
+                **extra_kw,
             )
         except FetchError as exc:
             sc = getattr(exc, "status_code", None)
@@ -563,6 +644,7 @@ class UpstreamHttpClient:
         params: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
         retries: int = 1,
+        max_bytes: int | None = None,
     ) -> UpstreamResult:
         client = await self._get_client()
         if self._uses_official_binance_interface(client):
@@ -571,6 +653,7 @@ class UpstreamHttpClient:
                 url,
                 params=params,
                 headers=headers,
+                max_bytes=max_bytes,
             )
 
         req_headers = {"User-Agent": self.USER_AGENT, "Accept": "application/json"}
@@ -620,6 +703,8 @@ class UpstreamHttpClient:
             if sc != 200:
                 return UpstreamResult(ok=False, status_code=sc, error_class="bad_payload")
 
+            if max_bytes is not None and len(resp.content or b"") > int(max_bytes):
+                return UpstreamResult(ok=False, status_code=sc, error_class="bad_payload")
             try:
                 parsed = resp.json()
             except ValueError:
@@ -739,6 +824,7 @@ class CoinGeckoKeyPool:
         *,
         params: dict[str, Any] | None = None,
         now_utc: datetime | None = None,
+        max_bytes: int | None = None,
     ) -> UpstreamResult:
         """Execute one CoinGecko GET with global 30/min throttle and automatic slot rotation."""
         if not self._keys:
@@ -769,6 +855,7 @@ class CoinGeckoKeyPool:
                 params=params,
                 headers={"x-cg-demo-api-key": key_val},
                 retries=0,
+                max_bytes=max_bytes,
             )
             st = self._slots[slot]
             cur_mk = self._current_month_key(now_dt)
@@ -1145,14 +1232,20 @@ def build_spot_major_row(symbol: str) -> dict[str, Any]:
     """Synthetic honest Spot-served major descriptor (no fabricated Alpha/price fields)."""
     sym = str(symbol or "").strip().upper()
     name = HYPE_MAJOR_NAME_BY_SYM.get(sym, sym)
+    cg_ids = CANONICAL_MAJORS_CG_IDS.get(sym) or ()
     return {
+        "registry_id": f"spot:{sym}",
         "token_id": f"spot:{sym}",
+        "coingecko_id": next(iter(cg_ids), None),
         "alpha_id": None,
+        "spot_base": sym,
         "symbol": sym,
         "name": name,
         "chain_id": None,
         "chain_name": "Spot",
         "contract_address": None,
+        "contracts": {},
+        "chain_names": {},
         "icon_url": None,
         "decimals": None,
         "denomination": None,
@@ -1173,7 +1266,11 @@ def build_spot_major_row(symbol: str) -> dict[str, Any]:
         "price_low_24h": None,
         "online_tge": False,
         "online_airdrop": False,
+        "alpha_listed": False,
+        "spot_listed": True,
         "is_spot_only": True,
+        "is_copycat": False,
+        "is_ambiguous_symbol": False,
         "source": "binance_spot",
     }
 
@@ -1434,6 +1531,22 @@ class MarketDataService:
         self._bn_desc_cache: OrderedDict[tuple[str, str], str] = OrderedDict()
         self._spot_price_cache: OrderedDict[str, tuple[datetime, Decimal | None]] = OrderedDict()
 
+        # Universal Token Registry & Multi-Venue State (v2.1.4)
+        self._registry_lock = asyncio.Lock()
+        self._registry_snapshot: RegistrySnapshot | None = None
+        self._registry_alpha_stamp: datetime | None = None
+        self._registry_db_loaded: bool = False
+        self._allow_bg_catalog_refresh: bool = False
+        self._registry_refresh_task: asyncio.Task[Any] | None = None
+        self._cg_coin_list_cache: tuple[datetime, list[dict[str, Any]]] | None = None
+        self._cg_markets_cache: tuple[datetime, list[dict[str, Any]]] | None = None
+        self._spot_universe_cache: tuple[datetime, set[str]] | None = None
+        self._venue_symbols_cache: tuple[datetime, dict[str, set[str]]] | None = None
+        self._dex_tokens_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._dex_pool_cache: OrderedDict[tuple[str, str], tuple[datetime, dict[str, Any]]] = OrderedDict()
+        self._venue_backoff_until: dict[str, float] = {}
+        self._spot_24hr_cache: OrderedDict[str, tuple[datetime, dict[str, Any]]] = OrderedDict()
+
         # Bounded off-loop executor for pure-Python PNG chart rendering
         self._png_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="bme_png")
 
@@ -1443,12 +1556,25 @@ class MarketDataService:
         self.binance_last_ticker_ok: datetime | None = None
         self.binance_last_klines_ok: datetime | None = None
         self.binance_last_agg_ok: datetime | None = None
+        self.spot_last_ok: datetime | None = None
+        self.spot_symbol_count: int = 0
+        self.cg_list_last_ok: datetime | None = None
+        self.cg_markets_last_ok: datetime | None = None
+        self.venues_last_ok: datetime | None = None
+        self.dex_on_demand_hits: int = 0
         self.unit_discrepancy_count: int = 0
         self.upstream_calls: dict[str, int] = {
             "alpha_list": 0,
             "alpha_ticker": 0,
             "alpha_klines": 0,
             "alpha_agg_trades": 0,
+            "binance_spot_catalog": 0,
+            "binance_spot_klines": 0,
+            "binance_spot_trades": 0,
+            "cex_catalog": 0,
+            "cex_klines": 0,
+            "cex_trades": 0,
+            "dex_lookup": 0,
             "coingecko": 0,
         }
 
@@ -1583,15 +1709,20 @@ class MarketDataService:
 
     def is_klines_cold(self, token: dict[str, Any], interval: str, *, limit: int = 96, now_utc: datetime | None = None) -> bool:
         iv = VALID_CHART_INTERVALS.get(str(interval or "").strip().lower())
-        pair = self.resolve_alpha_pair_symbol(token)
-        if not iv or not pair:
+        if not iv:
             return False
-        ck = (pair, iv, int(limit))
-        hit = self._klines_cache.get(ck)
-        if hit is None:
-            return True
         now_dt = ensure_utc(now_utc) if now_utc else datetime.now(timezone.utc)
-        return max(0.0, (now_dt - hit[0]).total_seconds()) >= ALPHA_KLINES_SWR_GRACE_SECONDS
+        rid = str(token.get("registry_id") or token.get("token_id") or "").strip()
+        if rid:
+            r_hit = self._klines_cache.get((rid, iv, int(limit), "routed"))
+            if r_hit is not None:
+                return max(0.0, (now_dt - r_hit[0]).total_seconds()) >= ALPHA_KLINES_SWR_GRACE_SECONDS
+        pair = self.resolve_alpha_pair_symbol(token)
+        if pair:
+            hit = self._klines_cache.get((pair, iv, int(limit)))
+            if hit is not None:
+                return max(0.0, (now_dt - hit[0]).total_seconds()) >= ALPHA_KLINES_SWR_GRACE_SECONDS
+        return True
 
     def get_cached_photo_file_id(self, kind: str, token_id: str, variant: str, bucket_ms: int) -> str | None:
         return _lru_get(self._photo_file_id_cache, (kind, str(token_id), str(variant), int(bucket_ms)))
@@ -1636,6 +1767,7 @@ class MarketDataService:
     async def warmup(self) -> dict[str, Any]:
         """Startup / background prewarm: L2 DB -> L1 RAM immediately, then upstream refresh."""
         now_dt = datetime.now(timezone.utc)
+        self._allow_bg_catalog_refresh = True
         if self._alpha_snapshot is None and self.db is not None and hasattr(self.db, "list_alpha_tokens"):
             try:
                 db_rows = await self.db.list_alpha_tokens(include_offline=True)
@@ -1645,13 +1777,581 @@ class MarketDataService:
                     self.binance_token_count = len(db_rows)
             except Exception as exc:  # noqa: BLE001
                 logger.debug("Alpha L2 DB prewarm skipped: %s", type(exc).__name__)
+        await self.load_registry_from_db()
         res = await self.get_alpha_token_list(force_refresh=True)
+        try:
+            snap = await self.ensure_registry(force_catalog_refresh=True)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("World registry warmup skipped: %s", type(exc).__name__)
+            snap = self._rebuild_registry_snapshot(now_utc=now_dt)
         if self._alpha_db_task is not None and not self._alpha_db_task.done():
             try:
                 await asyncio.wait_for(asyncio.shield(self._alpha_db_task), timeout=5.0)
             except Exception:  # noqa: BLE001
                 pass
-        return {"count": len(res.data or []), "stale": res.stale}
+        return {
+            "count": len(res.data or []),
+            "registry_count": len(snap.entries) if snap else 0,
+            "stale": res.stale,
+        }
+
+    # --- Universal Registry & Multi-Venue Catalog Loaders (v2.1.4) ---
+    _ALLOWLISTED_DIRECT_HOSTS: frozenset[str] = frozenset(
+        ALLOWED_EXTERNAL_PRICE_HOSTS
+        | {"api-gcp.binance.com", "data-api.binance.vision", "www.binance.com", "api.binance.com"}
+    )
+
+    def _is_venue_cooling_down(self, venue: str) -> bool:
+        until = self._venue_backoff_until.get(venue, 0.0)
+        return until > time.monotonic()
+
+    def _mark_venue_backoff(self, venue: str, retry_after: float | None, *, default_seconds: float = 600.0) -> None:
+        wait = float(retry_after) if (retry_after is not None and retry_after > 0) else float(default_seconds)
+        self._venue_backoff_until[venue] = time.monotonic() + min(max(wait, 60.0), 3600.0)
+
+    async def _allowlisted_get_json(
+        self,
+        url: str,
+        *,
+        params: dict[str, Any] | None = None,
+        timeout: float = CEX_KL_TRADES_TIMEOUT_SECONDS,
+        max_bytes: int | None = None,
+        source: str = "public",
+    ) -> UpstreamResult:
+        host = (urlparse(url).hostname or "").lower()
+        if host not in self._ALLOWLISTED_DIRECT_HOSTS:
+            return UpstreamResult(ok=False, error_class="auth_failed")
+        if self._is_venue_cooling_down(source):
+            return UpstreamResult(ok=False, error_class="rate_limited")
+        use_binance = host.endswith(".binance.com") or host.endswith(".binance.vision")
+        client = self.http if use_binance else self._cg_http
+        try:
+            res = await asyncio.wait_for(
+                client.get_json(url, params=params, retries=0, max_bytes=max_bytes),
+                timeout=max(0.2, float(timeout)),
+            )
+        except asyncio.TimeoutError:
+            return UpstreamResult(ok=False, error_class="network")
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Allowlisted GET failed for %s: %s", source, type(exc).__name__)
+            return UpstreamResult(ok=False, error_class="network")
+        if res.error_class in ("rate_limited", "quota_exhausted"):
+            self._mark_venue_backoff(source, res.retry_after)
+        return res
+
+    async def load_registry_from_db(self) -> None:
+        if self._registry_db_loaded:
+            return
+        self._registry_db_loaded = True
+        if self.db is None or not hasattr(self.db, "load_market_snapshot"):
+            return
+        try:
+            spot_snap, cg_list_snap, cg_mkt_snap, venue_snap = await asyncio.gather(
+                self.db.load_market_snapshot("binance_spot_universe"),
+                self.db.load_market_snapshot("cg_coin_list"),
+                self.db.load_market_snapshot("cg_markets"),
+                self.db.load_market_snapshot("venue_symbols"),
+                return_exceptions=True,
+            )
+            def _extract_payload(row: Any, expected_type: type | tuple[type, ...]) -> Any:
+                if not isinstance(row, dict):
+                    return None
+                val = row.get("payload_json") if row.get("payload_json") is not None else row.get("payload")
+                return val if isinstance(val, expected_type) else None
+
+            if (p_spot := _extract_payload(spot_snap, list)) is not None:
+                dt = ensure_utc(spot_snap.get("fetched_at") or datetime.now(timezone.utc))
+                syms = {str(s).strip().upper() for s in p_spot if s}
+                if syms:
+                    self._spot_universe_cache = (dt, syms)
+                    self.spot_last_ok = dt
+                    self.spot_symbol_count = len(syms)
+            if (p_list := _extract_payload(cg_list_snap, list)) is not None:
+                dt = ensure_utc(cg_list_snap.get("fetched_at") or datetime.now(timezone.utc))
+                rows = [r for r in p_list if isinstance(r, dict)]
+                if rows:
+                    self._cg_coin_list_cache = (dt, rows)
+                    self.cg_list_last_ok = dt
+            if (p_mkts := _extract_payload(cg_mkt_snap, list)) is not None:
+                dt = ensure_utc(cg_mkt_snap.get("fetched_at") or datetime.now(timezone.utc))
+                rows = [r for r in p_mkts if isinstance(r, dict)]
+                if rows:
+                    self._cg_markets_cache = (dt, rows)
+                    self.cg_markets_last_ok = dt
+            if (p_ven := _extract_payload(venue_snap, dict)) is not None:
+                dt = ensure_utc(venue_snap.get("fetched_at") or datetime.now(timezone.utc))
+                vs = {
+                    str(k): {str(s).strip().upper() for s in v if s}
+                    for k, v in p_ven.items()
+                    if isinstance(v, (list, set, tuple))
+                }
+                if vs:
+                    self._venue_symbols_cache = (dt, vs)
+                    self.venues_last_ok = dt
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("L2 market_snapshot_cache hydrate skipped: %s", type(exc).__name__)
+
+    def _rebuild_registry_snapshot(self, *, now_utc: datetime | None = None) -> RegistrySnapshot:
+        now_dt = ensure_utc(now_utc) if now_utc else datetime.now(timezone.utc)
+        alpha_snap = self._alpha_snapshot
+        alpha_rows = list(alpha_snap.rows) if alpha_snap is not None else []
+        alpha_fetched_at = alpha_snap.fetched_at if alpha_snap is not None else None
+        cg_list = list(self._cg_coin_list_cache[1]) if self._cg_coin_list_cache is not None else []
+        cg_list_dt = self._cg_coin_list_cache[0] if self._cg_coin_list_cache is not None else None
+        cg_mkts = list(self._cg_markets_cache[1]) if self._cg_markets_cache is not None else []
+        cg_mkts_dt = self._cg_markets_cache[0] if self._cg_markets_cache is not None else None
+        spot_bases = set(self._spot_universe_cache[1]) if self._spot_universe_cache is not None else set()
+        spot_dt = self._spot_universe_cache[0] if self._spot_universe_cache is not None else None
+        venue_syms = dict(self._venue_symbols_cache[1]) if self._venue_symbols_cache is not None else {}
+
+        snap = RegistrySnapshot.build(
+            alpha_rows=alpha_rows,
+            alpha_fetched_at=alpha_fetched_at,
+            cg_coin_list=cg_list,
+            cg_list_fetched_at=cg_list_dt,
+            cg_markets=cg_mkts,
+            cg_markets_fetched_at=cg_mkts_dt,
+            spot_bases=spot_bases,
+            spot_fetched_at=spot_dt,
+            venue_symbols=venue_syms,
+            dex_tokens=dict(self._dex_tokens_cache),
+            now_utc=now_dt,
+        )
+        self._registry_snapshot = snap
+        self._registry_alpha_stamp = alpha_fetched_at
+        self._global_movers_cache = None
+        return snap
+
+    async def _save_snapshot_async(self, key: str, payload: Any, source: str, fetched_at: datetime) -> None:
+        if self.db is not None and hasattr(self.db, "save_market_snapshot"):
+            try:
+                cnt = len(payload) if isinstance(payload, (list, dict, set, tuple)) else 0
+                await self.db.save_market_snapshot(key, payload, item_count=cnt, fetched_at=fetched_at)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("save_market_snapshot %s skipped: %s", key, type(exc).__name__)
+
+    async def _refresh_spot_universe(self, now_dt: datetime) -> bool:
+        self.upstream_calls["binance_spot_catalog"] += 1
+        for url in (BINANCE_SPOT_EXCHANGE_INFO_PRIMARY, BINANCE_SPOT_EXCHANGE_INFO_FALLBACK):
+            res = await self._allowlisted_get_json(
+                url,
+                params={"permissions": "SPOT"},
+                timeout=12.0,
+                max_bytes=SPOT_EXCHANGE_INFO_MAX_BYTES,
+                source="binance_spot_catalog",
+            )
+            if res.ok and isinstance(res.data, dict) and isinstance(res.data.get("symbols"), list):
+                bases: set[str] = set()
+                for s in res.data["symbols"]:
+                    if not isinstance(s, dict):
+                        continue
+                    status_u = str(s.get("status") or "TRADING").upper()
+                    if status_u != "TRADING":
+                        continue
+                    b = str(s.get("baseAsset") or "").strip().upper()
+                    q_a = str(s.get("quoteAsset") or "").strip().upper()
+                    if b and (not q_a or q_a in ("USDT", "USDC", "FDUSD", "BUSD", "BTC", "BNB", "ETH")):
+                        bases.add(b)
+                if bases:
+                    self._spot_universe_cache = (now_dt, bases)
+                    self.spot_last_ok = now_dt
+                    self.spot_symbol_count = len(bases)
+                    await self._save_snapshot_async("binance_spot_universe", sorted(bases), "binance_spot", now_dt)
+                    return True
+        return False
+
+    async def _cg_catalog_get_json(
+        self,
+        endpoint_path: str,
+        *,
+        params: dict[str, Any] | None,
+        now_dt: datetime,
+        max_bytes: int | None = None,
+        timeout: float = 10.0,
+    ) -> UpstreamResult:
+        self.upstream_calls["coingecko"] += 1
+        if self.cg_pool.has_any_key:
+            try:
+                return await asyncio.wait_for(
+                    self.cg_pool.get_json(endpoint_path, params=params, now_utc=now_dt, max_bytes=max_bytes),
+                    timeout=timeout,
+                )
+            except asyncio.TimeoutError:
+                return UpstreamResult(ok=False, error_class="network")
+        return await self._allowlisted_get_json(
+            f"{COINGECKO_BASE_URL}/{endpoint_path.lstrip('/')}",
+            params=params,
+            timeout=timeout,
+            max_bytes=max_bytes,
+            source="coingecko_public",
+        )
+
+    async def _refresh_cg_coin_list(self, now_dt: datetime) -> bool:
+        res = await self._cg_catalog_get_json(
+            "coins/list",
+            params={"include_platform": "true"},
+            now_dt=now_dt,
+            max_bytes=CATALOG_MAX_BYTES,
+            timeout=12.0,
+        )
+        if res.ok and isinstance(res.data, list) and res.data:
+            compact: list[dict[str, Any]] = []
+            for item in res.data:
+                if not isinstance(item, dict) or not item.get("id") or not item.get("symbol"):
+                    continue
+                plat = item.get("platforms")
+                compact.append(
+                    {
+                        "id": str(item["id"]).strip(),
+                        "symbol": str(item["symbol"]).strip(),
+                        "name": str(item.get("name") or item["symbol"]).strip(),
+                        "platforms": plat if isinstance(plat, dict) else {},
+                    }
+                )
+            if compact:
+                self._cg_coin_list_cache = (now_dt, compact)
+                self.cg_list_last_ok = now_dt
+                await self._save_snapshot_async("cg_coin_list", compact, "coingecko", now_dt)
+                return True
+        return False
+
+    async def _refresh_cg_markets(self, now_dt: datetime) -> bool:
+        all_rows: list[dict[str, Any]] = []
+        for page_num in (1, 2):
+            res = await self._cg_catalog_get_json(
+                "coins/markets",
+                params={
+                    "vs_currency": "usd",
+                    "order": "market_cap_desc",
+                    "per_page": 250,
+                    "page": page_num,
+                    "sparkline": "false",
+                    "price_change_percentage": "24h",
+                },
+                now_dt=now_dt,
+                max_bytes=CATALOG_MAX_BYTES,
+                timeout=8.0,
+            )
+            if not res.ok or not isinstance(res.data, list):
+                if page_num == 1:
+                    return False
+                break
+            for item in res.data:
+                if not isinstance(item, dict) or not item.get("id"):
+                    continue
+                all_rows.append(
+                    {
+                        "id": str(item["id"]).strip(),
+                        "symbol": str(item.get("symbol") or "").strip(),
+                        "name": str(item.get("name") or "").strip(),
+                        "current_price": item.get("current_price"),
+                        "market_cap": item.get("market_cap"),
+                        "market_cap_rank": item.get("market_cap_rank"),
+                        "total_volume": item.get("total_volume"),
+                        "price_change_percentage_24h": item.get("price_change_percentage_24h"),
+                        "high_24h": item.get("high_24h"),
+                        "low_24h": item.get("low_24h"),
+                        "circulating_supply": item.get("circulating_supply"),
+                        "total_supply": item.get("total_supply"),
+                        "image": item.get("image"),
+                    }
+                )
+        if all_rows:
+            self._cg_markets_cache = (now_dt, all_rows)
+            self.cg_markets_last_ok = now_dt
+            await self._save_snapshot_async("cg_markets", all_rows, "coingecko", now_dt)
+            return True
+        return False
+
+    async def _refresh_venue_symbols(self, now_dt: datetime) -> bool:
+        self.upstream_calls["cex_catalog"] += 1
+
+        async def _load_one(venue: str, url: str, params: dict[str, Any] | None = None) -> tuple[str, set[str]]:
+            res = await self._allowlisted_get_json(
+                url, params=params, timeout=5.0, max_bytes=CATALOG_MAX_BYTES, source=f"cex_cat:{venue}"
+            )
+            out: set[str] = set()
+            if not res.ok or res.data is None:
+                return venue, out
+            data = res.data
+            if venue == "okx" and isinstance(data, dict):
+                for row in data.get("data") or []:
+                    if isinstance(row, dict) and str(row.get("state") or "").lower() == "live":
+                        q_c = str(row.get("quoteCcy") or "").upper()
+                        b_c = str(row.get("baseCcy") or "").strip().upper()
+                        if b_c and q_c in ("USDT", "USDC", "USD"):
+                            out.add(b_c)
+            elif venue == "bybit" and isinstance(data, dict):
+                rows = ((data.get("result") or {}) if isinstance(data.get("result"), dict) else {}).get("list") or []
+                for row in rows:
+                    if isinstance(row, dict) and str(row.get("status") or "") == "Trading":
+                        q_c = str(row.get("quoteCoin") or "").upper()
+                        b_c = str(row.get("baseCoin") or "").strip().upper()
+                        if b_c and q_c in ("USDT", "USDC"):
+                            out.add(b_c)
+            elif venue == "mexc" and isinstance(data, dict):
+                for sym_s in data.get("data") or []:
+                    s_u = str(sym_s or "").strip().upper()
+                    for suffix in ("USDT", "USDC"):
+                        if s_u.endswith(suffix) and len(s_u) > len(suffix):
+                            out.add(s_u[: -len(suffix)])
+                            break
+            elif venue == "gateio" and isinstance(data, list):
+                for row in data:
+                    if isinstance(row, dict) and str(row.get("trade_status") or "").lower() == "tradable":
+                        q_c = str(row.get("quote") or "").upper()
+                        b_c = str(row.get("base") or "").strip().upper()
+                        if b_c and q_c in ("USDT", "USDC"):
+                            out.add(b_c)
+            elif venue == "kucoin" and isinstance(data, dict):
+                for row in data.get("data") or []:
+                    if isinstance(row, dict) and row.get("enableTrading", True):
+                        q_c = str(row.get("quoteCurrency") or "").upper()
+                        b_c = str(row.get("baseCurrency") or "").strip().upper()
+                        if b_c and q_c in ("USDT", "USDC"):
+                            out.add(b_c)
+            elif venue == "bitget" and isinstance(data, dict):
+                for row in data.get("data") or []:
+                    if isinstance(row, dict) and str(row.get("status") or "").lower() == "online":
+                        q_c = str(row.get("quoteCoin") or "").upper()
+                        b_c = str(row.get("baseCoin") or "").strip().upper()
+                        if b_c and q_c in ("USDT", "USDC"):
+                            out.add(b_c)
+            elif venue == "bingx" and isinstance(data, dict):
+                rows = ((data.get("data") or {}) if isinstance(data.get("data"), dict) else {}).get("symbols") or []
+                for row in rows:
+                    if isinstance(row, dict) and int(row.get("status", 1) or 0) == 1:
+                        parts = str(row.get("symbol") or "").upper().split("-")
+                        if len(parts) == 2 and parts[1] in ("USDT", "USDC") and parts[0]:
+                            out.add(parts[0])
+            elif venue == "htx" and isinstance(data, dict):
+                for row in data.get("data") or []:
+                    if isinstance(row, dict) and str(row.get("state") or "").lower() == "online":
+                        q_c = str(row.get("quote-currency") or "").lower()
+                        b_c = str(row.get("base-currency") or "").strip().upper()
+                        if b_c and q_c in ("usdt", "usdc"):
+                            out.add(b_c)
+            elif venue == "coinbase" and isinstance(data, list):
+                for row in data:
+                    if isinstance(row, dict) and str(row.get("status") or "").lower() == "online":
+                        q_c = str(row.get("quote_currency") or "").upper()
+                        b_c = str(row.get("base_currency") or "").strip().upper()
+                        if b_c and q_c in ("USDT", "USD"):
+                            out.add(b_c)
+            elif venue == "kraken" and isinstance(data, dict):
+                res_d = data.get("result") or {}
+                if isinstance(res_d, dict):
+                    for row in res_d.values():
+                        if isinstance(row, dict) and str(row.get("status") or "online") == "online":
+                            b_raw = str(row.get("wsname") or row.get("base") or "").upper().split("/")[0]
+                            b_norm = {"XBT": "BTC", "XDG": "DOGE"}.get(b_raw, b_raw)
+                            if b_norm:
+                                out.add(b_norm)
+            return venue, out
+
+        jobs = [
+            _load_one("okx", OKX_INSTRUMENTS_URL, {"instType": "SPOT"}),
+            _load_one("bybit", BYBIT_INSTRUMENTS_URL, {"category": "spot"}),
+            _load_one("mexc", MEXC_SYMBOLS_URL, None),
+            _load_one("gateio", GATEIO_PAIRS_URL, None),
+            _load_one("kucoin", KUCOIN_SYMBOLS_URL, None),
+            _load_one("bitget", BITGET_SYMBOLS_URL, None),
+            _load_one("bingx", BINGX_SYMBOLS_URL, None),
+            _load_one("htx", HTX_SYMBOLS_URL, None),
+            _load_one("coinbase", COINBASE_PRODUCTS_URL, None),
+            _load_one("kraken", KRAKEN_ASSETS_URL, None),
+        ]
+        results = await asyncio.gather(*jobs, return_exceptions=True)
+        merged: dict[str, set[str]] = dict(self._venue_symbols_cache[1]) if self._venue_symbols_cache else {}
+        updated_any = False
+        for item in results:
+            if isinstance(item, tuple):
+                v_name, v_set = item
+                if v_set:
+                    merged[v_name] = v_set
+                    updated_any = True
+        if updated_any:
+            self._venue_symbols_cache = (now_dt, merged)
+            self.venues_last_ok = now_dt
+            await self._save_snapshot_async(
+                "venue_symbols",
+                {k: sorted(v) for k, v in merged.items()},
+                "multi_cex",
+                now_dt,
+            )
+        return updated_any
+
+    def _schedule_catalog_refresh(self) -> None:
+        if self._registry_refresh_task is not None and not self._registry_refresh_task.done():
+            return
+
+        async def _bg() -> None:
+            try:
+                await self.refresh_world_catalogs()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Background world catalog refresh skipped: %s", type(exc).__name__)
+
+        self._registry_refresh_task = self._track_bg_task(_bg(), name="world_catalog_refresh")
+
+    async def refresh_world_catalogs(self, *, now_utc: datetime | None = None) -> RegistrySnapshot:
+        now_dt = ensure_utc(now_utc) if now_utc else datetime.now(timezone.utc)
+        self._allow_bg_catalog_refresh = True
+        async with self._registry_lock:
+            tasks: list[Any] = []
+            if (
+                self._spot_universe_cache is None
+                or (now_dt - self._spot_universe_cache[0]).total_seconds() >= BINANCE_SPOT_UNIVERSE_TTL_SECONDS
+            ):
+                tasks.append(self._refresh_spot_universe(now_dt))
+            if (
+                self._cg_markets_cache is None
+                or (now_dt - self._cg_markets_cache[0]).total_seconds() >= CG_MARKETS_TTL_SECONDS
+            ):
+                tasks.append(self._refresh_cg_markets(now_dt))
+            if (
+                self._cg_coin_list_cache is None
+                or (now_dt - self._cg_coin_list_cache[0]).total_seconds() >= CG_COIN_LIST_TTL_SECONDS
+            ):
+                tasks.append(self._refresh_cg_coin_list(now_dt))
+            if (
+                self._venue_symbols_cache is None
+                or (now_dt - self._venue_symbols_cache[0]).total_seconds() >= CEX_UNIVERSE_TTL_SECONDS
+            ):
+                tasks.append(self._refresh_venue_symbols(now_dt))
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            return self._rebuild_registry_snapshot(now_utc=now_dt)
+
+    async def ensure_registry(
+        self, *, force_catalog_refresh: bool = False, now_utc: datetime | None = None
+    ) -> RegistrySnapshot:
+        now_dt = ensure_utc(now_utc) if now_utc else datetime.now(timezone.utc)
+        if not self._registry_db_loaded:
+            await self.load_registry_from_db()
+        if force_catalog_refresh:
+            return await self.refresh_world_catalogs(now_utc=now_dt)
+
+        alpha_stamp = self._alpha_snapshot.fetched_at if self._alpha_snapshot is not None else None
+        if self._registry_snapshot is None or self._registry_alpha_stamp != alpha_stamp:
+            self._rebuild_registry_snapshot(now_utc=now_dt)
+
+        # Schedule non-blocking refresh ONLY when explicitly enabled by warmup/runtime and a catalog is stale/missing
+        if self._allow_bg_catalog_refresh:
+            need_bg = (
+                self._spot_universe_cache is None
+                or (now_dt - self._spot_universe_cache[0]).total_seconds() >= BINANCE_SPOT_UNIVERSE_TTL_SECONDS
+                or self._cg_markets_cache is None
+                or (now_dt - self._cg_markets_cache[0]).total_seconds() >= CG_MARKETS_TTL_SECONDS
+                or self._cg_coin_list_cache is None
+                or (now_dt - self._cg_coin_list_cache[0]).total_seconds() >= CG_COIN_LIST_TTL_SECONDS
+                or self._venue_symbols_cache is None
+                or (now_dt - self._venue_symbols_cache[0]).total_seconds() >= CEX_UNIVERSE_TTL_SECONDS
+            )
+            if need_bg:
+                self._schedule_catalog_refresh()
+
+        assert self._registry_snapshot is not None
+        return self._registry_snapshot
+
+    async def resolve_contract_on_demand(
+        self, contract_query: str, *, now_utc: datetime | None = None
+    ) -> dict[str, Any] | None:
+        """Look up an arbitrary on-chain contract missing from local L1 catalogs via DexScreener."""
+        raw_ca = (contract_query or "").strip()
+        if not raw_ca:
+            return None
+        now_dt = ensure_utc(now_utc) if now_utc else datetime.now(timezone.utc)
+        self.upstream_calls["dex_lookup"] += 1
+        res = await self._allowlisted_get_json(
+            f"{DEXSCREENER_TOKENS_URL}/{raw_ca}",
+            timeout=2.2,
+            max_bytes=2 * 1024 * 1024,
+            source="dexscreener_search",
+        )
+        if not res.ok or not isinstance(res.data, dict):
+            return None
+        pairs = res.data.get("pairs")
+        if not isinstance(pairs, list) or not pairs:
+            return None
+
+        target_l = raw_ca.lower()
+        best_pair: dict[str, Any] | None = None
+        best_liq = Decimal("-1")
+        for pair in pairs:
+            if not isinstance(pair, dict):
+                continue
+            bt = pair.get("baseToken") if isinstance(pair.get("baseToken"), dict) else {}
+            addr = str(bt.get("address") or "").strip()
+            if addr.lower() != target_l:
+                continue
+            liq = to_decimal(((pair.get("liquidity") or {}) if isinstance(pair.get("liquidity"), dict) else {}).get("usd")) or Decimal("0")
+            if best_pair is None or liq > best_liq:
+                best_liq = liq
+                best_pair = pair
+        if best_pair is None:
+            return None
+
+        bt = best_pair.get("baseToken") if isinstance(best_pair.get("baseToken"), dict) else {}
+        ch_canon, ch_disp = normalize_chain_key(best_pair.get("chainId"))
+        sym_u = str(bt.get("symbol") or "TOKEN").strip().upper()
+        name_s = str(bt.get("name") or sym_u).strip()
+        ca_real = str(bt.get("address") or raw_ca).strip()
+        reg_id = f"dex:{ch_canon or 'unknown'}:{ca_real.lower()}"
+        gt_net = {
+            "1": "eth",
+            "56": "bsc",
+            "ct_501": "solana",
+            "8453": "base",
+            "42161": "arbitrum",
+            "137": "polygon_pos",
+            "43114": "avax",
+            "10": "optimism",
+        }.get(ch_canon or "", str(best_pair.get("chainId") or "").lower())
+        pool_addr = str(best_pair.get("pairAddress") or "").strip()
+        if gt_net and pool_addr:
+            _lru_set(
+                self._dex_pool_cache,
+                (gt_net, ca_real.lower()),
+                (now_dt, {"network": gt_net, "pool_address": pool_addr, "dex_name": str(best_pair.get("dexId") or "DEX")}),
+                500,
+            )
+
+        vol_obj = best_pair.get("volume") if isinstance(best_pair.get("volume"), dict) else {}
+        pc_obj = best_pair.get("priceChange") if isinstance(best_pair.get("priceChange"), dict) else {}
+        entry = {
+            "registry_id": reg_id,
+            "token_id": reg_id,
+            "coingecko_id": None,
+            "alpha_id": None,
+            "spot_base": None,
+            "symbol": sym_u,
+            "name": name_s,
+            "chain_id": ch_canon or str(best_pair.get("chainId") or ""),
+            "chain_name": ch_disp or str(best_pair.get("chainId") or ""),
+            "contract_address": ca_real,
+            "contracts": {ch_canon: ca_real} if ch_canon else {},
+            "chain_names": {ch_canon: ch_disp} if ch_canon else {},
+            "price": to_decimal(best_pair.get("priceUsd")),
+            "percent_change_24h": to_decimal(pc_obj.get("h24")),
+            "volume_24h": to_decimal(vol_obj.get("h24")),
+            "market_cap": to_decimal(best_pair.get("marketCap")),
+            "fdv": to_decimal(best_pair.get("fdv")),
+            "liquidity": best_liq if best_liq > 0 else None,
+            "offline": False,
+            "offsell": False,
+            "alpha_listed": False if self._alpha_snapshot is not None else "unknown",
+            "spot_listed": False if self._spot_universe_cache is not None else "unknown",
+            "is_copycat": False,
+            "is_ambiguous_symbol": False,
+            "cex_venues": (),
+            "dex_pool_address": pool_addr or None,
+            "gt_network": gt_net or None,
+            "source": "dexscreener",
+        }
+        _lru_set(self._dex_tokens_cache, reg_id, entry, 500)
+        self.dex_on_demand_hits += 1
+        snap = self._rebuild_registry_snapshot(now_utc=now_dt)
+        return snap.lookup(reg_id) or entry
 
     async def _fetch_alpha_list_upstream(self, now_dt: datetime) -> UpstreamResult:
         self.upstream_calls["alpha_list"] += 1
@@ -1751,14 +2451,25 @@ class MarketDataService:
 
     async def get_token_by_id(self, token_id: str) -> tuple[dict[str, Any] | None, datetime, bool]:
         res = await self.get_alpha_token_list()
+        snap = await self.ensure_registry()
         tid = str(token_id or "").strip()
+        if not tid:
+            return None, res.fetched_at, res.stale
+
+        found = snap.lookup(tid)
+        if found is not None:
+            return found, snap.built_at, res.stale
+
         if tid.upper().startswith("SPOT:"):
             sym_u = tid.split(":", 1)[1].strip().upper()
-            if sym_u in HYPE_MAJOR_NAME_BY_SYM:
+            if sym_u in HYPE_MAJOR_NAME_BY_SYM or (
+                self._spot_universe_cache and sym_u in self._spot_universe_cache[1]
+            ):
                 return build_spot_major_row(sym_u), res.fetched_at, res.stale
-        snap = self._alpha_snapshot
-        if snap is not None and snap.fetched_at == res.fetched_at:
-            row = snap.by_token_id.get(tid)
+
+        alpha_snap = self._alpha_snapshot
+        if alpha_snap is not None:
+            row = alpha_snap.by_token_id.get(tid) or alpha_snap.by_alpha_id.get(tid.lower())
             if row is not None:
                 return row, res.fetched_at, res.stale
         for row in res.data:
@@ -1774,22 +2485,17 @@ class MarketDataService:
     def _resolve_major_for_class(
         snap: AlphaMarketSnapshot | None,
         sym: str,
-        support_class: str,
+        support_class: str = "universal",
     ) -> dict[str, Any] | None:
         sym_u = sym.upper()
-        # Look for a genuinely liquid, live Alpha row matching sym
         if snap is not None:
             for tk in snap.hype_alpha_live:
                 if str(tk.get("symbol") or "").strip().upper() != sym_u:
                     continue
-                if support_class == "class_b_feed" and not tk.get("alpha_id"):
-                    continue
                 vol = to_decimal(tk.get("volume_24h")) or Decimal("0")
                 if vol >= Decimal("100000"):
                     return tk
-        if support_class in ("class_a", "class_c"):
-            return build_spot_major_row(sym_u)
-        return None
+        return build_spot_major_row(sym_u)
 
     async def get_hype_picker_defaults(
         self,
@@ -1798,43 +2504,19 @@ class MarketDataService:
         page: int = 0,
         page_size: int = HYPE_PICKER_FIRST_SCREEN_COUNT,
     ) -> tuple[list[dict[str, Any]], int, datetime, bool]:
-        """Return precomputed hype default tokens for the requested feature support class (zero per-tap sort)."""
+        """Return precomputed universal hype default tokens across ALL features (zero per-tap sort)."""
         t0 = time.monotonic()
         res = await self.get_alpha_token_list()
-        snap = self._alpha_snapshot
-        if snap is None or snap.fetched_at != res.fetched_at:
-            snap = AlphaMarketSnapshot.from_rows(res.fetched_at, list(res.data or []))
-            self._alpha_snapshot = snap
-
-        s_class = resolve_picker_support_class(feature)
-        alpha_pool = snap.hype_alpha_feed if s_class == "class_b_feed" else snap.hype_alpha_live
-
-        majors_resolved: list[dict[str, Any]] = []
-        major_tids: set[str] = set()
-        major_syms: set[str] = set()
-        for m_sym, _ in HYPE_MAJORS:
-            m_row = self._resolve_major_for_class(snap, m_sym, s_class)
-            if m_row is not None:
-                majors_resolved.append(m_row)
-                major_tids.add(str(m_row.get("token_id") or ""))
-                major_syms.add(m_sym)
-
-        movers_filtered = [
-            tk
-            for tk in alpha_pool
-            if str(tk.get("token_id") or "") not in major_tids
-            and str(tk.get("symbol") or "").strip().upper() not in major_syms
-        ]
-
-        # On first screen: up to 6 majors + top live moving Alpha tokens (= 10 buttons total),
-        # remaining canonical majors join page 1+ before additional Alpha movers.
-        if s_class in ("class_a", "class_c"):
-            head_majors = majors_resolved[:HYPE_FIRST_SCREEN_MAJORS_CAP]
-            tail_majors = majors_resolved[HYPE_FIRST_SCREEN_MAJORS_CAP:]
-            need_head_movers = max(0, page_size - len(head_majors))
-            full_list = head_majors + movers_filtered[:need_head_movers] + tail_majors + movers_filtered[need_head_movers:]
-        else:
-            full_list = majors_resolved + movers_filtered
+        reg_snap = await self.ensure_registry()
+        full_list = list(reg_snap.hype_universal_defaults)
+        if not full_list:
+            alpha_snap = self._alpha_snapshot
+            majors_resolved: list[dict[str, Any]] = []
+            for m_sym, _ in HYPE_MAJORS:
+                m_row = self._resolve_major_for_class(alpha_snap, m_sym)
+                if m_row is not None:
+                    majors_resolved.append(m_row)
+            full_list = majors_resolved
 
         total_pages = max(1, (len(full_list) + page_size - 1) // page_size)
         p = max(0, min(int(page), total_pages - 1))
@@ -1850,243 +2532,40 @@ class MarketDataService:
         feature: str = "tools_price",
         limit: int = 10,
     ) -> PickerSearchOutcome:
-        """Shared deterministic token search + stdlib typo suggestions on L1 snapshot (0 upstream calls)."""
+        """World-wide deterministic search + O(1) prefix & SymSpell typo suggestions (zero not_supported_here)."""
         res = await self.get_alpha_token_list()
-        snap = self._alpha_snapshot
-        if snap is None or snap.fetched_at != res.fetched_at:
-            snap = AlphaMarketSnapshot.from_rows(res.fetched_at, list(res.data or []))
-            self._alpha_snapshot = snap
-
-        s_class = resolve_picker_support_class(feature)
-        q, q_disp, is_contract_q = normalize_picker_query(raw_query, snap.all_symbols_upper)
+        reg_snap = await self.ensure_registry()
         defaults_page, _, _, _ = await self.get_hype_picker_defaults(feature, page=0)
-        if not q:
-            return PickerSearchOutcome(
-                kind="no_match",
-                defaults=tuple(defaults_page),
-                fetched_at=res.fetched_at,
-                stale=res.stale,
-            )
-
-        # Build supported canonical majors map for matching Steps 3-6
-        supported_majors: list[dict[str, Any]] = []
-        unsupported_major_sym: str | None = None
-        for m_sym, m_name in HYPE_MAJORS:
-            m_row = self._resolve_major_for_class(snap, m_sym, s_class)
-            if m_row is not None:
-                supported_majors.append(m_row)
-            else:
-                if q == m_sym.lower() or q == m_name.lower() or HYPE_MAJOR_ALIASES.get(q) == m_sym:
-                    unsupported_major_sym = m_sym
-
-        scored: list[tuple[int, int, Decimal, str, str, dict[str, Any]]] = []
-        seen_ids: set[str] = set()
-
-        def _consider(rank: int, is_dead: int, vol: Decimal, tk: dict[str, Any]) -> None:
-            tid = str(tk.get("token_id") or "")
-            if tid and tid in seen_ids:
-                return
-            if tid:
-                seen_ids.add(tid)
-            scored.append((is_dead, rank, -vol, str(tk.get("symbol") or "").upper(), tid, tk))
-
-        # Supported majors in Steps 3-6 (ranked identically by symbol/name accuracy; canonical high cap priority)
-        alias_sym = HYPE_MAJOR_ALIASES.get(q)
-        for idx, m_tk in enumerate(supported_majors):
-            m_sym_l = str(m_tk.get("symbol") or "").lower()
-            m_name_l = str(m_tk.get("name") or "").lower()
-            is_dead = 1 if (m_tk.get("offline") or m_tk.get("offsell")) else 0
-            canonical_vol = Decimal("999999999999") - Decimal(idx)
-            if m_sym_l == q or (alias_sym and alias_sym.lower() == m_sym_l and q in HYPE_MAJOR_ALIASES and m_name_l != q):
-                # Distinguish symbol exact (rank 2) vs alias/name exact (rank 3)
-                r = 2 if m_sym_l == q else 3
-                _consider(r, is_dead, canonical_vol, m_tk)
-            elif m_name_l == q:
-                _consider(3, is_dead, canonical_vol, m_tk)
-            elif m_sym_l.startswith(q):
-                _consider(4, is_dead, canonical_vol, m_tk)
-            elif m_name_l.startswith(q):
-                _consider(5, is_dead, canonical_vol, m_tk)
-            elif len(q) >= 2 and (q in m_name_l or q in m_sym_l):
-                _consider(6, is_dead, canonical_vol, m_tk)
-
-        # Alpha index: 0=contract exact, 1=contract prefix, 1b=alphaId exact, 2=sym exact, 3=name exact, 4=sym prefix, 5=name prefix, 6=name/sym substr
-        for is_dead, sym_l, name_l, aid_l, contract_l, vol, _mcap, tk in snap.search_index:
-            if s_class == "class_b_feed" and (is_dead or not aid_l):
-                continue
-            if s_class == "class_b_alpha" and (is_dead or to_decimal(tk.get("price")) is None):
-                continue
-            rk: int | None = None
-            if contract_l and contract_l == q:
-                rk = 0
-            elif contract_l and contract_l.startswith(q) and len(q) >= 6:
-                rk = 1
-            elif aid_l and aid_l == q:
-                rk = 1
-            elif sym_l == q:
-                rk = 2
-            elif name_l == q:
-                rk = 3
-            elif sym_l.startswith(q):
-                rk = 4
-            elif name_l.startswith(q):
-                rk = 5
-            elif q in name_l or q in sym_l:
-                rk = 6
-            if rk is not None:
-                _consider(rk, is_dead, vol, tk)
-
-        if scored:
-            scored.sort(key=lambda item: (item[0], item[1], item[2], item[3], item[4]))
-            return PickerSearchOutcome(
-                kind="exact_list",
-                matches=tuple(item[5] for item in scored[:limit]),
-                defaults=tuple(defaults_page),
-                fetched_at=res.fetched_at,
-                stale=res.stale,
-            )
-
-        # If exact query matched an unsupported Spot major on Class B -> explicit not-supported-here
-        if unsupported_major_sym:
-            return PickerSearchOutcome(
-                kind="not_supported_here",
-                not_supported_symbol=unsupported_major_sym,
-                defaults=tuple(defaults_page),
-                fetched_at=res.fetched_at,
-                stale=res.stale,
-            )
-
-        # Never fuzzy-suggest contracts on near-miss contract addresses (Section 9.4)
-        if is_contract_q:
-            return PickerSearchOutcome(
-                kind="no_match",
-                defaults=tuple(defaults_page),
-                is_contract_query=True,
-                fetched_at=res.fetched_at,
-                stale=res.stale,
-            )
-
-        # Step 7: Deterministic stdlib typo suggestions ONLY when steps 1-6 found nothing
-        q_clean = re.sub(r"[^a-z0-9]", "", q)
-        q_sound = _sound_normalize_fuzzy(q)
-        if not q_clean:
-            return PickerSearchOutcome(
-                kind="no_match",
-                defaults=tuple(defaults_page),
-                fetched_at=res.fetched_at,
-                stale=res.stale,
-            )
-
-        # Build pool: supported majors + class-filtered fuzzy_index
-        cand_entries: list[tuple[str, str, str, str, str, str, int, int, dict[str, Any]]] = []
-        for idx, m_tk in enumerate(supported_majors):
-            s_l = str(m_tk.get("symbol") or "").lower()
-            n_l = str(m_tk.get("name") or "").lower()
-            cand_entries.append(
-                (
-                    s_l,
-                    re.sub(r"[^a-z0-9]", "", s_l),
-                    _sound_normalize_fuzzy(s_l),
-                    n_l,
-                    re.sub(r"[^a-z0-9]", "", n_l),
-                    _sound_normalize_fuzzy(n_l),
-                    0,
-                    -100 + idx,
-                    m_tk,
+        outcome = reg_snap.search(
+            raw_query,
+            limit=limit,
+            page_defaults=tuple(defaults_page),
+            stale=res.stale,
+        )
+        if outcome.kind == "no_match" and outcome.is_contract_query:
+            _q, q_disp, _is_c = normalize_picker_query(raw_query, reg_snap.known_symbols_upper)
+            dex_tok = await self.resolve_contract_on_demand(q_disp)
+            if dex_tok is not None:
+                return PickerSearchOutcome(
+                    kind="exact_list",
+                    matches=(dex_tok,),
+                    defaults=tuple(defaults_page),
+                    is_contract_query=True,
+                    fetched_at=datetime.now(timezone.utc),
+                    stale=res.stale,
                 )
-            )
-        for entry in snap.fuzzy_index:
-            tk_f = entry[8]
-            if s_class == "class_b_feed" and (entry[6] or not tk_f.get("alpha_id")):
-                continue
-            if s_class == "class_b_alpha" and (entry[6] or to_decimal(tk_f.get("price")) is None):
-                continue
-            cand_entries.append(entry)
-
-        best_by_tid: dict[str, tuple[tuple[int, int, int, int, int, int, str], dict[str, Any]]] = {}
-        q_len = len(q_clean)
-        for sym_l, s_clean, s_sound, _name_l, n_clean, n_sound, is_dead, h_rank, tk in cand_entries:
-            if not s_clean:
-                continue
-            max_sym_dist = 1 if len(s_clean) <= 4 else 2
-            max_name_dist = 1 if q_len <= 4 else 2
-
-            d_sym = damerau_levenshtein(q_clean, s_clean) if abs(q_len - len(s_clean)) <= max_sym_dist else 99
-            d_s_sound = damerau_levenshtein(q_sound, s_sound) if (q_sound and s_sound and abs(len(q_sound) - len(s_sound)) <= 1) else 99
-            sym_hit = (d_sym <= max_sym_dist) or (d_s_sound == 0) or (d_s_sound == 1 and q_len >= 3 and q_clean[0] == s_clean[0])
-
-            d_name = 99
-            if n_clean and q_len >= 4 and len(n_clean) >= 4:
-                if abs(q_len - len(n_clean)) <= max_name_dist:
-                    d_name = damerau_levenshtein(q_clean, n_clean)
-                d_n_sound = damerau_levenshtein(q_sound, n_sound) if (q_sound and n_sound and abs(len(q_sound) - len(n_sound)) <= 1) else 99
-                if d_n_sound < d_name and (d_n_sound == 0 or (q_clean[0] == n_clean[0])):
-                    d_name = min(d_name, d_n_sound)
-            name_hit = d_name <= max_name_dist
-
-            if not (sym_hit or name_hit):
-                continue
-
-            # Score tuple: smaller is better
-            eff_dist = min(
-                d_sym if sym_hit else 99,
-                d_s_sound if (d_s_sound <= 1 and sym_hit) else 99,
-                d_name if name_hit else 99,
-            )
-            # First-char check for tiny short queries (avoid false positives like zzzzqq matching anything!)
-            if q_len <= 4 and eff_dist >= 2:
-                continue
-            first_miss = 0 if (q_clean[0] == s_clean[0] or (n_clean and q_clean[0] == n_clean[0])) else 1
-            max_cp = max(_common_prefix_len(q_clean, s_clean), _common_prefix_len(q_clean, n_clean))
-            score = (
-                is_dead,
-                eff_dist,
-                first_miss,
-                -max_cp,
-                0 if sym_hit else 1,
-                h_rank,
-                sym_l,
-            )
-            tid = str(tk.get("token_id") or sym_l)
-            prev_s = best_by_tid.get(tid)
-            if prev_s is None or score < prev_s[0]:
-                best_by_tid[tid] = (score, tk)
-
-        if best_by_tid:
-            ordered_sugg = [
-                item[1]
-                for item in sorted(best_by_tid.values(), key=lambda x: x[0])[:5]
-            ]
-            return PickerSearchOutcome(
-                kind="suggestions",
-                suggestions=tuple(ordered_sugg),
-                defaults=tuple(defaults_page),
-                fetched_at=res.fetched_at,
-                stale=res.stale,
-            )
-
-        # Also check if a typo was close to an unsupported Spot major in Class B (e.g. "Bitcon" in Whale Alert)
-        if s_class.startswith("class_b"):
-            for m_sym, m_name in HYPE_MAJORS:
-                d_m_s = damerau_levenshtein(q_clean, m_sym.lower())
-                d_m_n = damerau_levenshtein(q_clean, m_name.lower()) if q_len >= 4 else 99
-                if (d_m_s <= 1 and q_clean[0] == m_sym.lower()[0]) or d_m_n <= 2:
-                    return PickerSearchOutcome(
-                        kind="not_supported_here",
-                        not_supported_symbol=m_sym,
-                        defaults=tuple(defaults_page),
-                        fetched_at=res.fetched_at,
-                        stale=res.stale,
-                    )
-
         return PickerSearchOutcome(
-            kind="no_match",
-            defaults=tuple(defaults_page),
+            kind=outcome.kind,
+            matches=outcome.matches,
+            suggestions=outcome.suggestions,
+            defaults=outcome.defaults or tuple(defaults_page),
+            not_supported_symbol=None,
+            is_contract_query=outcome.is_contract_query,
             fetched_at=res.fetched_at,
             stale=res.stale,
         )
 
-    # --- 2. Search (Binance Alpha only by default — ZERO CoinGecko credits!) ---
+    # --- 2. Global Token Search Helper ---
     async def search_alpha_tokens(self, query: str, *, limit: int = 10) -> tuple[list[dict[str, Any]], datetime, bool]:
         outcome = await self.search_tokens_unified(query, feature="alerts_price", limit=limit)
         return list(outcome.matches), ensure_utc(outcome.fetched_at) if outcome.fetched_at else datetime.now(timezone.utc), outcome.stale
@@ -2110,7 +2589,7 @@ class MarketDataService:
         )
         return live[:limit], res.fetched_at, res.stale
 
-    # --- 3. Top 5 Gainers & Top 5 Losers (Section 7.6) ---
+    # --- 3. Top 5 Gainers & Top 5 Losers (Global Eligible Universe >= $5M mcap & $100k vol + Alpha) ---
     async def get_top_gainers_losers(
         self,
         *,
@@ -2118,21 +2597,23 @@ class MarketDataService:
         top_n: int = 5,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], datetime, bool]:
         res = await self.get_alpha_token_list()
-        snap = self._alpha_snapshot
+        reg_snap = await self.ensure_registry()
         if (
-            snap is not None
-            and snap.fetched_at == res.fetched_at
+            reg_snap.global_gainers
+            and reg_snap.global_losers
             and min_volume_usd == TOP_LOSERS_MIN_VOLUME_USD
             and top_n <= 50
         ):
             return (
-                list(snap.gainers_default[:top_n]),
-                list(snap.losers_default[:top_n]),
+                list(reg_snap.global_gainers[:top_n]),
+                list(reg_snap.global_losers[:top_n]),
                 res.fetched_at,
                 res.stale,
             )
+
         eligible: list[dict[str, Any]] = []
-        for tk in res.data:
+        seen_rids: set[str] = set()
+        for tk in reg_snap.entries or res.data:
             if tk.get("offline") or tk.get("offsell"):
                 continue
             price = to_decimal(tk.get("price"))
@@ -2142,15 +2623,23 @@ class MarketDataService:
                 continue
             if vol < min_volume_usd:
                 continue
+            mcap = to_decimal(tk.get("market_cap")) or Decimal("0")
+            is_alpha_or_spot = bool(tk.get("alpha_id")) or (tk.get("spot_listed") is True)
+            if not is_alpha_or_spot and mcap < GLOBAL_MOVERS_MIN_MARKET_CAP_USD:
+                continue
+            rid = str(tk.get("registry_id") or tk.get("token_id") or "")
+            if rid and rid in seen_rids:
+                continue
+            if rid:
+                seen_rids.add(rid)
             eligible.append(tk)
 
-        # Deterministic sort: highest pct desc, ties broken by highest volume24h desc, then token_id
         gainers = sorted(
             eligible,
             key=lambda tk: (
                 -(to_decimal(tk["percent_change_24h"]) or Decimal("0")),
                 -(to_decimal(tk["volume_24h"]) or Decimal("0")),
-                str(tk["token_id"]),
+                str(tk.get("registry_id") or tk.get("token_id") or ""),
             ),
         )[:top_n]
         losers = sorted(
@@ -2158,7 +2647,7 @@ class MarketDataService:
             key=lambda tk: (
                 (to_decimal(tk["percent_change_24h"]) or Decimal("0")),
                 -(to_decimal(tk["volume_24h"]) or Decimal("0")),
-                str(tk["token_id"]),
+                str(tk.get("registry_id") or tk.get("token_id") or ""),
             ),
         )[:top_n]
         return gainers, losers, res.fetched_at, res.stale
@@ -2172,9 +2661,17 @@ class MarketDataService:
                 return to_decimal(quote.price_usdt)
         return None
 
-    async def get_spot_price_if_available(self, symbol: str) -> Decimal | None:
+    async def get_spot_price_if_available(
+        self,
+        symbol: str,
+        *,
+        token: dict[str, Any] | None = None,
+    ) -> Decimal | None:
         sym = str(symbol or "").strip().upper()
         if not sym or self.price_service is None:
+            return None
+        if token is not None and (token.get("is_copycat") or token.get("is_ambiguous_symbol")):
+            # Anti-copycat guard: NEVER resolve impostor/ambiguous token prices via symbol-only CEX cache
             return None
         now_dt = datetime.now(timezone.utc)
         hit = _lru_get(self._spot_price_cache, sym)
@@ -2182,7 +2679,6 @@ class MarketDataService:
             return hit[1]
 
         try:
-            # 1. Zero-latency shared TokenPriceService cache read
             if hasattr(self.price_service, "get_cached_quote"):
                 cached_q = self.price_service.get_cached_quote(sym, now_utc=now_dt)
                 val = self._extract_spot_quote_decimal(cached_q)
@@ -2190,17 +2686,23 @@ class MarketDataService:
                     _lru_set(self._spot_price_cache, sym, (now_dt, val), LRU_SPOT_PRICE_CAP)
                     return val
 
-            # 2. Skip network immediately (0ms) if all active Spot sources are resting
             if hasattr(self.price_service, "source_block_remaining"):
                 if all(self.price_service.source_block_remaining(s, now_utc=now_dt) > 0 for s in ALL_PUBLIC_SOURCES):
                     _lru_set(self._spot_price_cache, sym, (now_dt, None), LRU_SPOT_PRICE_CAP)
                     return None
 
-            # 3. Real TokenPriceService bounded refresh (<= 800ms cap)
+            ca = str((token or {}).get("contract_address") or "").strip() or None
+            ch = str((token or {}).get("chain_id") or (token or {}).get("chain_name") or "").strip() or None
             if hasattr(self.price_service, "resolve_reward_quote"):
                 resolved_q = await asyncio.wait_for(
                     self.price_service.resolve_reward_quote(
-                        sym, surface="tools_spot_price", timeout_seconds=SPOT_PRICE_TIMEOUT_SECONDS, now_utc=now_dt
+                        sym,
+                        contract_address=ca,
+                        chain_id=ch,
+                        surface="tools_spot_price",
+                        timeout_seconds=SPOT_PRICE_TIMEOUT_SECONDS,
+                        now_utc=now_dt,
+                        market_data=self,
                     ),
                     timeout=SPOT_PRICE_TIMEOUT_SECONDS + 0.1,
                 )
@@ -2235,6 +2737,173 @@ class MarketDataService:
             logger.debug("Optional Spot price lookup skipped for %s: %s", sym, type(exc).__name__)
         _lru_set(self._spot_price_cache, sym, (now_dt, None), LRU_SPOT_PRICE_CAP)
         return None
+
+    async def _get_binance_spot_24hr(self, sym: str, *, now_utc: datetime | None = None) -> dict[str, Any] | None:
+        sym_u = str(sym or "").strip().upper()
+        if not sym_u:
+            return None
+        now_dt = ensure_utc(now_utc) if now_utc else datetime.now(timezone.utc)
+        hit = _lru_get(self._spot_24hr_cache, sym_u)
+        if hit is not None and (now_dt - hit[0]).total_seconds() < 60:
+            return hit[1]
+        for pair in (f"{sym_u}USDT", f"{sym_u}USDC"):
+            for base_url in (BINANCE_SPOT_24HR_PRIMARY, BINANCE_SPOT_24HR_FALLBACK):
+                res = await self._allowlisted_get_json(
+                    base_url,
+                    params={"symbol": pair},
+                    timeout=1.2,
+                    source="binance_spot_24hr",
+                )
+                if res.ok and isinstance(res.data, dict) and res.data.get("lastPrice"):
+                    stats = {
+                        "price": to_decimal(res.data.get("lastPrice")),
+                        "percent_change_24h": to_decimal(res.data.get("priceChangePercent")),
+                        "volume_24h": to_decimal(res.data.get("quoteVolume")),
+                        "price_high_24h": to_decimal(res.data.get("highPrice")),
+                        "price_low_24h": to_decimal(res.data.get("lowPrice")),
+                        "source": "binance_spot",
+                    }
+                    _lru_set(self._spot_24hr_cache, sym_u, (now_dt, stats), 300)
+                    return stats
+        return None
+
+    async def get_universal_quote(
+        self,
+        token: dict[str, Any],
+        *,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Resolve verified live price + 24h metrics for ANY token worldwide (anti-copycat protected)."""
+        now_dt = ensure_utc(now_utc) if now_utc else datetime.now(timezone.utc)
+        sym = str(token.get("symbol") or "").strip().upper()
+        is_copycat = bool(token.get("is_copycat"))
+        is_ambig = bool(token.get("is_ambiguous_symbol"))
+        ca = str(token.get("contract_address") or "").strip()
+        ch = str(token.get("chain_id") or token.get("chain_name") or "").strip()
+
+        price = to_decimal(token.get("price"))
+        pct_24h = to_decimal(token.get("percent_change_24h"))
+        vol_24h = to_decimal(token.get("volume_24h"))
+        mcap = to_decimal(token.get("market_cap"))
+        fdv = to_decimal(token.get("fdv"))
+        liq = to_decimal(token.get("liquidity"))
+        hi_24h = to_decimal(token.get("price_high_24h"))
+        lo_24h = to_decimal(token.get("price_low_24h"))
+        src = str(token.get("source") or "coingecko")
+        fetched_at = now_dt
+        stale = False
+
+        # 1. Alpha live ticker override when Alpha-listed
+        if token.get("alpha_id"):
+            alpha_t = await self.get_alpha_ticker(token)
+            if isinstance(alpha_t.data, dict):
+                t_p = to_decimal(alpha_t.data.get("lastPrice"))
+                if t_p is not None and t_p > 0:
+                    price = t_p
+                    src = "binance_alpha"
+                    fetched_at = alpha_t.fetched_at
+                    stale = alpha_t.stale
+                pct_24h = to_decimal(alpha_t.data.get("priceChangePercent")) or pct_24h
+                vol_24h = to_decimal(alpha_t.data.get("volume")) or vol_24h
+                hi_24h = to_decimal(alpha_t.data.get("highPrice")) or hi_24h
+                lo_24h = to_decimal(alpha_t.data.get("lowPrice")) or lo_24h
+
+        # 2. Contract-exact DEX quote when copycat/ambiguous OR lacking CEX price
+        if (is_copycat or is_ambig) and ca:
+            if price is None and self.price_service is not None and hasattr(self.price_service, "_try_dex_contract_fallback"):
+                try:
+                    q_dex, _ = await self.price_service._try_dex_contract_fallback(
+                        sym, ca, ch, now_dt, deadline_mono=time.monotonic() + 1.5, per_source_timeout=1.2
+                    )
+                    if q_dex is not None and q_dex.price_usdt > 0:
+                        price = q_dex.price_usdt
+                        src = str(q_dex.source or "dexscreener")
+                        fetched_at = q_dex.fetched_at
+                        stale = bool(q_dex.is_stale)
+                except Exception:  # noqa: BLE001
+                    pass
+            return {
+                "price": price,
+                "percent_change_24h": pct_24h,
+                "volume_24h": vol_24h,
+                "market_cap": mcap,
+                "fdv": fdv,
+                "liquidity": liq,
+                "price_high_24h": hi_24h,
+                "price_low_24h": lo_24h,
+                "source": src if price is not None else None,
+                "spot_price": None,
+                "fetched_at": fetched_at,
+                "stale": stale,
+            }
+
+        # 3. Binance Spot 24hr stats when Spot-listed and missing 24h stats/price
+        spot_price: Decimal | None = None
+        if token.get("spot_listed") is True and sym:
+            if price is None or vol_24h is None or pct_24h is None or hi_24h is None:
+                s24 = await self._get_binance_spot_24hr(sym, now_utc=now_dt)
+                if s24 is not None:
+                    if s24.get("price") is not None:
+                        spot_price = s24["price"]
+                        if price is None or not token.get("alpha_id"):
+                            price = s24["price"]
+                            src = "binance_spot"
+                    if pct_24h is None:
+                        pct_24h = s24.get("percent_change_24h")
+                    if vol_24h is None:
+                        vol_24h = s24.get("volume_24h")
+                    if hi_24h is None:
+                        hi_24h = s24.get("price_high_24h")
+                    if lo_24h is None:
+                        lo_24h = s24.get("price_low_24h")
+
+        # 4. Shared TokenPriceService fallback (Spot/OKX/Bybit/MEXC/Gate/DEX/CG)
+        if price is None or (token.get("spot_listed") is True and spot_price is None):
+            resolved_p = None
+            if self.price_service is not None and hasattr(self.price_service, "resolve_reward_quote"):
+                try:
+                    rq = await asyncio.wait_for(
+                        self.price_service.resolve_reward_quote(
+                            sym,
+                            contract_address=ca or None,
+                            chain_id=ch or None,
+                            surface="tools_universal_quote",
+                            timeout_seconds=SPOT_PRICE_TIMEOUT_SECONDS,
+                            now_utc=now_dt,
+                            market_data=self,
+                        ),
+                        timeout=SPOT_PRICE_TIMEOUT_SECONDS + 0.15,
+                    )
+                    if rq is not None and rq.price_usdt > 0 and not rq.is_stale:
+                        resolved_p = rq.price_usdt
+                        if token.get("spot_listed") is True:
+                            spot_price = rq.price_usdt
+                        if price is None:
+                            price = rq.price_usdt
+                            src = str(rq.source or "price_service")
+                            fetched_at = rq.fetched_at
+                except (asyncio.TimeoutError, Exception):  # noqa: BLE001
+                    pass
+            elif price is None:
+                resolved_p = await self.get_spot_price_if_available(sym, token=token)
+                if resolved_p is not None:
+                    price = resolved_p
+                    src = "binance_spot" if token.get("spot_listed") is True else "cex"
+
+        return {
+            "price": price,
+            "percent_change_24h": pct_24h,
+            "volume_24h": vol_24h,
+            "market_cap": mcap,
+            "fdv": fdv,
+            "liquidity": liq,
+            "price_high_24h": hi_24h,
+            "price_low_24h": lo_24h,
+            "source": src if price is not None else None,
+            "spot_price": spot_price,
+            "fetched_at": fetched_at,
+            "stale": stale,
+        }
 
     # --- 5. Alpha Ticker, Klines & Agg-Trades ---
     @staticmethod
@@ -2417,18 +3086,746 @@ class MarketDataService:
             return UpstreamResult(ok=True, status_code=200, data=res.data["data"])
         return UpstreamResult(ok=False, status_code=res.status_code, error_class=res.error_class or "bad_payload")
 
-    # --- 6. Chart PNG (Off-loop ThreadPoolExecutor + LRU cached per token+interval+last-candle-time) ---
+    # --- 6. Verified Multi-Venue Klines & Trades Routers (v2.1.4) ---
+    @staticmethod
+    def _interval_ms(iv: str) -> int:
+        return {"15m": 900_000, "1h": 3_600_000, "4h": 14_400_000, "1d": 86_400_000}.get(iv, 3_600_000)
+
+    @staticmethod
+    def _gt_network_for_token(token: dict[str, Any]) -> tuple[str | None, str | None]:
+        gt_net = str(token.get("gt_network") or "").strip().lower() or None
+        ch_canon, _ = normalize_chain_key(token.get("chain_id") or token.get("chain_name"))
+        ca = str(token.get("contract_address") or "").strip()
+        if not ca and isinstance(token.get("contracts"), dict):
+            for k_c, v_c in token["contracts"].items():
+                if v_c:
+                    ch_canon = k_c
+                    ca = str(v_c).strip()
+                    break
+        if not gt_net and ch_canon:
+            gt_net = {
+                "1": "eth",
+                "56": "bsc",
+                "ct_501": "solana",
+                "8453": "base",
+                "42161": "arbitrum",
+                "137": "polygon_pos",
+                "43114": "avax",
+                "10": "optimism",
+            }.get(ch_canon)
+        return gt_net, ca or None
+
+    async def _resolve_dex_pool(
+        self, token: dict[str, Any], *, now_utc: datetime | None = None
+    ) -> tuple[str, str] | None:
+        """Return (geckoterminal_network, top_pool_address) cached 30m."""
+        now_dt = ensure_utc(now_utc) if now_utc else datetime.now(timezone.utc)
+        gt_net, ca = self._gt_network_for_token(token)
+        if not gt_net:
+            return None
+        pool_direct = str(token.get("dex_pool_address") or "").strip()
+        if pool_direct:
+            return gt_net, pool_direct
+        if not ca:
+            return None
+        ck = (gt_net, ca.lower())
+        hit = _lru_get(self._dex_pool_cache, ck)
+        if hit is not None and (now_dt - hit[0]).total_seconds() < DEX_POOL_CACHE_TTL_SECONDS:
+            d = hit[1]
+            if d.get("pool_address"):
+                return str(d.get("network") or gt_net), str(d["pool_address"])
+
+        # Prefer DexScreener token endpoint first (157ms) to find highest-liquidity pool, else GT pools
+        ds_res = await self._allowlisted_get_json(
+            f"{DEXSCREENER_TOKENS_URL}/{ca}",
+            timeout=2.0,
+            max_bytes=2 * 1024 * 1024,
+            source="dexscreener_pool",
+        )
+        if ds_res.ok and isinstance(ds_res.data, dict) and isinstance(ds_res.data.get("pairs"), list):
+            best_p: dict[str, Any] | None = None
+            best_liq = Decimal("-1")
+            for pair in ds_res.data["pairs"]:
+                if not isinstance(pair, dict):
+                    continue
+                bt = pair.get("baseToken") if isinstance(pair.get("baseToken"), dict) else {}
+                if str(bt.get("address") or "").lower() != ca.lower():
+                    continue
+                p_ch, _ = normalize_chain_key(pair.get("chainId"))
+                p_net = {
+                    "1": "eth",
+                    "56": "bsc",
+                    "ct_501": "solana",
+                    "8453": "base",
+                    "42161": "arbitrum",
+                    "137": "polygon_pos",
+                    "43114": "avax",
+                    "10": "optimism",
+                }.get(p_ch or "", gt_net)
+                if p_net != gt_net:
+                    continue
+                liq = to_decimal(((pair.get("liquidity") or {}) if isinstance(pair.get("liquidity"), dict) else {}).get("usd")) or Decimal("0")
+                if best_p is None or liq > best_liq:
+                    best_liq = liq
+                    best_p = pair
+            if best_p and best_p.get("pairAddress"):
+                p_addr = str(best_p["pairAddress"]).strip()
+                _lru_set(
+                    self._dex_pool_cache,
+                    ck,
+                    (now_dt, {"network": gt_net, "pool_address": p_addr}),
+                    500,
+                )
+                return gt_net, p_addr
+
+        # Fallback: GeckoTerminal token pools endpoint
+        gt_res = await self._allowlisted_get_json(
+            f"{GECKOTERMINAL_NETWORKS_URL}/{gt_net}/tokens/{ca}/pools",
+            params={"page": 1},
+            timeout=2.5,
+            max_bytes=2 * 1024 * 1024,
+            source="geckoterminal",
+        )
+        if gt_res.ok and isinstance(gt_res.data, dict) and isinstance(gt_res.data.get("data"), list):
+            for row in gt_res.data["data"]:
+                if not isinstance(row, dict):
+                    continue
+                attrs = row.get("attributes") if isinstance(row.get("attributes"), dict) else {}
+                p_addr = str(attrs.get("address") or "").strip()
+                if not p_addr and ":" in str(row.get("id") or ""):
+                    p_addr = str(row["id"]).split(":", 1)[1].strip()
+                if p_addr:
+                    _lru_set(
+                        self._dex_pool_cache,
+                        ck,
+                        (now_dt, {"network": gt_net, "pool_address": p_addr}),
+                        500,
+                    )
+                    return gt_net, p_addr
+        return None
+
+    def _candidate_venues_for_token(
+        self,
+        token: dict[str, Any],
+        kind: str = "klines",
+    ) -> tuple[str, ...]:
+        """Return ordered venue keys honoring anti-copycat isolation."""
+        is_copycat = bool(token.get("is_copycat"))
+        is_ambig = bool(token.get("is_ambiguous_symbol"))
+        out: list[str] = []
+        if is_copycat:
+            if token.get("alpha_id"):
+                out.append("binance_alpha")
+            gt_net, ca = self._gt_network_for_token(token)
+            if gt_net and (ca or token.get("dex_pool_address")):
+                out.append("geckoterminal")
+            return tuple(out)
+
+        if token.get("spot_listed") is True:
+            out.append("binance_spot")
+        if token.get("alpha_id"):
+            out.append("binance_alpha")
+
+        key_field = "candle_venues" if kind == "klines" else "trade_venues"
+        explicit = [str(v) for v in (token.get(key_field) or ()) if v]
+        if explicit:
+            for v in explicit:
+                if v not in out and v != "kraken":
+                    out.append(v)
+        elif self._venue_symbols_cache is None and not is_ambig:
+            # Cold catalog fallback for majors / CEX tokens before first 6h venue scan finishes
+            for v in ("okx", "bybit", "mexc", "gateio", "kucoin", "coinbase"):
+                if v not in out:
+                    out.append(v)
+
+        gt_net, ca = self._gt_network_for_token(token)
+        if (gt_net and (ca or token.get("dex_pool_address"))) and "geckoterminal" not in out:
+            out.append("geckoterminal")
+        return tuple(out)
+
+    def get_token_capabilities(self, token: dict[str, Any]) -> dict[str, bool]:
+        """Return conservative capability flags for feed creation / UI affordances."""
+        c_venues = self._candidate_venues_for_token(token, "klines")
+        t_venues = self._candidate_venues_for_token(token, "trades")
+        has_p = bool(
+            to_decimal(token.get("price")) is not None
+            or token.get("spot_listed") is True
+            or token.get("alpha_id")
+            or token.get("coingecko_id")
+            or token.get("contract_address")
+            or c_venues
+        )
+        return {
+            "has_price": has_p,
+            "has_klines": bool(c_venues),
+            "has_trades": bool(t_venues),
+        }
+
+    def _candle_dict(
+        self,
+        ot_ms: int,
+        ct_ms: int,
+        o_p: Decimal,
+        h_p: Decimal,
+        l_p: Decimal,
+        c_p: Decimal,
+        v_base: Decimal,
+        v_quote: Decimal,
+        venue: str,
+    ) -> dict[str, Any]:
+        return {
+            "open_time_ms": int(ot_ms),
+            "close_time_ms": int(ct_ms),
+            "open_time_dt": datetime.fromtimestamp(ot_ms / 1000.0, tz=timezone.utc),
+            "close_time_dt": datetime.fromtimestamp(ct_ms / 1000.0, tz=timezone.utc),
+            "open": o_p,
+            "high": h_p,
+            "low": l_p,
+            "close": c_p,
+            "volume": v_base,
+            "quote_volume": v_quote,
+            "venue": venue,
+        }
+
+    async def _fetch_klines_from_venue(
+        self,
+        venue: str,
+        token: dict[str, Any],
+        iv: str,
+        limit: int,
+        now_dt: datetime,
+    ) -> list[dict[str, Any]]:
+        sym = str(token.get("spot_base") or token.get("symbol") or "").strip().upper()
+        iv_ms = self._interval_ms(iv)
+        out: list[dict[str, Any]] = []
+
+        if venue == "binance_spot":
+            if not sym:
+                return []
+            self.upstream_calls["binance_spot_klines"] += 1
+            for pair in (f"{sym}USDT", f"{sym}USDC"):
+                for base_url in (BINANCE_SPOT_KLINES_PRIMARY, BINANCE_SPOT_KLINES_FALLBACK):
+                    res = await self._allowlisted_get_json(
+                        base_url,
+                        params={"symbol": pair, "interval": iv, "limit": int(limit)},
+                        timeout=CEX_KL_TRADES_TIMEOUT_SECONDS,
+                        source="binance_spot_klines",
+                    )
+                    if res.ok and isinstance(res.data, list) and res.data:
+                        for row in res.data:
+                            if not isinstance(row, (list, tuple)) or len(row) < 8:
+                                continue
+                            o_p, h_p, l_p, c_p = to_decimal(row[1]), to_decimal(row[2]), to_decimal(row[3]), to_decimal(row[4])
+                            if None in (o_p, h_p, l_p, c_p):
+                                continue
+                            ot_ms, ct_ms = int(row[0]), int(row[6])
+                            v_b = to_decimal(row[5]) or Decimal("0")
+                            v_q = to_decimal(row[7]) or Decimal("0")
+                            out.append(self._candle_dict(ot_ms, ct_ms, o_p, h_p, l_p, c_p, v_b, v_q, venue))
+                        if out:
+                            return sorted(out, key=lambda c: c["open_time_ms"])
+            return []
+
+        if venue == "binance_alpha":
+            res_a = await self.get_alpha_klines(token, iv, limit=limit, now_utc=now_dt)
+            rows_a = res_a.data or []
+            if rows_a:
+                for r in rows_a:
+                    if isinstance(r, dict) and "venue" not in r:
+                        r["venue"] = "binance_alpha"
+                return list(rows_a)
+            return []
+
+        if venue == "geckoterminal":
+            pool_info = await self._resolve_dex_pool(token, now_utc=now_dt)
+            if pool_info is None:
+                return []
+            gt_net, pool_addr = pool_info
+            tf, agg = {"15m": ("minute", 15), "1h": ("hour", 1), "4h": ("hour", 4), "1d": ("day", 1)}[iv]
+            self.upstream_calls["cex_klines"] += 1
+            res = await self._allowlisted_get_json(
+                f"{GECKOTERMINAL_NETWORKS_URL}/{gt_net}/pools/{pool_addr}/ohlcv/{tf}",
+                params={"aggregate": agg, "limit": min(int(limit), 100)},
+                timeout=CEX_KL_TRADES_TIMEOUT_SECONDS,
+                source="geckoterminal",
+            )
+            if res.ok and isinstance(res.data, dict):
+                attrs = ((res.data.get("data") or {}) if isinstance(res.data.get("data"), dict) else {}).get("attributes") or {}
+                olist = attrs.get("ohlcv_list") or []
+                for row in olist:
+                    if not isinstance(row, (list, tuple)) or len(row) < 6:
+                        continue
+                    ot_ms = int(row[0]) * 1000
+                    o_p, h_p, l_p, c_p = to_decimal(row[1]), to_decimal(row[2]), to_decimal(row[3]), to_decimal(row[4])
+                    v_usd = to_decimal(row[5]) or Decimal("0")
+                    if None in (o_p, h_p, l_p, c_p):
+                        continue
+                    v_base = (v_usd / c_p) if (c_p and c_p > 0) else Decimal("0")
+                    out.append(self._candle_dict(ot_ms, ot_ms + iv_ms - 1, o_p, h_p, l_p, c_p, v_base, v_usd, venue))
+            return sorted(out, key=lambda c: c["open_time_ms"])
+
+        if not sym:
+            return []
+        self.upstream_calls["cex_klines"] += 1
+
+        if venue == "okx":
+            bar = {"15m": "15m", "1h": "1H", "4h": "4H", "1d": "1D"}[iv]
+            res = await self._allowlisted_get_json(
+                OKX_KLINES_URL,
+                params={"instId": f"{sym}-USDT", "bar": bar, "limit": min(int(limit), 100)},
+                timeout=CEX_KL_TRADES_TIMEOUT_SECONDS,
+                source="okx",
+            )
+            if res.ok and isinstance(res.data, dict):
+                for row in res.data.get("data") or []:
+                    if not isinstance(row, (list, tuple)) or len(row) < 8:
+                        continue
+                    ot_ms = int(row[0])
+                    o_p, h_p, l_p, c_p = to_decimal(row[1]), to_decimal(row[2]), to_decimal(row[3]), to_decimal(row[4])
+                    if None in (o_p, h_p, l_p, c_p):
+                        continue
+                    v_b = to_decimal(row[5]) or Decimal("0")
+                    v_q = to_decimal(row[7]) or (v_b * c_p)
+                    out.append(self._candle_dict(ot_ms, ot_ms + iv_ms - 1, o_p, h_p, l_p, c_p, v_b, v_q, venue))
+
+        elif venue == "bybit":
+            b_iv = {"15m": "15", "1h": "60", "4h": "240", "1d": "D"}[iv]
+            res = await self._allowlisted_get_json(
+                BYBIT_KLINES_URL,
+                params={"category": "spot", "symbol": f"{sym}USDT", "interval": b_iv, "limit": min(int(limit), 200)},
+                timeout=CEX_KL_TRADES_TIMEOUT_SECONDS,
+                source="bybit",
+            )
+            rows = (((res.data or {}).get("result") or {}) if isinstance(res.data, dict) else {}).get("list") or []
+            for row in rows:
+                if not isinstance(row, (list, tuple)) or len(row) < 7:
+                    continue
+                ot_ms = int(row[0])
+                o_p, h_p, l_p, c_p = to_decimal(row[1]), to_decimal(row[2]), to_decimal(row[3]), to_decimal(row[4])
+                if None in (o_p, h_p, l_p, c_p):
+                    continue
+                v_b = to_decimal(row[5]) or Decimal("0")
+                v_q = to_decimal(row[6]) or (v_b * c_p)
+                out.append(self._candle_dict(ot_ms, ot_ms + iv_ms - 1, o_p, h_p, l_p, c_p, v_b, v_q, venue))
+
+        elif venue == "mexc":
+            m_iv = {"15m": "15m", "1h": "60m", "4h": "4h", "1d": "1d"}[iv]
+            res = await self._allowlisted_get_json(
+                MEXC_KLINES_URL,
+                params={"symbol": f"{sym}USDT", "interval": m_iv, "limit": min(int(limit), 200)},
+                timeout=CEX_KL_TRADES_TIMEOUT_SECONDS,
+                source="mexc",
+            )
+            if res.ok and isinstance(res.data, list):
+                for row in res.data:
+                    if not isinstance(row, (list, tuple)) or len(row) < 8:
+                        continue
+                    o_p, h_p, l_p, c_p = to_decimal(row[1]), to_decimal(row[2]), to_decimal(row[3]), to_decimal(row[4])
+                    if None in (o_p, h_p, l_p, c_p):
+                        continue
+                    ot_ms, ct_ms = int(row[0]), int(row[6])
+                    v_b = to_decimal(row[5]) or Decimal("0")
+                    v_q = to_decimal(row[7]) or (v_b * c_p)
+                    out.append(self._candle_dict(ot_ms, ct_ms, o_p, h_p, l_p, c_p, v_b, v_q, venue))
+
+        elif venue == "gateio":
+            res = await self._allowlisted_get_json(
+                GATEIO_KLINES_URL,
+                params={"currency_pair": f"{sym}_USDT", "interval": iv, "limit": min(int(limit), 200)},
+                timeout=CEX_KL_TRADES_TIMEOUT_SECONDS,
+                source="gateio",
+            )
+            if res.ok and isinstance(res.data, list):
+                for row in res.data:
+                    if not isinstance(row, (list, tuple)) or len(row) < 7:
+                        continue
+                    ot_ms = int(row[0]) * 1000
+                    # Live verified Gate.io order: [ts_sec, quoteVol, close, high, low, open, baseVol, ...]
+                    v_q = to_decimal(row[1]) or Decimal("0")
+                    c_p, h_p, l_p, o_p = to_decimal(row[2]), to_decimal(row[3]), to_decimal(row[4]), to_decimal(row[5])
+                    v_b = to_decimal(row[6]) or Decimal("0")
+                    if None in (o_p, h_p, l_p, c_p):
+                        continue
+                    out.append(self._candle_dict(ot_ms, ot_ms + iv_ms - 1, o_p, h_p, l_p, c_p, v_b, v_q, venue))
+
+        elif venue == "kucoin":
+            k_iv = {"15m": "15min", "1h": "1hour", "4h": "4hour", "1d": "1day"}[iv]
+            res = await self._allowlisted_get_json(
+                KUCOIN_KLINES_URL,
+                params={"symbol": f"{sym}-USDT", "type": k_iv},
+                timeout=CEX_KL_TRADES_TIMEOUT_SECONDS,
+                source="kucoin",
+            )
+            if res.ok and isinstance(res.data, dict):
+                for row in (res.data.get("data") or [])[: int(limit)]:
+                    if not isinstance(row, (list, tuple)) or len(row) < 7:
+                        continue
+                    ot_ms = int(row[0]) * 1000
+                    # Live verified KuCoin order: [ts_sec, open, close, high, low, baseVol, quoteVol]
+                    o_p, c_p, h_p, l_p = to_decimal(row[1]), to_decimal(row[2]), to_decimal(row[3]), to_decimal(row[4])
+                    v_b = to_decimal(row[5]) or Decimal("0")
+                    v_q = to_decimal(row[6]) or (v_b * (c_p or Decimal("0")))
+                    if None in (o_p, h_p, l_p, c_p):
+                        continue
+                    out.append(self._candle_dict(ot_ms, ot_ms + iv_ms - 1, o_p, h_p, l_p, c_p, v_b, v_q, venue))
+
+        elif venue == "bitget":
+            bg_iv = {"15m": "15min", "1h": "1h", "4h": "4h", "1d": "1day"}[iv]
+            res = await self._allowlisted_get_json(
+                BITGET_KLINES_URL,
+                params={"symbol": f"{sym}USDT", "granularity": bg_iv, "limit": min(int(limit), 200)},
+                timeout=CEX_KL_TRADES_TIMEOUT_SECONDS,
+                source="bitget",
+            )
+            if res.ok and isinstance(res.data, dict):
+                for row in res.data.get("data") or []:
+                    if not isinstance(row, (list, tuple)) or len(row) < 7:
+                        continue
+                    ot_ms = int(row[0])
+                    o_p, h_p, l_p, c_p = to_decimal(row[1]), to_decimal(row[2]), to_decimal(row[3]), to_decimal(row[4])
+                    if None in (o_p, h_p, l_p, c_p):
+                        continue
+                    v_b = to_decimal(row[5]) or Decimal("0")
+                    v_q = to_decimal(row[6]) or (v_b * c_p)
+                    out.append(self._candle_dict(ot_ms, ot_ms + iv_ms - 1, o_p, h_p, l_p, c_p, v_b, v_q, venue))
+
+        elif venue == "bingx":
+            res = await self._allowlisted_get_json(
+                BINGX_KLINES_URL,
+                params={"symbol": f"{sym}-USDT", "interval": iv, "limit": min(int(limit), 200)},
+                timeout=CEX_KL_TRADES_TIMEOUT_SECONDS,
+                source="bingx",
+            )
+            if res.ok and isinstance(res.data, dict):
+                for row in res.data.get("data") or []:
+                    if not isinstance(row, (list, tuple)) or len(row) < 8:
+                        continue
+                    o_p, h_p, l_p, c_p = to_decimal(row[1]), to_decimal(row[2]), to_decimal(row[3]), to_decimal(row[4])
+                    if None in (o_p, h_p, l_p, c_p):
+                        continue
+                    ot_ms, ct_ms = int(row[0]), int(row[6])
+                    v_b = to_decimal(row[5]) or Decimal("0")
+                    v_q = to_decimal(row[7]) or (v_b * c_p)
+                    out.append(self._candle_dict(ot_ms, ct_ms, o_p, h_p, l_p, c_p, v_b, v_q, venue))
+
+        elif venue == "htx":
+            h_iv = {"15m": "15min", "1h": "60min", "4h": "4hour", "1d": "1day"}[iv]
+            res = await self._allowlisted_get_json(
+                HTX_KLINES_URL,
+                params={"symbol": f"{sym.lower()}usdt", "period": h_iv, "size": min(int(limit), 200)},
+                timeout=CEX_KL_TRADES_TIMEOUT_SECONDS,
+                source="htx",
+            )
+            if res.ok and isinstance(res.data, dict):
+                for row in res.data.get("data") or []:
+                    if not isinstance(row, dict):
+                        continue
+                    ot_ms = int(row["id"]) * 1000
+                    o_p, c_p, l_p, h_p = to_decimal(row.get("open")), to_decimal(row.get("close")), to_decimal(row.get("low")), to_decimal(row.get("high"))
+                    if None in (o_p, h_p, l_p, c_p):
+                        continue
+                    v_b = to_decimal(row.get("amount")) or Decimal("0")
+                    v_q = to_decimal(row.get("vol")) or (v_b * c_p)
+                    out.append(self._candle_dict(ot_ms, ot_ms + iv_ms - 1, o_p, h_p, l_p, c_p, v_b, v_q, venue))
+
+        elif venue == "coinbase":
+            # Coinbase supports 60, 300, 900, 3600, 21600, 86400 ONLY (4h/14400 returns HTTP 400 -> skip strictly!)
+            gran = {"15m": 900, "1h": 3600, "1d": 86400}.get(iv)
+            if gran is None:
+                return []
+            for quote_ccy in ("USDT", "USD"):
+                res = await self._allowlisted_get_json(
+                    f"{COINBASE_PRODUCTS_URL}/{sym}-{quote_ccy}/candles",
+                    params={"granularity": gran},
+                    timeout=CEX_KL_TRADES_TIMEOUT_SECONDS,
+                    source="coinbase",
+                )
+                if res.ok and isinstance(res.data, list) and res.data:
+                    for row in res.data[: int(limit)]:
+                        if not isinstance(row, (list, tuple)) or len(row) < 6:
+                            continue
+                        ot_ms = int(row[0]) * 1000
+                        l_p, h_p, o_p, c_p = to_decimal(row[1]), to_decimal(row[2]), to_decimal(row[3]), to_decimal(row[4])
+                        v_b = to_decimal(row[5]) or Decimal("0")
+                        if None in (o_p, h_p, l_p, c_p):
+                            continue
+                        out.append(self._candle_dict(ot_ms, ot_ms + iv_ms - 1, o_p, h_p, l_p, c_p, v_b, v_b * c_p, venue))
+                    if out:
+                        break
+
+        return sorted(out, key=lambda c: c["open_time_ms"])
+
+    async def get_routed_klines(
+        self,
+        token: dict[str, Any],
+        interval: str,
+        *,
+        limit: int = 96,
+        now_utc: datetime | None = None,
+        force_refresh: bool = False,
+    ) -> CachedFetchResult:
+        """Multi-venue klines router: Spot -> Alpha -> Verified CEX -> GeckoTerminal DEX (cross-check safe)."""
+        iv = VALID_CHART_INTERVALS.get(str(interval or "").strip().lower())
+        now_dt = ensure_utc(now_utc) if now_utc else datetime.now(timezone.utc)
+        if not iv:
+            return CachedFetchResult(data=[], fetched_at=now_dt, stale=True, error_class="bad_payload")
+
+        rid = str(token.get("registry_id") or token.get("token_id") or token.get("symbol") or "").strip()
+        ttl = ALPHA_KLINES_SHORT_TTL_SECONDS if iv in ("15m", "1h") else ALPHA_KLINES_LONG_TTL_SECONDS
+        ck = (rid, iv, int(limit), "routed")
+        hit = _lru_get(self._klines_cache, ck)
+        if not force_refresh and hit is not None:
+            age_s = max(0.0, (now_dt - hit[0]).total_seconds())
+            if age_s < ttl:
+                GLOBAL_PERF.record_cache("memory_hit", age_s=int(age_s))
+                src_v = str(hit[1][0].get("venue") or "binance_alpha") if hit[1] else "binance_alpha"
+                return CachedFetchResult(data=hit[1], fetched_at=hit[0], stale=False, source=src_v)
+            if age_s < ALPHA_KLINES_SWR_GRACE_SECONDS:
+                GLOBAL_PERF.record_cache("stale_hit", age_s=int(age_s))
+                src_v = str(hit[1][0].get("venue") or "binance_alpha") if hit[1] else "binance_alpha"
+                return CachedFetchResult(data=hit[1], fetched_at=hit[0], stale=True, source=src_v)
+
+        ref_price = to_decimal(token.get("price"))
+        candidates = self._candidate_venues_for_token(token, "klines")
+        for venue in candidates:
+            candles = await self._fetch_klines_from_venue(venue, token, iv, limit, now_dt)
+            if not candles:
+                continue
+            # Symbol-only CEX collision guard against verified reference price (5.3c)
+            if venue not in ("binance_spot", "binance_alpha", "geckoterminal") and ref_price and ref_price > 0:
+                last_c = to_decimal(candles[-1].get("close"))
+                if last_c is not None and last_c > 0:
+                    if abs(last_c - ref_price) / ref_price > CROSS_CHECK_MAX_DEVIATION_RATIO:
+                        logger.warning(
+                            "Rejected %s symbol collision candles for %s (close=%s vs ref=%s)",
+                            venue,
+                            token.get("symbol"),
+                            last_c,
+                            ref_price,
+                        )
+                        continue
+            _lru_set(self._klines_cache, ck, (now_dt, candles), LRU_KLINES_CAP)
+            return CachedFetchResult(data=candles, fetched_at=now_dt, stale=False, source=venue)
+
+        if hit is not None:
+            src_v = str(hit[1][0].get("venue") or "binance_alpha") if hit[1] else "binance_alpha"
+            return CachedFetchResult(data=hit[1], fetched_at=hit[0], stale=True, error_class="not_found", source=src_v)
+        return CachedFetchResult(data=[], fetched_at=now_dt, stale=True, error_class="not_found", source="none")
+
+    @staticmethod
+    def _parse_iso_ms(raw: Any) -> int:
+        if isinstance(raw, (int, float)):
+            v = int(raw)
+            return v if v > 10_000_000_000 else v * 1000
+        s = str(raw or "").strip()
+        if not s:
+            return 0
+        try:
+            dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+            return int(dt.timestamp() * 1000)
+        except ValueError:
+            return 0
+
+    async def get_routed_trades(
+        self,
+        token: dict[str, Any],
+        *,
+        from_id: int | None = None,
+        limit: int = 50,
+        now_utc: datetime | None = None,
+    ) -> tuple[list[dict[str, Any]], str, str | None]:
+        """Multi-venue recent trades router: returns (normalized_trades, winning_venue, error_class)."""
+        now_dt = ensure_utc(now_utc) if now_utc else datetime.now(timezone.utc)
+        sym = str(token.get("spot_base") or token.get("symbol") or "").strip().upper()
+        ref_price = to_decimal(token.get("price"))
+        candidates = self._candidate_venues_for_token(token, "trades")
+        last_err: str | None = None
+
+        for venue in candidates:
+            trades: list[dict[str, Any]] = []
+            if venue == "binance_spot" and sym:
+                self.upstream_calls["binance_spot_trades"] += 1
+                for pair in (f"{sym}USDT", f"{sym}USDC"):
+                    for url in (BINANCE_SPOT_AGG_TRADES_PRIMARY, BINANCE_SPOT_AGG_TRADES_FALLBACK):
+                        params: dict[str, Any] = {"symbol": pair, "limit": min(int(limit), 100)}
+                        if from_id is not None:
+                            params["fromId"] = int(from_id)
+                        res = await self._allowlisted_get_json(url, params=params, timeout=CEX_KL_TRADES_TIMEOUT_SECONDS, source="binance_spot_trades")
+                        if res.ok and isinstance(res.data, list) and res.data:
+                            for tr in res.data:
+                                if not isinstance(tr, dict):
+                                    continue
+                                p, q = to_decimal(tr.get("p")), to_decimal(tr.get("q"))
+                                if p is None or q is None or p <= 0 or q <= 0:
+                                    continue
+                                tid_i = tr.get("a")
+                                side = "sell" if tr.get("m") else "buy"
+                                trades.append({
+                                    "trade_key": f"spot:{pair}:{tid_i}" if tid_i is not None else f"spot:{pair}:{tr.get('T')}:{p}:{q}",
+                                    "legacy_agg_id": int(tid_i) if str(tid_i or "").isdigit() else None,
+                                    "side": side,
+                                    "price": p,
+                                    "quantity": q,
+                                    "value_usd": p * q,
+                                    "ts_ms": int(tr.get("T") or 0),
+                                    "venue": "binance_spot",
+                                })
+                            if trades:
+                                return trades, "binance_spot", None
+                        elif res.error_class:
+                            last_err = res.error_class
+
+            elif venue == "binance_alpha" and token.get("alpha_id"):
+                aid = str(token["alpha_id"]).strip()
+                res_a = await self.get_alpha_agg_trades(token, from_id=from_id, limit=limit)
+                if res_a.ok and isinstance(res_a.data, list) and res_a.data:
+                    for tr in res_a.data:
+                        if not isinstance(tr, dict):
+                            continue
+                        p, q = to_decimal(tr.get("p")), to_decimal(tr.get("q"))
+                        if p is None or q is None or p <= 0 or q <= 0:
+                            continue
+                        tid_i = tr.get("a")
+                        side = "sell" if tr.get("m") else "buy"
+                        trades.append({
+                            "trade_key": f"alpha:{aid}:{tid_i}" if tid_i is not None else f"alpha:{aid}:{tr.get('T')}:{p}:{q}",
+                            "legacy_agg_id": int(tid_i) if str(tid_i or "").isdigit() else None,
+                            "side": side,
+                            "price": p,
+                            "quantity": q,
+                            "value_usd": p * q,
+                            "ts_ms": int(tr.get("T") or 0),
+                            "venue": "binance_alpha",
+                        })
+                    if trades:
+                        return trades, "binance_alpha", None
+                elif res_a.error_class:
+                    last_err = res_a.error_class
+
+            elif venue == "geckoterminal":
+                pool_info = await self._resolve_dex_pool(token, now_utc=now_dt)
+                if pool_info is not None:
+                    gt_net, pool_addr = pool_info
+                    self.upstream_calls["cex_trades"] += 1
+                    res = await self._allowlisted_get_json(
+                        f"{GECKOTERMINAL_NETWORKS_URL}/{gt_net}/pools/{pool_addr}/trades",
+                        timeout=CEX_KL_TRADES_TIMEOUT_SECONDS,
+                        source="geckoterminal",
+                    )
+                    if res.ok and isinstance(res.data, dict) and isinstance(res.data.get("data"), list):
+                        for idx_t, row in enumerate(res.data["data"][: int(limit)]):
+                            if not isinstance(row, dict):
+                                continue
+                            attrs = row.get("attributes") if isinstance(row.get("attributes"), dict) else {}
+                            kind_raw = str(attrs.get("kind") or "").strip().lower()
+                            if kind_raw not in ("buy", "sell"):
+                                continue
+                            v_usd = to_decimal(attrs.get("volume_in_usd"))
+                            if v_usd is None or v_usd <= 0:
+                                continue
+                            px = to_decimal(attrs.get("price_to_in_usd")) if kind_raw == "buy" else to_decimal(attrs.get("price_from_in_usd"))
+                            if px is None or px <= 0:
+                                px = ref_price or Decimal("1")
+                            qty = v_usd / px if px > 0 else Decimal("0")
+                            tx_h = str(attrs.get("tx_hash") or row.get("id") or idx_t)
+                            trades.append({
+                                "trade_key": f"gt:{gt_net}:{tx_h}:{idx_t}",
+                                "legacy_agg_id": None,
+                                "side": kind_raw,
+                                "price": px,
+                                "quantity": qty,
+                                "value_usd": v_usd,
+                                "ts_ms": self._parse_iso_ms(attrs.get("block_timestamp")),
+                                "venue": "geckoterminal",
+                            })
+                        if trades:
+                            return trades, "geckoterminal", None
+                    elif res.error_class:
+                        last_err = res.error_class
+
+            elif sym:
+                self.upstream_calls["cex_trades"] += 1
+                raw_rows: list[dict[str, Any]] = []
+                if venue == "okx":
+                    res = await self._allowlisted_get_json(OKX_TRADES_URL, params={"instId": f"{sym}-USDT", "limit": min(int(limit), 100)}, source="okx")
+                    for tr in ((res.data or {}).get("data") if isinstance(res.data, dict) else []) or []:
+                        raw_rows.append({"id": tr.get("tradeId"), "p": tr.get("px"), "q": tr.get("sz"), "s": str(tr.get("side") or "").lower(), "ts": int(tr.get("ts") or 0)})
+                elif venue == "bybit":
+                    res = await self._allowlisted_get_json(BYBIT_TRADES_URL, params={"category": "spot", "symbol": f"{sym}USDT", "limit": min(int(limit), 60)}, source="bybit")
+                    for tr in ((((res.data or {}).get("result") or {}) if isinstance(res.data, dict) else {}).get("list")) or []:
+                        raw_rows.append({"id": tr.get("execId"), "p": tr.get("price"), "q": tr.get("size"), "s": str(tr.get("side") or "").lower(), "ts": int(tr.get("time") or 0)})
+                elif venue == "mexc":
+                    res = await self._allowlisted_get_json(MEXC_TRADES_URL, params={"symbol": f"{sym}USDT", "limit": min(int(limit), 100)}, source="mexc")
+                    for tr in (res.data if isinstance(res.data, list) else []) or []:
+                        sd = "sell" if tr.get("isBuyerMaker") else "buy"
+                        raw_rows.append({"id": tr.get("id") or f"{tr.get('time')}:{tr.get('price')}:{tr.get('qty')}:{sd}", "p": tr.get("price"), "q": tr.get("qty"), "s": sd, "ts": int(tr.get("time") or 0)})
+                elif venue == "gateio":
+                    res = await self._allowlisted_get_json(GATEIO_TRADES_URL, params={"currency_pair": f"{sym}_USDT", "limit": min(int(limit), 100)}, source="gateio")
+                    for tr in (res.data if isinstance(res.data, list) else []) or []:
+                        raw_rows.append({"id": tr.get("id"), "p": tr.get("price"), "q": tr.get("amount"), "s": str(tr.get("side") or "").lower(), "ts": int(float(tr.get("create_time_ms") or 0))})
+                elif venue == "kucoin":
+                    res = await self._allowlisted_get_json(KUCOIN_TRADES_URL, params={"symbol": f"{sym}-USDT"}, source="kucoin")
+                    for tr in ((res.data or {}).get("data") if isinstance(res.data, dict) else []) or []:
+                        raw_rows.append({"id": tr.get("sequence"), "p": tr.get("price"), "q": tr.get("size"), "s": str(tr.get("side") or "").lower(), "ts": int(tr.get("time") or 0) // 1_000_000})
+                elif venue == "bitget":
+                    res = await self._allowlisted_get_json(BITGET_TRADES_URL, params={"symbol": f"{sym}USDT", "limit": min(int(limit), 100)}, source="bitget")
+                    for tr in ((res.data or {}).get("data") if isinstance(res.data, dict) else []) or []:
+                        raw_rows.append({"id": tr.get("tradeId"), "p": tr.get("price"), "q": tr.get("size"), "s": str(tr.get("side") or "").lower(), "ts": int(tr.get("ts") or 0)})
+                elif venue == "bingx":
+                    res = await self._allowlisted_get_json(BINGX_TRADES_URL, params={"symbol": f"{sym}-USDT", "limit": min(int(limit), 100)}, source="bingx")
+                    for tr in ((res.data or {}).get("data") if isinstance(res.data, dict) else []) or []:
+                        sd = "sell" if tr.get("buyerMaker") else "buy"
+                        raw_rows.append({"id": tr.get("id"), "p": tr.get("price"), "q": tr.get("qty"), "s": sd, "ts": int(tr.get("time") or 0)})
+                elif venue == "htx":
+                    res = await self._allowlisted_get_json(HTX_TRADES_URL, params={"symbol": f"{sym.lower()}usdt", "size": min(int(limit), 50)}, source="htx")
+                    for grp in ((res.data or {}).get("data") if isinstance(res.data, dict) else []) or []:
+                        for tr in (grp.get("data") if isinstance(grp, dict) else []) or []:
+                            raw_rows.append({"id": tr.get("trade-id") or tr.get("id"), "p": tr.get("price"), "q": tr.get("amount"), "s": str(tr.get("direction") or "").lower(), "ts": int(tr.get("ts") or 0)})
+                elif venue == "coinbase":
+                    for q_c in ("USDT", "USD"):
+                        res = await self._allowlisted_get_json(f"{COINBASE_PRODUCTS_URL}/{sym}-{q_c}/trades", params={"limit": min(int(limit), 100)}, source="coinbase")
+                        if res.ok and isinstance(res.data, list) and res.data:
+                            for tr in res.data:
+                                raw_rows.append({"id": tr.get("trade_id"), "p": tr.get("price"), "q": tr.get("size"), "s": str(tr.get("side") or "").lower(), "ts": self._parse_iso_ms(tr.get("time"))})
+                            break
+
+                # Apply price collision guard against reference price before trusting symbol-only CEX trades
+                for rr in raw_rows:
+                    p, q = to_decimal(rr.get("p")), to_decimal(rr.get("q"))
+                    sd = str(rr.get("s") or "").lower()
+                    if p is None or q is None or p <= 0 or q <= 0 or sd not in ("buy", "sell"):
+                        continue
+                    if ref_price and ref_price > 0 and abs(p - ref_price) / ref_price > CROSS_CHECK_MAX_DEVIATION_RATIO:
+                        trades.clear()
+                        break
+                    tkey_id = rr.get("id") or f"{rr.get('ts')}:{p}:{q}:{sd}"
+                    trades.append({
+                        "trade_key": f"{venue}:{sym}:{tkey_id}",
+                        "legacy_agg_id": None,
+                        "side": sd,
+                        "price": p,
+                        "quantity": q,
+                        "value_usd": p * q,
+                        "ts_ms": int(rr.get("ts") or 0),
+                        "venue": venue,
+                    })
+                if trades:
+                    return trades, venue, None
+
+        return [], "none", last_err or "not_found"
+
+    # --- 7. Chart PNG (Off-loop ThreadPoolExecutor + LRU cached per token+interval+last-candle-time) ---
     async def get_chart_png(
         self, token: dict[str, Any], interval: str
     ) -> tuple[bytes | None, list[dict[str, Any]], datetime, bool]:
         iv = VALID_CHART_INTERVALS.get(str(interval or "").strip().lower(), "1h")
         limit = 96 if iv in ("15m", "1h") else 90
-        kl_res = await self.get_alpha_klines(token, iv, limit=limit)
+        kl_res = await self.get_routed_klines(token, iv, limit=limit)
         klines = kl_res.data or []
         if not klines:
             return None, [], kl_res.fetched_at, kl_res.stale
         last_ot = int(klines[-1]["open_time_ms"])
-        ck = (str(token["token_id"]), iv, last_ot)
+        ck = (str(token.get("registry_id") or token["token_id"]), iv, last_ot)
         cached_png = _lru_get(self._chart_png_cache, ck)
         if cached_png is not None:
             return cached_png, klines, kl_res.fetched_at, kl_res.stale
@@ -2517,18 +3914,21 @@ class MarketDataService:
             "median_prev": median_prev,
             "multiple": multiple,
             "unit_adjusted": unit_adjusted,
+            "venue": str(ordered[0].get("venue") or "binance_alpha") if ordered else None,
         }
 
     async def get_hourly_volume_package(
         self, token: dict[str, Any], *, now_utc: datetime | None = None
     ) -> tuple[bytes | None, dict[str, Any], datetime, bool]:
-        kl_res = await self.get_alpha_klines(token, "1h", limit=25, now_utc=now_utc)
+        kl_res = await self.get_routed_klines(token, "1h", limit=25, now_utc=now_utc)
         metrics = self.compute_hourly_volume_metrics(token, kl_res.data or [], now_utc=now_utc)
+        if kl_res.source and not metrics.get("venue"):
+            metrics["venue"] = kl_res.source
         bars = metrics.get("bars") or []
         if not bars:
             return None, metrics, kl_res.fetched_at, kl_res.stale
         last_ot = int(bars[-1]["open_time_ms"])
-        ck = (str(token["token_id"]), last_ot)
+        ck = (str(token.get("registry_id") or token["token_id"]), last_ot)
         cached_png = _lru_get(self._hourly_png_cache, ck)
         if cached_png is not None:
             return cached_png, metrics, kl_res.fetched_at, kl_res.stale
@@ -2576,6 +3976,14 @@ class MarketDataService:
                 return None
 
         cg_id = str((mapping or {}).get("coingecko_id") or "").strip() if mapping and mapping.get("match_method") in ("contract_exact", "manual") else ""
+        if (
+            not cg_id
+            and token.get("coingecko_id")
+            and not token.get("is_copycat")
+            and not token.get("is_ambiguous_symbol")
+            and not (mapping and mapping.get("match_method") == "unmatched")
+        ):
+            cg_id = str(token["coingecko_id"]).strip()
         if not cg_id:
             # Resolve strictly via contract-exact CoinGecko lookup if keys are configured
             platform = resolve_coingecko_platform(token.get("chain_name"), token.get("chain_id"))
@@ -2783,7 +4191,13 @@ class MarketDataService:
         return desc_en, True
 
     def source_health_snapshot(self) -> dict[str, Any]:
-        """Secret-free source health summary for Admin Panel (Section 10.2)."""
+        """Secret-free source health summary for Admin Panel (Section 10.2 & v2.1.4)."""
+        now_dt = datetime.now(timezone.utc)
+        reg = self._registry_snapshot
+        venue_counts = {
+            k: len(v)
+            for k, v in (self._venue_symbols_cache[1].items() if self._venue_symbols_cache else ())
+        }
         return {
             "binance_alpha": {
                 "last_list_ok": self.binance_last_list_ok,
@@ -2793,6 +4207,19 @@ class MarketDataService:
                 "last_agg_ok": self.binance_last_agg_ok,
                 "last_error": self._alpha_list_last_error,
                 "unit_discrepancies": self.unit_discrepancy_count,
+            },
+            "universal_registry": {
+                "total_tokens": len(reg.entries) if reg else 0,
+                "alpha_age_s": int((now_dt - self._alpha_snapshot.fetched_at).total_seconds()) if self._alpha_snapshot else None,
+                "spot_symbol_count": self.spot_symbol_count,
+                "spot_age_s": int((now_dt - self._spot_universe_cache[0]).total_seconds()) if self._spot_universe_cache else None,
+                "cg_coin_list_count": len(self._cg_coin_list_cache[1]) if self._cg_coin_list_cache else 0,
+                "cg_list_age_s": int((now_dt - self._cg_coin_list_cache[0]).total_seconds()) if self._cg_coin_list_cache else None,
+                "cg_markets_count": len(self._cg_markets_cache[1]) if self._cg_markets_cache else 0,
+                "cg_markets_age_s": int((now_dt - self._cg_markets_cache[0]).total_seconds()) if self._cg_markets_cache else None,
+                "venue_counts": venue_counts,
+                "dex_cached_count": len(self._dex_tokens_cache),
+                "dex_on_demand_hits": self.dex_on_demand_hits,
             },
             "coingecko_slots": self.cg_pool.health_summary(),
             "optional_providers": {

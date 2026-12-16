@@ -31,6 +31,10 @@ from bot.services.market_data import (
     format_token_price,
     to_decimal,
 )
+from bot.services.registry import (
+    VENUE_DISPLAY_LABELS,
+    format_token_listing_block,
+)
 from bot.ui import mark_protected_notification_message
 
 logger = logging.getLogger(__name__)
@@ -39,10 +43,16 @@ PRICE_REPEAT_HYSTERESIS_RATIO = Decimal("0.005")  # 0.5% re-arm band for repeat 
 WHALE_COOLDOWN_SECONDS = 300  # 5-minute per-user+token summary cooldown
 SPIKE_COOLDOWN_SECONDS = 3600  # 60-minute per-user+token cooldown
 WHALE_LIQUIDITY_SANITY_MULTIPLIER = Decimal("20")
+SPIKE_MIN_MEDIAN_DUST_USD = Decimal("50")
+
+
+def _venue_label(venue: str | None) -> str:
+    v = str(venue or "").strip()
+    return VENUE_DISPLAY_LABELS.get(v, v) if v else ""
 
 
 # ------------------------------------------------------------------
-# Exact Section 9 Notification Templates (BN & EN)
+# Exact Notification Templates (BN & EN + Binance Listing Marks + Source)
 # ------------------------------------------------------------------
 def render_price_alert_fired(
     *,
@@ -53,6 +63,9 @@ def render_price_alert_fired(
     one_shot: bool,
     lang: str,
     detected_at: datetime,
+    token: dict[str, Any] | None = None,
+    snapshot: Any | None = None,
+    venue: str | None = None,
 ) -> str:
     norm = normalize_lang(lang)
     p_str = format_token_price(reached_price)
@@ -60,6 +73,8 @@ def render_price_alert_fired(
     ts_str = format_dhaka_timestamp_line(detected_at, norm)
     sym = escape(str(symbol).upper())
     is_below = str(direction).lower() == "below"
+    listing_block = format_token_listing_block(token, norm, snapshot=snapshot) if token is not None else ""
+    src_lbl = _venue_label(venue)
 
     if norm == "bn":
         if is_below:
@@ -67,8 +82,12 @@ def render_price_alert_fired(
         else:
             line1 = f"🔔 <b>Price Alert:</b> {sym} এখন <b>{p_str}</b> — তোমার target {t_str} পৌঁছেছে"
         lines = [line1]
+        if listing_block:
+            lines.append(listing_block)
         if one_shot:
             lines.append("এই alert-টি এখন বন্ধ হয়ে গেছে")
+        if src_lbl:
+            lines.append(f"উৎস: {escape(src_lbl)}")
         lines.append(f"🕐 {ts_str}")
         return "\n".join(lines)
 
@@ -77,8 +96,12 @@ def render_price_alert_fired(
     else:
         line1 = f"🔔 <b>Price Alert:</b> {sym} is now <b>{p_str}</b> — your target {t_str} reached"
     lines = [line1]
+    if listing_block:
+        lines.append(listing_block)
     if one_shot:
         lines.append("This alert is now turned off")
+    if src_lbl:
+        lines.append(f"Source: {escape(src_lbl)}")
     lines.append(f"🕐 {ts_str}")
     return "\n".join(lines)
 
@@ -93,6 +116,9 @@ def render_whale_alert_fired(
     extra_count: int,
     lang: str,
     detected_at: datetime,
+    token: dict[str, Any] | None = None,
+    snapshot: Any | None = None,
+    venue: str | None = None,
 ) -> str:
     norm = normalize_lang(lang)
     sym = escape(str(symbol).upper())
@@ -101,6 +127,8 @@ def render_whale_alert_fired(
     p_str = format_token_price(price)
     ts_str = format_dhaka_timestamp_line(detected_at, norm)
     is_sell = str(side).lower() == "sell"
+    listing_block = format_token_listing_block(token, norm, snapshot=snapshot) if token is not None else ""
+    src_lbl = _venue_label(venue)
 
     if norm == "bn":
         side_bn = "বেচা (sell)" if is_sell else "কেনা (buy)"
@@ -108,8 +136,12 @@ def render_whale_alert_fired(
             f"🐋 <b>Whale Alert:</b> {sym}-এ বড় <b>{amt_str}</b> {side_bn} হয়েছে",
             f"পরিমাণ: {qty_str} {sym} · দাম {p_str}",
         ]
+        if listing_block:
+            lines.append(listing_block)
         if extra_count > 0:
             lines.append(f"এর মধ্যে আরও {extra_count}টি বড় trade হয়েছে")
+        if src_lbl:
+            lines.append(f"উৎস: {escape(src_lbl)}")
         lines.append(f"🕐 {ts_str}")
         return "\n".join(lines)
 
@@ -118,8 +150,12 @@ def render_whale_alert_fired(
         f"🐋 <b>Whale Alert:</b> big <b>{amt_str}</b> {side_en} in {sym}",
         f"Quantity: {qty_str} {sym} · Price {p_str}",
     ]
+    if listing_block:
+        lines.append(listing_block)
     if extra_count > 0:
         lines.append(f"Plus {extra_count} more big trades in this period")
+    if src_lbl:
+        lines.append(f"Source: {escape(src_lbl)}")
     lines.append(f"🕐 {ts_str}")
     return "\n".join(lines)
 
@@ -133,6 +169,9 @@ def render_spike_alert_fired(
     price: Decimal,
     lang: str,
     detected_at: datetime,
+    token: dict[str, Any] | None = None,
+    snapshot: Any | None = None,
+    venue: str | None = None,
 ) -> str:
     norm = normalize_lang(lang)
     sym = escape(str(symbol).upper())
@@ -141,25 +180,35 @@ def render_spike_alert_fired(
     mult_q = vol_multiple.quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
     ts_str = format_dhaka_timestamp_line(detected_at, norm)
     is_up = pct_change >= 0
+    listing_block = format_token_listing_block(token, norm, snapshot=snapshot) if token is not None else ""
+    src_lbl = _venue_label(venue)
 
     if norm == "bn":
         win_bn = "১৫ মিনিট" if int(window_minutes) == 15 else "১ ঘণ্টা"
         verb = "বেড়েছে" if is_up else "কমেছে"
-        return (
-            f"⚡ <b>Spike Alert:</b> {sym} {win_bn}-এ <b>{abs_pct}%</b> {verb}, "
-            f"volume স্বাভাবিকের <b>{mult_q}</b> গুণ\n"
-            f"এখন দাম: {p_str}\n"
-            f"🕐 {ts_str}"
-        )
+        lines = [
+            f"⚡ <b>Spike Alert:</b> {sym} {win_bn}-এ <b>{abs_pct}%</b> {verb}, volume স্বাভাবিকের <b>{mult_q}</b> গুণ",
+            f"এখন দাম: {p_str}",
+        ]
+        if listing_block:
+            lines.append(listing_block)
+        if src_lbl:
+            lines.append(f"উৎস: {escape(src_lbl)}")
+        lines.append(f"🕐 {ts_str}")
+        return "\n".join(lines)
 
     win_en = "15m" if int(window_minutes) == 15 else "1h"
     sign = "+" if is_up else "-"
-    return (
-        f"⚡ <b>Spike Alert:</b> {sym} moved <b>{sign}{abs_pct}%</b> in {win_en}, "
-        f"volume <b>{mult_q}x</b> normal\n"
-        f"Price now: {p_str}\n"
-        f"🕐 {ts_str}"
-    )
+    lines = [
+        f"⚡ <b>Spike Alert:</b> {sym} moved <b>{sign}{abs_pct}%</b> in {win_en}, volume <b>{mult_q}x</b> normal",
+        f"Price now: {p_str}",
+    ]
+    if listing_block:
+        lines.append(listing_block)
+    if src_lbl:
+        lines.append(f"Source: {escape(src_lbl)}")
+    lines.append(f"🕐 {ts_str}")
+    return "\n".join(lines)
 
 
 def render_unlock_reminder_fired(
@@ -168,20 +217,22 @@ def render_unlock_reminder_fired(
     unlock_at: datetime,
     lang: str,
     detected_at: datetime,
+    token: dict[str, Any] | None = None,
+    snapshot: Any | None = None,
 ) -> str:
     norm = normalize_lang(lang)
     sym = escape(str(symbol).upper())
     d_str = format_dhaka_date_human(unlock_at, norm)
     ts_str = format_dhaka_timestamp_line(detected_at, norm)
+    listing_block = format_token_listing_block(token, norm, snapshot=snapshot) if token is not None else ""
     if norm == "bn":
-        return (
-            f"🔓 <b>Unlock রিমাইন্ডার:</b> {sym}-এর পরবর্তী unlock আগামী ২৪ ঘণ্টার মধ্যে ({d_str})\n"
-            f"🕐 {ts_str}"
-        )
-    return (
-        f"🔓 <b>Unlock Reminder:</b> {sym} next unlock is within 24 hours ({d_str})\n"
-        f"🕐 {ts_str}"
-    )
+        lines = [f"🔓 <b>Unlock রিমাইন্ডার:</b> {sym}-এর পরবর্তী unlock আগামী ২৪ ঘণ্টার মধ্যে ({d_str})"]
+    else:
+        lines = [f"🔓 <b>Unlock Reminder:</b> {sym} next unlock is within 24 hours ({d_str})"]
+    if listing_block:
+        lines.append(listing_block)
+    lines.append(f"🕐 {ts_str}")
+    return "\n".join(lines)
 
 
 # ------------------------------------------------------------------
@@ -443,22 +494,61 @@ class AlertsEngine:
             return {"checked": 0, "fired": 0}
 
         list_res = await self.market.get_alpha_token_list(now_utc=now_dt)
-        if not list_res.data:
-            return {"checked": 0, "fired": 0}
+        reg_snap = await self.market.ensure_registry(now_utc=now_dt)
+        tokens_by_id = {str(tk["token_id"]): tk for tk in (list_res.data or [])}
 
-        tokens_by_id = {str(tk["token_id"]): tk for tk in list_res.data}
-        live_alerts: list[tuple[dict[str, Any], dict[str, Any], Decimal]] = []
-        candidate_uids: set[int] = set()
+        # Group enabled alerts by distinct token so 1,000 users watching BTC/PEPE = 1 quote fetch per cycle
+        resolved_by_alert: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        tokens_needing_quote: dict[str, dict[str, Any]] = {}
         for al in alerts:
-            tid = str(al["token_id"])
-            tk = tokens_by_id.get(tid)
+            ident = str(al.get("registry_id") or al.get("token_id") or al.get("symbol") or "").strip()
+            tk = reg_snap.lookup(ident) or tokens_by_id.get(str(al.get("token_id") or ""))
+            if tk is not None:
+                live_alpha = tokens_by_id.get(str(tk.get("token_id") or al.get("token_id") or ""))
+                if live_alpha is not None:
+                    tk = {**tk, **{k: live_alpha[k] for k in ("price", "percent_change_24h", "volume_24h", "liquidity", "offline", "offsell", "price_high_24h", "price_low_24h") if k in live_alpha}}
             if not tk or tk.get("offline") or tk.get("offsell"):
                 continue
+            resolved_by_alert.append((al, tk))
+            rid_k = str(tk.get("registry_id") or tk.get("token_id") or al.get("token_id") or "")
+            p_raw = to_decimal(tk.get("price"))
+            if (p_raw is None or p_raw <= 0) and rid_k not in tokens_needing_quote:
+                tokens_needing_quote[rid_k] = tk
+
+        quote_by_rid: dict[str, tuple[Decimal, str | None]] = {}
+        if tokens_needing_quote:
+            q_sem = asyncio.Semaphore(6)
+
+            async def _fetch_q(rk: str, tk_item: dict[str, Any]) -> tuple[str, Decimal | None, str | None]:
+                async with q_sem:
+                    try:
+                        uq = await asyncio.wait_for(
+                            self.market.get_universal_quote(tk_item, now_utc=now_dt),
+                            timeout=2.0,
+                        )
+                        return rk, to_decimal(uq.get("price")), (str(uq.get("source")) if uq.get("source") else None)
+                    except (asyncio.TimeoutError, Exception):  # noqa: BLE001
+                        return rk, None, None
+
+            q_res = await asyncio.gather(*(_fetch_q(rk, tk_item) for rk, tk_item in tokens_needing_quote.items()))
+            for rk, q_p, q_src in q_res:
+                if q_p is not None and q_p > 0:
+                    quote_by_rid[rk] = (q_p, q_src)
+
+        live_alerts: list[tuple[dict[str, Any], dict[str, Any], Decimal, str | None]] = []
+        candidate_uids: set[int] = set()
+        for al, tk in resolved_by_alert:
+            rid_k = str(tk.get("registry_id") or tk.get("token_id") or al.get("token_id") or "")
             cur_price = to_decimal(tk.get("price"))
+            q_src: str | None = "binance_alpha" if (tk.get("alpha_id") and cur_price is not None and cur_price > 0) else tk.get("source")
+            if cur_price is None or cur_price <= 0:
+                q_hit = quote_by_rid.get(rid_k)
+                if q_hit is not None:
+                    cur_price, q_src = q_hit
             if cur_price is None or cur_price <= 0:
                 continue
             uid = int(al["user_id"])
-            live_alerts.append((al, tk, cur_price))
+            live_alerts.append((al, tk, cur_price, q_src))
             candidate_uids.add(uid)
 
         checked = len(live_alerts)
@@ -471,15 +561,14 @@ class AlertsEngine:
             settings_map = {uid: await self.db.get_user_alert_settings(uid) for uid in candidate_uids}
 
         bulk_checked_updates: list[tuple[str, Decimal]] = []
-        enabled_alerts: list[tuple[dict[str, Any], dict[str, Any], Decimal]] = []
+        enabled_alerts: list[tuple[dict[str, Any], dict[str, Any], Decimal, str | None]] = []
         eligible_uids: set[int] = set()
-        for al, tk, cur_price in live_alerts:
+        for al, tk, cur_price, q_src in live_alerts:
             uid = int(al["user_id"])
             if settings_map.get(uid, {}).get("price_alert_enabled", False):
-                enabled_alerts.append((al, tk, cur_price))
+                enabled_alerts.append((al, tk, cur_price, q_src))
                 eligible_uids.add(uid)
             else:
-                # Keep last_checked_price current while paused by master switch so re-enabling cannot fire backlog crossings.
                 bulk_checked_updates.append((str(al["id"]), cur_price))
 
         if not enabled_alerts:
@@ -494,14 +583,13 @@ class AlertsEngine:
         user_cache, access_cache = await self._batch_access_map(eligible_uids, "alerts_price", now_utc=now_dt)
 
         rearm_updates: list[tuple[str, Decimal]] = []
-        pending_triggers: list[tuple[dict[str, Any], dict[str, Any], Decimal, Decimal, str, bool]] = []
+        pending_triggers: list[tuple[dict[str, Any], dict[str, Any], Decimal, Decimal, str, bool, str | None]] = []
 
-        for idx, (al, tk, cur_price) in enumerate(enabled_alerts):
+        for idx, (al, tk, cur_price, q_src) in enumerate(enabled_alerts):
             if idx > 0 and idx % 500 == 0:
                 await asyncio.sleep(0)
             uid = int(al["user_id"])
             if not access_cache.get(uid, False):
-                # Keep last_checked_price current while locked/expired so renewing cannot fire backlog crossings.
                 bulk_checked_updates.append((str(al["id"]), cur_price))
                 continue
 
@@ -538,7 +626,7 @@ class AlertsEngine:
                 bulk_checked_updates.append((str(al["id"]), cur_price))
                 continue
 
-            pending_triggers.append((al, tk, cur_price, target, direction, repeat_mode))
+            pending_triggers.append((al, tk, cur_price, target, direction, repeat_mode, q_src))
 
         if bulk_checked_updates:
             if hasattr(self.db, "bulk_update_price_alert_checked"):
@@ -554,8 +642,8 @@ class AlertsEngine:
         if pending_triggers:
             sem = asyncio.Semaphore(10)
 
-            async def _send_one(item: tuple[dict[str, Any], dict[str, Any], Decimal, Decimal, str, bool]) -> int:
-                al, tk, cur_price, target, direction, repeat_mode = item
+            async def _send_one(item: tuple[dict[str, Any], dict[str, Any], Decimal, Decimal, str, bool, str | None]) -> int:
+                al, tk, cur_price, target, direction, repeat_mode, q_src = item
                 uid = int(al["user_id"])
                 if not repeat_mode:
                     dkey = f"price:{al['id']}:oneshot"
@@ -572,6 +660,9 @@ class AlertsEngine:
                     one_shot=not repeat_mode,
                     lang=u_lang,
                     detected_at=now_dt,
+                    token=tk,
+                    snapshot=reg_snap,
+                    venue=q_src,
                 )
                 async with sem:
                     delivery = await self._deliver_protected_alert(
@@ -627,74 +718,104 @@ class AlertsEngine:
         else:
             user_settings = {uid: await self.db.get_user_alert_settings(uid) for uid in all_uids}
 
-        active_by_token: dict[str, list[dict[str, Any]]] = {}
+        list_res = await self.market.get_alpha_token_list(now_utc=now_dt)
+        reg_snap = await self.market.ensure_registry(now_utc=now_dt)
+        tokens_by_id = {str(tk["token_id"]): tk for tk in (list_res.data or [])}
+
+        # Expand multi-token watchlists (AUDIT-08) & route distinct tokens once
+        active_by_token: dict[str, tuple[dict[str, Any], list[dict[str, Any]]]] = {}
         active_uids: set[int] = set()
         for al in all_alerts:
             uid = int(al["user_id"])
             if not user_settings.get(uid, {}).get("whale_alert_enabled", False):
                 continue
-            tid = str(al.get("token_id") or "").strip()
-            if not tid:
-                continue
-            active_by_token.setdefault(tid, []).append(al)
-            active_uids.add(uid)
+            watch_items = list(al.get("tokens_json") or [])
+            if not watch_items:
+                watch_items = [{
+                    "token_id": al.get("token_id"),
+                    "registry_id": al.get("registry_id") or al.get("token_id"),
+                    "symbol": al.get("symbol"),
+                }]
+            seen_for_al: set[str] = set()
+            for item in watch_items:
+                ident = str(item.get("registry_id") or item.get("token_id") or item.get("symbol") or "").strip()
+                if not ident:
+                    continue
+                tk = reg_snap.lookup(ident) or tokens_by_id.get(str(item.get("token_id") or ""))
+                if not tk or tk.get("offline") or tk.get("offsell"):
+                    continue
+                dedup_tid = str(tk.get("registry_id") or tk.get("token_id") or ident)
+                if dedup_tid in seen_for_al:
+                    continue
+                seen_for_al.add(dedup_tid)
+                if dedup_tid not in active_by_token:
+                    active_by_token[dedup_tid] = (tk, [al])
+                else:
+                    active_by_token[dedup_tid][1].append(al)
+                active_uids.add(uid)
 
         self.watched_whale_tokens_count = len(active_by_token)
         if not active_by_token:
             return {"tokens_polled": 0, "fired": 0}
 
-        list_res = await self.market.get_alpha_token_list(now_utc=now_dt)
-        tokens_by_id = {str(tk["token_id"]): tk for tk in (list_res.data or [])}
-
         poll_sem = asyncio.Semaphore(4)
 
-        async def _poll_one(tid: str) -> tuple[str, dict[str, Any] | None, Any]:
-            tk = tokens_by_id.get(tid)
-            if not tk or tk.get("offline") or tk.get("offsell"):
-                return tid, None, None
+        async def _poll_one(tid: str, tk: dict[str, Any]) -> tuple[str, dict[str, Any], list[dict[str, Any]], str]:
             from_id = self._last_agg_id_by_token.get(tid)
             async with poll_sem:
                 try:
-                    tr_res = await asyncio.wait_for(
-                        self.market.get_alpha_agg_trades(tk, from_id=from_id, limit=50),
+                    trades, win_venue, _ = await asyncio.wait_for(
+                        self.market.get_routed_trades(tk, from_id=from_id, limit=50, now_utc=now_dt),
                         timeout=4.0,
                     )
                 except asyncio.TimeoutError:
-                    return tid, tk, None
-            return tid, tk, tr_res
+                    return tid, tk, [], "none"
+            return tid, tk, trades, win_venue
 
-        poll_results = await asyncio.gather(*(_poll_one(tid) for tid in active_by_token))
+        poll_results = await asyncio.gather(*(_poll_one(tid, tk) for tid, (tk, _) in active_by_token.items()))
         user_rows, access_map = await self._batch_access_map(active_uids, "alerts_whale", now_utc=now_dt)
 
         polled = 0
         fired = 0
-        for tid, tk, tr_res in poll_results:
-            if tk is None or tr_res is None or not tr_res.ok or not isinstance(tr_res.data, list):
+        for tid, tk, parsed_trades, win_venue in poll_results:
+            if not parsed_trades:
                 continue
             polled += 1
             liq = to_decimal(tk.get("liquidity"))
-            token_alerts = active_by_token[tid]
+            _, token_alerts = active_by_token[tid]
+            parsed_trades.sort(key=lambda t: (int(t.get("ts_ms") or 0), str(t.get("trade_key") or "")))
 
-            parsed_trades = [t for t in (classify_agg_trade(r) for r in tr_res.data if isinstance(r, dict)) if t]
-            parsed_trades.sort(key=lambda t: t["agg_id"])
-            if not parsed_trades:
-                continue
+            # Advance integer watermark where Alpha/Binance Spot provides aggId
+            legacy_ids: list[int] = []
             for tr in parsed_trades:
-                self._last_agg_id_by_token[tid] = max(self._last_agg_id_by_token.get(tid, 0), tr["agg_id"] + 1)
+                lid = tr.get("legacy_agg_id")
+                if lid is not None:
+                    legacy_ids.append(int(lid))
+                    self._last_agg_id_by_token[tid] = max(self._last_agg_id_by_token.get(tid, 0), int(lid) + 1)
 
-            if hasattr(self.db, "mark_whale_trades_seen_batch"):
-                new_agg_ids = await self.db.mark_whale_trades_seen_batch(
-                    tid, [tr["agg_id"] for tr in parsed_trades]
-                )
-            else:
-                new_agg_ids = set()
+            # Deduplicate consistently across Alpha/Spot integer aggIds and universal string trade_keys
+            legacy_tk_id = str(tk.get("token_id") or tid)
+            new_keys: set[str] = set()
+            if legacy_ids and hasattr(self.db, "mark_whale_trades_seen_batch"):
+                new_agg_set = await self.db.mark_whale_trades_seen_batch(legacy_tk_id, legacy_ids)
                 for tr in parsed_trades:
-                    if await self.db.mark_whale_trade_seen(tid, tr["agg_id"]):
-                        new_agg_ids.add(tr["agg_id"])
+                    lid = tr.get("legacy_agg_id")
+                    if lid is not None and int(lid) in new_agg_set:
+                        new_keys.add(str(tr["trade_key"]))
+            if hasattr(self.db, "mark_whale_trade_keys_seen_batch"):
+                string_only_keys = [str(tr["trade_key"]) for tr in parsed_trades if tr.get("legacy_agg_id") is None]
+                if string_only_keys:
+                    new_keys.update(await self.db.mark_whale_trade_keys_seen_batch(tid, string_only_keys))
+                elif not legacy_ids:
+                    new_keys.update(await self.db.mark_whale_trade_keys_seen_batch(tid, [str(tr["trade_key"]) for tr in parsed_trades]))
+            if not new_keys and hasattr(self.db, "mark_whale_trade_seen") and legacy_ids:
+                for tr in parsed_trades:
+                    if tr.get("legacy_agg_id") is not None and await self.db.mark_whale_trade_seen(legacy_tk_id, int(tr["legacy_agg_id"])):
+                        new_keys.add(str(tr["trade_key"]))
 
             for tr in parsed_trades:
-                agg_id = tr["agg_id"]
-                if agg_id not in new_agg_ids:
+                tkey = str(tr["trade_key"])
+                if tkey not in new_keys:
                     continue
 
                 if liq is not None and liq > 0 and tr["value_usd"] > liq * WHALE_LIQUIDITY_SANITY_MULTIPLIER:
@@ -728,7 +849,7 @@ class AlertsEngine:
                     extra_n = int(al.get("pending_count") or 0)
                     u_lang = normalize_lang((user_rows.get(uid) or {}).get("language") or "en")
                     msg_text = render_whale_alert_fired(
-                        symbol=str(al.get("symbol") or tk.get("symbol") or ""),
+                        symbol=str(tk.get("symbol") or al.get("symbol") or ""),
                         side=tr["side"],
                         amount_usd=tr["value_usd"],
                         quantity=tr["quantity"],
@@ -736,14 +857,18 @@ class AlertsEngine:
                         extra_count=extra_n,
                         lang=u_lang,
                         detected_at=now_dt,
+                        token=tk,
+                        snapshot=reg_snap,
+                        venue=win_venue,
                     )
-                    dkey = f"whale:{al['id']}:{agg_id}"
+                    dkey_id = tr["legacy_agg_id"] if tr.get("legacy_agg_id") is not None else tkey
+                    dkey = f"whale:{al['id']}:{dkey_id}"
                     delivery = await self._deliver_protected_alert(
                         user_id=uid,
                         alert_type="whale",
                         dedup_key=dkey,
                         text=msg_text,
-                        payload_summary=f"whale {al.get('symbol')} {tr['side']} {tr['value_usd']}",
+                        payload_summary=f"whale {tk.get('symbol') or al.get('symbol')} {tr['side']} {tr['value_usd']} ({win_venue})",
                     )
                     if delivery == "sent":
                         fired += 1
@@ -772,6 +897,7 @@ class AlertsEngine:
             user_settings = {uid: await self.db.get_user_alert_settings(uid) for uid in all_uids}
 
         list_res = await self.market.get_alpha_token_list(now_utc=now_dt)
+        reg_snap = await self.market.ensure_registry(now_utc=now_dt)
         tokens_by_id = {str(tk["token_id"]): tk for tk in (list_res.data or [])}
 
         candidate_alerts: list[tuple[dict[str, Any], dict[str, Any], int, tuple[str, int]]] = []
@@ -780,15 +906,16 @@ class AlertsEngine:
             uid = int(al["user_id"])
             if not user_settings.get(uid, {}).get("spike_alert_enabled", False):
                 continue
-            tid = str(al.get("token_id") or "").strip()
-            tk = tokens_by_id.get(tid)
+            ident = str(al.get("registry_id") or al.get("token_id") or al.get("symbol") or "").strip()
+            tk = reg_snap.lookup(ident) or tokens_by_id.get(str(al.get("token_id") or ""))
             if not tk or tk.get("offline") or tk.get("offsell"):
                 continue
             last_f = al.get("last_fired_at")
             if isinstance(last_f, datetime) and (now_dt - ensure_utc(last_f)).total_seconds() < SPIKE_COOLDOWN_SECONDS:
                 continue
             win = 15 if int(al.get("window_minutes") or 60) == 15 else 60
-            ek = (tid, win)
+            rk_id = str(tk.get("registry_id") or tk.get("token_id") or ident)
+            ek = (rk_id, win)
             unique_keys[ek] = tk
             candidate_alerts.append((al, tk, win, ek))
 
@@ -796,31 +923,34 @@ class AlertsEngine:
             return {"checked": 0, "fired": 0}
 
         kline_sem = asyncio.Semaphore(4)
-        eval_cache: dict[tuple[str, int], dict[str, Decimal] | None] = {}
+        eval_cache: dict[tuple[str, int], tuple[dict[str, Decimal] | None, str | None]] = {}
 
-        async def _eval_one(ek: tuple[str, int], tk: dict[str, Any]) -> tuple[tuple[str, int], dict[str, Decimal] | None]:
+        async def _eval_one(ek: tuple[str, int], tk: dict[str, Any]) -> tuple[tuple[str, int], dict[str, Decimal] | None, str | None]:
             iv = "15m" if ek[1] == 15 else "1h"
             async with kline_sem:
                 try:
                     kl_res = await asyncio.wait_for(
-                        self.market.get_alpha_klines(tk, iv, limit=24, now_utc=now_dt),
+                        self.market.get_routed_klines(tk, iv, limit=24, now_utc=now_dt),
                         timeout=4.0,
                     )
                 except asyncio.TimeoutError:
-                    return ek, None
-            return ek, evaluate_spike_from_klines(kl_res.data or [])
+                    return ek, None, None
+            src_v = str(kl_res.source or "") or None
+            if kl_res.data and kl_res.data[0].get("venue"):
+                src_v = str(kl_res.data[0]["venue"])
+            return ek, evaluate_spike_from_klines(kl_res.data or []), src_v
 
         eval_results = await asyncio.gather(*(_eval_one(ek, tk) for ek, tk in unique_keys.items()))
-        for ek, met in eval_results:
-            eval_cache[ek] = met
+        for ek, met, src_v in eval_results:
+            eval_cache[ek] = (met, src_v)
 
         checked = 0
-        triggered_alerts: list[tuple[dict[str, Any], dict[str, Any], int, dict[str, Decimal]]] = []
+        triggered_alerts: list[tuple[dict[str, Any], dict[str, Any], int, dict[str, Decimal], str | None]] = []
         triggered_uids: set[int] = set()
         for idx, (al, tk, win, ek) in enumerate(candidate_alerts):
             if idx > 0 and idx % 500 == 0:
                 await asyncio.sleep(0)
-            metrics = eval_cache.get(ek)
+            metrics, src_v = eval_cache.get(ek, (None, None))
             if metrics is None:
                 continue
             checked += 1
@@ -831,6 +961,12 @@ class AlertsEngine:
 
             pct = metrics["pct_change"]
             vol_mult = metrics["vol_multiple"]
+            if (
+                min_mult > Decimal("1")
+                and metrics["median_volume"] < SPIKE_MIN_MEDIAN_DUST_USD
+                and metrics["last_volume"] < Decimal("200")
+            ):
+                continue
 
             dir_ok = (
                 (want_dir == "up" and pct > 0)
@@ -842,7 +978,7 @@ class AlertsEngine:
             if not (dir_ok and pct_ok and vol_ok):
                 continue
 
-            triggered_alerts.append((al, tk, win, metrics))
+            triggered_alerts.append((al, tk, win, metrics, src_v))
             triggered_uids.add(int(al["user_id"]))
 
         if not triggered_alerts:
@@ -851,7 +987,7 @@ class AlertsEngine:
         user_rows, access_map = await self._batch_access_map(triggered_uids, "alerts_spike", now_utc=now_dt)
 
         fired = 0
-        for al, tk, win, metrics in triggered_alerts:
+        for al, tk, win, metrics, src_v in triggered_alerts:
             uid = int(al["user_id"])
             if not access_map.get(uid, False):
                 continue
@@ -867,6 +1003,9 @@ class AlertsEngine:
                 price=metrics["last_price"],
                 lang=u_lang,
                 detected_at=now_dt,
+                token=tk,
+                snapshot=reg_snap,
+                venue=src_v,
             )
             bucket = int(now_dt.timestamp()) // SPIKE_COOLDOWN_SECONDS
             dkey = f"spike:{al['id']}:{bucket}"
@@ -890,6 +1029,7 @@ class AlertsEngine:
         if await self._is_alerts_killed():
             return {"checked": 0, "fired": 0}
         pending = await self.db.list_pending_unlock_reminders()
+        reg_snap = await self.market.ensure_registry(now_utc=now_dt) if pending else None
         fired = 0
         for rem in pending:
             u_at = rem.get("unlock_at")
@@ -903,11 +1043,18 @@ class AlertsEngine:
             if not await self._user_can_receive_alert(uid, "details_unlocks", u_row, now_utc=now_dt):
                 continue
             u_lang = normalize_lang((u_row or {}).get("language") or "en")
+            sym_s = str(rem["symbol"]).strip()
+            tk_u = (
+                reg_snap.lookup(f"spot:{sym_s.upper()}")
+                or next(iter(reg_snap.by_symbol_exact.get(sym_s.lower(), ())), None)
+            ) if reg_snap is not None else None
             msg = render_unlock_reminder_fired(
-                symbol=str(rem["symbol"]),
+                symbol=sym_s,
                 unlock_at=u_at,
                 lang=u_lang,
                 detected_at=now_dt,
+                token=tk_u,
+                snapshot=reg_snap,
             )
             dkey = str(rem.get("dedup_key") or f"unlock:{rem['id']}")
             delivery = await self._deliver_protected_alert(

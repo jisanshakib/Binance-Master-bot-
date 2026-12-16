@@ -599,6 +599,21 @@ def build_application(
             max_instances=1,
             coalesce=True,
         )
+        # Periodic world catalog refresh (CoinGecko list/markets, Binance Spot exchangeInfo, CEX symbol lists)
+        scheduler.add_job(
+            _run_perf_job(
+                "world_catalog_refresh",
+                "World Token Registry Refresh",
+                market_data.refresh_world_catalogs,
+            ),
+            "interval",
+            minutes=60,
+            jitter=30,
+            id="world_catalog_refresh",
+            name="World Token Registry Refresh",
+            max_instances=1,
+            coalesce=True,
+        )
         scheduler.add_job(
             _bounded,
             "interval",
@@ -791,9 +806,17 @@ def build_application(
                 await asyncio.sleep(delay_seconds)
             await lb_checker.run_startup_catchup_probe()
 
-        # Warm Alpha Market L1/L2 cache + token prices immediately on boot (non-blocking)
+        # Warm Alpha Market + Universal Registry L1/L2 cache + token prices immediately on boot (non-blocking)
+        async def _warmup_and_migrate() -> None:
+            await market_data.warmup()
+            if market_data._registry_snapshot is not None and hasattr(db, "migrate_legacy_alert_identities"):
+                try:
+                    await db.migrate_legacy_alert_identities(market_data._registry_snapshot)
+                except Exception as mig_exc:  # noqa: BLE001
+                    logger.debug("Legacy alert identity migration skipped: %s", type(mig_exc).__name__)
+
         app.bot_data["startup_alpha_warmup_task"] = _attach_task_logger(
-            asyncio.create_task(_staggered_startup(0.5, market_data.warmup)),
+            asyncio.create_task(_staggered_startup(0.5, _warmup_and_migrate)),
             "startup_alpha_warmup",
         )
         app.bot_data["startup_price_warmup_task"] = _attach_task_logger(

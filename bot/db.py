@@ -4332,18 +4332,42 @@ class Database:
         target_price: Decimal,
         repeat_mode: bool = False,
         last_checked_price: Decimal | None = None,
+        registry_id: str | None = None,
+        coingecko_id: str | None = None,
+        contract_address: str | None = None,
+        chain_id: str | None = None,
+        alpha_id: str | None = None,
+        spot_base: str | None = None,
+        venue_hint: str | None = None,
     ) -> dict[str, Any]:
         async with self._tx() as conn:
             cur = await conn.execute(
                 """
                 INSERT INTO price_alerts (
                     user_id, token_id, symbol, direction, target_price,
-                    repeat_mode, armed, enabled, last_checked_price
+                    repeat_mode, armed, enabled, last_checked_price,
+                    registry_id, coingecko_id, contract_address, chain_id,
+                    alpha_id, spot_base, venue_hint
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, true, true, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, true, true, %s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING *
                 """,
-                (int(user_id), str(token_id), str(symbol), str(direction), target_price, bool(repeat_mode), last_checked_price),
+                (
+                    int(user_id),
+                    str(token_id),
+                    str(symbol),
+                    str(direction),
+                    target_price,
+                    bool(repeat_mode),
+                    last_checked_price,
+                    registry_id or str(token_id),
+                    coingecko_id,
+                    contract_address,
+                    chain_id,
+                    alpha_id,
+                    spot_base,
+                    venue_hint,
+                ),
             )
             return dict(await cur.fetchone())
 
@@ -4438,15 +4462,58 @@ class Database:
         symbol: str,
         min_amount_usdt: Decimal,
         side: str = "both",
+        registry_id: str | None = None,
+        coingecko_id: str | None = None,
+        contract_address: str | None = None,
+        chain_id: str | None = None,
+        alpha_id: str | None = None,
+        spot_base: str | None = None,
+        venue_hint: str | None = None,
+        tokens_json: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
+        init_tokens = tokens_json if tokens_json is not None else (
+            [
+                {
+                    "token_id": str(token_id),
+                    "registry_id": str(registry_id or token_id),
+                    "symbol": str(symbol),
+                    "coingecko_id": coingecko_id,
+                    "contract_address": contract_address,
+                    "chain_id": chain_id,
+                    "alpha_id": alpha_id,
+                    "spot_base": spot_base,
+                    "venue_hint": venue_hint,
+                }
+            ]
+            if token_id
+            else []
+        )
         async with self._tx() as conn:
             cur = await conn.execute(
                 """
-                INSERT INTO whale_alerts (user_id, token_id, symbol, min_amount_usdt, side, enabled)
-                VALUES (%s, %s, %s, %s, %s, true)
+                INSERT INTO whale_alerts (
+                    user_id, token_id, symbol, min_amount_usdt, side, enabled,
+                    registry_id, coingecko_id, contract_address, chain_id,
+                    alpha_id, spot_base, venue_hint, tokens_json
+                )
+                VALUES (%s, %s, %s, %s, %s, true, %s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING *
                 """,
-                (int(user_id), token_id, str(symbol), min_amount_usdt, str(side)),
+                (
+                    int(user_id),
+                    token_id,
+                    str(symbol),
+                    min_amount_usdt,
+                    str(side),
+                    registry_id or token_id,
+                    coingecko_id,
+                    contract_address,
+                    chain_id,
+                    alpha_id,
+                    spot_base,
+                    venue_hint,
+                    Jsonb(init_tokens),
+                ),
             )
             return dict(await cur.fetchone())
 
@@ -4486,6 +4553,10 @@ class Database:
         enabled: bool | None = None,
         last_fired_at: Any = _UNSET,
         pending_count: int | None = None,
+        token_id: Any = _UNSET,
+        symbol: str | None = None,
+        registry_id: Any = _UNSET,
+        tokens_json: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
         sets: list[str] = []
         params: list[Any] = []
@@ -4504,6 +4575,18 @@ class Database:
         if pending_count is not None:
             sets.append("pending_count = %s")
             params.append(int(pending_count))
+        if token_id is not _UNSET:
+            sets.append("token_id = %s")
+            params.append(token_id)
+        if symbol is not None:
+            sets.append("symbol = %s")
+            params.append(str(symbol))
+        if registry_id is not _UNSET:
+            sets.append("registry_id = %s")
+            params.append(registry_id)
+        if tokens_json is not None:
+            sets.append("tokens_json = %s")
+            params.append(Jsonb(tokens_json))
         if not sets:
             return await self.get_whale_alert(alert_id)
         params.append(_to_uuid_str(alert_id))
@@ -4562,6 +4645,100 @@ class Database:
                 (tids, ids),
             )
             return {int(r["aggregate_trade_id"]) for r in await cur.fetchall()}
+
+    async def mark_whale_trade_keys_seen_batch(
+        self, token_key: str, trade_keys: list[str]
+    ) -> set[str]:
+        """Batch-insert string whale trade keys (supporting CEX strings & DEX txHashes)."""
+        keys = sorted({str(x).strip() for x in trade_keys if str(x).strip()})
+        if not keys:
+            return set()
+        tks = [str(token_key)] * len(keys)
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                """
+                INSERT INTO whale_seen_trade_keys (token_key, trade_key, seen_at)
+                SELECT t, k, now() FROM UNNEST(%s::text[], %s::text[]) AS x(t, k)
+                ON CONFLICT (token_key, trade_key) DO NOTHING
+                RETURNING trade_key
+                """,
+                (tks, keys),
+            )
+            return {str(r["trade_key"]) for r in await cur.fetchall()}
+
+    async def save_market_snapshot(
+        self,
+        snapshot_key: str,
+        payload_json: Any,
+        *,
+        item_count: int = 0,
+        fetched_at: datetime | None = None,
+    ) -> None:
+        ts = fetched_at or datetime.now(timezone.utc)
+        async with self._tx() as conn:
+            await conn.execute(
+                """
+                INSERT INTO market_snapshot_cache (snapshot_key, payload_json, item_count, fetched_at, updated_at)
+                VALUES (%s, %s, %s, %s, now())
+                ON CONFLICT (snapshot_key) DO UPDATE SET
+                    payload_json = EXCLUDED.payload_json,
+                    item_count = EXCLUDED.item_count,
+                    fetched_at = EXCLUDED.fetched_at,
+                    updated_at = now()
+                """,
+                (str(snapshot_key), Jsonb(payload_json), int(item_count), ts),
+            )
+
+    async def load_market_snapshot(self, snapshot_key: str) -> dict[str, Any] | None:
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                "SELECT snapshot_key, payload_json, item_count, fetched_at FROM market_snapshot_cache WHERE snapshot_key = %s",
+                (str(snapshot_key),),
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def migrate_legacy_alert_identities(self, registry_snapshot: Any) -> int:
+        """Idempotently backfill registry_id/coingecko_id/contract/alpha_id/spot_base on legacy alerts."""
+        if registry_snapshot is None:
+            return 0
+        updated = 0
+        async with self._tx() as conn:
+            for tbl in ("price_alerts", "whale_alerts", "spike_alerts"):
+                cur = await conn.execute(
+                    f"SELECT id, token_id, symbol, registry_id FROM {tbl} WHERE registry_id IS NULL OR registry_id = ''"
+                )
+                rows = [dict(r) for r in await cur.fetchall()]
+                if not rows:
+                    continue
+                for r in rows:
+                    tid = str(r.get("token_id") or "").strip()
+                    tk = registry_snapshot.lookup(tid) if tid else None
+                    if tk is None:
+                        continue
+                    await conn.execute(
+                        f"""
+                        UPDATE {tbl}
+                        SET registry_id = COALESCE(NULLIF(registry_id, ''), %s),
+                            coingecko_id = COALESCE(coingecko_id, %s),
+                            contract_address = COALESCE(contract_address, %s),
+                            chain_id = COALESCE(chain_id, %s),
+                            alpha_id = COALESCE(alpha_id, %s),
+                            spot_base = COALESCE(spot_base, %s)
+                        WHERE id = %s::uuid
+                        """,
+                        (
+                            str(tk.get("registry_id") or tid),
+                            tk.get("coingecko_id"),
+                            tk.get("contract_address"),
+                            tk.get("chain_id"),
+                            tk.get("alpha_id"),
+                            tk.get("spot_base"),
+                            str(r["id"]),
+                        ),
+                    )
+                    updated += 1
+        return updated
 
     async def get_users_map(self, user_ids: Iterable[int]) -> dict[int, dict[str, Any]]:
         uids = sorted({int(x) for x in user_ids})
@@ -4642,15 +4819,24 @@ class Database:
         window_minutes: int = 60,
         min_volume_multiple: Decimal = Decimal("1"),
         direction: str = "both",
+        registry_id: str | None = None,
+        coingecko_id: str | None = None,
+        contract_address: str | None = None,
+        chain_id: str | None = None,
+        alpha_id: str | None = None,
+        spot_base: str | None = None,
+        venue_hint: str | None = None,
     ) -> dict[str, Any]:
         async with self._tx() as conn:
             cur = await conn.execute(
                 """
                 INSERT INTO spike_alerts (
                     user_id, token_id, symbol, min_percent, window_minutes,
-                    min_volume_multiple, direction, enabled
+                    min_volume_multiple, direction, enabled,
+                    registry_id, coingecko_id, contract_address, chain_id,
+                    alpha_id, spot_base, venue_hint
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, true)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, true, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING *
                 """,
                 (
@@ -4661,6 +4847,13 @@ class Database:
                     int(window_minutes),
                     min_volume_multiple,
                     str(direction),
+                    registry_id or token_id,
+                    coingecko_id,
+                    contract_address,
+                    chain_id,
+                    alpha_id,
+                    spot_base,
+                    venue_hint,
                 ),
             )
             return dict(await cur.fetchone())
@@ -4862,15 +5055,20 @@ class Database:
         ends_at: datetime | None = None,
         published: bool = False,
         created_by: int | None = None,
+        registry_id: str | None = None,
+        coingecko_id: str | None = None,
+        contract_address: str | None = None,
+        chain_id: str | None = None,
     ) -> dict[str, Any]:
         async with self._tx() as conn:
             cur = await conn.execute(
                 """
                 INSERT INTO details_curated (
                     kind, symbol, token_name, title_bn, title_en, body_json,
-                    source_url, starts_at, ends_at, published, created_by, updated_by
+                    source_url, starts_at, ends_at, published, created_by, updated_by,
+                    registry_id, coingecko_id, contract_address, chain_id
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING *
                 """,
                 (
@@ -4886,6 +5084,10 @@ class Database:
                     bool(published),
                     created_by,
                     created_by,
+                    registry_id,
+                    coingecko_id,
+                    contract_address,
+                    chain_id,
                 ),
             )
             return dict(await cur.fetchone())
@@ -4952,6 +5154,7 @@ class Database:
         *,
         kind: str | None = None,
         symbol: str | None = None,
+        registry_id: str | None = None,
         published_only: bool = True,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
@@ -4960,6 +5163,9 @@ class Database:
         if kind:
             parts.append("kind = %s")
             params.append(str(kind))
+        if registry_id:
+            parts.append("registry_id = %s")
+            params.append(str(registry_id).strip())
         if symbol:
             parts.append("lower(symbol) = %s")
             params.append(str(symbol).strip().lower())

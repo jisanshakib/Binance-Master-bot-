@@ -52,10 +52,15 @@ from bot.services.market_data import (
     format_dhaka_hour_label,
     format_percent_signed,
     format_token_price,
-    resolve_picker_support_class,
     to_decimal,
 )
 from bot.services.prices import is_stablecoin_token
+from bot.services.registry import (
+    VENUE_DISPLAY_LABELS,
+    format_listing_lines,
+    format_token_listing_block,
+    resolve_token_listing_states,
+)
 from bot.services.subscription import is_feature_free_in_flags, mark_locked_label
 from bot.ui import make_unique_button_labels, show_screen
 
@@ -263,15 +268,23 @@ def _token_btn_label(tk: dict[str, Any], duplicate_syms: set[str] | frozenset[st
     name = str(tk.get("name") or "").strip()
     chain = str(tk.get("chain_name") or "").strip()
     off = " [OFF]" if (tk.get("offline") or tk.get("offsell")) else ""
-    is_spot = bool(tk.get("is_spot_only"))
+    is_spot = bool(tk.get("spot_listed") is True and tk.get("is_spot_only"))
+    rk = tk.get("market_cap_rank")
+    if sym in duplicate_syms:
+        if is_spot:
+            return f"{sym} · {name or 'Spot'} (Spot){off}"[:42]
+        if name and name.upper() != sym and chain:
+            return f"{sym} · {name} ({chain}){off}"[:42]
+        if chain:
+            return f"{sym} ({chain}){off}"[:42]
+        if rk:
+            return f"{sym} · {name or sym} (#{rk}){off}"[:42]
+        if name and name.upper() != sym:
+            return f"{sym} · {name}{off}"[:42]
     if is_spot:
-        if sym in duplicate_syms:
-            return f"{sym} (Spot)"[:42]
         if name and name.upper() != sym:
             return f"{sym} · {name}"[:42]
-        return sym[:42]
-    if sym in duplicate_syms and chain:
-        return f"{sym} ({chain}){off}"[:42]
+        return f"{sym} (Spot)"[:42] if chain == "Spot" else sym[:42]
     if chain:
         return f"{sym} ({chain}){off}"[:42]
     if name and name.upper() != sym:
@@ -302,34 +315,36 @@ def _duplicate_symbols(tokens: list[dict[str, Any]] | tuple[dict[str, Any], ...]
     return {s for s, n in counts.items() if n > 1}
 
 
-def _render_not_supported_text(lang: str, symbol: str) -> str:
-    return t(lang, "search_not_supported_here", sym=escape(str(symbol or "").upper()))
+def _token_identity_kwargs(tk: dict[str, Any] | None) -> dict[str, Any]:
+    if not tk:
+        return {}
+    venue_list = tk.get("trade_venues") or tk.get("candle_venues") or tk.get("price_venues") or ()
+    return {
+        "registry_id": str(tk.get("registry_id") or tk.get("token_id") or "") or None,
+        "coingecko_id": str(tk.get("coingecko_id") or "") or None,
+        "contract_address": str(tk.get("contract_address") or "") or None,
+        "chain_id": str(tk.get("chain_id") or "") or None,
+        "alpha_id": str(tk.get("alpha_id") or "") or None,
+        "spot_base": str(tk.get("spot_base") or "") or None,
+        "venue_hint": str(venue_list[0]) if venue_list else (str(tk.get("source") or "") or None),
+    }
 
 
-async def _send_not_supported_here(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-    *,
-    feature: str,
-    symbol: str,
-    lang: str,
-) -> None:
-    again_lbl = t(lang, "btn_search_again")
-    back_lbl = t(lang, "common_back")
-    home_lbl = t(lang, "common_home")
-    await show_screen(
-        update,
-        context,
-        screen="tad_search_results",
-        text=_render_not_supported_text(lang, symbol),
-        rows=[[again_lbl], [back_lbl, home_lbl]],
-        button_map={
-            again_lbl: {"action": "tad_search_start", "return_to": feature},
-            back_lbl: {"action": _feature_back_action(feature)},
-            home_lbl: {"action": "main_menu"},
-        },
-        lang=lang,
-    )
+def _listing_summary_line(tk: dict[str, Any] | None, lang: str, *, md: MarketDataService | None = None) -> str:
+    snap = getattr(md, "_registry_snapshot", None) if md is not None else None
+    a_s, s_s = resolve_token_listing_states(tk, snapshot=snap)
+    lines = format_listing_lines(a_s, s_s, lang)
+    return " · ".join(lines)
+
+
+def _listing_block(tk: dict[str, Any] | None, lang: str, *, md: MarketDataService | None = None) -> str:
+    snap = getattr(md, "_registry_snapshot", None) if md is not None else None
+    return format_token_listing_block(tk, lang, snapshot=snap)
+
+
+def _venue_display(venue: str | None) -> str:
+    v = str(venue or "").strip()
+    return VENUE_DISPLAY_LABELS.get(v, v) if v else ""
 
 
 # =====================================================================
@@ -475,6 +490,8 @@ async def show_details_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 # SHARED TOKEN PICKER (S3) & SEARCH (S4 / S5)
 # =====================================================================
 def _feature_back_action(feature: str) -> str:
+    if feature.startswith("whale_add_token:"):
+        return "tad_whale_list"
     if feature.startswith("alerts_"):
         return "tad_alerts_menu"
     if feature.startswith("details_"):
@@ -490,7 +507,8 @@ async def show_token_picker(
     page: int = 0,
 ) -> None:
     lang, role, _, _ = await _get_lang_and_lock_flags(update, context)
-    if not await check_premium_access_or_prompt(update, context, feature, role=role):
+    gate_feat = "alerts_whale" if feature.startswith("whale_add_token:") else feature
+    if not await check_premium_access_or_prompt(update, context, gate_feat, role=role):
         return
 
     md = _get_market(context)
@@ -502,7 +520,7 @@ async def show_token_picker(
     if _abort_if_superseded():
         return
     dups = _duplicate_symbols(default_tokens)
-    items = [(_token_btn_label(tk, dups), str(tk["token_id"])) for tk in default_tokens]
+    items = [(_token_btn_label(tk, dups), str(tk.get("registry_id") or tk["token_id"])) for tk in default_tokens]
     unique_items = make_unique_button_labels(items)
 
     rows: list[list[str]] = []
@@ -539,14 +557,11 @@ async def show_token_picker(
     bmap[back_lbl] = {"action": _feature_back_action(feature)}
     bmap[home_lbl] = {"action": "main_menu"}
 
-    s_class = resolve_picker_support_class(feature)
-    prompt_key = "token_pick_prompt_alpha" if s_class.startswith("class_b") else "token_pick_prompt"
-
     await show_screen(
         update,
         context,
         screen="tad_token_pick",
-        text=t(lang, prompt_key),
+        text=t(lang, "token_pick_prompt"),
         rows=rows,
         button_map=bmap,
         lang=lang,
@@ -558,7 +573,7 @@ async def show_search_prompt(
     update: Update, context: ContextTypes.DEFAULT_TYPE, *, return_to: str = "tools_price"
 ) -> None:
     lang, role, _, _ = await _get_lang_and_lock_flags(update, context)
-    gate_feat = "tools_search" if return_to == "tools_price" else return_to
+    gate_feat = "tools_search" if return_to == "tools_price" else ("alerts_whale" if return_to.startswith("whale_add_token:") else return_to)
     if not await check_premium_access_or_prompt(update, context, gate_feat, role=role):
         return
     cancel_lbl = t(lang, "common_cancel")
@@ -619,20 +634,10 @@ async def handle_search_query(
     back_lbl = t(lang, "common_back")
     home_lbl = t(lang, "common_home")
 
-    if outcome.kind == "not_supported_here":
-        await _send_not_supported_here(
-            update,
-            context,
-            feature=return_to,
-            symbol=str(outcome.not_supported_symbol or q),
-            lang=lang,
-        )
-        return
-
     if outcome.kind == "suggestions" and outcome.suggestions:
         sugg = list(outcome.suggestions[:5])
         dups = _duplicate_symbols(sugg)
-        items = [(_suggestion_btn_label(tk, dups), str(tk["token_id"])) for tk in sugg]
+        items = [(_suggestion_btn_label(tk, dups), str(tk.get("registry_id") or tk["token_id"])) for tk in sugg]
         unique_items = make_unique_button_labels(items)
         rows: list[list[str]] = []
         bmap: dict[str, dict[str, Any]] = {}
@@ -675,7 +680,7 @@ async def handle_search_query(
     if outcome.kind != "exact_list" or not outcome.matches:
         defs = list(outcome.defaults[:8])
         dups = _duplicate_symbols(defs)
-        items = [(_token_btn_label(tk, dups), str(tk["token_id"])) for tk in defs]
+        items = [(_token_btn_label(tk, dups), str(tk.get("registry_id") or tk["token_id"])) for tk in defs]
         unique_items = make_unique_button_labels(items)
         rows = []
         bmap = {}
@@ -710,7 +715,7 @@ async def handle_search_query(
 
     matches = list(outcome.matches)
     dups = _duplicate_symbols(matches)
-    items = [(_token_btn_label(tk, dups), str(tk["token_id"])) for tk in matches]
+    items = [(_token_btn_label(tk, dups), str(tk.get("registry_id") or tk["token_id"])) for tk in matches]
     unique_items = make_unique_button_labels(items)
     rows = []
     bmap = {}
@@ -730,11 +735,19 @@ async def handle_search_query(
     bmap[back_lbl] = {"action": _feature_back_action(return_to)}
     bmap[home_lbl] = {"action": "main_menu"}
 
+    res_lines = [t(lang, "search_results_header", n=len(matches)), ""]
+    for idx_m, m_tk in enumerate(matches[:6], 1):
+        m_sym = escape(str(m_tk.get("symbol") or "").upper())
+        m_name = escape(str(m_tk.get("name") or m_sym))
+        m_chain = f" ({escape(str(m_tk['chain_name']))})" if m_tk.get("chain_name") else ""
+        res_lines.append(f"{idx_m}. <b>{m_sym}</b> · {m_name}{m_chain}")
+        res_lines.append(f"   {_listing_summary_line(m_tk, lang, md=md)}")
+
     await show_screen(
         update,
         context,
         screen="tad_search_results",
-        text=t(lang, "search_results_header", n=len(matches)),
+        text="\n".join(res_lines),
         rows=rows,
         button_map=bmap,
         lang=lang,
@@ -750,33 +763,38 @@ async def handle_search_wider(
     coins = await md.search_coingecko_wider(query)
     again_lbl = t(lang, "btn_search_again")
     back_lbl = t(lang, "common_back")
+    rows: list[list[str]] = []
+    bmap: dict[str, dict[str, Any]] = {}
     if not coins:
         txt = (
             t(lang, "search_not_found", query=escape(query))
             if md.cg_pool.has_any_key
             else (
-                "ℹ️ CoinGecko API এখনো কনফিগার করা হয়নি। Binance Alpha-তে খুঁজে দেখুন।"
+                "ℹ️ এই মুহূর্তে CoinGecko সার্চ উপলব্ধ নয়। কয়েনটির contract address পাঠিয়ে আবার খুঁজতে পারেন।"
                 if lang == "bn"
-                else "ℹ️ CoinGecko wider search is not configured yet. Try Binance Alpha search."
+                else "ℹ️ CoinGecko wider search is temporarily unavailable. You can paste a contract address to search."
             )
         )
     else:
         lines = [t(lang, "search_results_header", n=len(coins)), ""]
         for i, c in enumerate(coins, 1):
             lines.append(f"{i}. <b>{escape(c['symbol'])}</b> ({escape(c['name'])})")
+            reg_c = md._registry_snapshot.lookup(f"cg:{c['id']}") if md._registry_snapshot else None
+            if reg_c:
+                lines.append(f"   {_listing_summary_line(reg_c, lang, md=md)}")
         lines.append("")
         lines.append(t(lang, "coingecko_attr"))
         txt = "\n".join(lines)
+    rows.append([again_lbl, back_lbl])
+    bmap[again_lbl] = {"action": "tad_search_start", "return_to": return_to}
+    bmap[back_lbl] = {"action": _feature_back_action(return_to)}
     await show_screen(
         update,
         context,
         screen="tad_search_results",
         text=txt,
-        rows=[[again_lbl, back_lbl]],
-        button_map={
-            again_lbl: {"action": "tad_search_start", "return_to": return_to},
-            back_lbl: {"action": _feature_back_action(return_to)},
-        },
+        rows=rows,
+        button_map=bmap,
         lang=lang,
     )
 
@@ -790,63 +808,87 @@ def render_price_card_text(
     fetched_at: datetime,
     *,
     spot_price: Decimal | None = None,
+    quote: dict[str, Any] | None = None,
+    snapshot: Any | None = None,
 ) -> str:
     norm = normalize_lang(lang)
     sym = escape(str(token.get("symbol") or "").upper())
     name = escape(str(token.get("name") or sym))
-    price_s = format_token_price(token.get("price"))
-    pct_s = format_percent_signed(token.get("percent_change_24h"))
-    hi_s = format_token_price(token.get("price_high_24h"))
-    lo_s = format_token_price(token.get("price_low_24h"))
-    vol_s = format_compact_usd(token.get("volume_24h"))
-    mcap_s = format_compact_usd(token.get("market_cap"))
-    liq_s = format_compact_usd(token.get("liquidity"))
-    as_of = format_dhaka_as_of(fetched_at, norm)
+    q = quote or {}
+    raw_price = q.get("price") if q.get("price") is not None else token.get("price")
+    raw_pct = q.get("percent_change_24h") if q.get("percent_change_24h") is not None else token.get("percent_change_24h")
+    raw_hi = q.get("price_high_24h") if q.get("price_high_24h") is not None else token.get("price_high_24h")
+    raw_lo = q.get("price_low_24h") if q.get("price_low_24h") is not None else token.get("price_low_24h")
+    raw_vol = q.get("volume_24h") if q.get("volume_24h") is not None else token.get("volume_24h")
+    raw_mcap = q.get("market_cap") if q.get("market_cap") is not None else token.get("market_cap")
+    raw_liq = q.get("liquidity") if q.get("liquidity") is not None else token.get("liquidity")
+    eff_spot = spot_price if spot_price is not None else q.get("spot_price")
 
-    lines = [f"💲 <b>{sym}</b> ({name})"]
+    price_s = format_token_price(raw_price)
+    pct_s = format_percent_signed(raw_pct)
+    hi_s = format_token_price(raw_hi)
+    lo_s = format_token_price(raw_lo)
+    vol_s = format_compact_usd(raw_vol)
+    mcap_s = format_compact_usd(raw_mcap)
+    liq_s = format_compact_usd(raw_liq)
+    as_of = format_dhaka_as_of(q.get("fetched_at") or fetched_at, norm)
+    listing_block = format_token_listing_block(token, norm, snapshot=snapshot)
+
+    lines = [f"💲 <b>{sym}</b> ({name})", listing_block]
     if token.get("offline") or token.get("offsell"):
         lines.append(t(norm, "token_offline_badge"))
-    if token.get("is_spot_only"):
-        if spot_price is not None:
-            lines.append(
-                f"Spot দাম: <b>{format_token_price(spot_price)}</b>"
-                if norm == "bn"
-                else f"Spot price: <b>{format_token_price(spot_price)}</b>"
-            )
-        else:
-            lines.append(format_price_unavailable_line(sym, norm))
+
+    is_alpha = bool(token.get("alpha_id")) or token.get("alpha_listed") is True
+    is_spot = token.get("spot_listed") is True
+    src_lbl = _venue_display(str(q.get("source") or token.get("source") or ""))
+
+    if raw_price is None and eff_spot is None:
+        lines.append(format_price_unavailable_line(sym, norm))
         lines.append(as_of)
         return "\n".join(lines)
+
     if norm == "bn":
-        lines.append(f"Alpha দাম: <b>{price_s}</b>  ({pct_s} ২৪ ঘণ্টায়)")
-        if spot_price is not None:
-            lines.append(f"Spot দাম: <b>{format_token_price(spot_price)}</b>")
+        if is_alpha and raw_price is not None:
+            lines.append(f"Alpha দাম: <b>{price_s}</b>  ({pct_s} ২৪ ঘণ্টায়)")
+            if eff_spot is not None:
+                lines.append(f"Spot দাম: <b>{format_token_price(eff_spot)}</b>")
+        elif is_spot and (eff_spot is not None or raw_price is not None):
+            sp_val = eff_spot if eff_spot is not None else raw_price
+            lines.append(f"Spot দাম: <b>{format_token_price(sp_val)}</b>  ({pct_s} ২৪ ঘণ্টায়)")
+        else:
+            src_tag = f" ({escape(src_lbl)})" if src_lbl else ""
+            lines.append(f"দাম{src_tag}: <b>{price_s}</b>  ({pct_s} ২৪ ঘণ্টায়)")
         if hi_s != "—" or lo_s != "—":
             lines.append(f"২৪ ঘণ্টা সর্বোচ্চ: {hi_s} · সর্বনিম্ন: {lo_s}")
         if vol_s != "—":
             lines.append(f"২৪ ঘণ্টা volume: {vol_s}")
-        cap_parts = []
-        if mcap_s != "—":
-            cap_parts.append(f"Market cap: {mcap_s}")
-        if liq_s != "—":
-            cap_parts.append(f"Liquidity: {liq_s}")
-        if cap_parts:
-            lines.append(" · ".join(cap_parts))
     else:
-        lines.append(f"Alpha price: <b>{price_s}</b> ({pct_s} in 24h)")
-        if spot_price is not None:
-            lines.append(f"Spot price: <b>{format_token_price(spot_price)}</b>")
+        if is_alpha and raw_price is not None:
+            lines.append(f"Alpha price: <b>{price_s}</b> ({pct_s} in 24h)")
+            if eff_spot is not None:
+                lines.append(f"Spot price: <b>{format_token_price(eff_spot)}</b>")
+        elif is_spot and (eff_spot is not None or raw_price is not None):
+            sp_val = eff_spot if eff_spot is not None else raw_price
+            lines.append(f"Spot price: <b>{format_token_price(sp_val)}</b> ({pct_s} in 24h)")
+        else:
+            src_tag = f" ({escape(src_lbl)})" if src_lbl else ""
+            lines.append(f"Price{src_tag}: <b>{price_s}</b> ({pct_s} in 24h)")
         if hi_s != "—" or lo_s != "—":
             lines.append(f"24h high: {hi_s} · low: {lo_s}")
         if vol_s != "—":
             lines.append(f"24h volume: {vol_s}")
-        cap_parts = []
-        if mcap_s != "—":
-            cap_parts.append(f"Market cap: {mcap_s}")
-        if liq_s != "—":
-            cap_parts.append(f"Liquidity: {liq_s}")
-        if cap_parts:
-            lines.append(" · ".join(cap_parts))
+
+    cap_parts: list[str] = []
+    if mcap_s != "—":
+        cap_parts.append(f"Market cap: {mcap_s}")
+    if liq_s != "—":
+        cap_parts.append(f"Liquidity: {liq_s}")
+    if cap_parts:
+        lines.append(" · ".join(cap_parts))
+    if src_lbl and (is_alpha or is_spot) and norm == "en":
+        lines.append(f"Source: {escape(src_lbl)}")
+    elif src_lbl and (is_alpha or is_spot):
+        lines.append(f"উৎস: {escape(src_lbl)}")
     lines.append(as_of)
     return "\n".join(lines)
 
@@ -878,35 +920,37 @@ async def show_price_card(
         )
         return
 
-    spot_p = await md.get_spot_price_if_available(str(tk.get("symbol") or ""))
-    text = render_price_card_text(tk, lang, fetched_at, spot_price=spot_p)
+    quote = await md.get_universal_quote(tk)
+    if _abort_if_superseded():
+        return
+    text = render_price_card_text(
+        tk,
+        lang,
+        fetched_at,
+        spot_price=quote.get("spot_price"),
+        quote=quote,
+        snapshot=md._registry_snapshot,
+    )
 
+    eff_tid = str(tk.get("registry_id") or tk.get("token_id") or token_id)
     b_chart = _maybe_lock(t(lang, "tools_chart"), "tools_chart", nonprem, flags)
     b_info = _maybe_lock(t(lang, "tools_info"), "tools_info", nonprem, flags)
     b_alert = _maybe_lock(t(lang, "set_price_alert"), "alerts_price", nonprem, flags)
     b_ref = t(lang, "common_refresh")
     b_back = t(lang, "common_back")
 
-    if tk.get("is_spot_only"):
-        rows = [[b_info, b_ref], [b_back]]
-        bmap = {
-            b_info: {"action": "tad_info_card", "token_id": token_id},
-            b_ref: {"action": "tad_price_card", "token_id": token_id},
-            b_back: {"action": "tad_tools_menu"},
-        }
-    else:
-        rows = [
-            [b_chart, b_info],
-            [b_alert, b_ref],
-            [b_back],
-        ]
-        bmap = {
-            b_chart: {"action": "tad_chart_view", "token_id": token_id, "interval": "1h"},
-            b_info: {"action": "tad_info_card", "token_id": token_id},
-            b_alert: {"action": "tad_price_alert_dir", "token_id": token_id},
-            b_ref: {"action": "tad_price_card", "token_id": token_id},
-            b_back: {"action": "tad_tools_menu"},
-        }
+    rows = [
+        [b_chart, b_info],
+        [b_alert, b_ref],
+        [b_back],
+    ]
+    bmap = {
+        b_chart: {"action": "tad_chart_view", "token_id": eff_tid, "interval": "1h"},
+        b_info: {"action": "tad_info_card", "token_id": eff_tid},
+        b_alert: {"action": "tad_price_alert_dir", "token_id": eff_tid},
+        b_ref: {"action": "tad_price_card", "token_id": eff_tid},
+        b_back: {"action": "tad_tools_menu"},
+    }
     await show_screen(
         update,
         context,
@@ -915,7 +959,7 @@ async def show_price_card(
         rows=rows,
         button_map=bmap,
         lang=lang,
-        state_json={"token_id": token_id},
+        state_json={"token_id": eff_tid},
     )
 
 
@@ -940,15 +984,7 @@ async def show_chart_view(
     if tk is None:
         await show_tools_menu(update, context)
         return
-    if tk.get("is_spot_only") or not tk.get("alpha_id"):
-        await _send_not_supported_here(
-            update,
-            context,
-            feature="tools_chart",
-            symbol=str(tk.get("symbol") or ""),
-            lang=lang,
-        )
-        return
+    eff_tid = str(tk.get("registry_id") or tk.get("token_id") or token_id)
     if not sent_cold_action and md.is_klines_cold(tk, iv, limit=96 if iv in ("15m", "1h") else 90):
         await _send_cold_chat_action(update, context, ChatAction.UPLOAD_PHOTO)
 
@@ -962,29 +998,39 @@ async def show_chart_view(
     b_back = t(lang, "common_back")
 
     if not png_bytes or not klines:
+        caps = md.get_token_capabilities(tk)
+        listing_block = _listing_block(tk, lang, md=md)
+        if not caps["has_klines"]:
+            msg_txt = f"{t(lang, 'chart_unavailable_token', symbol=sym)}\n{listing_block}"
+        else:
+            msg_txt = f"{t(lang, 'chart_empty', symbol=sym, interval=iv)}\n{listing_block}"
         await show_screen(
             update,
             context,
             screen="tad_chart_view",
-            text=t(lang, "chart_empty", symbol=sym, interval=iv),
+            text=msg_txt,
             rows=[[b_price, b_info], [b_back]],
             button_map={
-                b_price: {"action": "tad_price_card", "token_id": token_id},
-                b_info: {"action": "tad_info_card", "token_id": token_id},
+                b_price: {"action": "tad_price_card", "token_id": eff_tid},
+                b_info: {"action": "tad_info_card", "token_id": eff_tid},
                 b_back: {"action": "tad_tools_menu"},
             },
             lang=lang,
-            state_json={"token_id": token_id, "interval": iv},
+            state_json={"token_id": eff_tid, "interval": iv},
         )
         return
 
     last_p = format_token_price(klines[-1]["close"])
     pct_s = format_percent_signed(tk.get("percent_change_24h"))
     as_of = format_dhaka_as_of(fetched_at, lang)
+    venue_lbl = _venue_display(str(klines[-1].get("venue") or tk.get("source") or ""))
+    listing_block = _listing_block(tk, lang, md=md)
     if lang == "bn":
-        caption = f"📈 <b>{sym}</b> · {iv} chart\nশেষ দাম: <b>{last_p}</b> ({pct_s} ২৪ ঘণ্টায়)\n{as_of}"
+        src_line = f"\nউৎস: {escape(venue_lbl)}" if venue_lbl else ""
+        caption = f"📈 <b>{sym}</b> · {iv} chart\n{listing_block}\nশেষ দাম: <b>{last_p}</b> ({pct_s} ২৪ ঘণ্টায়){src_line}\n{as_of}"
     else:
-        caption = f"📈 <b>{sym}</b> · {iv} chart\nLast price: <b>{last_p}</b> ({pct_s} in 24h)\n{as_of}"
+        src_line = f"\nSource: {escape(venue_lbl)}" if venue_lbl else ""
+        caption = f"📈 <b>{sym}</b> · {iv} chart\n{listing_block}\nLast price: <b>{last_p}</b> ({pct_s} in 24h){src_line}\n{as_of}"
 
     rows = [
         ["15m", "1h", "4h", "1d"],
@@ -992,13 +1038,13 @@ async def show_chart_view(
         [b_alert, b_back],
     ]
     bmap = {
-        "15m": {"action": "tad_chart_view", "token_id": token_id, "interval": "15m"},
-        "1h": {"action": "tad_chart_view", "token_id": token_id, "interval": "1h"},
-        "4h": {"action": "tad_chart_view", "token_id": token_id, "interval": "4h"},
-        "1d": {"action": "tad_chart_view", "token_id": token_id, "interval": "1d"},
-        b_price: {"action": "tad_price_card", "token_id": token_id},
-        b_info: {"action": "tad_info_card", "token_id": token_id},
-        b_alert: {"action": "tad_price_alert_dir", "token_id": token_id},
+        "15m": {"action": "tad_chart_view", "token_id": eff_tid, "interval": "15m"},
+        "1h": {"action": "tad_chart_view", "token_id": eff_tid, "interval": "1h"},
+        "4h": {"action": "tad_chart_view", "token_id": eff_tid, "interval": "4h"},
+        "1d": {"action": "tad_chart_view", "token_id": eff_tid, "interval": "1d"},
+        b_price: {"action": "tad_price_card", "token_id": eff_tid},
+        b_info: {"action": "tad_info_card", "token_id": eff_tid},
+        b_alert: {"action": "tad_price_alert_dir", "token_id": eff_tid},
         b_back: {"action": "tad_tools_menu"},
     }
     await show_screen(
@@ -1009,9 +1055,9 @@ async def show_chart_view(
         rows=rows,
         button_map=bmap,
         lang=lang,
-        state_json={"token_id": token_id, "interval": iv},
+        state_json={"token_id": eff_tid, "interval": iv},
         photo_bytes=png_bytes,
-        photo_file_id_key=("chart", str(token_id), iv, int(klines[-1]["open_time_ms"])),
+        photo_file_id_key=("chart", eff_tid, iv, int(klines[-1]["open_time_ms"])),
     )
 
 
@@ -1019,7 +1065,12 @@ async def show_chart_view(
 # 7.3 HOURLY VOLUME (S8)
 # =====================================================================
 def render_hourly_volume_caption(
-    token: dict[str, Any], metrics: dict[str, Any], lang: str, fetched_at: datetime
+    token: dict[str, Any],
+    metrics: dict[str, Any],
+    lang: str,
+    fetched_at: datetime,
+    *,
+    snapshot: Any | None = None,
 ) -> str:
     norm = normalize_lang(lang)
     sym = escape(str(token["symbol"]).upper())
@@ -1028,11 +1079,16 @@ def render_hourly_volume_caption(
     cur_inc = metrics.get("current_incomplete")
     mult = metrics.get("multiple")
     complete_cnt = int(metrics.get("complete_count") or 0)
+    venue_lbl = _venue_display(str(metrics.get("venue") or ""))
+    listing_block = format_token_listing_block(token, norm, snapshot=snapshot)
 
     lines = [
-        f"🕐 <b>{sym}</b> ঘণ্টা অনুযায়ী volume (শেষ ২৪ ঘণ্টা)"
-        if norm == "bn"
-        else f"🕐 <b>{sym}</b> hourly volume (last 24 hours)"
+        (
+            f"🕐 <b>{sym}</b> ঘণ্টা অনুযায়ী volume (শেষ ২৪ ঘণ্টা)"
+            if norm == "bn"
+            else f"🕐 <b>{sym}</b> hourly volume (last 24 hours)"
+        ),
+        listing_block,
     ]
     if busiest:
         h_lbl = format_dhaka_hour_label(busiest["open_time_dt"], norm)
@@ -1060,6 +1116,8 @@ def render_hourly_volume_caption(
         lines.append(t(norm, "hourly_short_history"))
     if metrics.get("unit_adjusted"):
         lines.append(t(norm, "hourly_unit_note"))
+    if venue_lbl:
+        lines.append(f"উৎস: {escape(venue_lbl)}" if norm == "bn" else f"Source: {escape(venue_lbl)}")
     lines.append(format_dhaka_as_of(fetched_at, norm))
     return "\n".join(lines)
 
@@ -1081,15 +1139,7 @@ async def show_hourly_view(
     if tk is None:
         await show_tools_menu(update, context)
         return
-    if tk.get("is_spot_only") or not tk.get("alpha_id"):
-        await _send_not_supported_here(
-            update,
-            context,
-            feature="tools_hourly",
-            symbol=str(tk.get("symbol") or ""),
-            lang=lang,
-        )
-        return
+    eff_tid = str(tk.get("registry_id") or tk.get("token_id") or token_id)
     if not sent_cold_action and md.is_klines_cold(tk, "1h", limit=25):
         await _send_cold_chat_action(update, context, ChatAction.UPLOAD_PHOTO)
     png_bytes, metrics, fetched_at, _ = await md.get_hourly_volume_package(tk)
@@ -1101,30 +1151,34 @@ async def show_hourly_view(
     b_back = t(lang, "common_back")
 
     if not png_bytes:
+        caps = md.get_token_capabilities(tk)
+        sym = escape(str(tk["symbol"]).upper())
+        listing_block = _listing_block(tk, lang, md=md)
+        err_msg = t(lang, "hourly_unavailable_token", symbol=sym) if not caps["has_klines"] else t(lang, "data_load_failed")
         await show_screen(
             update,
             context,
             screen="tad_hourly_view",
-            text=t(lang, "data_load_failed"),
+            text=f"{err_msg}\n{listing_block}",
             rows=[[b_price, b_back]],
             button_map={
-                b_price: {"action": "tad_price_card", "token_id": token_id},
+                b_price: {"action": "tad_price_card", "token_id": eff_tid},
                 b_back: {"action": "tad_tools_menu"},
             },
             lang=lang,
         )
         return
 
-    caption = render_hourly_volume_caption(tk, metrics, lang, fetched_at)
+    caption = render_hourly_volume_caption(tk, metrics, lang, fetched_at, snapshot=md._registry_snapshot)
     rows = [[b_chart, b_price], [b_spike, b_back]]
     bmap = {
-        b_chart: {"action": "tad_chart_view", "token_id": token_id, "interval": "1h"},
-        b_price: {"action": "tad_price_card", "token_id": token_id},
-        b_spike: {"action": "tad_spike_pct_start", "token_id": token_id},
+        b_chart: {"action": "tad_chart_view", "token_id": eff_tid, "interval": "1h"},
+        b_price: {"action": "tad_price_card", "token_id": eff_tid},
+        b_spike: {"action": "tad_spike_pct_start", "token_id": eff_tid},
         b_back: {"action": "tad_tools_menu"},
     }
     bars = metrics.get("bars") or []
-    fid_key = ("hourly", str(token_id), "1h", int(bars[-1]["open_time_ms"])) if bars else None
+    fid_key = ("hourly", eff_tid, "1h", int(bars[-1]["open_time_ms"])) if bars else None
     await show_screen(
         update,
         context,
@@ -1133,7 +1187,7 @@ async def show_hourly_view(
         rows=rows,
         button_map=bmap,
         lang=lang,
-        state_json={"token_id": token_id},
+        state_json={"token_id": eff_tid},
         photo_bytes=png_bytes,
         photo_file_id_key=fid_key,
     )
@@ -1147,16 +1201,31 @@ def render_info_card_text(
     lang: str,
     *,
     cg_detail: dict[str, Any] | None = None,
+    quote: dict[str, Any] | None = None,
+    snapshot: Any | None = None,
 ) -> str:
     norm = normalize_lang(lang)
     sym = escape(str(token.get("symbol") or "").upper())
     name = escape(str(token.get("name") or sym))
     chain = escape(str(token.get("chain_name") or token.get("chain_id") or "—"))
     contract = str(token.get("contract_address") or "").strip()
+    listing_block = format_token_listing_block(token, norm, snapshot=snapshot)
+    q = quote or {}
 
-    lines = [f"ℹ️ <b>{sym}</b> ({name})", f"Chain: {chain}"]
+    lines = [f"ℹ️ <b>{sym}</b> ({name})", listing_block, f"Chain: {chain}"]
     if token.get("offline") or token.get("offsell"):
         lines.append(t(norm, "token_offline_badge"))
+
+    live_p = q.get("price") if q.get("price") is not None else token.get("price")
+    live_pct = q.get("percent_change_24h") if q.get("percent_change_24h") is not None else token.get("percent_change_24h")
+    if live_p is not None:
+        pct_s = format_percent_signed(live_pct)
+        lines.append(
+            f"দাম: <b>{format_token_price(live_p)}</b> ({pct_s} ২৪ ঘণ্টায়)"
+            if norm == "bn"
+            else f"Price: <b>{format_token_price(live_p)}</b> ({pct_s} in 24h)"
+        )
+
     if contract:
         lines.append(f"Contract:\n<code>{escape(contract)}</code>")
 
@@ -1182,15 +1251,18 @@ def render_info_card_text(
     hl_parts: list[str] = []
     if token.get("holders") is not None and int(token["holders"]) > 0:
         hl_parts.append(f"Holders: {int(token['holders']):,}")
-    liq_s = format_compact_usd(token.get("liquidity"))
+    vol_s = format_compact_usd(q.get("volume_24h") if q.get("volume_24h") is not None else token.get("volume_24h"))
+    if vol_s != "—":
+        hl_parts.append(f"24h Vol: {vol_s}")
+    liq_s = format_compact_usd(q.get("liquidity") if q.get("liquidity") is not None else token.get("liquidity"))
     if liq_s != "—":
         hl_parts.append(f"Liquidity: {liq_s}")
     if hl_parts:
         lines.append(" · ".join(hl_parts))
 
     cap_parts: list[str] = []
-    mcap_s = format_compact_usd(token.get("market_cap"))
-    fdv_s = format_compact_usd(token.get("fdv"))
+    mcap_s = format_compact_usd(q.get("market_cap") if q.get("market_cap") is not None else token.get("market_cap"))
+    fdv_s = format_compact_usd(q.get("fdv") if q.get("fdv") is not None else token.get("fdv"))
     if mcap_s != "—":
         cap_parts.append(f"Market cap: {mcap_s}")
     if fdv_s != "—":
@@ -1232,30 +1304,31 @@ async def show_info_card(
     if tk is None:
         await show_tools_menu(update, context)
         return
-    cg_detail = await md.get_verified_coingecko_detail(tk)
+    cg_detail, quote = await asyncio.gather(
+        md.get_verified_coingecko_detail(tk),
+        md.get_universal_quote(tk),
+        return_exceptions=True,
+    )
     if _abort_if_superseded():
         return
-    text = render_info_card_text(tk, lang, cg_detail=cg_detail)
+    eff_cg = cg_detail if isinstance(cg_detail, dict) else None
+    eff_q = quote if isinstance(quote, dict) else None
+    text = render_info_card_text(
+        tk, lang, cg_detail=eff_cg, quote=eff_q, snapshot=md._registry_snapshot
+    )
 
+    eff_tid = str(tk.get("registry_id") or tk.get("token_id") or token_id)
     b_price = _maybe_lock(t(lang, "tools_price"), "tools_price", nonprem, flags)
     b_chart = _maybe_lock(t(lang, "tools_chart"), "tools_chart", nonprem, flags)
     b_proj = _maybe_lock(t(lang, "details_project"), "details_project", nonprem, flags)
     b_back = t(lang, "common_back")
-    if tk.get("is_spot_only"):
-        rows = [[b_price, b_proj], [b_back]]
-        bmap = {
-            b_price: {"action": "tad_price_card", "token_id": token_id},
-            b_proj: {"action": "tad_project_card", "token_id": token_id},
-            b_back: {"action": "tad_tools_menu"},
-        }
-    else:
-        rows = [[b_price, b_chart], [b_proj, b_back]]
-        bmap = {
-            b_price: {"action": "tad_price_card", "token_id": token_id},
-            b_chart: {"action": "tad_chart_view", "token_id": token_id, "interval": "1h"},
-            b_proj: {"action": "tad_project_card", "token_id": token_id},
-            b_back: {"action": "tad_tools_menu"},
-        }
+    rows = [[b_price, b_chart], [b_proj, b_back]]
+    bmap = {
+        b_price: {"action": "tad_price_card", "token_id": eff_tid},
+        b_chart: {"action": "tad_chart_view", "token_id": eff_tid, "interval": "1h"},
+        b_proj: {"action": "tad_project_card", "token_id": eff_tid},
+        b_back: {"action": "tad_tools_menu"},
+    }
     await show_screen(
         update,
         context,
@@ -1264,7 +1337,7 @@ async def show_info_card(
         rows=rows,
         button_map=bmap,
         lang=lang,
-        state_json={"token_id": token_id},
+        state_json={"token_id": eff_tid},
     )
 
 
@@ -1283,7 +1356,11 @@ async def show_top_losers(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     lines: list[str] = [
-        "🚀 <b>আজকের Top 5 (২৪ ঘণ্টা)</b>" if lang == "bn" else "🚀 <b>Top 5 Gainers (24h)</b>"
+        (
+            "🚀 <b>আজকের Top 5 Gainers (২৪ ঘণ্টা · বিশ্বব্যাপী $5M+ Cap ও Binance Alpha)</b>"
+            if lang == "bn"
+            else "🚀 <b>Top 5 Gainers (24h · Global $5M+ Cap &amp; Binance Alpha)</b>"
+        )
     ]
     if not gainers:
         lines.append("—" if lang == "en" else "এখনো পর্যাপ্ত ডেটা নেই।")
@@ -1294,6 +1371,7 @@ async def show_top_losers(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             f"({format_percent_signed(tk.get('percent_change_24h'))}) · "
             f"Vol {format_compact_usd(tk.get('volume_24h'))}"
         )
+        lines.append(f"   {_listing_summary_line(tk, lang, md=md)}")
 
     lines.append("")
     lines.append(
@@ -1308,26 +1386,28 @@ async def show_top_losers(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             f"({format_percent_signed(tk.get('percent_change_24h'))}) · "
             f"Vol {format_compact_usd(tk.get('volume_24h'))}"
         )
+        lines.append(f"   {_listing_summary_line(tk, lang, md=md)}")
     lines.append("")
     lines.append(format_dhaka_as_of(fetched_at, lang))
 
     listed_tokens: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     for tk in [*gainers, *losers]:
-        tid = str(tk["token_id"])
+        tid = str(tk.get("registry_id") or tk["token_id"])
         if tid not in seen_ids:
             seen_ids.add(tid)
             listed_tokens.append(tk)
 
+    dups = _duplicate_symbols(listed_tokens)
     unique_items = make_unique_button_labels(
-        [(_token_btn_label(tk), str(tk["token_id"])) for tk in listed_tokens]
+        [(_token_btn_label(tk, dups), str(tk.get("registry_id") or tk["token_id"])) for tk in listed_tokens]
     )
     rows: list[list[str]] = []
     bmap: dict[str, dict[str, Any]] = {}
     cur_row: list[str] = []
     for lbl, tid in unique_items:
         cur_row.append(lbl)
-        bmap[lbl] = {"action": "tad_price_card", "token_id": tid}
+        bmap[lbl] = {"action": "tad_info_card", "token_id": tid}
         if len(cur_row) == 2:
             rows.append(cur_row)
             cur_row = []
@@ -1417,36 +1497,45 @@ async def show_price_alert_direction(
     if tk is None:
         await show_price_alert_list(update, context)
         return
-    if tk.get("is_spot_only"):
-        await _send_not_supported_here(
+    caps = md.get_token_capabilities(tk)
+    if not caps["has_price"]:
+        b_back = t(lang, "common_back")
+        await show_screen(
             update,
             context,
-            feature="alerts_price",
-            symbol=str(tk.get("symbol") or ""),
+            screen="tad_price_alert_list",
+            text=f"{t(lang, 'price_alert_no_feed', symbol=escape(str(tk.get('symbol') or '').upper()))}\n{_listing_block(tk, lang, md=md)}",
+            rows=[[b_back]],
+            button_map={b_back: {"action": "tad_price_alert_list"}},
             lang=lang,
         )
         return
+    eff_tid = str(tk.get("registry_id") or tk.get("token_id") or token_id)
+    q = await md.get_universal_quote(tk)
+    cur_p = q.get("price") if q.get("price") is not None else to_decimal(tk.get("price"))
     b_above = t(lang, "price_above")
     b_below = t(lang, "price_below")
     b_cancel = t(lang, "common_cancel")
+    prompt_txt = t(
+        lang,
+        "price_alert_dir_prompt",
+        symbol=escape(str(tk["symbol"]).upper()),
+        current=format_token_price(cur_p),
+    )
+    prompt_txt = f"{prompt_txt}\n{_listing_block(tk, lang, md=md)}"
     await show_screen(
         update,
         context,
         screen="tad_price_alert_direction",
-        text=t(
-            lang,
-            "price_alert_dir_prompt",
-            symbol=escape(str(tk["symbol"]).upper()),
-            current=format_token_price(tk.get("price")),
-        ),
+        text=prompt_txt,
         rows=[[b_above], [b_below], [b_cancel]],
         button_map={
-            b_above: {"action": "tad_price_alert_target_start", "token_id": token_id, "direction": "above"},
-            b_below: {"action": "tad_price_alert_target_start", "token_id": token_id, "direction": "below"},
+            b_above: {"action": "tad_price_alert_target_start", "token_id": eff_tid, "direction": "above"},
+            b_below: {"action": "tad_price_alert_target_start", "token_id": eff_tid, "direction": "below"},
             b_cancel: {"action": "tad_price_alert_list"},
         },
         lang=lang,
-        state_json={"token_id": token_id},
+        state_json={"token_id": eff_tid},
     )
 
 
@@ -1459,10 +1548,12 @@ async def show_price_alert_target_prompt(
     if tk is None:
         await show_price_alert_list(update, context)
         return
-    cur_p = to_decimal(tk.get("price")) or Decimal("1")
+    q = await md.get_universal_quote(tk)
+    cur_p = (q.get("price") if q.get("price") is not None else to_decimal(tk.get("price"))) or Decimal("1")
     ex_p = cur_p * (Decimal("1.10") if direction == "above" else Decimal("0.90"))
     dir_lbl = t(lang, "price_above") if direction == "above" else t(lang, "price_below")
     b_cancel = t(lang, "common_cancel")
+    eff_tid = str(tk.get("registry_id") or tk.get("token_id") or token_id)
     await show_screen(
         update,
         context,
@@ -1478,7 +1569,7 @@ async def show_price_alert_target_prompt(
         rows=[[b_cancel]],
         button_map={b_cancel: {"action": "tad_price_alert_list"}},
         lang=lang,
-        state_json={"token_id": token_id, "direction": direction},
+        state_json={"token_id": eff_tid, "direction": direction},
         ttl_seconds=300,
     )
 
@@ -1495,7 +1586,8 @@ async def handle_price_alert_target_input(
     if tk is None:
         await show_price_alert_list(update, context)
         return
-    cur_p = to_decimal(tk.get("price"))
+    q = await md.get_universal_quote(tk)
+    cur_p = q.get("price") if q.get("price") is not None else to_decimal(tk.get("price"))
     target = _parse_user_decimal(raw)
     if target is None or target <= 0 or (cur_p is not None and target == cur_p):
         b_cancel = t(lang, "common_cancel")
@@ -1520,10 +1612,12 @@ async def handle_price_alert_target_input(
         dist_str = f" ({format_percent_signed(dist)} {'দূরে' if lang == 'bn' else 'away'})"
         already_beyond = (direction == "above" and cur_p >= target) or (direction == "below" and cur_p <= target)
 
+    listing_block = _listing_block(tk, lang, md=md)
     if lang == "bn":
         dir_txt = "উপরে গেলে" if direction == "above" else "নিচে নামলে"
         lines = [
             "🔔 <b>Price Alert সেট হবে:</b>",
+            listing_block,
             f"{sym} এখন {format_token_price(cur_p)}",
             f"দাম {format_token_price(target)}-এর {dir_txt} জানাবো{dist_str}",
             "একবার জানিয়ে alert বন্ধ হয়ে যাবে (অথবা Repeat বেছে নিন)",
@@ -1532,6 +1626,7 @@ async def handle_price_alert_target_input(
         dir_txt = "goes above" if direction == "above" else "falls below"
         lines = [
             "🔔 <b>Price Alert to save:</b>",
+            listing_block,
             f"{sym} is now {format_token_price(cur_p)}",
             f"Alert me when price {dir_txt} {format_token_price(target)}{dist_str}",
             "One-time: alert turns off after firing (or choose Repeat)",
@@ -1540,6 +1635,7 @@ async def handle_price_alert_target_input(
         lines.append("")
         lines.append(t(lang, "price_alert_already_beyond"))
 
+    eff_tid = str(tk.get("registry_id") or tk.get("token_id") or token_id)
     b_save = t(lang, "btn_save")
     b_rep = t(lang, "btn_alert_repeat_yes")
     b_cancel = t(lang, "common_cancel")
@@ -1552,14 +1648,14 @@ async def handle_price_alert_target_input(
         button_map={
             b_save: {
                 "action": "tad_price_alert_save",
-                "token_id": token_id,
+                "token_id": eff_tid,
                 "direction": direction,
                 "target": str(target),
                 "repeat_mode": False,
             },
             b_rep: {
                 "action": "tad_price_alert_save",
-                "token_id": token_id,
+                "token_id": eff_tid,
                 "direction": direction,
                 "target": str(target),
                 "repeat_mode": True,
@@ -1567,7 +1663,7 @@ async def handle_price_alert_target_input(
             b_cancel: {"action": "tad_price_alert_list"},
         },
         lang=lang,
-        state_json={"token_id": token_id, "direction": direction, "target": str(target)},
+        state_json={"token_id": eff_tid, "direction": direction, "target": str(target)},
     )
 
 
@@ -1576,13 +1672,16 @@ async def show_price_alert_detail(
 ) -> None:
     lang, _, _, _ = await _get_lang_and_lock_flags(update, context)
     db = context.bot_data["db"]
+    md = _get_market(context)
     al = await db.get_price_alert(alert_id)
     if not al or int(al["user_id"]) != int(update.effective_user.id):
         await show_price_alert_list(update, context)
         return
+    tk, _, _ = await md.get_token_by_id(str(al.get("registry_id") or al.get("token_id") or al.get("symbol") or ""))
     st_lbl = t(lang, "alert_on") if al["enabled"] else t(lang, "alert_off")
     d_lbl = t(lang, "price_above") if al["direction"] == "above" else t(lang, "price_below")
-    text = f"🔔 <b>{escape(al['symbol'])}</b>\n{d_lbl}: <b>{format_token_price(al['target_price'])}</b>\nStatus: {st_lbl}"
+    listing_block = _listing_block(tk, lang, md=md)
+    text = f"🔔 <b>{escape(al['symbol'])}</b>\n{listing_block}\n{d_lbl}: <b>{format_token_price(al['target_price'])}</b>\nStatus: {st_lbl}"
     b_tog = t(lang, "btn_turn_off") if al["enabled"] else t(lang, "btn_turn_on")
     b_del = t(lang, "alert_delete")
     b_back = t(lang, "common_back")
@@ -1662,15 +1761,21 @@ async def show_whale_amount_prompt(
     lang, _, _, _ = await _get_lang_and_lock_flags(update, context)
     md = _get_market(context)
     tk, _, _ = await md.get_token_by_id(token_id)
-    if tk is not None and (tk.get("is_spot_only") or not tk.get("alpha_id")):
-        await _send_not_supported_here(
-            update,
-            context,
-            feature="alerts_whale",
-            symbol=str(tk.get("symbol") or ""),
-            lang=lang,
-        )
-        return
+    if tk is not None:
+        caps = md.get_token_capabilities(tk)
+        if not caps["has_trades"]:
+            b_back = t(lang, "common_back")
+            await show_screen(
+                update,
+                context,
+                screen="tad_whale_list",
+                text=f"{t(lang, 'whale_no_feed', symbol=escape(str(tk.get('symbol') or '').upper()))}\n{_listing_block(tk, lang, md=md)}",
+                rows=[[b_back]],
+                button_map={b_back: {"action": "tad_whale_list"}},
+                lang=lang,
+            )
+            return
+    eff_tid = str((tk or {}).get("registry_id") or (tk or {}).get("token_id") or token_id)
     sym = escape(str((tk or {}).get("symbol") or "TOKEN").upper())
     b_cancel = t(lang, "common_cancel")
     await show_screen(
@@ -1681,7 +1786,7 @@ async def show_whale_amount_prompt(
         rows=[[b_cancel]],
         button_map={b_cancel: {"action": "tad_whale_list"}},
         lang=lang,
-        state_json={"token_id": token_id, "symbol": sym, "edit_alert_id": edit_alert_id},
+        state_json={"token_id": eff_tid, "symbol": sym, "edit_alert_id": edit_alert_id},
         ttl_seconds=300,
     )
 
@@ -1713,7 +1818,7 @@ async def handle_whale_amount_input(
     if edit_id:
         db = context.bot_data["db"]
         await db.update_whale_alert(edit_id, min_amount_usdt=amt)
-        await show_whale_list(update, context, prefix_note=t(lang, "whale_saved", summary=f"{sym} {format_compact_usd(amt)}+"))
+        await show_whale_detail(update, context, str(edit_id))
         return
 
     b_buy = t(lang, "whale_buy")
@@ -1737,31 +1842,47 @@ async def handle_whale_amount_input(
 
 
 async def show_whale_detail(
-    update: Update, context: ContextTypes.DEFAULT_TYPE, alert_id: str
+    update: Update, context: ContextTypes.DEFAULT_TYPE, alert_id: str, *, prefix_note: str | None = None
 ) -> None:
     lang, _, _, _ = await _get_lang_and_lock_flags(update, context)
     db = context.bot_data["db"]
+    md = _get_market(context)
     al = await db.get_whale_alert(alert_id)
     if not al or int(al["user_id"]) != int(update.effective_user.id):
         await show_whale_list(update, context)
         return
+    tk, _, _ = await md.get_token_by_id(str(al.get("registry_id") or al.get("token_id") or al.get("symbol") or ""))
+    tokens_list = list(al.get("tokens_json") or [])
+    if not tokens_list:
+        tokens_list = [{"token_id": al.get("token_id"), "registry_id": al.get("registry_id") or al.get("token_id"), "symbol": al.get("symbol")}]
+    watched_syms = ", ".join(escape(str(item.get("symbol") or "?").upper()) for item in tokens_list)
+    t_venues = md._candidate_venues_for_token(tk, "trades") if tk else ()
+    feed_lbl = _venue_display(t_venues[0]) if t_venues else (_venue_display(al.get("venue_hint")) or "Public Trade Feed")
+    listing_block = _listing_block(tk, lang, md=md)
     side_lbl = t(lang, f"whale_{al['side']}")
     st_lbl = t(lang, "alert_on") if al["enabled"] else t(lang, "alert_off")
     if lang == "bn":
         text = (
             f"🐋 <b>Whale Alert সেটিংস</b>\n"
-            f"Token: <b>{escape(al['symbol'])}</b>\n"
+            f"Token: <b>{watched_syms}</b>\n"
+            f"{listing_block}\n"
             f"সর্বনিম্ন পরিমাণ: <b>{format_compact_usd(al['min_amount_usdt'])}</b>\n"
-            f"দিক: {side_lbl}\nঅবস্থা: {st_lbl}"
+            f"দিক: {side_lbl} · Feed: {escape(feed_lbl)}\nঅবস্থা: {st_lbl}"
         )
     else:
         text = (
             f"🐋 <b>Whale Alert settings</b>\n"
-            f"Token: <b>{escape(al['symbol'])}</b>\n"
+            f"Token(s): <b>{watched_syms}</b>\n"
+            f"{listing_block}\n"
             f"Minimum amount: <b>{format_compact_usd(al['min_amount_usdt'])}</b>\n"
-            f"Side: {side_lbl}\nStatus: {st_lbl}"
+            f"Side: {side_lbl} · Feed: {escape(feed_lbl)}\nStatus: {st_lbl}"
         )
+    if prefix_note:
+        text = f"{prefix_note}\n\n{text}"
+
     b_amt = t(lang, "btn_edit_amount")
+    b_side = t(lang, "btn_edit_side")
+    b_tokens = t(lang, "btn_edit_tokens")
     b_tog = t(lang, "btn_turn_off") if al["enabled"] else t(lang, "btn_turn_on")
     b_del = t(lang, "alert_delete")
     b_back = t(lang, "common_back")
@@ -1770,13 +1891,97 @@ async def show_whale_detail(
         context,
         screen="tad_whale_detail",
         text=text,
-        rows=[[b_amt, b_tog], [b_del, b_back]],
+        rows=[[b_amt, b_side], [b_tokens, b_tog], [b_del, b_back]],
         button_map={
             b_amt: {"action": "tad_whale_edit_amount", "alert_id": alert_id, "token_id": str(al.get("token_id") or "")},
+            b_side: {"action": "tad_whale_edit_side", "alert_id": alert_id},
+            b_tokens: {"action": "tad_whale_edit_tokens", "alert_id": alert_id},
             b_tog: {"action": "tad_whale_toggle", "alert_id": alert_id},
             b_del: {"action": "tad_alert_delete_confirm", "kind": "whale", "alert_id": alert_id},
             b_back: {"action": "tad_whale_list"},
         },
+        lang=lang,
+    )
+
+
+async def show_whale_edit_side_prompt(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, alert_id: str
+) -> None:
+    lang, _, _, _ = await _get_lang_and_lock_flags(update, context)
+    db = context.bot_data["db"]
+    al = await db.get_whale_alert(alert_id)
+    if not al or int(al["user_id"]) != int(update.effective_user.id):
+        await show_whale_list(update, context)
+        return
+    b_buy = t(lang, "whale_buy")
+    b_sell = t(lang, "whale_sell")
+    b_both = t(lang, "whale_both")
+    b_cancel = t(lang, "common_cancel")
+    await show_screen(
+        update,
+        context,
+        screen="tad_whale_edit_side",
+        text=t(
+            lang,
+            "whale_edit_side_prompt",
+            symbol=escape(al["symbol"]),
+            amount=format_compact_usd(al["min_amount_usdt"]),
+        ),
+        rows=[[b_buy, b_sell], [b_both], [b_cancel]],
+        button_map={
+            b_buy: {"action": "tad_whale_set_side", "alert_id": alert_id, "side": "buy"},
+            b_sell: {"action": "tad_whale_set_side", "alert_id": alert_id, "side": "sell"},
+            b_both: {"action": "tad_whale_set_side", "alert_id": alert_id, "side": "both"},
+            b_cancel: {"action": "tad_whale_detail", "alert_id": alert_id},
+        },
+        lang=lang,
+    )
+
+
+async def show_whale_edit_tokens_menu(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, alert_id: str, *, prefix_note: str | None = None
+) -> None:
+    lang, _, _, _ = await _get_lang_and_lock_flags(update, context)
+    db = context.bot_data["db"]
+    al = await db.get_whale_alert(alert_id)
+    if not al or int(al["user_id"]) != int(update.effective_user.id):
+        await show_whale_list(update, context)
+        return
+    tokens_list = list(al.get("tokens_json") or [])
+    if not tokens_list:
+        tokens_list = [{
+            "token_id": str(al.get("token_id") or ""),
+            "registry_id": str(al.get("registry_id") or al.get("token_id") or ""),
+            "symbol": str(al.get("symbol") or "TOKEN").upper(),
+        }]
+    sym_names = ", ".join(escape(str(item.get("symbol") or "?").upper()) for item in tokens_list)
+    txt = f"{t(lang, 'whale_edit_tokens_prompt', count=len(tokens_list))}\n<b>{sym_names}</b>"
+    if prefix_note:
+        txt = f"{prefix_note}\n\n{txt}"
+
+    rows: list[list[str]] = []
+    bmap: dict[str, dict[str, Any]] = {}
+    b_add = t(lang, "btn_add_token")
+    rows.append([b_add])
+    bmap[b_add] = {"action": "tad_pick_token", "feature": f"whale_add_token:{alert_id}", "page": 0}
+    if len(tokens_list) > 1:
+        rm_items: list[tuple[str, str]] = []
+        for idx, item in enumerate(tokens_list):
+            s_u = str(item.get("symbol") or "?").upper()
+            rm_items.append((f"❌ {s_u}", str(idx)))
+        for lbl, idx_s in make_unique_button_labels(rm_items):
+            rows.append([lbl])
+            bmap[lbl] = {"action": "tad_whale_token_remove", "alert_id": alert_id, "idx": int(idx_s)}
+    b_back = t(lang, "common_back")
+    rows.append([b_back])
+    bmap[b_back] = {"action": "tad_whale_detail", "alert_id": alert_id}
+    await show_screen(
+        update,
+        context,
+        screen="tad_whale_edit_tokens",
+        text=txt,
+        rows=rows,
+        button_map=bmap,
         lang=lang,
     )
 
@@ -1845,15 +2050,21 @@ async def show_spike_pct_prompt(
         return
     md = _get_market(context)
     tk, _, _ = await md.get_token_by_id(token_id)
-    if tk is not None and (tk.get("is_spot_only") or not tk.get("alpha_id")):
-        await _send_not_supported_here(
-            update,
-            context,
-            feature="alerts_spike",
-            symbol=str(tk.get("symbol") or ""),
-            lang=lang,
-        )
-        return
+    if tk is not None:
+        caps = md.get_token_capabilities(tk)
+        if not caps["has_klines"]:
+            b_back = t(lang, "common_back")
+            await show_screen(
+                update,
+                context,
+                screen="tad_spike_list",
+                text=f"{t(lang, 'spike_no_feed', symbol=escape(str(tk.get('symbol') or '').upper()))}\n{_listing_block(tk, lang, md=md)}",
+                rows=[[b_back]],
+                button_map={b_back: {"action": "tad_spike_list"}},
+                lang=lang,
+            )
+            return
+    eff_tid = str((tk or {}).get("registry_id") or (tk or {}).get("token_id") or token_id)
     sym = escape(str((tk or {}).get("symbol") or "TOKEN").upper())
     b_cancel = t(lang, "common_cancel")
     await show_screen(
@@ -1864,7 +2075,7 @@ async def show_spike_pct_prompt(
         rows=[[b_cancel]],
         button_map={b_cancel: {"action": "tad_spike_list"}},
         lang=lang,
-        state_json={"token_id": token_id, "symbol": sym},
+        state_json={"token_id": eff_tid, "symbol": sym},
         ttl_seconds=300,
     )
 
@@ -1957,17 +2168,23 @@ async def show_spike_detail(
 ) -> None:
     lang, _, _, _ = await _get_lang_and_lock_flags(update, context)
     db = context.bot_data["db"]
+    md = _get_market(context)
     al = await db.get_spike_alert(alert_id)
     if not al or int(al["user_id"]) != int(update.effective_user.id):
         await show_spike_list(update, context)
         return
+    tk, _, _ = await md.get_token_by_id(str(al.get("registry_id") or al.get("token_id") or al.get("symbol") or ""))
+    c_venues = md._candidate_venues_for_token(tk, "klines") if tk else ()
+    feed_lbl = _venue_display(c_venues[0]) if c_venues else (_venue_display(al.get("venue_hint")) or "Candle Feed")
+    listing_block = _listing_block(tk, lang, md=md)
     win_s = "15m" if int(al["window_minutes"]) == 15 else "1h"
     dir_lbl = t(lang, f"spike_{al['direction']}")
     st_lbl = t(lang, "alert_on") if al["enabled"] else t(lang, "alert_off")
     text = (
         f"⚡ <b>{escape(al['symbol'])}</b>\n"
+        f"{listing_block}\n"
         f"{al['min_percent']}% / {win_s} / {al['min_volume_multiple']}x · {dir_lbl}\n"
-        f"Status: {st_lbl}"
+        f"Feed: {escape(feed_lbl)} · Status: {st_lbl}"
     )
     b_tog = t(lang, "btn_turn_off") if al["enabled"] else t(lang, "btn_turn_on")
     b_del = t(lang, "alert_delete")
@@ -2015,10 +2232,19 @@ async def show_my_alerts(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         )
         return
 
-    list_res = await md.get_alpha_token_list()
-    tok_map = {str(tk["token_id"]): tk for tk in (list_res.data or [])}
+    reg_snap = await md.ensure_registry()
 
-    async def _pause_reason(feat: str, master_on: bool, item_on: bool, tid: str | None) -> str:
+    async def _resolve_alert_tok(al_row: dict[str, Any]) -> dict[str, Any] | None:
+        ident = str(al_row.get("registry_id") or al_row.get("token_id") or al_row.get("symbol") or "").strip()
+        if not ident:
+            return None
+        found = reg_snap.lookup(ident)
+        if found is not None:
+            return found
+        tk_r, _, _ = await md.get_token_by_id(ident)
+        return tk_r
+
+    async def _pause_reason(feat: str, master_on: bool, item_on: bool, tk: dict[str, Any] | None) -> str:
         if not item_on:
             return "(তুমি বন্ধ করেছো)" if lang == "bn" else "(turned off by you)"
         if not master_on:
@@ -2026,32 +2252,40 @@ async def show_my_alerts(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         if sub_svc is not None and hasattr(sub_svc, "has_feature_access"):
             if not await sub_svc.has_feature_access(uid, feat, role=role):
                 return "(Premium লকড — পজড)" if lang == "bn" else "(Premium locked — paused)"
-        tk = tok_map.get(str(tid or ""))
         if tk and (tk.get("offline") or tk.get("offsell")):
-            return "(token offline)" if lang == "bn" else "(token offline)"
+            return "(token offline)"
         return ""
 
     lines = [f"📋 <b>{t(lang, 'alerts_mine')}</b>", ""]
     items: list[tuple[str, dict[str, Any]]] = []
 
     for al in p_alerts[:8]:
-        pr = await _pause_reason("alerts_price", cfg["price_alert_enabled"], al["enabled"], al.get("token_id"))
+        tk_r = await _resolve_alert_tok(al)
+        pr = await _pause_reason("alerts_price", cfg["price_alert_enabled"], al["enabled"], tk_r)
         st_lbl = f"{t(lang, 'alert_off')} {pr}" if pr else t(lang, "alert_on")
         d_txt = ("উপরে" if lang == "bn" else "above") if al["direction"] == "above" else ("নিচে" if lang == "bn" else "below")
+        list_line = _listing_summary_line(tk_r, lang, md=md)
         lines.append(f"🔔 Price: <b>{escape(al['symbol'])}</b> {d_txt} {format_token_price(al['target_price'])} · {st_lbl}")
+        lines.append(f"   {list_line}")
         items.append((f"🔔 {al['symbol']} {format_token_price(al['target_price'])}", {"action": "tad_price_alert_detail", "alert_id": str(al["id"])}))
 
     for al in w_alerts[:8]:
-        pr = await _pause_reason("alerts_whale", cfg["whale_alert_enabled"], al["enabled"], al.get("token_id"))
+        tk_r = await _resolve_alert_tok(al)
+        pr = await _pause_reason("alerts_whale", cfg["whale_alert_enabled"], al["enabled"], tk_r)
         st_lbl = f"{t(lang, 'alert_off')} {pr}" if pr else t(lang, "alert_on")
+        list_line = _listing_summary_line(tk_r, lang, md=md)
         lines.append(f"🐋 Whale: <b>{escape(al['symbol'])}</b> {format_compact_usd(al['min_amount_usdt'])}+ {al['side']} · {st_lbl}")
+        lines.append(f"   {list_line}")
         items.append((f"🐋 {al['symbol']} {format_compact_usd(al['min_amount_usdt'])}+", {"action": "tad_whale_detail", "alert_id": str(al["id"])}))
 
     for al in s_alerts[:8]:
-        pr = await _pause_reason("alerts_spike", cfg["spike_alert_enabled"], al["enabled"], al.get("token_id"))
+        tk_r = await _resolve_alert_tok(al)
+        pr = await _pause_reason("alerts_spike", cfg["spike_alert_enabled"], al["enabled"], tk_r)
         st_lbl = f"{t(lang, 'alert_off')} {pr}" if pr else t(lang, "alert_on")
         win_s = "15m" if int(al["window_minutes"]) == 15 else "1h"
+        list_line = _listing_summary_line(tk_r, lang, md=md)
         lines.append(f"⚡ Spike: <b>{escape(al['symbol'])}</b> {al['min_percent']}% / {win_s} / {al['min_volume_multiple']}x · {st_lbl}")
+        lines.append(f"   {list_line}")
         items.append((f"⚡ {al['symbol']} {al['min_percent']}%/{win_s}", {"action": "tad_spike_detail", "alert_id": str(al["id"])}))
 
     unique_pairs = make_unique_button_labels([(lbl, str(idx)) for idx, (lbl, _) in enumerate(items)])
@@ -2251,6 +2485,12 @@ async def show_airdrop_detail(
         return
     d_full = format_dhaka_date_human(entry["date"], lang, include_year=True) if isinstance(entry.get("date"), datetime) else "—"
     lines = [f"🪂 <b>{escape(entry['symbol'])} Airdrop</b> · {d_full}"]
+    reg_snap = await md.ensure_registry()
+    tk_air = reg_snap.lookup(f"spot:{entry['symbol']}") or next(
+        iter(reg_snap.by_symbol_exact.get(str(entry["symbol"]).lower(), ())), None
+    )
+    if tk_air is not None:
+        lines.append(_listing_block(tk_air, lang, md=md))
     if entry.get("amount_text"):
         usdt_note = ""
         missing_tok: str | None = None
@@ -2426,6 +2666,12 @@ async def show_upcoming_detail(
         dt_s = "তারিখ এখনো ঘোষণা হয়নি" if lang == "bn" else "Date not announced yet"
         cd_line = ""
     lines = [f"📅 <b>{escape(e['project'])}</b> ({escape(e['symbol'])})", f"Type: {escape(e['item_type'])}", f"Time: {dt_s}"]
+    reg_snap = await md.ensure_registry()
+    tk_upc = reg_snap.lookup(str(e.get("id") or "").removeprefix("tk:")) or next(
+        iter(reg_snap.by_symbol_exact.get(str(e["symbol"]).lower(), ())), None
+    )
+    if tk_upc is not None:
+        lines.append(_listing_block(tk_upc, lang, md=md))
     if cd_line:
         lines.append(cd_line)
     req_txt = e.get("req_bn") if lang == "bn" else e.get("req_en")
@@ -2459,20 +2705,26 @@ async def show_project_card(
         await show_details_menu(update, context)
         return
 
-    cg = await md.get_verified_coingecko_detail(tk)
+    cg, quote = await asyncio.gather(
+        md.get_verified_coingecko_detail(tk),
+        md.get_universal_quote(tk),
+        return_exceptions=True,
+    )
+    eff_cg = cg if isinstance(cg, dict) else None
+    eff_q = quote if isinstance(quote, dict) else {}
     sym = str(tk["symbol"]).upper()
     name = str(tk.get("name") or sym)
-    lines = [f"🧩 <b>{escape(name)}</b> ({escape(sym)})"]
+    lines = [f"🧩 <b>{escape(name)}</b> ({escape(sym)})", _listing_block(tk, lang, md=md)]
 
-    if cg and cg.get("description_en"):
+    if eff_cg and eff_cg.get("description_en"):
         desc_txt, is_en_fallback = await md.get_project_description_for_lang(
-            str(cg["coingecko_id"]), str(cg["description_en"]), lang
+            str(eff_cg["coingecko_id"]), str(eff_cg["description_en"]), lang
         )
         lines.append(escape(desc_txt))
         if is_en_fallback and lang == "bn":
             lines.append("<i>(ইংরেজি মূল বিবরণ দেখানো হয়েছে)</i>")
-        if cg.get("categories"):
-            cat_s = escape(", ".join(cg["categories"]))
+        if eff_cg.get("categories"):
+            cat_s = escape(", ".join(eff_cg["categories"]))
             lines.append(f"বিভাগ: {cat_s}" if lang == "bn" else f"Categories: {cat_s}")
     else:
         lines.append(
@@ -2493,14 +2745,21 @@ async def show_project_card(
             (f"মোট supply: {format_compact_number(tot_s)}" if lang == "bn" else f"Total supply: {format_compact_number(tot_s)}")
             + (f" · Circulating: {format_compact_number(circ_s)}{pct_s}" if circ_s and circ_s > 0 else "")
         )
-    mcap_s = format_compact_usd(tk.get("market_cap"))
-    fdv_s = format_compact_usd(tk.get("fdv"))
+    mcap_s = format_compact_usd(eff_q.get("market_cap") if eff_q.get("market_cap") is not None else tk.get("market_cap"))
+    fdv_s = format_compact_usd(eff_q.get("fdv") if eff_q.get("fdv") is not None else tk.get("fdv"))
     if mcap_s != "—" or fdv_s != "—":
         lines.append(f"Market cap: {mcap_s} · FDV: {fdv_s}")
 
-    # Curated allocation breakdown ONLY when explicitly sourced (Section 7.12)
+    # Curated allocation breakdown ONLY when explicitly sourced (Section 7.12, keyed by registry_id -> symbol)
     if hasattr(db, "list_curated_details"):
-        proj_notes = await db.list_curated_details(kind="project", symbol=sym, published_only=True, limit=1)
+        rid_p = str(tk.get("registry_id") or "")
+        proj_notes = (
+            await db.list_curated_details(kind="project", registry_id=rid_p, published_only=True, limit=1)
+            if rid_p
+            else []
+        )
+        if not proj_notes:
+            proj_notes = await db.list_curated_details(kind="project", symbol=sym, published_only=True, limit=1)
         if proj_notes:
             allocs = (proj_notes[0].get("body_json") or {}).get("allocations") or []
             if allocs:
@@ -2511,18 +2770,19 @@ async def show_project_card(
                 lines.append(f'<a href="{escape(str(proj_notes[0]["source_url"]))}">{"সূত্র" if lang == "bn" else "Source"}</a>')
 
     link_parts: list[str] = []
-    if cg and cg.get("website"):
-        link_parts.append(f'<a href="{escape(cg["website"])}">Website</a>')
-    if cg and cg.get("twitter_url"):
-        link_parts.append(f'<a href="{escape(cg["twitter_url"])}">X</a>')
+    if eff_cg and eff_cg.get("website"):
+        link_parts.append(f'<a href="{escape(eff_cg["website"])}">Website</a>')
+    if eff_cg and eff_cg.get("twitter_url"):
+        link_parts.append(f'<a href="{escape(eff_cg["twitter_url"])}">X</a>')
     exp_u = build_explorer_url(tk.get("chain_name"), tk.get("contract_address"), chain_id=tk.get("chain_id"))
     if exp_u:
         link_parts.append(f'<a href="{escape(exp_u)}">Explorer</a>')
     if link_parts:
         lines.append(" · ".join(link_parts))
-    if cg:
+    if eff_cg:
         lines.append(t(lang, "coingecko_attr"))
 
+    eff_tid = str(tk.get("registry_id") or tk.get("token_id") or token_id)
     b_info = _maybe_lock(t(lang, "tools_info"), "tools_info", nonprem, flags)
     b_price = _maybe_lock(t(lang, "tools_price"), "tools_price", nonprem, flags)
     b_backers = _maybe_lock(t(lang, "details_backers"), "details_backers", nonprem, flags)
@@ -2530,10 +2790,10 @@ async def show_project_card(
     b_back = t(lang, "common_back")
     rows = [[b_info, b_price], [b_backers, b_unlocks], [b_back]]
     bmap = {
-        b_info: {"action": "tad_info_card", "token_id": token_id},
-        b_price: {"action": "tad_price_card", "token_id": token_id},
-        b_backers: {"action": "tad_backers_card", "token_id": token_id},
-        b_unlocks: {"action": "tad_unlocks_card", "token_id": token_id},
+        b_info: {"action": "tad_info_card", "token_id": eff_tid},
+        b_price: {"action": "tad_price_card", "token_id": eff_tid},
+        b_backers: {"action": "tad_backers_card", "token_id": eff_tid},
+        b_unlocks: {"action": "tad_unlocks_card", "token_id": eff_tid},
         b_back: {"action": "tad_details_menu"},
     }
     await show_screen(
@@ -2544,7 +2804,7 @@ async def show_project_card(
         rows=rows,
         button_map=bmap,
         lang=lang,
-        state_json={"token_id": token_id},
+        state_json={"token_id": eff_tid},
     )
 
 
@@ -2562,15 +2822,25 @@ async def show_backers_card(
         return
     sym = str(tk["symbol"]).upper()
     name = str(tk.get("name") or sym)
-    curated = await db.list_curated_details(kind="backers", symbol=sym, published_only=True, limit=1)
+    eff_tid = str(tk.get("registry_id") or tk.get("token_id") or token_id)
+    rid_b = str(tk.get("registry_id") or "")
+    curated = (
+        await db.list_curated_details(kind="backers", registry_id=rid_b, published_only=True, limit=1)
+        if rid_b
+        else []
+    )
+    if not curated:
+        curated = await db.list_curated_details(kind="backers", symbol=sym, published_only=True, limit=1)
+    listing_block = _listing_block(tk, lang, md=md)
 
     if not curated:
         text = (
-            f"🏦 {escape(sym)}-এর backer তথ্য এখনো যাচাই করা সূত্র থেকে পাওয়া যায়নি।\n"
-            "যাচাই ছাড়া আমরা অনুমান করে কিছু দেখাই না।"
-            if lang == "bn"
-            else f"🏦 Verified backer data for {escape(sym)} is not available yet.\n"
-            "We do not guess investor names."
+            f"🏦 <b>{escape(name)}</b> ({escape(sym)})\n{listing_block}\n\n"
+            + (
+                f"{escape(sym)}-এর backer তথ্য এখনো যাচাই করা সূত্র থেকে পাওয়া যায়নি।\nযাচাই ছাড়া আমরা অনুমান করে কিছু দেখাই না।"
+                if lang == "bn"
+                else f"Verified backer data for {escape(sym)} is not available yet.\nWe do not guess investor names."
+            )
         )
     else:
         c = curated[0]
@@ -2588,7 +2858,7 @@ async def show_backers_card(
             if tot_raised
             else f"🏦 <b>{escape(name)}</b>"
         )
-        lines = [head]
+        lines = [head, listing_block]
         for r in rounds[:6]:
             r_amt = format_compact_usd(r.get("amount"))
             lines.append(f"\n<b>{escape(str(r.get('round') or 'Round'))}</b> · {escape(str(r.get('date') or ''))} · {r_amt}")
@@ -2656,17 +2926,26 @@ async def show_unlocks_card(
         return
     sym = str(tk["symbol"]).upper()
     name = str(tk.get("name") or sym)
-    curated = await db.list_curated_details(kind="unlocks", symbol=sym, published_only=True, limit=1)
+    rid_u = str(tk.get("registry_id") or "")
+    curated = (
+        await db.list_curated_details(kind="unlocks", registry_id=rid_u, published_only=True, limit=1)
+        if rid_u
+        else []
+    )
+    if not curated:
+        curated = await db.list_curated_details(kind="unlocks", symbol=sym, published_only=True, limit=1)
+    listing_block = _listing_block(tk, lang, md=md)
 
     next_unlock: dict[str, Any] | None = None
     curated_id: str | None = None
     if not curated:
         text = (
-            f"🔓 {escape(sym)}-এর unlock তথ্য এখনো যাচাই করা সূত্র থেকে পাওয়া যায়নি।\n"
-            "যাচাই ছাড়া আমরা অনুমান করে কিছু দেখাই না।"
-            if lang == "bn"
-            else f"🔓 Verified unlock data for {escape(sym)} is not available yet.\n"
-            "We do not guess unlock schedules."
+            f"🔓 <b>{escape(name)}</b> ({escape(sym)})\n{listing_block}\n\n"
+            + (
+                f"{escape(sym)}-এর unlock তথ্য এখনো যাচাই করা সূত্র থেকে পাওয়া যায়নি।\nযাচাই ছাড়া আমরা অনুমান করে কিছু দেখাই না।"
+                if lang == "bn"
+                else f"Verified unlock data for {escape(sym)} is not available yet.\nWe do not guess unlock schedules."
+            )
         )
     else:
         c = curated[0]
@@ -2674,14 +2953,18 @@ async def show_unlocks_card(
         future = _select_future_unlocks(list((c.get("body_json") or {}).get("unlocks") or []), now_dt)
         if not future:
             text = (
-                f"🔓 {escape(sym)}-এর যাচাই করা তথ্যে আর কোনো আসন্ন unlock নেই।"
-                if lang == "bn"
-                else f"🔓 No upcoming unlock in verified data for {escape(sym)}."
+                f"🔓 <b>{escape(name)}</b> ({escape(sym)})\n{listing_block}\n\n"
+                + (
+                    f"{escape(sym)}-এর যাচাই করা তথ্যে আর কোনো আসন্ন unlock নেই।"
+                    if lang == "bn"
+                    else f"No upcoming unlock in verified data for {escape(sym)}."
+                )
             )
         else:
             next_unlock = future[0]
             amt_tok = to_decimal(next_unlock.get("amount")) or Decimal("0")
-            cur_p = to_decimal(tk.get("price"))
+            uq = await md.get_universal_quote(tk)
+            cur_p = uq.get("price") if uq.get("price") is not None else to_decimal(tk.get("price"))
             if (cur_p is None or cur_p <= 0) and amt_tok > 0 and not is_stablecoin_token(sym):
                 cur_p = await _resolve_token_usd_price(context, md, sym, tk=tk, surface="unlocks")
             circ_s = to_decimal(tk.get("circulating_supply"))
@@ -2693,6 +2976,7 @@ async def show_unlocks_card(
                 est_part = f" (≈ {format_usd_value(est_usd)})"
             lines = [
                 f"🔓 <b>{escape(name)}</b> {'পরের unlock' if lang == 'bn' else 'next unlock'}: <b>{d_str}</b>",
+                listing_block,
                 f"{'পরিমাণ' if lang == 'bn' else 'Amount'}: <b>{format_compact_number(amt_tok)} {escape(sym)}</b>{est_part}",
             ]
             if not est_part and amt_tok > 0 and not is_stablecoin_token(sym):
@@ -2787,6 +3071,54 @@ async def handle_tad_action(
     if act == "tad_open_token_feature":
         feat = str(action_obj.get("feature") or "tools_price")
         tid = str(action_obj.get("token_id") or "")
+        if feat.startswith("whale_add_token:"):
+            aid = feat.split(":", 1)[1]
+            al = await db.get_whale_alert(aid)
+            if not al or int(al["user_id"]) != uid:
+                await show_whale_list(update, context)
+                return
+            md = _get_market(context)
+            tk, _, _ = await md.get_token_by_id(tid)
+            if tk is None:
+                await show_whale_edit_tokens_menu(update, context, aid)
+                return
+            if not md.get_token_capabilities(tk)["has_trades"]:
+                await show_whale_edit_tokens_menu(
+                    update,
+                    context,
+                    aid,
+                    prefix_note=t(lang, "whale_no_feed", symbol=escape(str(tk["symbol"]).upper())),
+                )
+                return
+            eff_tid = str(tk.get("registry_id") or tk.get("token_id") or tid)
+            sym_u = str(tk["symbol"]).upper()
+            tokens_list = list(al.get("tokens_json") or [])
+            if not tokens_list:
+                tokens_list = [{
+                    "token_id": str(al.get("token_id") or ""),
+                    "registry_id": str(al.get("registry_id") or al.get("token_id") or ""),
+                    "symbol": str(al.get("symbol") or "").upper(),
+                }]
+            existing_keys = {str(x.get("registry_id") or x.get("token_id") or "") for x in tokens_list}
+            if eff_tid not in existing_keys:
+                tokens_list.append({
+                    "token_id": eff_tid,
+                    "registry_id": eff_tid,
+                    "symbol": sym_u,
+                    "contract_address": tk.get("contract_address"),
+                    "chain_id": tk.get("chain_id"),
+                    "alpha_id": tk.get("alpha_id"),
+                    "spot_base": tk.get("spot_base"),
+                })
+                await db.update_whale_alert(aid, tokens_json=tokens_list)
+            sym_names = ", ".join(str(x.get("symbol") or "").upper() for x in tokens_list)
+            await show_whale_detail(
+                update,
+                context,
+                aid,
+                prefix_note=f"{t(lang, 'whale_tokens_saved', count=len(tokens_list))}\n{escape(sym_names)}",
+            )
+            return
         if feat == "tools_price":
             await show_price_card(update, context, tid)
         elif feat == "tools_chart":
@@ -2872,7 +3204,8 @@ async def handle_tad_action(
         md = _get_market(context)
         tk, _, _ = await md.get_token_by_id(tid)
         sym = str((tk or {}).get("symbol") or "TOKEN").upper()
-        cur_p = to_decimal((tk or {}).get("price"))
+        uq = await md.get_universal_quote(tk) if tk is not None else {}
+        cur_p = uq.get("price") if uq.get("price") is not None else to_decimal((tk or {}).get("price"))
         await db.upsert_user_alert_settings(uid, price_alert_enabled=True, initialized=True)
         await db.create_price_alert(
             user_id=uid,
@@ -2882,6 +3215,7 @@ async def handle_tad_action(
             target_price=target,
             repeat_mode=rep,
             last_checked_price=cur_p,
+            **_token_identity_kwargs(tk),
         )
         summary = f"{sym} {direction} {format_token_price(target)}"
         await show_price_alert_list(update, context, prefix_note=t(lang, "price_alert_saved", summary=summary))
@@ -2898,9 +3232,10 @@ async def handle_tad_action(
                 md = _get_market(context)
                 cur_p: Decimal | None = None
                 try:
-                    tk, _, _ = await md.get_token_by_id(str(al.get("token_id") or ""))
+                    tk, _, _ = await md.get_token_by_id(str(al.get("registry_id") or al.get("token_id") or ""))
                     if tk is not None:
-                        cur_p = to_decimal(tk.get("price"))
+                        uq = await md.get_universal_quote(tk)
+                        cur_p = uq.get("price") if uq.get("price") is not None else to_decimal(tk.get("price"))
                 except Exception:  # noqa: BLE001
                     cur_p = None
                 if cur_p is not None and cur_p > 0:
@@ -2921,10 +3256,13 @@ async def handle_tad_action(
         amt = Decimal(str(action_obj["amount"]))
         side = str(action_obj["side"])
         side_lbl = t(lang, f"whale_{side}")
+        md = _get_market(context)
+        tk, _, _ = await md.get_token_by_id(tid)
+        listing_block = _listing_block(tk, lang, md=md)
         txt = (
-            f"🐋 <b>Whale Alert সেট হবে:</b>\n{escape(sym)}-এ {format_compact_usd(amt)} বা তার বেশি {side_lbl} হলে জানাবো"
+            f"🐋 <b>Whale Alert সেট হবে:</b>\n{listing_block}\n{escape(sym)}-এ {format_compact_usd(amt)} বা তার বেশি {side_lbl} হলে জানাবো"
             if lang == "bn"
-            else f"🐋 <b>Whale Alert to save:</b>\nAlert me on {format_compact_usd(amt)}+ {side_lbl} in {escape(sym)}"
+            else f"🐋 <b>Whale Alert to save:</b>\n{listing_block}\nAlert me on {format_compact_usd(amt)}+ {side_lbl} in {escape(sym)}"
         )
         b_save = t(lang, "btn_save")
         b_cancel = t(lang, "common_cancel")
@@ -2946,12 +3284,28 @@ async def handle_tad_action(
         amt = Decimal(str(action_obj["amount"]))
         sym = str(action_obj["symbol"]).upper()
         side = str(action_obj["side"])
+        tid = str(action_obj["token_id"])
+        md = _get_market(context)
+        tk, _, _ = await md.get_token_by_id(tid)
+        ident = _token_identity_kwargs(tk)
+        eff_rid = ident.get("registry_id") or tid
+        init_tokens = [{
+            "token_id": tid,
+            "registry_id": eff_rid,
+            "symbol": sym,
+            "contract_address": ident.get("contract_address"),
+            "chain_id": ident.get("chain_id"),
+            "alpha_id": ident.get("alpha_id"),
+            "spot_base": ident.get("spot_base"),
+        }]
         await db.create_whale_alert(
             user_id=uid,
-            token_id=str(action_obj["token_id"]),
+            token_id=tid,
             symbol=sym,
             min_amount_usdt=amt,
             side=side,
+            tokens_json=init_tokens,
+            **ident,
         )
         await show_whale_list(update, context, prefix_note=t(lang, "whale_saved", summary=f"{sym} {format_compact_usd(amt)}+ ({side})"))
         return
@@ -2962,6 +3316,43 @@ async def handle_tad_action(
         await show_whale_amount_prompt(
             update, context, str(action_obj["token_id"]), edit_alert_id=str(action_obj["alert_id"])
         )
+        return
+    if act == "tad_whale_edit_side":
+        await show_whale_edit_side_prompt(update, context, str(action_obj["alert_id"]))
+        return
+    if act == "tad_whale_set_side":
+        aid = str(action_obj["alert_id"])
+        new_side = str(action_obj.get("side") or "both")
+        al = await db.get_whale_alert(aid)
+        if al and int(al["user_id"]) == uid and new_side in ("buy", "sell", "both"):
+            await db.update_whale_alert(aid, side=new_side)
+        await show_whale_detail(
+            update,
+            context,
+            aid,
+            prefix_note=t(lang, "whale_saved", summary=f"{(al or {}).get('symbol', '')} ({t(lang, f'whale_{new_side}')})"),
+        )
+        return
+    if act == "tad_whale_edit_tokens":
+        await show_whale_edit_tokens_menu(update, context, str(action_obj["alert_id"]))
+        return
+    if act == "tad_whale_token_remove":
+        aid = str(action_obj["alert_id"])
+        rm_idx = int(action_obj.get("idx", -1))
+        al = await db.get_whale_alert(aid)
+        if al and int(al["user_id"]) == uid:
+            tokens_list = list(al.get("tokens_json") or [])
+            if len(tokens_list) > 1 and 0 <= rm_idx < len(tokens_list):
+                tokens_list.pop(rm_idx)
+                lead = tokens_list[0]
+                await db.update_whale_alert(
+                    aid,
+                    token_id=str(lead.get("token_id") or al["token_id"]),
+                    symbol=str(lead.get("symbol") or al["symbol"]).upper(),
+                    registry_id=str(lead.get("registry_id") or lead.get("token_id") or al.get("registry_id") or ""),
+                    tokens_json=tokens_list,
+                )
+        await show_whale_edit_tokens_menu(update, context, aid)
         return
     if act == "tad_whale_toggle":
         aid = str(action_obj["alert_id"])
@@ -2999,20 +3390,24 @@ async def handle_tad_action(
         )
         return
     if act == "tad_spike_confirm":
+        tid_s = str(action_obj["token_id"])
         sym = str(action_obj["symbol"]).upper()
         pct = Decimal(str(action_obj["pct"]))
         win = int(action_obj["window"])
         mult = Decimal(str(action_obj["mult"]))
         direction = str(action_obj["direction"])
         win_txt = ("১৫ মিনিটে" if win == 15 else "১ ঘণ্টায়") if lang == "bn" else ("15m" if win == 15 else "1 hour")
+        md = _get_market(context)
+        tk_s, _, _ = await md.get_token_by_id(tid_s)
+        listing_block = _listing_block(tk_s, lang, md=md)
         if lang == "bn":
             d_txt = "বাড়লে" if direction == "up" else ("কমলে" if direction == "down" else "পরিবর্তন হলে")
             vol_line = "শুধু দামের পরিবর্তনে জানাবো" if mult <= 1 else f"এবং volume স্বাভাবিকের {mult} গুণ হলে জানাবো"
-            txt = f"⚡ <b>Spike Alert সেট হবে:</b>\n{escape(sym)} {win_txt} {pct}% বা বেশি {d_txt}\n{vol_line}"
+            txt = f"⚡ <b>Spike Alert সেট হবে:</b>\n{listing_block}\n{escape(sym)} {win_txt} {pct}% বা বেশি {d_txt}\n{vol_line}"
         else:
             d_txt = "rises" if direction == "up" else ("falls" if direction == "down" else "moves")
             vol_line = "price move only (volume multiple off)" if mult <= 1 else f"and volume is {mult}x normal or more"
-            txt = f"⚡ <b>Spike Alert to save:</b>\nAlert me if {escape(sym)} {d_txt} {pct}% or more in {win_txt}\n{vol_line}"
+            txt = f"⚡ <b>Spike Alert to save:</b>\n{listing_block}\nAlert me if {escape(sym)} {d_txt} {pct}% or more in {win_txt}\n{vol_line}"
         b_save = t(lang, "btn_save")
         b_cancel = t(lang, "common_cancel")
         await show_screen(
@@ -3030,14 +3425,18 @@ async def handle_tad_action(
         return
     if act == "tad_spike_save":
         await db.upsert_user_alert_settings(uid, spike_alert_enabled=True, initialized=True)
+        tid_s = str(action_obj["token_id"])
+        md = _get_market(context)
+        tk_s, _, _ = await md.get_token_by_id(tid_s)
         await db.create_spike_alert(
             user_id=uid,
-            token_id=str(action_obj["token_id"]),
+            token_id=tid_s,
             symbol=str(action_obj["symbol"]).upper(),
             min_percent=Decimal(str(action_obj["pct"])),
             window_minutes=int(action_obj["window"]),
             min_volume_multiple=Decimal(str(action_obj["mult"])),
             direction=str(action_obj["direction"]),
+            **_token_identity_kwargs(tk_s),
         )
         await show_spike_list(
             update,
@@ -3189,6 +3588,22 @@ async def show_admin_source_health(update: Update, context: ContextTypes.DEFAULT
         ),
         f"• Unit Discrepancies Flagged: <b>{ba['unit_discrepancies']}</b>",
     ]
+    ur = snap.get("universal_registry") or {}
+    if ur:
+        lines.extend(
+            [
+                "",
+                "<b>Universal Registry (World Catalogs, secret-free):</b>",
+                f"• Registry Total: <b>{ur.get('total_tokens', 0):,}</b> tokens · DEX cache: {ur.get('dex_cached_count', 0)} (hits={ur.get('dex_on_demand_hits', 0)})",
+                f"• Binance Spot Universe: <b>{ur.get('spot_symbol_count', 0):,}</b> bases (age={ur.get('spot_age_s') if ur.get('spot_age_s') is not None else 'n/a'}s)",
+                f"• CoinGecko Catalog: list=<b>{ur.get('cg_coin_list_count', 0):,}</b> (age={ur.get('cg_list_age_s') if ur.get('cg_list_age_s') is not None else 'n/a'}s) · markets={ur.get('cg_markets_count', 0)} (age={ur.get('cg_markets_age_s') if ur.get('cg_markets_age_s') is not None else 'n/a'}s)",
+                f"• Alpha Age: {ur.get('alpha_age_s') if ur.get('alpha_age_s') is not None else 'n/a'}s",
+            ]
+        )
+        v_cnts = ur.get("venue_counts") or {}
+        if v_cnts:
+            v_str = ", ".join(f"{escape(str(k))}={int(v)}" for k, v in sorted(v_cnts.items()))
+            lines.append(f"• CEX Symbol Feeds: {v_str}")
     if hasattr(db, "list_checker_states"):
         try:
             cstates = await db.list_checker_states()
@@ -3572,6 +3987,28 @@ async def handle_admin_curated_text_input(
         await show_admin_curated_list(update, context, kind, prefix_note="❌ Missing required `symbol:` field.")
         return
     src = kv.get("source") or kv.get("source_url") or ""
+    md = context.bot_data.get("market_data")
+    reg_id_match: str | None = None
+    cg_id_match: str | None = None
+    ca_match: str | None = None
+    ch_match: str | None = None
+    match_hint = ""
+    if md is not None and hasattr(md, "search_tokens_unified"):
+        try:
+            outcome = await md.search_tokens_unified(sym, feature=f"details_{kind}")
+            if outcome.kind == "exact_list" and outcome.matches:
+                top_m = outcome.matches[0]
+                reg_id_match = str(top_m.get("registry_id") or "") or None
+                cg_id_match = str(top_m.get("coingecko_id") or "") or None
+                ca_match = str(top_m.get("contract_address") or "") or None
+                ch_match = str(top_m.get("chain_id") or "") or None
+            elif outcome.kind == "suggestions" and outcome.matches:
+                sug_txt = ", ".join(str(m.get("symbol") or "").upper() for m in outcome.matches[:3])
+                match_hint = f"\n⚠️ `{sym}` not exact in world catalog; did you mean: {sug_txt}?"
+            elif outcome.kind == "no_match":
+                match_hint = f"\nℹ️ `{sym}` not found in world catalog yet (kept as draft)."
+        except Exception:  # noqa: BLE001
+            pass
     created = await db.create_curated_detail(
         kind=kind,
         symbol=sym,
@@ -3582,21 +4019,13 @@ async def handle_admin_curated_text_input(
         source_url=src or None,
         published=False,
         created_by=uid,
+        registry_id=reg_id_match,
+        coingecko_id=cg_id_match,
+        contract_address=ca_match,
+        chain_id=ch_match,
     )
     if hasattr(db, "log_audit"):
         await db.log_audit(uid, "curated_detail_create", None, {"curated_id": created["id"], "kind": kind, "symbol": sym})
-    match_hint = ""
-    md = context.bot_data.get("market_data")
-    if md is not None and hasattr(md, "search_tokens_unified"):
-        try:
-            outcome = await md.search_tokens_unified(sym, feature=f"details_{kind}")
-            if outcome.kind == "suggestions" and outcome.matches:
-                sug_txt = ", ".join(str(m.get("symbol") or "").upper() for m in outcome.matches[:3])
-                match_hint = f"\n⚠️ `{sym}` not exact in market catalog; did you mean: {sug_txt}?"
-            elif outcome.kind == "no_match":
-                match_hint = f"\nℹ️ `{sym}` is not currently listed in Alpha/Spot majors catalog (kept as draft)."
-        except Exception:  # noqa: BLE001
-            pass
     await show_admin_curated_list(
         update,
         context,
