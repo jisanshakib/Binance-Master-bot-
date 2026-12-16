@@ -986,8 +986,8 @@ async def test_delay_metrics_timezone_fixture_structured_info_log_and_admin_stat
 ) -> None:
     """Verify 22:59 Dhaka (16:59 UTC) -> 23:02 Dhaka (17:02 UTC) = 180s delay, structured INFO log
     (UTC + Dhaka, zero secrets), legacy LEADERBOARD_POLL_SECONDS warning, and missing columns warning."""
-    assert BOT_VERSION == "2.1.0"
-    assert HealthState().build_payload()["version"] == "2.1.0"
+    assert BOT_VERSION == "2.1.1"
+    assert HealthState().build_payload()["version"] == "2.1.1"
     assert "leaderboard_poll_seconds" not in Settings.model_fields
 
     # Verify load_settings ignores legacy LEADERBOARD_POLL_SECONDS=3600 and records warning value
@@ -1830,8 +1830,8 @@ def _make_spot_event_and_details(
 @pytest.mark.asyncio
 async def test_locked_style_a_usdt_value_bn_en_regular_final_countdown_and_ended_with_bn_translation() -> None:
     """Verify BN & EN fixtures for leaderboard update, final update, countdown, and ended summary — including translated BN rank table!"""
-    assert BOT_VERSION == "2.1.0"
-    assert HealthState().build_payload()["version"] == "2.1.0"
+    assert BOT_VERSION == "2.1.1"
+    assert HealthState().build_payload()["version"] == "2.1.1"
 
     db = InMemoryDatabase()
     cache = BotCache()
@@ -2605,8 +2605,8 @@ async def _5__noop_sleep(_s: float) -> None:
 
 def test_legacy_leaderboard_poll_seconds_3600_cannot_hijack_5min_light_probe_and_version_146() -> None:
     """Legacy LEADERBOARD_POLL_SECONDS=3600 must NOT turn the 5-min light probe into a 60-min probe."""
-    assert BOT_VERSION == "2.1.0"
-    assert HealthState().build_payload()["version"] == "2.1.0"
+    assert BOT_VERSION == "2.1.1"
+    assert HealthState().build_payload()["version"] == "2.1.1"
 
     keys = (
         "BOT_TOKEN",

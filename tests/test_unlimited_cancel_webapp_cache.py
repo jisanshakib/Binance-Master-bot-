@@ -580,7 +580,7 @@ async def test_webapp_strict_no_cache_on_auth_payment_and_admin_endpoints():
 
 
 def test_v207_version_schema_and_ui_artifacts():
-    assert BOT_VERSION == "2.1.0"
+    assert BOT_VERSION == "2.1.1"
     sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
     assert "Schema Version : 2.1.0" in sql[:400]
     assert "cancelled_by" in sql and "cancelled_at" in sql and "cancel_reason" in sql

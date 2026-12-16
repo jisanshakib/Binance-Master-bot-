@@ -18,6 +18,7 @@ from bot.config import BOT_VERSION, SecretRedactingFilter
 from bot.handlers import start as start_handlers
 from bot.handlers import tools_alerts_details as tad
 from bot.i18n import STRINGS, t
+from bot.security import RateLimiter
 from bot.services.alerts_engine import (
     AlertsEngine,
     classify_agg_trade,
@@ -925,7 +926,7 @@ async def test_t14_t15_details_honesty_unlock_math_translation_guard_and_admin_c
 
 @pytest.mark.asyncio
 async def test_t16_t17_t18_version_file_cap_and_5000_alerts_load_sanity():
-    assert BOT_VERSION == "2.1.0"
+    assert BOT_VERSION == "2.1.1"
     sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
     assert "Schema Version : 2.1.0" in sql[:400]
     for tbl in (
@@ -966,3 +967,244 @@ async def test_t16_t17_t18_version_file_cap_and_5000_alerts_load_sanity():
     assert stats["fired"] == 0
     assert md.upstream_calls["alpha_list"] == 1  # ONE shared upstream call for 5,000 alerts!
     assert elapsed < 10.0  # completes in a fraction of the 60s cadence!
+
+
+# =============================================================================
+# v2.1.1 REGRESSION SUITE: REAL OfficialBinanceClient INTERFACE + BACKOFF + A1-A7
+# =============================================================================
+
+
+def _make_strict_official_binance_client(handler_fn) -> tuple[Any, list[str]]:
+    """Construct a REAL OfficialBinanceClient with stubbed httpx transport (zero extra methods!)."""
+    from bot.checkers.http_client import OfficialBinanceClient
+
+    seen_urls: list[str] = []
+    client = OfficialBinanceClient(max_retries=0)
+    assert not hasattr(client, "get"), "OfficialBinanceClient must NOT expose .get()"
+
+    def _transport(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        return handler_fn(request)
+
+    client._client = httpx.AsyncClient(
+        transport=httpx.MockTransport(_transport),
+        follow_redirects=False,
+    )
+    return client, seen_urls
+
+
+@pytest.mark.asyncio
+async def test_v211_real_official_binance_client_interface_conformance_all_endpoints():
+    """Fails with AttributeError on old .get() path; passes once UpstreamHttpClient uses .get_json()."""
+    db = InMemoryDatabase()
+    klines_raw = _fixture_klines(25)
+    tokens_raw = _fixture_alpha_tokens()
+
+    def _binance_handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        if "/all/token/list" in url:
+            return httpx.Response(200, json={"code": "000000", "data": tokens_raw})
+        if "/alpha-trade/ticker" in url:
+            return httpx.Response(
+                200,
+                json={"code": "000000", "data": {"symbol": "ALPHA_1297USDT", "lastPrice": "0.05757", "quoteVolume": "900000000"}},
+            )
+        if "/alpha-trade/klines" in url:
+            return httpx.Response(200, json={"code": "000000", "data": klines_raw})
+        if "/alpha-trade/agg-trades" in url:
+            return httpx.Response(
+                200,
+                json={"code": "000000", "data": [{"a": 701, "p": "0.0573", "q": "500000", "m": False, "T": 1765500000000}]},
+            )
+        return httpx.Response(404, json={})
+
+    real_binance, binance_urls = _make_strict_official_binance_client(_binance_handler)
+
+    cg_urls: list[str] = []
+
+    def _cg_handler(req: httpx.Request) -> httpx.Response:
+        cg_urls.append(str(req.url))
+        assert req.headers.get("x-cg-demo-api-key") == "CG-v211-live-key"
+        url = str(req.url)
+        if "/contract/" in url or "/coins/" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "id": "starnet",
+                    "name": "StarNet",
+                    "description": {"en": "StarNet modular compute token."},
+                    "categories": ["Infrastructure"],
+                    "links": {"homepage": ["https://starnet.example.com"], "twitter_screen_name": "starnet"},
+                },
+            )
+        if "/search" in url:
+            return httpx.Response(200, json={"coins": [{"id": "starnet", "symbol": "STRN", "name": "StarNet"}]})
+        return httpx.Response(404, json={})
+
+    cg_client = httpx.AsyncClient(transport=httpx.MockTransport(_cg_handler), follow_redirects=False)
+
+    md = MarketDataService(
+        db=db,
+        http_client=real_binance,
+        coingecko_keys={1: "CG-v211-live-key"},
+    )
+    try:
+        hot, _, stale = await md.get_hot_tokens(limit=5)
+        assert not stale and len(hot) >= 2
+        strn = next(tk for tk in hot if tk["symbol"] == "STRN")
+
+        tkr = await md.get_alpha_ticker(strn)
+        assert not tkr.stale and tkr.data["lastPrice"] == "0.05757"
+
+        kl = await md.get_alpha_klines(strn, "1h", limit=25)
+        assert not kl.stale and len(kl.data) == 25
+
+        agg = await md.get_alpha_agg_trades(strn, limit=10)
+        assert agg.ok and len(agg.data) == 1
+
+        # CoinGecko MUST NOT route through OfficialBinanceClient (which blocks non-Binance hosts)
+        assert md.cg_pool._http._client is not real_binance
+        md.cg_pool._http._client = cg_client
+        md.cg_pool._http._owns_client = False
+        cg_detail = await md.get_verified_coingecko_detail(strn)
+        assert cg_detail is not None and cg_detail["name"] == "StarNet"
+        cg_hits = await md.search_coingecko_wider("starnet")
+        assert cg_hits and cg_hits[0]["id"] == "starnet"
+
+        assert any("/all/token/list" in u for u in binance_urls)
+        assert any("/alpha-trade/ticker" in u for u in binance_urls)
+        assert any("/alpha-trade/klines" in u for u in binance_urls)
+        assert any("/alpha-trade/agg-trades" in u for u in binance_urls)
+        assert any("api.coingecko.com" in u for u in cg_urls)
+    finally:
+        if hasattr(md, "close"):
+            await md.close()
+        await real_binance.close()
+        await cg_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_v211_all_handler_flows_with_real_official_binance_client_and_418_backoff():
+    """A1-A7: All Tools/Alerts/Details flows work on real OfficialBinanceClient interface & respect 418/429 backoff."""
+    db = InMemoryDatabase()
+    bot = FakeBot()
+    cache = BotCache()
+    await db.upsert_user(USER_EN, "en_user")
+    await db.set_user_language(USER_EN, "en")
+    sub_svc = SubscriptionService(
+        db=db, premium_enabled=False, webapp_url="https://bme.example.com", bot=bot, owner_telegram_id=OWNER_ID
+    )
+
+    klines_raw = _fixture_klines(25)
+    tokens_raw = _fixture_alpha_tokens()
+
+    def _binance_handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        if "/all/token/list" in url:
+            return httpx.Response(200, json={"code": "000000", "data": tokens_raw})
+        if "/alpha-trade/ticker" in url:
+            return httpx.Response(200, json={"code": "000000", "data": {"lastPrice": "0.05757", "quoteVolume": "9000000"}})
+        if "/alpha-trade/klines" in url:
+            return httpx.Response(200, json={"code": "000000", "data": klines_raw})
+        if "/alpha-trade/agg-trades" in url:
+            return httpx.Response(200, json={"code": "000000", "data": []})
+        return httpx.Response(404, json={})
+
+    real_binance, _ = _make_strict_official_binance_client(_binance_handler)
+    md = MarketDataService(db=db, http_client=real_binance, coingecko_keys={})
+    engine = AlertsEngine(db=db, bot=bot, market_data=md, subscription_service=sub_svc, cache=cache)
+    ctx = FakeContext(
+        bot,
+        {
+            "db": db,
+            "cache": cache,
+            "subscription_service": sub_svc,
+            "market_data": md,
+            "alerts_engine": engine,
+        },
+    )
+
+    try:
+        # Helper asserting none of these flows produce the generic global error
+        async def _tap(txt: str) -> dict[str, Any]:
+            r = await tap_button(USER_EN, txt, ctx, username="en_user")
+            assert "temporary problem" not in r["text"].lower()
+            return r
+
+        # A1: Tools > Price -> token picker with hot tokens -> pick STRN -> Price card
+        await start_handlers.start_command(FakeUpdate(USER_EN, username="en_user", text="/menu"), ctx)
+        await _tap("Tools")
+        pick_price = await _tap("💲 Price")
+        btns_p = extract_button_texts(pick_price["reply_markup"])
+        assert any("STRN" in b for b in btns_p)
+        strn_btn = next(b for b in btns_p if "STRN" in b)
+        p_card = await _tap(strn_btn)
+        assert "Alpha price:" in p_card["text"]
+
+        # A2: Chart, Hourly Volume, Info, Top/Losers
+        r_chart = await _tap("📈 Chart")
+        assert r_chart.get("photo") and "1h chart" in r_chart["text"]
+        await _tap("💲 Price")
+        await _tap("ℹ️ Info")
+        await _tap("⬅️ Back")
+        await _tap("🕐 Hourly Volume")
+        await _tap(strn_btn)
+        await _tap("⬅️ Back")
+        top_r = await _tap("🚀 Top/Losers")
+        assert "Top 5 Gainers" in top_r["text"]
+
+        # A3: Tools > Search -> type "BNB" (honest not-found) and "STRN" (found)
+        await _tap("⬅️ Back")
+        await _tap("🔍 Search")
+        r_bnb = await _tap("BNB")
+        assert "no matching token found" in r_bnb["text"].lower() or "Found" in r_bnb["text"]
+        await _tap("🔍 Search again")
+        r_strn_s = await _tap("STRN")
+        assert "Found" in r_strn_s["text"]
+
+        # A4: Alerts > Price / Whale / Spike -> New Alert pickers
+        await _tap("⬅️ Back")
+        await _tap("⬅️ Back")
+        await _tap("Alerts")
+        for alert_btn in ("🔔 Price Alert", "🐋 Whale Alert", "⚡ Spike Alert"):
+            await _tap(alert_btn)
+            r_new = await _tap("➕ New Alert")
+            assert any("STRN" in b for b in extract_button_texts(r_new["reply_markup"]))
+            await _tap("⬅️ Back")
+
+        # A5: Details > Upcoming, Project, Backers, Unlocks
+        await _tap("⬅️ Back")
+        await _tap("Details")
+        up_r = await _tap("📅 Upcoming")
+        assert "Upcoming" in up_r["text"] or "not announced" in up_r["text"].lower() or "অপেক্ষ" in up_r["text"] or "নেই" in up_r["text"] or "No upcoming" in up_r["text"]
+        await _tap("⬅️ Back")
+        for det_btn in ("🧩 Project", "🏦 Backers", "🔓 Unlocks"):
+            r_det_pick = await _tap(det_btn)
+            r_det_card = await _tap(next(b for b in extract_button_texts(r_det_pick["reply_markup"]) if "STRN" in b))
+            assert "STRN" in r_det_card["text"]
+            await _tap("⬅️ Back")
+
+        # A7: HTTP 418 rate-limit backoff via real OfficialBinanceClient serves stale cache honestly without hitting network twice!
+        calls_418 = 0
+
+        def _418_handler(_req: httpx.Request) -> httpx.Response:
+            nonlocal calls_418
+            calls_418 += 1
+            return httpx.Response(418, headers={"Retry-After": "120"}, json={})
+
+        await real_binance.close()
+        real_binance._client = httpx.AsyncClient(transport=httpx.MockTransport(_418_handler), follow_redirects=False)
+        res_1 = await md.get_alpha_token_list(force_refresh=True)
+        assert res_1.stale is True and res_1.error_class == "rate_limited" and len(res_1.data) > 0
+        assert calls_418 == 1
+        assert real_binance.backoff_remaining(
+            "https://www.binance.com/bapi/defi/v1/public/wallet-direct/buw/wallet/cex/alpha/all/token/list"
+        ) > 0
+        # Next forced refresh inside OfficialBinanceClient backoff must NOT call upstream again
+        res_2 = await md.get_alpha_token_list(force_refresh=True)
+        assert res_2.stale is True and res_2.error_class == "rate_limited"
+        assert calls_418 == 1
+    finally:
+        if hasattr(md, "close"):
+            await md.close()
+        await real_binance.close()

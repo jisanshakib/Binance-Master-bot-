@@ -760,7 +760,7 @@ async def test_v206_change5_contact_username_required_validated_normalized_and_a
     assert "Admins will contact you at this username." in html
     assert "Admin-রা এই username-এ যোগাযোগ করবে।" in html
     assert 'class="ch-contact-link" href="https://t.me/' in html
-    assert BOT_VERSION == "2.1.0"
+    assert BOT_VERSION == "2.1.1"
     sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
     assert "Schema Version : 2.1.0" in sql[:400]
     assert "uq_channel_apps_canonical_active" in sql
