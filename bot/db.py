@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -29,6 +30,7 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
 from bot.config import EVENT_RETENTION_DAYS
+from bot.perf import GLOBAL_PERF
 
 logger = logging.getLogger(__name__)
 
@@ -160,6 +162,34 @@ def check_error_log_constraint_components(
     return [c for c in expected_components if str(c).lower() not in found]
 
 
+class _MeasuredConn:
+    """Tiny proxy around psycopg AsyncConnection counting SQL statements and execution ms."""
+
+    def __init__(self, conn: Any) -> None:
+        self._conn = conn
+        self.queries = 0
+        self.exec_ms = 0.0
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn, name)
+
+    async def execute(self, *args: Any, **kwargs: Any) -> Any:
+        t0 = time.monotonic()
+        try:
+            return await self._conn.execute(*args, **kwargs)
+        finally:
+            self.queries += 1
+            self.exec_ms += max(0.0, (time.monotonic() - t0) * 1000.0)
+
+    async def executemany(self, *args: Any, **kwargs: Any) -> Any:
+        t0 = time.monotonic()
+        try:
+            return await self._conn.executemany(*args, **kwargs)
+        finally:
+            self.queries += 1
+            self.exec_ms += max(0.0, (time.monotonic() - t0) * 1000.0)
+
+
 class Database:
     """Single-process small async connection pool compatible with Supabase Transaction Pooler."""
 
@@ -277,12 +307,22 @@ class Database:
         Uses transaction-scoped `SET LOCAL statement_timeout` (strictly inside the
         active transaction) so zero session-level state leaks across pooled backends.
         """
+        t_wait_start = time.monotonic()
         async with self.pool.connection() as conn:
-            async with conn.transaction():
-                await conn.execute(
-                    f"SET LOCAL statement_timeout = {self._statement_timeout_ms}"
+            wait_ms = max(0.0, (time.monotonic() - t_wait_start) * 1000.0)
+            mconn = _MeasuredConn(conn)
+            try:
+                async with conn.transaction():
+                    await conn.execute(
+                        f"SET LOCAL statement_timeout = {self._statement_timeout_ms}"
+                    )
+                    yield mconn
+            finally:
+                GLOBAL_PERF.record_db(
+                    pool_wait_ms=wait_ms,
+                    db_ms=mconn.exec_ms,
+                    queries=max(1, mconn.queries),
                 )
-                yield conn
 
     async def verify_connection_and_schema(self) -> None:
         """Verify DB reachability and confirm schema tables exist (schema.sql runs in SQL Editor)."""
@@ -1352,7 +1392,7 @@ class Database:
 
     async def list_recently_ended_spot_events(
         self,
-        within_hours: int = 6,
+        within_hours: int = 480,
         now_utc: datetime | None = None,
     ) -> list[dict[str, Any]]:
         """Return recently ended Spot Tournament events still inside the post-end final-probe window."""
@@ -4031,106 +4071,116 @@ class Database:
     async def upsert_alpha_tokens(
         self, tokens: list[dict[str, Any]], *, now_utc: datetime | None = None
     ) -> int:
-        """Upsert Binance Alpha tokens and mark unseen previously-online rows offline (never hard-delete)."""
+        """Bulk-upsert Binance Alpha tokens in 2 SQL statements (zero N+1 pool starvation)."""
         ts = now_utc or datetime.now(timezone.utc)
-        if not tokens:
-            return 0
+        rows_valid: list[dict[str, Any]] = []
         seen_ids: list[str] = []
+        seen_set: set[str] = set()
+        for tk in tokens:
+            tid = str(tk.get("token_id") or "").strip()
+            if not tid or tid in seen_set:
+                continue
+            seen_set.add(tid)
+            seen_ids.append(tid)
+            rows_valid.append(tk)
+        if not seen_ids:
+            return 0
+
+        col_token_id = [str(tk["token_id"]).strip() for tk in rows_valid]
+        col_alpha_id = [tk.get("alpha_id") for tk in rows_valid]
+        col_symbol = [str(tk.get("symbol") or "") for tk in rows_valid]
+        col_name = [str(tk.get("name") or "") for tk in rows_valid]
+        col_chain_id = [tk.get("chain_id") for tk in rows_valid]
+        col_chain_name = [tk.get("chain_name") for tk in rows_valid]
+        col_contract = [tk.get("contract_address") for tk in rows_valid]
+        col_icon = [tk.get("icon_url") for tk in rows_valid]
+        col_decimals = [tk.get("decimals") for tk in rows_valid]
+        col_denom = [tk.get("denomination") for tk in rows_valid]
+        col_mul = [tk.get("mul_point") for tk in rows_valid]
+        col_offline = [bool(tk.get("offline", False)) for tk in rows_valid]
+        col_offsell = [bool(tk.get("offsell", False)) for tk in rows_valid]
+        col_listing = [tk.get("listing_time") for tk in rows_valid]
+        col_price = [tk.get("price") for tk in rows_valid]
+        col_pct = [tk.get("percent_change_24h") for tk in rows_valid]
+        col_vol = [tk.get("volume_24h") for tk in rows_valid]
+        col_mcap = [tk.get("market_cap") for tk in rows_valid]
+        col_fdv = [tk.get("fdv") for tk in rows_valid]
+        col_liq = [tk.get("liquidity") for tk in rows_valid]
+        col_tsup = [tk.get("total_supply") for tk in rows_valid]
+        col_csup = [tk.get("circulating_supply") for tk in rows_valid]
+        col_holders = [tk.get("holders") for tk in rows_valid]
+        col_hi = [tk.get("price_high_24h") for tk in rows_valid]
+        col_lo = [tk.get("price_low_24h") for tk in rows_valid]
+        col_tge = [bool(tk.get("online_tge", False)) for tk in rows_valid]
+        col_airdrop = [bool(tk.get("online_airdrop", False)) for tk in rows_valid]
+        col_ts = [ts] * len(rows_valid)
+
         async with self._tx() as conn:
-            for tk in tokens:
-                tid = str(tk.get("token_id") or "").strip()
-                if not tid:
-                    continue
-                seen_ids.append(tid)
-                await conn.execute(
-                    """
-                    INSERT INTO alpha_tokens (
-                        token_id, alpha_id, symbol, name, chain_id, chain_name,
-                        contract_address, icon_url, decimals, denomination, mul_point,
-                        offline, offsell, listing_time, price, percent_change_24h,
-                        volume_24h, market_cap, fdv, liquidity, total_supply,
-                        circulating_supply, holders, price_high_24h, price_low_24h,
-                        online_tge, online_airdrop, last_seen_at, raw_updated_at
-                    )
-                    VALUES (
-                        %s, %s, %s, %s, %s, %s,
-                        %s, %s, %s, %s, %s,
-                        %s, %s, %s, %s, %s,
-                        %s, %s, %s, %s, %s,
-                        %s, %s, %s, %s,
-                        %s, %s, %s, %s
-                    )
-                    ON CONFLICT (token_id) DO UPDATE SET
-                        alpha_id = COALESCE(EXCLUDED.alpha_id, alpha_tokens.alpha_id),
-                        symbol = EXCLUDED.symbol,
-                        name = EXCLUDED.name,
-                        chain_id = EXCLUDED.chain_id,
-                        chain_name = EXCLUDED.chain_name,
-                        contract_address = COALESCE(EXCLUDED.contract_address, alpha_tokens.contract_address),
-                        icon_url = COALESCE(EXCLUDED.icon_url, alpha_tokens.icon_url),
-                        decimals = COALESCE(EXCLUDED.decimals, alpha_tokens.decimals),
-                        denomination = COALESCE(EXCLUDED.denomination, alpha_tokens.denomination),
-                        mul_point = COALESCE(EXCLUDED.mul_point, alpha_tokens.mul_point),
-                        offline = EXCLUDED.offline,
-                        offsell = EXCLUDED.offsell,
-                        listing_time = COALESCE(EXCLUDED.listing_time, alpha_tokens.listing_time),
-                        price = COALESCE(EXCLUDED.price, alpha_tokens.price),
-                        percent_change_24h = EXCLUDED.percent_change_24h,
-                        volume_24h = EXCLUDED.volume_24h,
-                        market_cap = EXCLUDED.market_cap,
-                        fdv = EXCLUDED.fdv,
-                        liquidity = EXCLUDED.liquidity,
-                        total_supply = EXCLUDED.total_supply,
-                        circulating_supply = EXCLUDED.circulating_supply,
-                        holders = EXCLUDED.holders,
-                        price_high_24h = EXCLUDED.price_high_24h,
-                        price_low_24h = EXCLUDED.price_low_24h,
-                        online_tge = EXCLUDED.online_tge,
-                        online_airdrop = EXCLUDED.online_airdrop,
-                        last_seen_at = EXCLUDED.last_seen_at,
-                        raw_updated_at = EXCLUDED.raw_updated_at
-                    """,
-                    (
-                        tid,
-                        tk.get("alpha_id"),
-                        str(tk.get("symbol") or ""),
-                        str(tk.get("name") or ""),
-                        tk.get("chain_id"),
-                        tk.get("chain_name"),
-                        tk.get("contract_address"),
-                        tk.get("icon_url"),
-                        tk.get("decimals"),
-                        tk.get("denomination"),
-                        tk.get("mul_point"),
-                        bool(tk.get("offline", False)),
-                        bool(tk.get("offsell", False)),
-                        tk.get("listing_time"),
-                        tk.get("price"),
-                        tk.get("percent_change_24h"),
-                        tk.get("volume_24h"),
-                        tk.get("market_cap"),
-                        tk.get("fdv"),
-                        tk.get("liquidity"),
-                        tk.get("total_supply"),
-                        tk.get("circulating_supply"),
-                        tk.get("holders"),
-                        tk.get("price_high_24h"),
-                        tk.get("price_low_24h"),
-                        bool(tk.get("online_tge", False)),
-                        bool(tk.get("online_airdrop", False)),
-                        ts,
-                        ts,
-                    ),
+            await conn.execute(
+                """
+                INSERT INTO alpha_tokens (
+                    token_id, alpha_id, symbol, name, chain_id, chain_name,
+                    contract_address, icon_url, decimals, denomination, mul_point,
+                    offline, offsell, listing_time, price, percent_change_24h,
+                    volume_24h, market_cap, fdv, liquidity, total_supply,
+                    circulating_supply, holders, price_high_24h, price_low_24h,
+                    online_tge, online_airdrop, last_seen_at, raw_updated_at
                 )
-            if seen_ids:
-                await conn.execute(
-                    """
-                    UPDATE alpha_tokens
-                    SET offline = true, raw_updated_at = %s
-                    WHERE offline = false AND token_id != ALL(%s)
-                    """,
-                    (ts, seen_ids),
+                SELECT * FROM UNNEST(
+                    %s::text[], %s::text[], %s::text[], %s::text[], %s::text[], %s::text[],
+                    %s::text[], %s::text[], %s::integer[], %s::numeric[], %s::numeric[],
+                    %s::boolean[], %s::boolean[], %s::timestamptz[], %s::numeric[], %s::numeric[],
+                    %s::numeric[], %s::numeric[], %s::numeric[], %s::numeric[], %s::numeric[],
+                    %s::numeric[], %s::bigint[], %s::numeric[], %s::numeric[],
+                    %s::boolean[], %s::boolean[], %s::timestamptz[], %s::timestamptz[]
                 )
+                ON CONFLICT (token_id) DO UPDATE SET
+                    alpha_id = COALESCE(EXCLUDED.alpha_id, alpha_tokens.alpha_id),
+                    symbol = EXCLUDED.symbol,
+                    name = EXCLUDED.name,
+                    chain_id = EXCLUDED.chain_id,
+                    chain_name = EXCLUDED.chain_name,
+                    contract_address = COALESCE(EXCLUDED.contract_address, alpha_tokens.contract_address),
+                    icon_url = COALESCE(EXCLUDED.icon_url, alpha_tokens.icon_url),
+                    decimals = COALESCE(EXCLUDED.decimals, alpha_tokens.decimals),
+                    denomination = COALESCE(EXCLUDED.denomination, alpha_tokens.denomination),
+                    mul_point = COALESCE(EXCLUDED.mul_point, alpha_tokens.mul_point),
+                    offline = EXCLUDED.offline,
+                    offsell = EXCLUDED.offsell,
+                    listing_time = COALESCE(EXCLUDED.listing_time, alpha_tokens.listing_time),
+                    price = COALESCE(EXCLUDED.price, alpha_tokens.price),
+                    percent_change_24h = EXCLUDED.percent_change_24h,
+                    volume_24h = EXCLUDED.volume_24h,
+                    market_cap = EXCLUDED.market_cap,
+                    fdv = EXCLUDED.fdv,
+                    liquidity = EXCLUDED.liquidity,
+                    total_supply = EXCLUDED.total_supply,
+                    circulating_supply = EXCLUDED.circulating_supply,
+                    holders = EXCLUDED.holders,
+                    price_high_24h = EXCLUDED.price_high_24h,
+                    price_low_24h = EXCLUDED.price_low_24h,
+                    online_tge = EXCLUDED.online_tge,
+                    online_airdrop = EXCLUDED.online_airdrop,
+                    last_seen_at = EXCLUDED.last_seen_at,
+                    raw_updated_at = EXCLUDED.raw_updated_at
+                """,
+                (
+                    col_token_id, col_alpha_id, col_symbol, col_name, col_chain_id, col_chain_name,
+                    col_contract, col_icon, col_decimals, col_denom, col_mul,
+                    col_offline, col_offsell, col_listing, col_price, col_pct,
+                    col_vol, col_mcap, col_fdv, col_liq, col_tsup,
+                    col_csup, col_holders, col_hi, col_lo,
+                    col_tge, col_airdrop, col_ts, col_ts,
+                ),
+            )
+            await conn.execute(
+                """
+                UPDATE alpha_tokens
+                SET offline = true, raw_updated_at = %s
+                WHERE offline = false AND token_id != ALL(%s)
+                """,
+                (ts, seen_ids),
+            )
         return len(seen_ids)
 
     async def get_alpha_token(self, token_id: str) -> dict[str, Any] | None:
@@ -4492,6 +4542,95 @@ class Database:
                 (str(token_id), int(aggregate_trade_id)),
             )
             return (await cur.fetchone()) is not None
+
+    async def mark_whale_trades_seen_batch(
+        self, token_id: str, aggregate_trade_ids: list[int]
+    ) -> set[int]:
+        """Batch-insert seen whale trade IDs in ONE query and return set of newly inserted IDs."""
+        ids = sorted({int(x) for x in aggregate_trade_ids})
+        if not ids:
+            return set()
+        tids = [str(token_id)] * len(ids)
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                """
+                INSERT INTO whale_seen_trades (token_id, aggregate_trade_id, seen_at)
+                SELECT t, a, now() FROM UNNEST(%s::text[], %s::bigint[]) AS x(t, a)
+                ON CONFLICT (token_id, aggregate_trade_id) DO NOTHING
+                RETURNING aggregate_trade_id
+                """,
+                (tids, ids),
+            )
+            return {int(r["aggregate_trade_id"]) for r in await cur.fetchall()}
+
+    async def get_users_map(self, user_ids: Iterable[int]) -> dict[int, dict[str, Any]]:
+        uids = sorted({int(x) for x in user_ids})
+        if not uids:
+            return {}
+        async with self._tx() as conn:
+            cur = await conn.execute("SELECT * FROM users WHERE id = ANY(%s)", (uids,))
+            return {int(r["id"]): dict(r) for r in await cur.fetchall()}
+
+    async def get_user_alert_settings_map(self, user_ids: Iterable[int]) -> dict[int, dict[str, Any]]:
+        uids = sorted({int(x) for x in user_ids})
+        if not uids:
+            return {}
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM user_alert_settings WHERE user_id = ANY(%s)", (uids,)
+            )
+            out = {int(r["user_id"]): dict(r) for r in await cur.fetchall()}
+        for u in uids:
+            if u not in out:
+                out[u] = {
+                    "user_id": u,
+                    "price_alert_enabled": False,
+                    "whale_alert_enabled": False,
+                    "spike_alert_enabled": False,
+                    "initialized": False,
+                    "updated_at": None,
+                }
+        return out
+
+    async def get_active_subscriptions_map(
+        self, user_ids: Iterable[int], *, now_utc: datetime | None = None
+    ) -> dict[int, dict[str, Any]]:
+        uids = sorted({int(x) for x in user_ids})
+        if not uids:
+            return {}
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                "SELECT * FROM subscriptions WHERE user_id = ANY(%s) AND status = 'active'",
+                (uids,),
+            )
+            rows = [dict(r) for r in await cur.fetchall()]
+        now_dt = ensure_utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
+        out: dict[int, dict[str, Any]] = {}
+        for r in rows:
+            exp = r.get("expires_at")
+            if r.get("unlimited") or (isinstance(exp, datetime) and ensure_utc(exp) > now_dt):
+                out[int(r["user_id"])] = r
+        return out
+
+    async def bulk_update_price_alert_checked(
+        self, updates: list[tuple[str, Decimal]]
+    ) -> int:
+        """Batch-update last_checked_price for all non-triggering alerts in ONE SQL query."""
+        if not updates:
+            return 0
+        ids = [str(aid) for aid, _ in updates]
+        prices = [p for _, p in updates]
+        async with self._tx() as conn:
+            await conn.execute(
+                """
+                UPDATE price_alerts AS pa
+                SET last_checked_price = v.p
+                FROM UNNEST(%s::uuid[], %s::numeric[]) AS v(id, p)
+                WHERE pa.id = v.id
+                """,
+                (ids, prices),
+            )
+        return len(updates)
 
     async def create_spike_alert(
         self,

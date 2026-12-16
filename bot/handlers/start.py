@@ -19,6 +19,7 @@ from telegram.ext import (
 
 from bot.formatting import ensure_utc, format_dhaka_event_datetime
 from bot.i18n import BTN_LANG_BN, BTN_LANG_EN, LANG_PROMPT, normalize_lang, t, to_bn_digits
+from bot.perf import GLOBAL_PERF
 from bot.security import (
     format_penalty_duration,
     get_configured_owner_id,
@@ -920,115 +921,131 @@ async def dispatch_text_message(
     user_id = tg_user.id
     text = (update.effective_message.text or "").strip()
 
-    user = await get_cached_user(context, user_id)
-    if user is None:
-        user = await db.upsert_user(
-            user_id,
-            tg_user.username,
-            first_name=getattr(tg_user, "first_name", None),
-            last_name=getattr(tg_user, "last_name", None),
+    tm, tok = GLOBAL_PERF.start_tap("dispatch_text", user_id=user_id)
+    try:
+        user = await get_cached_user(context, user_id)
+        if user is None:
+            user = await db.upsert_user(
+                user_id,
+                tg_user.username,
+                first_name=getattr(tg_user, "first_name", None),
+                last_name=getattr(tg_user, "last_name", None),
+            )
+            if cache is not None:
+                cache.set_user(user_id, user)
+
+        if user and user.get("language"):
+            tm.lang = normalize_lang(user["language"])
+
+        session = await load_user_session(db, user_id, cache=cache)
+
+        # 1. Exact button label match on THAT user's CURRENT screen ONLY
+        if session is not None:
+            bmap = session.get("button_map") or {}
+            action_obj = bmap.get(text)
+            if not isinstance(action_obj, dict):
+                # Cross-language tolerance if user switched BN<->EN while holding an existing keyboard (Section 17.2)
+                for key_name in (
+                    "home_tools", "home_alerts", "home_details",
+                    "tools_price", "tools_chart", "tools_hourly", "tools_search", "tools_info", "tools_top",
+                    "alerts_price", "alerts_whale", "alerts_spike", "alerts_mine",
+                    "details_airdrops", "details_upcoming", "details_project", "details_backers", "details_unlocks",
+                    "common_back", "common_home", "common_cancel", "common_refresh",
+                ):
+                    en_l, bn_l = t("en", key_name), t("bn", key_name)
+                    if text == en_l and bn_l in bmap:
+                        action_obj = bmap[bn_l]
+                        break
+                    if text == bn_l and en_l in bmap:
+                        action_obj = bmap[en_l]
+                        break
+            if isinstance(action_obj, dict) and action_obj.get("action"):
+                tm.feature = str(action_obj.get("feature") or action_obj.get("action"))
+                await _execute_mapped_action(update, context, session, action_obj)
+                return
+
+            # 2. Explicit free-text input screen for active admin wizard/edit/appoint/curated flows
+            if session.get("screen") in ADMIN_TEXT_INPUT_SCREENS:
+                tm.feature = str(session.get("screen"))
+                from bot.handlers import admin as admin_handlers
+
+                await admin_handlers.handle_admin_text_input(update, context, session)
+                return
+
+            # 2a. Explicit free-text input screen for Tools/Alerts flows (Search, Price/Whale/Spike thresholds)
+            if session.get("screen") in TAD_INPUT_SCREENS:
+                tm.feature = str(session.get("screen"))
+                role_check = await resolve_user_role(context, user_id, update=update)
+                if role_check in ("owner", "admin"):
+                    from bot.handlers import admin as admin_handlers
+
+                    await admin_handlers.show_admin_menu(update, context)
+                    return
+                from bot.handlers import tools_alerts_details as tad_handlers
+
+                await tad_handlers.handle_tad_text_input(update, context, session)
+                return
+
+            # 2b. Explicit numeric input screen for Spot Reward / Alpha Effective Volume Calculators (public only!)
+            if session.get("screen") in USER_TEXT_INPUT_SCREENS:
+                tm.feature = str(session.get("screen"))
+                role_check = await resolve_user_role(context, user_id, update=update)
+                if role_check in ("owner", "admin"):
+                    from bot.handlers import admin as admin_handlers
+
+                    await admin_handlers.show_admin_menu(update, context)
+                    return
+                if not await check_premium_access_or_prompt(update, context, "calculators", role=role_check):
+                    return
+                from bot.handlers import browse as browse_handlers
+
+                if session.get("screen") == "alpha_calc_vol":
+                    await browse_handlers.handle_alpha_volume_input(update, context, session)
+                else:
+                    await browse_handlers.handle_spot_calculator_input(update, context, session)
+                return
+
+        # 3. No match -> free text or stale button from an old screen (NO typed search!)
+        # Log at INFO level only — never flood error_logs with normal free-text messages
+        tm.feature = "stale_or_unmapped"
+        tm.outcome = "stale_rejected"
+        role = await resolve_user_role(context, user_id, update=update)
+        logger.info(
+            "Unmapped text / stale button on screen=%s (role=%s); returning role home",
+            session.get("screen") if session else "none",
+            role,
         )
-        if cache is not None:
-            cache.set_user(user_id, user)
-
-    session = await load_user_session(db, user_id, cache=cache)
-
-    # 1. Exact button label match on THAT user's CURRENT screen ONLY
-    if session is not None:
-        bmap = session.get("button_map") or {}
-        action_obj = bmap.get(text)
-        if not isinstance(action_obj, dict):
-            # Cross-language tolerance if user switched BN<->EN while holding an existing keyboard (Section 17.2)
-            for key_name in (
-                "home_tools", "home_alerts", "home_details",
-                "tools_price", "tools_chart", "tools_hourly", "tools_search", "tools_info", "tools_top",
-                "alerts_price", "alerts_whale", "alerts_spike", "alerts_mine",
-                "details_airdrops", "details_upcoming", "details_project", "details_backers", "details_unlocks",
-                "common_back", "common_home", "common_cancel", "common_refresh",
-            ):
-                en_l, bn_l = t("en", key_name), t("bn", key_name)
-                if text == en_l and bn_l in bmap:
-                    action_obj = bmap[bn_l]
-                    break
-                if text == bn_l and en_l in bmap:
-                    action_obj = bmap[en_l]
-                    break
-        if isinstance(action_obj, dict) and action_obj.get("action"):
-            await _execute_mapped_action(update, context, session, action_obj)
+        if not user.get("language"):
+            await show_language_choice(update, context)
             return
-
-        # 2. Explicit free-text input screen for active admin wizard/edit/appoint/curated flows
-        if session.get("screen") in ADMIN_TEXT_INPUT_SCREENS:
+        lang = normalize_lang(user["language"])
+        if role in ("owner", "admin"):
             from bot.handlers import admin as admin_handlers
 
-            await admin_handlers.handle_admin_text_input(update, context, session)
+            await admin_handlers.show_admin_menu(
+                update, context, prefix_note=t(lang, "admin_text_fallback_note")
+            )
             return
-
-        # 2a. Explicit free-text input screen for Tools/Alerts flows (Search, Price/Whale/Spike thresholds)
-        if session.get("screen") in TAD_INPUT_SCREENS:
-            role_check = await resolve_user_role(context, user_id, update=update)
-            if role_check in ("owner", "admin"):
-                from bot.handlers import admin as admin_handlers
-
-                await admin_handlers.show_admin_menu(update, context)
-                return
-            from bot.handlers import tools_alerts_details as tad_handlers
-
-            await tad_handlers.handle_tad_text_input(update, context, session)
+        if await is_non_premium_locked(context, user_id, role=role):
+            await show_nonpremium_menu(
+                update,
+                context,
+                lang,
+                show_benefits_prompt=True,
+                is_gate_denial=True,
+            )
             return
-
-        # 2b. Explicit numeric input screen for Spot Reward / Alpha Effective Volume Calculators (public only!)
-        if session.get("screen") in USER_TEXT_INPUT_SCREENS:
-            role_check = await resolve_user_role(context, user_id, update=update)
-            if role_check in ("owner", "admin"):
-                from bot.handlers import admin as admin_handlers
-
-                await admin_handlers.show_admin_menu(update, context)
-                return
-            if not await check_premium_access_or_prompt(update, context, "calculators", role=role_check):
-                return
-            from bot.handlers import browse as browse_handlers
-
-            if session.get("screen") == "alpha_calc_vol":
-                await browse_handlers.handle_alpha_volume_input(update, context, session)
-            else:
-                await browse_handlers.handle_spot_calculator_input(update, context, session)
-            return
-
-    # 3. No match -> free text or stale button from an old screen (NO typed search!)
-    # Log at INFO level only — never flood error_logs with normal free-text messages
-    role = await resolve_user_role(context, user_id, update=update)
-    logger.info(
-        "Unmapped text / stale button on screen=%s (role=%s); returning role home",
-        session.get("screen") if session else "none",
-        role,
-    )
-    if not user.get("language"):
-        await show_language_choice(update, context)
-        return
-    lang = normalize_lang(user["language"])
-    if role in ("owner", "admin"):
-        from bot.handlers import admin as admin_handlers
-
-        await admin_handlers.show_admin_menu(
-            update, context, prefix_note=t(lang, "admin_text_fallback_note")
-        )
-        return
-    if await is_non_premium_locked(context, user_id, role=role):
-        await show_nonpremium_menu(
+        await show_main_menu(
             update,
             context,
-            lang,
-            show_benefits_prompt=True,
-            is_gate_denial=True,
+            lang=lang,
+            prefix_note=t(lang, "text_fallback_note"),
         )
-        return
-    await show_main_menu(
-        update,
-        context,
-        lang=lang,
-        prefix_note=t(lang, "text_fallback_note"),
-    )
+    except Exception:
+        tm.outcome = "error"
+        raise
+    finally:
+        GLOBAL_PERF.finish_tap(tm, tok)
 
 
 async def _execute_mapped_action(

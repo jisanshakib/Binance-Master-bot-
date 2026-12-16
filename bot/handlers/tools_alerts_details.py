@@ -10,13 +10,16 @@ Strictly obeys:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
+import weakref
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any
 
 from telegram import Update
+from telegram.constants import ChatAction
 from telegram.ext import ContextTypes
 
 from bot.formatting import DHAKA_TZ, ensure_utc, escape, format_dhaka_event_datetime
@@ -27,6 +30,7 @@ from bot.handlers.start import (
     show_main_menu,
 )
 from bot.i18n import normalize_lang, t, to_bn_digits
+from bot.perf import GLOBAL_PERF, get_current_tap
 from bot.security import resolve_user_role
 from bot.services.market_data import (
     MarketDataService,
@@ -109,9 +113,46 @@ def _get_market(context: ContextTypes.DEFAULT_TYPE) -> MarketDataService:
     return md
 
 
+_UPDATE_LANG_FLAGS_CACHE: weakref.WeakKeyDictionary[Any, tuple[str, str, bool, dict[str, bool]]] = weakref.WeakKeyDictionary()
+
+
+async def _send_cold_chat_action(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, action: str = ChatAction.TYPING
+) -> None:
+    """Send immediate Telegram chat action ONLY on truly cold taps (<300ms target)."""
+    bot = getattr(context, "bot", None)
+    if bot is None or not hasattr(bot, "send_chat_action"):
+        return
+    chat = getattr(update, "effective_chat", None)
+    chat_id = getattr(chat, "id", None) if chat is not None else None
+    if chat_id is None and getattr(update, "effective_user", None) is not None:
+        chat_id = update.effective_user.id
+    if chat_id is None:
+        return
+    try:
+        await bot.send_chat_action(chat_id=int(chat_id), action=action)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _abort_if_superseded() -> bool:
+    """True when a newer tap from the same user arrived while this tap awaited upstream I/O."""
+    if GLOBAL_PERF.is_tap_superseded():
+        if (tm := get_current_tap()) is not None:
+            tm.outcome = "coalesced"
+        return True
+    return False
+
+
 async def _get_lang_and_lock_flags(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> tuple[str, str, bool, dict[str, bool]]:
+    try:
+        cached_val = _UPDATE_LANG_FLAGS_CACHE.get(update)
+        if cached_val is not None:
+            return cached_val
+    except TypeError:
+        cached_val = None
     uid = int(update.effective_user.id)
     user = await get_cached_user(context, uid)
     lang = normalize_lang((user or {}).get("language") or "en")
@@ -121,7 +162,12 @@ async def _get_lang_and_lock_flags(
     flags: dict[str, bool] = {}
     if nonprem and sub_svc is not None and hasattr(sub_svc, "get_feature_flags"):
         flags = await sub_svc.get_feature_flags()
-    return lang, role, nonprem, flags
+    res = (lang, role, nonprem, flags)
+    try:
+        _UPDATE_LANG_FLAGS_CACHE[update] = res
+    except TypeError:
+        pass
+    return res
 
 
 def _maybe_lock(label: str, feature_key: str, nonprem: bool, flags: dict[str, bool]) -> str:
@@ -320,7 +366,11 @@ async def show_token_picker(
         return
 
     md = _get_market(context)
+    if md.is_alpha_list_cold():
+        await _send_cold_chat_action(update, context, ChatAction.TYPING)
     hot_tokens, _, _ = await md.get_hot_tokens(limit=8)
+    if _abort_if_superseded():
+        return
     items = [(_token_btn_label(tk), str(tk["token_id"])) for tk in hot_tokens]
     unique_items = make_unique_button_labels(items)
 
@@ -558,7 +608,11 @@ async def show_price_card(
     if not await check_premium_access_or_prompt(update, context, "tools_price", role=role):
         return
     md = _get_market(context)
+    if md.is_alpha_list_cold():
+        await _send_cold_chat_action(update, context, ChatAction.TYPING)
     tk, fetched_at, _ = await md.get_token_by_id(token_id)
+    if _abort_if_superseded():
+        return
     if tk is None:
         await show_screen(
             update,
@@ -618,12 +672,22 @@ async def show_chart_view(
         return
     iv = VALID_CHART_INTERVALS.get(str(interval).lower(), "1h")
     md = _get_market(context)
+    sent_cold_action = False
+    if md.is_alpha_list_cold():
+        await _send_cold_chat_action(update, context, ChatAction.UPLOAD_PHOTO)
+        sent_cold_action = True
     tk, _, _ = await md.get_token_by_id(token_id)
+    if _abort_if_superseded():
+        return
     if tk is None:
         await show_tools_menu(update, context)
         return
+    if not sent_cold_action and md.is_klines_cold(tk, iv, limit=96 if iv in ("15m", "1h") else 90):
+        await _send_cold_chat_action(update, context, ChatAction.UPLOAD_PHOTO)
 
     png_bytes, klines, fetched_at, _ = await md.get_chart_png(tk, iv)
+    if _abort_if_superseded():
+        return
     sym = escape(str(tk["symbol"]).upper())
     b_price = _maybe_lock(t(lang, "tools_price"), "tools_price", nonprem, flags)
     b_info = _maybe_lock(t(lang, "tools_info"), "tools_info", nonprem, flags)
@@ -680,6 +744,7 @@ async def show_chart_view(
         lang=lang,
         state_json={"token_id": token_id, "interval": iv},
         photo_bytes=png_bytes,
+        photo_file_id_key=("chart", str(token_id), iv, int(klines[-1]["open_time_ms"])),
     )
 
 
@@ -739,11 +804,21 @@ async def show_hourly_view(
     if not await check_premium_access_or_prompt(update, context, "tools_hourly", role=role):
         return
     md = _get_market(context)
+    sent_cold_action = False
+    if md.is_alpha_list_cold():
+        await _send_cold_chat_action(update, context, ChatAction.UPLOAD_PHOTO)
+        sent_cold_action = True
     tk, _, _ = await md.get_token_by_id(token_id)
+    if _abort_if_superseded():
+        return
     if tk is None:
         await show_tools_menu(update, context)
         return
+    if not sent_cold_action and md.is_klines_cold(tk, "1h", limit=25):
+        await _send_cold_chat_action(update, context, ChatAction.UPLOAD_PHOTO)
     png_bytes, metrics, fetched_at, _ = await md.get_hourly_volume_package(tk)
+    if _abort_if_superseded():
+        return
     b_chart = _maybe_lock(t(lang, "tools_chart"), "tools_chart", nonprem, flags)
     b_price = _maybe_lock(t(lang, "tools_price"), "tools_price", nonprem, flags)
     b_spike = _maybe_lock(t(lang, "alerts_spike"), "alerts_spike", nonprem, flags)
@@ -772,6 +847,8 @@ async def show_hourly_view(
         b_spike: {"action": "tad_spike_pct_start", "token_id": token_id},
         b_back: {"action": "tad_tools_menu"},
     }
+    bars = metrics.get("bars") or []
+    fid_key = ("hourly", str(token_id), "1h", int(bars[-1]["open_time_ms"])) if bars else None
     await show_screen(
         update,
         context,
@@ -782,6 +859,7 @@ async def show_hourly_view(
         lang=lang,
         state_json={"token_id": token_id},
         photo_bytes=png_bytes,
+        photo_file_id_key=fid_key,
     )
 
 
@@ -870,11 +948,17 @@ async def show_info_card(
     if not await check_premium_access_or_prompt(update, context, "tools_info", role=role):
         return
     md = _get_market(context)
+    if md.is_alpha_list_cold():
+        await _send_cold_chat_action(update, context, ChatAction.TYPING)
     tk, _, _ = await md.get_token_by_id(token_id)
+    if _abort_if_superseded():
+        return
     if tk is None:
         await show_tools_menu(update, context)
         return
     cg_detail = await md.get_verified_coingecko_detail(tk)
+    if _abort_if_superseded():
+        return
     text = render_info_card_text(tk, lang, cg_detail=cg_detail)
 
     b_price = _maybe_lock(t(lang, "tools_price"), "tools_price", nonprem, flags)
@@ -908,7 +992,11 @@ async def show_top_losers(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if not await check_premium_access_or_prompt(update, context, "tools_top_losers", role=role):
         return
     md = _get_market(context)
+    if md.is_alpha_list_cold():
+        await _send_cold_chat_action(update, context, ChatAction.TYPING)
     gainers, losers, fetched_at, _ = await md.get_top_gainers_losers(top_n=5)
+    if _abort_if_superseded():
+        return
 
     lines: list[str] = [
         "🚀 <b>আজকের Top 5 (২৪ ঘণ্টা)</b>" if lang == "bn" else "🚀 <b>Top 5 Gainers (24h)</b>"
@@ -2783,6 +2871,30 @@ async def show_admin_source_health(update: Update, context: ContextTypes.DEFAULT
             f"• Alerts Checker: last_run={_fmt_ts(latest_run)} · lag={lag_txt} · "
             f"Whale Watched Tokens=<b>{engine.watched_whale_tokens_count}</b>"
         )
+
+    perf_snap = GLOBAL_PERF.summary_for_admin()
+    lines.append("")
+    lines.append("<b>Performance Telemetry (secret-free):</b>")
+    lines.append(
+        f"• Cache Hit Rate: <b>{perf_snap['cache_hit_rate_pct']}%</b> "
+        f"(hits={perf_snap['cache_hits']}, misses={perf_snap['cache_misses']})"
+    )
+    up_1m = perf_snap.get("upstream_calls_1m") or {}
+    up_txt = ", ".join(f"{escape(k)}={v}" for k, v in sorted(up_1m.items())) or "0"
+    lines.append(f"• Upstream Calls (1m): {up_txt}")
+    feats = perf_snap.get("features") or {}
+    if feats:
+        top_feats = sorted(feats.items(), key=lambda kv: kv[1].get("last_ms", 0), reverse=True)[:5]
+        for fk, fv in top_feats:
+            lines.append(
+                f"  · {escape(fk)}: last={fv['last_ms']:.0f}ms · avg={fv['avg_ms']:.0f}ms · p95={fv['p95_ms']:.0f}ms"
+            )
+    jobs_perf = perf_snap.get("jobs") or {}
+    if jobs_perf:
+        for jk, jv in sorted(jobs_perf.items())[:6]:
+            lines.append(
+                f"  · job {escape(str(jv.get('name') or jk))}: {jv['last_duration_ms']:.0f}ms ({escape(str(jv.get('outcome')))}), skips={jv['overlap_skips']}"
+            )
 
     b_ref = t(lang, "common_refresh")
     b_back = t(lang, "common_back")

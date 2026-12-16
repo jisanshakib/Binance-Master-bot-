@@ -298,6 +298,71 @@ class AlertsEngine:
             return await self.subs.has_feature_access(int(user_id), feature_key, now_utc=now_utc)
         return True
 
+    async def _batch_access_map(
+        self,
+        user_ids: set[int],
+        feature_key: str,
+        *,
+        now_utc: datetime,
+    ) -> tuple[dict[int, dict[str, Any]], dict[int, bool]]:
+        """Batch-resolve user rows and feature entitlement in O(1) queries."""
+        uids = sorted({int(x) for x in user_ids})
+        if not uids:
+            return {}, {}
+
+        if hasattr(self.db, "get_users_map"):
+            user_map = await self.db.get_users_map(uids)
+        else:
+            user_map = {}
+            for uid in uids:
+                user_map[uid] = await self.db.get_user(uid) or {}
+
+        non_blocked = [uid for uid in uids if not (user_map.get(uid) or {}).get("is_blocked", False)]
+        access_map: dict[int, bool] = {uid: False for uid in uids}
+        if not non_blocked:
+            return user_map, access_map
+
+        if self.subs is None or not getattr(self.subs, "premium_enabled", True):
+            for uid in non_blocked:
+                access_map[uid] = True
+            return user_map, access_map
+
+        if hasattr(self.subs, "get_settings") and hasattr(self.subs, "get_feature_flags"):
+            from bot.services.subscription import is_feature_free_in_flags
+
+            cfg = await self.subs.get_settings()
+            if cfg.get("free_for_everyone"):
+                for uid in non_blocked:
+                    access_map[uid] = True
+                return user_map, access_map
+            flags = await self.subs.get_feature_flags()
+            if is_feature_free_in_flags(flags, feature_key):
+                for uid in non_blocked:
+                    access_map[uid] = True
+                return user_map, access_map
+
+            owner_id = int(getattr(self.subs, "owner_telegram_id", 0) or 0)
+            admin_ids: set[int] = {owner_id} if owner_id else set()
+            if hasattr(self.db, "list_admins"):
+                try:
+                    for adm in await self.db.list_admins():
+                        if adm.get("role") in ("owner", "admin"):
+                            admin_ids.add(int(adm["user_id"]))
+                except Exception:  # noqa: BLE001
+                    pass
+
+            if hasattr(self.db, "get_active_subscriptions_map"):
+                subs_map = await self.db.get_active_subscriptions_map(non_blocked, now_utc=now_utc)
+                for uid in non_blocked:
+                    access_map[uid] = (uid in admin_ids) or (uid in subs_map)
+                return user_map, access_map
+
+        for uid in non_blocked:
+            access_map[uid] = await self._user_can_receive_alert(
+                uid, feature_key, user_map.get(uid), now_utc=now_utc
+            )
+        return user_map, access_map
+
     async def _deliver_protected_alert(
         self,
         *,
@@ -366,7 +431,7 @@ class AlertsEngine:
         )
         return status
 
-    # --- 1. Price Alerts Check (60s cadence, 1 shared snapshot) ---
+    # --- 1. Price Alerts Check (60s cadence, 1 shared snapshot, batched DB I/O) ---
     async def check_price_alerts(self, *, now_utc: datetime | None = None) -> dict[str, int]:
         now_dt = ensure_utc(now_utc) if now_utc else datetime.now(timezone.utc)
         self.last_price_run_at = now_dt
@@ -382,14 +447,9 @@ class AlertsEngine:
             return {"checked": 0, "fired": 0}
 
         tokens_by_id = {str(tk["token_id"]): tk for tk in list_res.data}
-        settings_cache: dict[int, dict[str, Any]] = {}
-        user_cache: dict[int, dict[str, Any] | None] = {}
-        access_cache: dict[int, bool] = {}
-
-        checked = 0
-        fired = 0
+        live_alerts: list[tuple[dict[str, Any], dict[str, Any], Decimal]] = []
+        candidate_uids: set[int] = set()
         for al in alerts:
-            uid = int(al["user_id"])
             tid = str(al["token_id"])
             tk = tokens_by_id.get(tid)
             if not tk or tk.get("offline") or tk.get("offsell"):
@@ -397,20 +457,41 @@ class AlertsEngine:
             cur_price = to_decimal(tk.get("price"))
             if cur_price is None or cur_price <= 0:
                 continue
-            checked += 1
+            uid = int(al["user_id"])
+            live_alerts.append((al, tk, cur_price))
+            candidate_uids.add(uid)
 
-            if uid not in settings_cache:
-                settings_cache[uid] = await self.db.get_user_alert_settings(uid)
-            if not settings_cache[uid].get("price_alert_enabled", False):
-                continue
+        checked = len(live_alerts)
+        if not live_alerts:
+            return {"checked": 0, "fired": 0}
 
-            if uid not in user_cache:
-                user_cache[uid] = await self.db.get_user(uid)
-            if uid not in access_cache:
-                access_cache[uid] = await self._user_can_receive_alert(
-                    uid, "alerts_price", user_cache[uid], now_utc=now_dt
-                )
-            if not access_cache[uid]:
+        if hasattr(self.db, "get_user_alert_settings_map"):
+            settings_map = await self.db.get_user_alert_settings_map(candidate_uids)
+        else:
+            settings_map = {uid: await self.db.get_user_alert_settings(uid) for uid in candidate_uids}
+
+        enabled_alerts: list[tuple[dict[str, Any], dict[str, Any], Decimal]] = []
+        eligible_uids: set[int] = set()
+        for al, tk, cur_price in live_alerts:
+            uid = int(al["user_id"])
+            if settings_map.get(uid, {}).get("price_alert_enabled", False):
+                enabled_alerts.append((al, tk, cur_price))
+                eligible_uids.add(uid)
+
+        if not enabled_alerts:
+            return {"checked": checked, "fired": 0}
+
+        user_cache, access_cache = await self._batch_access_map(eligible_uids, "alerts_price", now_utc=now_dt)
+
+        bulk_checked_updates: list[tuple[str, Decimal]] = []
+        rearm_updates: list[tuple[str, Decimal]] = []
+        pending_triggers: list[tuple[dict[str, Any], dict[str, Any], Decimal, Decimal, str, bool]] = []
+
+        for idx, (al, tk, cur_price) in enumerate(enabled_alerts):
+            if idx > 0 and idx % 500 == 0:
+                await asyncio.sleep(0)
+            uid = int(al["user_id"])
+            if not access_cache.get(uid, False):
                 continue
 
             target = to_decimal(al.get("target_price"))
@@ -421,15 +502,13 @@ class AlertsEngine:
             repeat_mode = bool(al.get("repeat_mode", False))
             armed = bool(al.get("armed", True))
 
-            # Repeat hysteresis re-arm check
             if repeat_mode and not armed:
                 rearm_up = direction == "above" and cur_price <= target * (Decimal("1") - PRICE_REPEAT_HYSTERESIS_RATIO)
                 rearm_dn = direction == "below" and cur_price >= target * (Decimal("1") + PRICE_REPEAT_HYSTERESIS_RATIO)
                 if rearm_up or rearm_dn:
-                    armed = True
-                    await self.db.update_price_alert(al["id"], armed=True, last_checked_price=cur_price)
+                    rearm_updates.append((str(al["id"]), cur_price))
                 else:
-                    await self.db.update_price_alert(al["id"], last_checked_price=cur_price)
+                    bulk_checked_updates.append((str(al["id"]), cur_price))
                 continue
 
             triggered = False
@@ -445,57 +524,80 @@ class AlertsEngine:
                     triggered = (prev > target and cur_price <= target) or (repeat_mode and armed and cur_price <= target)
 
             if not triggered:
-                await self.db.update_price_alert(al["id"], last_checked_price=cur_price)
+                bulk_checked_updates.append((str(al["id"]), cur_price))
                 continue
 
-            # Deterministic restart-safe dedup key (one-shot uses alert id alone; repeat uses armed episode bucket)
-            if not repeat_mode:
-                dkey = f"price:{al['id']}:oneshot"
-            else:
-                prev_trig_ts = int(ensure_utc(al["triggered_at"]).timestamp()) if isinstance(al.get("triggered_at"), datetime) else 0
-                dkey = f"price:{al['id']}:rep:{prev_trig_ts}"
+            pending_triggers.append((al, tk, cur_price, target, direction, repeat_mode))
 
-            u_lang = normalize_lang((user_cache[uid] or {}).get("language") or "en")
-            msg_text = render_price_alert_fired(
-                symbol=str(al.get("symbol") or tk.get("symbol") or ""),
-                reached_price=cur_price,
-                target_price=target,
-                direction=direction,
-                one_shot=not repeat_mode,
-                lang=u_lang,
-                detected_at=now_dt,
-            )
-            delivery = await self._deliver_protected_alert(
-                user_id=uid,
-                alert_type="price",
-                dedup_key=dkey,
-                text=msg_text,
-                payload_summary=f"price {al.get('symbol')} {direction} {target} @ {cur_price}",
-            )
-            if delivery == "sent":
-                fired += 1
-            if delivery in ("sent", "deduped", "blocked"):
-                if repeat_mode:
-                    await self.db.update_price_alert(
-                        al["id"],
-                        armed=False,
-                        triggered_at=now_dt,
-                        last_checked_price=cur_price,
-                        dedup_key=dkey,
-                    )
+        if bulk_checked_updates:
+            if hasattr(self.db, "bulk_update_price_alert_checked"):
+                await self.db.bulk_update_price_alert_checked(bulk_checked_updates)
+            else:
+                for aid, cp in bulk_checked_updates:
+                    await self.db.update_price_alert(aid, last_checked_price=cp)
+
+        for aid, cp in rearm_updates:
+            await self.db.update_price_alert(aid, armed=True, last_checked_price=cp)
+
+        fired = 0
+        if pending_triggers:
+            sem = asyncio.Semaphore(10)
+
+            async def _send_one(item: tuple[dict[str, Any], dict[str, Any], Decimal, Decimal, str, bool]) -> int:
+                al, tk, cur_price, target, direction, repeat_mode = item
+                uid = int(al["user_id"])
+                if not repeat_mode:
+                    dkey = f"price:{al['id']}:oneshot"
                 else:
-                    await self.db.update_price_alert(
-                        al["id"],
-                        enabled=False,
-                        armed=False,
-                        triggered_at=now_dt,
-                        last_checked_price=cur_price,
+                    prev_trig_ts = int(ensure_utc(al["triggered_at"]).timestamp()) if isinstance(al.get("triggered_at"), datetime) else 0
+                    dkey = f"price:{al['id']}:rep:{prev_trig_ts}"
+
+                u_lang = normalize_lang((user_cache.get(uid) or {}).get("language") or "en")
+                msg_text = render_price_alert_fired(
+                    symbol=str(al.get("symbol") or tk.get("symbol") or ""),
+                    reached_price=cur_price,
+                    target_price=target,
+                    direction=direction,
+                    one_shot=not repeat_mode,
+                    lang=u_lang,
+                    detected_at=now_dt,
+                )
+                async with sem:
+                    delivery = await self._deliver_protected_alert(
+                        user_id=uid,
+                        alert_type="price",
                         dedup_key=dkey,
+                        text=msg_text,
+                        payload_summary=f"price {al.get('symbol')} {direction} {target} @ {cur_price}",
                     )
+                if delivery in ("sent", "deduped", "blocked"):
+                    if repeat_mode:
+                        await self.db.update_price_alert(
+                            al["id"],
+                            armed=False,
+                            triggered_at=now_dt,
+                            last_checked_price=cur_price,
+                            dedup_key=dkey,
+                        )
+                    else:
+                        await self.db.update_price_alert(
+                            al["id"],
+                            enabled=False,
+                            armed=False,
+                            triggered_at=now_dt,
+                            last_checked_price=cur_price,
+                            dedup_key=dkey,
+                        )
+                return 1 if delivery == "sent" else 0
+
+            results = await asyncio.gather(*(_send_one(x) for x in pending_triggers), return_exceptions=True)
+            for r in results:
+                if isinstance(r, int):
+                    fired += r
 
         return {"checked": checked, "fired": fired}
 
-    # --- 2. Whale Alerts Check (polled ONLY for watched tokens!) ---
+    # --- 2. Whale Alerts Check (bounded concurrent polling + batch seen dedup) ---
     async def check_whale_alerts(self, *, now_utc: datetime | None = None) -> dict[str, int]:
         now_dt = ensure_utc(now_utc) if now_utc else datetime.now(timezone.utc)
         self.last_whale_run_at = now_dt
@@ -508,20 +610,23 @@ class AlertsEngine:
             self.watched_whale_tokens_count = 0
             return {"tokens_polled": 0, "fired": 0}
 
-        # Filter to alerts whose user master whale switch is ON
+        all_uids = {int(al["user_id"]) for al in all_alerts}
+        if hasattr(self.db, "get_user_alert_settings_map"):
+            user_settings = await self.db.get_user_alert_settings_map(all_uids)
+        else:
+            user_settings = {uid: await self.db.get_user_alert_settings(uid) for uid in all_uids}
+
         active_by_token: dict[str, list[dict[str, Any]]] = {}
-        user_settings: dict[int, dict[str, Any]] = {}
-        user_rows: dict[int, dict[str, Any] | None] = {}
+        active_uids: set[int] = set()
         for al in all_alerts:
             uid = int(al["user_id"])
-            if uid not in user_settings:
-                user_settings[uid] = await self.db.get_user_alert_settings(uid)
-            if not user_settings[uid].get("whale_alert_enabled", False):
+            if not user_settings.get(uid, {}).get("whale_alert_enabled", False):
                 continue
             tid = str(al.get("token_id") or "").strip()
             if not tid:
                 continue
             active_by_token.setdefault(tid, []).append(al)
+            active_uids.add(uid)
 
         self.watched_whale_tokens_count = len(active_by_token)
         if not active_by_token:
@@ -530,31 +635,57 @@ class AlertsEngine:
         list_res = await self.market.get_alpha_token_list(now_utc=now_dt)
         tokens_by_id = {str(tk["token_id"]): tk for tk in (list_res.data or [])}
 
-        polled = 0
-        fired = 0
-        for tid, token_alerts in active_by_token.items():
+        poll_sem = asyncio.Semaphore(4)
+
+        async def _poll_one(tid: str) -> tuple[str, dict[str, Any] | None, Any]:
             tk = tokens_by_id.get(tid)
             if not tk or tk.get("offline") or tk.get("offsell"):
-                continue
+                return tid, None, None
             from_id = self._last_agg_id_by_token.get(tid)
-            tr_res = await self.market.get_alpha_agg_trades(tk, from_id=from_id, limit=50)
-            if not tr_res.ok or not isinstance(tr_res.data, list):
+            async with poll_sem:
+                try:
+                    tr_res = await asyncio.wait_for(
+                        self.market.get_alpha_agg_trades(tk, from_id=from_id, limit=50),
+                        timeout=4.0,
+                    )
+                except asyncio.TimeoutError:
+                    return tid, tk, None
+            return tid, tk, tr_res
+
+        poll_results = await asyncio.gather(*(_poll_one(tid) for tid in active_by_token))
+        user_rows, access_map = await self._batch_access_map(active_uids, "alerts_whale", now_utc=now_dt)
+
+        polled = 0
+        fired = 0
+        for tid, tk, tr_res in poll_results:
+            if tk is None or tr_res is None or not tr_res.ok or not isinstance(tr_res.data, list):
                 continue
             polled += 1
             liq = to_decimal(tk.get("liquidity"))
+            token_alerts = active_by_token[tid]
 
             parsed_trades = [t for t in (classify_agg_trade(r) for r in tr_res.data if isinstance(r, dict)) if t]
             parsed_trades.sort(key=lambda t: t["agg_id"])
+            if not parsed_trades:
+                continue
+            for tr in parsed_trades:
+                self._last_agg_id_by_token[tid] = max(self._last_agg_id_by_token.get(tid, 0), tr["agg_id"] + 1)
+
+            if hasattr(self.db, "mark_whale_trades_seen_batch"):
+                new_agg_ids = await self.db.mark_whale_trades_seen_batch(
+                    tid, [tr["agg_id"] for tr in parsed_trades]
+                )
+            else:
+                new_agg_ids = set()
+                for tr in parsed_trades:
+                    if await self.db.mark_whale_trade_seen(tid, tr["agg_id"]):
+                        new_agg_ids.add(tr["agg_id"])
+
             for tr in parsed_trades:
                 agg_id = tr["agg_id"]
-                self._last_agg_id_by_token[tid] = max(self._last_agg_id_by_token.get(tid, 0), agg_id + 1)
-
-                # Restart-safe DB dedup per (token_id, aggregate_trade_id)
-                is_new = await self.db.mark_whale_trade_seen(tid, agg_id)
-                if not is_new:
+                if agg_id not in new_agg_ids:
                     continue
 
-                # Unit / liquidity sanity guard (Section 7.8)
                 if liq is not None and liq > 0 and tr["value_usd"] > liq * WHALE_LIQUIDITY_SANITY_MULTIPLIER:
                     self.market.unit_discrepancy_count += 1
                     logger.warning(
@@ -573,12 +704,9 @@ class AlertsEngine:
                     if want_side != "both" and want_side != tr["side"]:
                         continue
                     uid = int(al["user_id"])
-                    if uid not in user_rows:
-                        user_rows[uid] = await self.db.get_user(uid)
-                    if not await self._user_can_receive_alert(uid, "alerts_whale", user_rows[uid], now_utc=now_dt):
+                    if not access_map.get(uid, False):
                         continue
 
-                    # 5-minute anti-spam cooldown with accurate summary count!
                     last_f = al.get("last_fired_at")
                     if isinstance(last_f, datetime) and (now_dt - ensure_utc(last_f)).total_seconds() < WHALE_COOLDOWN_SECONDS:
                         new_pend = int(al.get("pending_count") or 0) + 1
@@ -587,7 +715,7 @@ class AlertsEngine:
                         continue
 
                     extra_n = int(al.get("pending_count") or 0)
-                    u_lang = normalize_lang((user_rows[uid] or {}).get("language") or "en")
+                    u_lang = normalize_lang((user_rows.get(uid) or {}).get("language") or "en")
                     msg_text = render_whale_alert_fired(
                         symbol=str(al.get("symbol") or tk.get("symbol") or ""),
                         side=tr["side"],
@@ -615,7 +743,7 @@ class AlertsEngine:
 
         return {"tokens_polled": polled, "fired": fired}
 
-    # --- 3. Spike Alerts Check (shared cached klines + 60m cooldown) ---
+    # --- 3. Spike Alerts Check (bounded concurrent kline fetch + batched DB) ---
     async def check_spike_alerts(self, *, now_utc: datetime | None = None) -> dict[str, int]:
         now_dt = ensure_utc(now_utc) if now_utc else datetime.now(timezone.utc)
         self.last_spike_run_at = now_dt
@@ -626,38 +754,62 @@ class AlertsEngine:
         if not all_alerts:
             return {"checked": 0, "fired": 0}
 
+        all_uids = {int(al["user_id"]) for al in all_alerts}
+        if hasattr(self.db, "get_user_alert_settings_map"):
+            user_settings = await self.db.get_user_alert_settings_map(all_uids)
+        else:
+            user_settings = {uid: await self.db.get_user_alert_settings(uid) for uid in all_uids}
+
         list_res = await self.market.get_alpha_token_list(now_utc=now_dt)
         tokens_by_id = {str(tk["token_id"]): tk for tk in (list_res.data or [])}
-        user_settings: dict[int, dict[str, Any]] = {}
-        user_rows: dict[int, dict[str, Any] | None] = {}
-        eval_cache: dict[tuple[str, int], dict[str, Decimal] | None] = {}
 
-        checked = 0
-        fired = 0
+        candidate_alerts: list[tuple[dict[str, Any], dict[str, Any], int, tuple[str, int]]] = []
+        unique_keys: dict[tuple[str, int], dict[str, Any]] = {}
         for al in all_alerts:
             uid = int(al["user_id"])
-            if uid not in user_settings:
-                user_settings[uid] = await self.db.get_user_alert_settings(uid)
-            if not user_settings[uid].get("spike_alert_enabled", False):
+            if not user_settings.get(uid, {}).get("spike_alert_enabled", False):
                 continue
-
             tid = str(al.get("token_id") or "").strip()
             tk = tokens_by_id.get(tid)
             if not tk or tk.get("offline") or tk.get("offsell"):
                 continue
-
-            # 60-minute restart-safe cooldown stored in spike_alerts.last_fired_at
             last_f = al.get("last_fired_at")
             if isinstance(last_f, datetime) and (now_dt - ensure_utc(last_f)).total_seconds() < SPIKE_COOLDOWN_SECONDS:
                 continue
-
             win = 15 if int(al.get("window_minutes") or 60) == 15 else 60
-            iv = "15m" if win == 15 else "1h"
             ek = (tid, win)
-            if ek not in eval_cache:
-                kl_res = await self.market.get_alpha_klines(tk, iv, limit=24, now_utc=now_dt)
-                eval_cache[ek] = evaluate_spike_from_klines(kl_res.data or [])
-            metrics = eval_cache[ek]
+            unique_keys[ek] = tk
+            candidate_alerts.append((al, tk, win, ek))
+
+        if not candidate_alerts:
+            return {"checked": 0, "fired": 0}
+
+        kline_sem = asyncio.Semaphore(4)
+        eval_cache: dict[tuple[str, int], dict[str, Decimal] | None] = {}
+
+        async def _eval_one(ek: tuple[str, int], tk: dict[str, Any]) -> tuple[tuple[str, int], dict[str, Decimal] | None]:
+            iv = "15m" if ek[1] == 15 else "1h"
+            async with kline_sem:
+                try:
+                    kl_res = await asyncio.wait_for(
+                        self.market.get_alpha_klines(tk, iv, limit=24, now_utc=now_dt),
+                        timeout=4.0,
+                    )
+                except asyncio.TimeoutError:
+                    return ek, None
+            return ek, evaluate_spike_from_klines(kl_res.data or [])
+
+        eval_results = await asyncio.gather(*(_eval_one(ek, tk) for ek, tk in unique_keys.items()))
+        for ek, met in eval_results:
+            eval_cache[ek] = met
+
+        checked = 0
+        triggered_alerts: list[tuple[dict[str, Any], dict[str, Any], int, dict[str, Decimal]]] = []
+        triggered_uids: set[int] = set()
+        for idx, (al, tk, win, ek) in enumerate(candidate_alerts):
+            if idx > 0 and idx % 500 == 0:
+                await asyncio.sleep(0)
+            metrics = eval_cache.get(ek)
             if metrics is None:
                 continue
             checked += 1
@@ -679,12 +831,23 @@ class AlertsEngine:
             if not (dir_ok and pct_ok and vol_ok):
                 continue
 
-            if uid not in user_rows:
-                user_rows[uid] = await self.db.get_user(uid)
-            if not await self._user_can_receive_alert(uid, "alerts_spike", user_rows[uid], now_utc=now_dt):
+            triggered_alerts.append((al, tk, win, metrics))
+            triggered_uids.add(int(al["user_id"]))
+
+        if not triggered_alerts:
+            return {"checked": checked, "fired": 0}
+
+        user_rows, access_map = await self._batch_access_map(triggered_uids, "alerts_spike", now_utc=now_dt)
+
+        fired = 0
+        for al, tk, win, metrics in triggered_alerts:
+            uid = int(al["user_id"])
+            if not access_map.get(uid, False):
                 continue
 
-            u_lang = normalize_lang((user_rows[uid] or {}).get("language") or "en")
+            pct = metrics["pct_change"]
+            vol_mult = metrics["vol_multiple"]
+            u_lang = normalize_lang((user_rows.get(uid) or {}).get("language") or "en")
             msg_text = render_spike_alert_fired(
                 symbol=str(al.get("symbol") or tk.get("symbol") or ""),
                 window_minutes=win,

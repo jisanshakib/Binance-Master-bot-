@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Iterable
 
 import httpx
+from apscheduler.events import EVENT_JOB_MAX_INSTANCES, EVENT_JOB_MISSED
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from telegram import Update
 from telegram.error import InvalidToken, NetworkError, RetryAfter, TelegramError, TimedOut
@@ -41,6 +42,7 @@ from bot.handlers.settings import register_settings_handlers
 from bot.handlers.start import register_fallback_handler, register_start_handlers
 from bot.health import HealthServer, HealthState, get_health_port
 from bot.i18n import normalize_lang, t
+from bot.perf import GLOBAL_PERF
 from bot.security import RateLimiter
 from bot.services.error_log import ErrorLogService
 from bot.services.events import EventService
@@ -232,13 +234,60 @@ def build_application(
     # Separate semaphore for slow Gemini backfill jobs so announcements are never starved
     gemini_sem = asyncio.Semaphore(1)
 
-    async def _bounded(coro_fn: Any) -> Any:
-        async with checker_sem:
-            return await coro_fn()
+    async def _bounded(coro_fn: Any, *, job_id: str = "checker", job_name: str = "Background Checker") -> Any:
+        t0 = GLOBAL_PERF.start_job(job_id, job_name)
+        outcome = "ok"
+        try:
+            async with checker_sem:
+                return await coro_fn()
+        except Exception as exc:
+            outcome = f"err:{type(exc).__name__}"
+            raise
+        finally:
+            GLOBAL_PERF.finish_job(job_id, job_name, t0, outcome=outcome)
 
-    async def _bounded_gemini(coro_fn: Any) -> Any:
-        async with gemini_sem:
-            return await coro_fn()
+    async def _bounded_gemini(coro_fn: Any, *, job_id: str = "gemini", job_name: str = "Gemini Backfill") -> Any:
+        t0 = GLOBAL_PERF.start_job(job_id, job_name)
+        outcome = "ok"
+        try:
+            async with gemini_sem:
+                return await coro_fn()
+        except Exception as exc:
+            outcome = f"err:{type(exc).__name__}"
+            raise
+        finally:
+            GLOBAL_PERF.finish_job(job_id, job_name, t0, outcome=outcome)
+
+    def _run_perf_job(job_id: str, job_name: str, coro_fn: Any) -> Any:
+        async def _runner() -> Any:
+            t0 = GLOBAL_PERF.start_job(job_id, job_name)
+            outcome = "ok"
+            try:
+                return await coro_fn()
+            except Exception as exc:
+                outcome = f"err:{type(exc).__name__}"
+                raise
+            finally:
+                GLOBAL_PERF.finish_job(job_id, job_name, t0, outcome=outcome)
+
+        _runner.__name__ = job_id
+        _runner.__qualname__ = f"bme.job.{job_id}"
+        return _runner
+
+    def _on_scheduler_overlap(sched_ref: AsyncIOScheduler, event: Any) -> None:
+        jid = str(getattr(event, "job_id", None) or "unknown")
+        jobj = sched_ref.get_job(jid)
+        jname = str(getattr(jobj, "name", None) or jid)
+        GLOBAL_PERF.record_job_overlap(jid, jname)
+
+    scheduler.add_listener(
+        lambda ev: _on_scheduler_overlap(scheduler, ev),
+        EVENT_JOB_MAX_INSTANCES | EVENT_JOB_MISSED,
+    )
+    leaderboard_scheduler.add_listener(
+        lambda ev: _on_scheduler_overlap(leaderboard_scheduler, ev),
+        EVENT_JOB_MAX_INSTANCES | EVENT_JOB_MISSED,
+    )
 
     def _attach_task_logger(task: asyncio.Task[Any], label: str) -> asyncio.Task[Any]:
         def _done_cb(done_task: asyncio.Task[Any]) -> None:
@@ -483,9 +532,11 @@ def build_application(
             _bounded,
             "interval",
             args=[ann_checker.run_once],
+            kwargs={"job_id": "announcements", "job_name": "Binance Announcements"},
             seconds=settings.announcement_poll_seconds,
             jitter=5,
             id="announcements",
+            name="Binance Announcements",
             max_instances=1,
             coalesce=True,
         )
@@ -493,19 +544,22 @@ def build_application(
             _bounded,
             "interval",
             args=[booster_checker.run_once],
+            kwargs={"job_id": "booster_live", "job_name": "Booster Live Poll"},
             seconds=DEFAULT_BOOSTER_POLL_SECONDS,
             jitter=15,
             id="booster_live",
+            name="Booster Live Poll",
             max_instances=1,
             coalesce=True,
         )
         # Independent 5-minute leaderboard probe on its OWN isolated scheduler
         # (never wrapped in checker_sem; coalesce=False; small misfire_grace_time=30s)
         leaderboard_scheduler.add_job(
-            lb_checker.run_probe_cycle,
+            _run_perf_job("leaderboard_probe", "Leaderboard 5m Probe", lb_checker.run_probe_cycle),
             "interval",
             seconds=settings.leaderboard_probe_seconds,
             id="leaderboard_probe",
+            name="Leaderboard 5m Probe",
             max_instances=1,
             coalesce=False,
             misfire_grace_time=30,
@@ -520,11 +574,27 @@ def build_application(
         # Independent background token price refresh job (240s < 300s TTL so healthy cached
         # quotes stay continuously fresh for 5-min leaderboard notifications without blocking)
         scheduler.add_job(
-            lb_checker.refresh_active_token_prices,
+            _run_perf_job("price_refresh", "Spot Price Cache Refresh", lb_checker.refresh_active_token_prices),
             "interval",
             seconds=240,
             jitter=10,
             id="price_refresh",
+            name="Spot Price Cache Refresh",
+            max_instances=1,
+            coalesce=True,
+        )
+        # Lightweight Binance Alpha L1 prewarm (55s < 60s TTL; zero CoinGecko calls!)
+        scheduler.add_job(
+            _run_perf_job(
+                "alpha_market_prewarm",
+                "Alpha Market L1 Prewarm",
+                lambda: market_data.get_alpha_token_list(force_refresh=True),
+            ),
+            "interval",
+            seconds=55,
+            jitter=4,
+            id="alpha_market_prewarm",
+            name="Alpha Market L1 Prewarm",
             max_instances=1,
             coalesce=True,
         )
@@ -532,33 +602,46 @@ def build_application(
             _bounded,
             "interval",
             args=[onchain_checker.run_once],
+            kwargs={"job_id": "onchain", "job_name": "DeFi On-Chain Scanner"},
             seconds=settings.defi_onchain_poll_seconds,
             jitter=30,
             id="onchain",
+            name="DeFi On-Chain Scanner",
             max_instances=1,
             coalesce=True,
         )
         scheduler.add_job(
-            notifier.process_lifecycle_notifications,
+            _run_perf_job("lifecycle", "Event Lifecycle Notifications", notifier.process_lifecycle_notifications),
             "interval",
             seconds=60,
             id="lifecycle",
+            name="Event Lifecycle Notifications",
             max_instances=1,
             coalesce=True,
         )
         async def _run_price_spike_unlock_alerts() -> None:
+            t0 = GLOBAL_PERF.start_job("alerts_price_spike_unlock", "Alerts Price/Spike/Unlock")
+            outcome = "ok"
             try:
                 await alerts_engine.check_price_alerts()
                 await alerts_engine.check_spike_alerts()
                 await alerts_engine.check_unlock_reminders()
             except Exception as exc:  # noqa: BLE001
+                outcome = f"err:{type(exc).__name__}"
                 logger.warning("Alerts engine 60s cycle failed: %s", type(exc).__name__)
+            finally:
+                GLOBAL_PERF.finish_job("alerts_price_spike_unlock", "Alerts Price/Spike/Unlock", t0, outcome=outcome)
 
         async def _run_whale_alerts() -> None:
+            t0 = GLOBAL_PERF.start_job("alerts_whale", "Alerts Whale Poll")
+            outcome = "ok"
             try:
                 await alerts_engine.check_whale_alerts()
             except Exception as exc:  # noqa: BLE001
+                outcome = f"err:{type(exc).__name__}"
                 logger.warning("Whale alerts cycle failed: %s", type(exc).__name__)
+            finally:
+                GLOBAL_PERF.finish_job("alerts_whale", "Alerts Whale Poll", t0, outcome=outcome)
 
         scheduler.add_job(
             _run_price_spike_unlock_alerts,
@@ -566,6 +649,7 @@ def build_application(
             seconds=settings.alerts_poll_seconds,
             jitter=5,
             id="alerts_price_spike_unlock",
+            name="Alerts Price/Spike/Unlock",
             max_instances=1,
             coalesce=True,
         )
@@ -575,6 +659,7 @@ def build_application(
             seconds=settings.whale_poll_seconds,
             jitter=3,
             id="alerts_whale",
+            name="Alerts Whale Poll",
             max_instances=1,
             coalesce=True,
         )
@@ -617,15 +702,17 @@ def build_application(
             hours=24,
             jitter=120,
             id="event_retention",
+            name="20-Day Event Retention Cleanup",
             max_instances=1,
             coalesce=True,
         )
         scheduler.add_job(
-            error_log.prune_old_logs,
+            _run_perf_job("error_log_retention", "Error Log Retention", error_log.prune_old_logs),
             "interval",
             hours=12,
             jitter=60,
             id="error_log_retention",
+            name="Error Log Retention",
             max_instances=1,
             coalesce=True,
         )
@@ -635,6 +722,7 @@ def build_application(
             hours=24,
             jitter=120,
             id="db_table_retention",
+            name="DB Table Retention Cleanup",
             max_instances=1,
             coalesce=True,
         )
@@ -642,9 +730,11 @@ def build_application(
             _bounded_gemini,
             "interval",
             args=[explanation_service.process_pending_and_backfill],
+            kwargs={"job_id": "join_guide_backfill", "job_name": "Gemini Join Guide Backfill"},
             seconds=300,
             jitter=20,
             id="join_guide_backfill",
+            name="Gemini Join Guide Backfill",
             max_instances=1,
             coalesce=True,
         )
@@ -652,18 +742,25 @@ def build_application(
             _bounded_gemini,
             "interval",
             args=[translation_service.process_pending_and_backfill],
+            kwargs={"job_id": "bn_translation_backfill", "job_name": "Gemini BN Translation Backfill"},
             seconds=300,
             jitter=25,
             id="bn_translation_backfill",
+            name="Gemini BN Translation Backfill",
             max_instances=1,
             coalesce=True,
         )
         scheduler.add_job(
-            subscription_service.process_daily_expiries_and_reminders,
+            _run_perf_job(
+                "subscription_lifecycle",
+                "Subscription Expiry & Reminders",
+                subscription_service.process_daily_expiries_and_reminders,
+            ),
             "interval",
             hours=1,
             jitter=60,
             id="subscription_lifecycle",
+            name="Subscription Expiry & Reminders",
             max_instances=1,
             coalesce=True,
         )
@@ -673,6 +770,7 @@ def build_application(
             seconds=settings.heartbeat_seconds,
             jitter=10,
             id="heartbeat",
+            name="Worker Heartbeat",
             max_instances=1,
             coalesce=True,
         )
@@ -692,8 +790,11 @@ def build_application(
                 await asyncio.sleep(delay_seconds)
             await lb_checker.run_startup_catchup_probe()
 
-        # Warm token price cache immediately on boot (non-blocking) so startup catch-up
-        # notifications already have a fresh cached price without waiting.
+        # Warm Alpha Market L1/L2 cache + token prices immediately on boot (non-blocking)
+        app.bot_data["startup_alpha_warmup_task"] = _attach_task_logger(
+            asyncio.create_task(_staggered_startup(0.5, market_data.warmup)),
+            "startup_alpha_warmup",
+        )
         app.bot_data["startup_price_warmup_task"] = _attach_task_logger(
             asyncio.create_task(lb_checker.refresh_active_token_prices()),
             "startup_price_warmup",
@@ -779,8 +880,10 @@ def build_application(
         health_state.set_bot_polling(False)
         pending_tasks: list[asyncio.Task[Any]] = []
         for task_key in (
+            "startup_alpha_warmup_task",
             "startup_price_warmup_task",
             "startup_probe_task",
+            "startup_defi_repair_task",
             "startup_lifecycle_catchup_task",
             "startup_guide_backfill_task",
             "startup_bn_translation_backfill_task",
@@ -842,10 +945,11 @@ def build_application(
             except Exception:  # noqa: BLE001
                 pass
 
-    # Pure PTB default HTTPXRequest for both bot API and get_updates (no custom timeout overrides)
+    # Pure PTB default HTTPXRequest for both bot API and get_updates + bounded concurrent updates
     app = (
         ApplicationBuilder()
         .token(settings.bot_token)
+        .concurrent_updates(32)
         .post_init(post_init)
         .post_shutdown(post_shutdown)
         .build()

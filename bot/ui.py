@@ -7,6 +7,7 @@ import io
 import logging
 import os
 import re
+import time
 import weakref
 from collections import OrderedDict
 from datetime import datetime, timezone
@@ -18,6 +19,7 @@ from telegram.error import BadRequest, Forbidden, TelegramError
 
 from bot.config import parse_bool_env
 from bot.formatting import strip_html_to_plain_text
+from bot.perf import get_current_tap
 
 logger = logging.getLogger(__name__)
 TELEGRAM_MAX_MESSAGE_LEN = 4096
@@ -370,6 +372,7 @@ async def _delete_previous_screen_messages(
     session: dict[str, Any] | None = None,
 ) -> None:
     seen: set[int] = set()
+    valid_mids: list[int] = []
     for mid, sent_at in candidates:
         if mid is None or mid == keep_message_id or mid in seen:
             continue
@@ -388,7 +391,14 @@ async def _delete_previous_screen_messages(
                 chat_id,
             )
             continue
-        await _safe_delete_screen_message(bot, chat_id, mid, session=session, kind="screen")
+        valid_mids.append(mid)
+    if len(valid_mids) == 1:
+        await _safe_delete_screen_message(bot, chat_id, valid_mids[0], session=session, kind="screen")
+    elif valid_mids:
+        await asyncio.gather(
+            *(_safe_delete_screen_message(bot, chat_id, mid, session=session, kind="screen") for mid in valid_mids),
+            return_exceptions=True,
+        )
 
 
 def _close_open_html_tags(snippet: str) -> str:
@@ -652,26 +662,45 @@ async def show_screen(
     delete_user_message: bool = True,
     now_utc: datetime | None = None,
     photo_bytes: bytes | None = None,
+    photo_file_id_key: tuple[str, str, str, int] | None = None,
 ) -> Any:
     """Single-screen navigation (switchable via SINGLE_SCREEN_ENABLED env kill-switch).
 
     When SINGLE_SCREEN_ENABLED=false, sends normally without edit/delete or screen_message_id tracking.
     When enabled (default), prefers edit-in-place when requested & ReplyKeyboard unchanged, else sends
-    new + deletes old (persisted across restarts with zero extra DB reads).
+    new + deletes old concurrently (persisted across restarts with zero extra DB reads).
     """
     db = context.bot_data["db"]
     cache = context.bot_data.get("cache")
     bot = getattr(context, "bot", None)
     user_id = update.effective_user.id
     error_log = context.bot_data.get("error_log") if hasattr(context, "bot_data") else None
+    market_data = context.bot_data.get("market_data") if hasattr(context, "bot_data") else None
 
     async def _send_reply_with_optional_photo(kb_markup: ReplyKeyboardMarkup) -> Any:
         if photo_bytes and hasattr(update.effective_message, "reply_photo"):
             cap = text[:1020] + "…" if len(text) > 1024 else text
+            # Fast Telegram file_id reuse when cached for the same immutable chart/hourly candle bucket
+            if (
+                photo_file_id_key is not None
+                and market_data is not None
+                and hasattr(market_data, "get_cached_photo_file_id")
+            ):
+                cached_fid = market_data.get_cached_photo_file_id(*photo_file_id_key)
+                if cached_fid:
+                    try:
+                        return await update.effective_message.reply_photo(
+                            photo=cached_fid,
+                            caption=cap,
+                            parse_mode=parse_mode,
+                            reply_markup=kb_markup,
+                        )
+                    except BadRequest:
+                        pass
             buf = io.BytesIO(photo_bytes)
             buf.name = "chart.png"
             try:
-                return await update.effective_message.reply_photo(
+                sent_p = await update.effective_message.reply_photo(
                     photo=buf,
                     caption=cap,
                     parse_mode=parse_mode,
@@ -681,12 +710,23 @@ async def show_screen(
                 plain_cap = strip_html_to_plain_text(cap)[:1024]
                 buf2 = io.BytesIO(photo_bytes)
                 buf2.name = "chart.png"
-                return await update.effective_message.reply_photo(
+                sent_p = await update.effective_message.reply_photo(
                     photo=buf2,
                     caption=plain_cap,
                     parse_mode=None,
                     reply_markup=kb_markup,
                 )
+            if (
+                photo_file_id_key is not None
+                and market_data is not None
+                and hasattr(market_data, "cache_photo_file_id")
+            ):
+                photos = getattr(sent_p, "photo", None)
+                if isinstance(photos, (list, tuple)) and photos:
+                    fid = getattr(photos[-1], "file_id", None)
+                    if fid:
+                        market_data.cache_photo_file_id(*photo_file_id_key, str(fid))
+            return sent_p
         return await send_html_reply_safe(
             update.effective_message,
             text,
@@ -699,7 +739,10 @@ async def show_screen(
     # Kill-switch: classic multi-message ReplyKeyboard mode (no edit, no delete, no screen tracking)
     if not is_single_screen_enabled(context):
         kb = build_reply_keyboard(rows, one_time=one_time)
+        t_send0 = time.monotonic()
         sent_msg = await _send_reply_with_optional_photo(kb)
+        if (tm := get_current_tap()) is not None:
+            tm.send_ms += max(0.0, (time.monotonic() - t_send0) * 1000.0)
         session = await db.save_user_session(
             user_id,
             screen=screen,
@@ -790,7 +833,10 @@ async def show_screen(
 
         # Standard single-screen transition: send new screen FIRST, persist & atomically fetch previous ID, then delete old
         kb = build_reply_keyboard(rows, one_time=one_time)
+        t_send0 = time.monotonic()
         sent_msg = await _send_reply_with_optional_photo(kb)
+        if (tm := get_current_tap()) is not None:
+            tm.send_ms += max(0.0, (time.monotonic() - t_send0) * 1000.0)
         new_mid = _extract_sent_message_id(sent_msg)
         new_sent_at = now_dt if new_mid is not None else None
 
@@ -839,25 +885,37 @@ async def show_screen(
             to_delete.append((prev_mid, prev_sent_at))
         if extra_msgs:
             to_delete.extend(extra_msgs)
+        del_coros: list[Any] = []
         if to_delete:
-            await _delete_previous_screen_messages(
-                bot,
-                chat_id,
-                candidates=to_delete,
-                keep_message_id=new_mid,
-                now_utc=now_dt,
-                session=session,
+            del_coros.append(
+                _delete_previous_screen_messages(
+                    bot,
+                    chat_id,
+                    candidates=to_delete,
+                    keep_message_id=new_mid,
+                    now_utc=now_dt,
+                    session=session,
+                )
             )
-
         if delete_user_message:
-            await _safe_delete_user_trigger_message(
-                update,
-                bot,
-                chat_id,
-                keep_message_id=new_mid,
-                now_utc=now_dt,
-                session=session,
+            del_coros.append(
+                _safe_delete_user_trigger_message(
+                    update,
+                    bot,
+                    chat_id,
+                    keep_message_id=new_mid,
+                    now_utc=now_dt,
+                    session=session,
+                )
             )
+        if del_coros:
+            t_del0 = time.monotonic()
+            if len(del_coros) == 1:
+                await del_coros[0]
+            else:
+                await asyncio.gather(*del_coros, return_exceptions=True)
+            if (tm := get_current_tap()) is not None:
+                tm.delete_ms += max(0.0, (time.monotonic() - t_del0) * 1000.0)
 
         return sent_msg
 

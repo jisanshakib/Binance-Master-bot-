@@ -1622,21 +1622,19 @@ async def probe_leaderboard_resource_id(
     )
 
 
-POST_END_PROBE_WINDOW_HOURS = 6
-POST_END_SETTLE_UNCHANGED_PROBES = 2
+POST_END_PROBE_WINDOW_HOURS = 480  # Full 20-day retention window (20 * 24h)
+POST_END_SETTLE_UNCHANGED_PROBES = 0  # Disabled per Section 9: never stop after unchanged probes inside 20d
 
 
 class LeaderboardChecker:
     """Polite Spot Tournament leaderboard checker with global + per-event locks & cooldowns (§6).
 
-    Post-end final-settlement rule (bounded):
+    Post-end final-settlement rule (Section 9 — full 20-day retention window):
       After a Spot Tournament reaches `status='ended'`, the 5-minute light probe continues
-      until EITHER:
-        1. `POST_END_SETTLE_UNCHANGED_PROBES` (2) consecutive unchanged probes occur AFTER
-           at least one post-end snapshot change, OR
-        2. `POST_END_PROBE_WINDOW_HOURS` (6h) have elapsed since `end_at`,
-      whichever comes first. Any post-end snapshot change fires a Final Leaderboard Update
-      notification (once per snapshot hash).
+      for the ENTIRE 20-day post-end retention window (`POST_END_PROBE_WINDOW_HOURS = 480h`)
+      until the event expires past 20 days or is deleted/tombstoned.
+      Every distinct changed snapshot hash fires a Final Leaderboard Update notification
+      (multiple late corrections inside 20 days each notify once; identical hashes never repeat).
     """
 
     def __init__(
@@ -1672,7 +1670,7 @@ class LeaderboardChecker:
         self.probe_block_pause_seconds = max(60.0, float(probe_block_pause_seconds))
         self.stagger_max_seconds = max(0, int(stagger_max_seconds))
         self.post_end_window_hours = max(1, int(post_end_window_hours))
-        self.post_end_settle_unchanged_probes = max(1, int(post_end_settle_unchanged_probes))
+        self.post_end_settle_unchanged_probes = max(0, int(post_end_settle_unchanged_probes))
         self._sleep = sleep_fn
         self._jitter = jitter_fn
         # Global lock ensures multiple tournaments (e.g. Season 15 + 16) NEVER burst together
@@ -2686,8 +2684,11 @@ class LeaderboardChecker:
         *,
         now_utc: datetime | None = None,
     ) -> bool:
-        """Return True if an ended Spot event has finished post-end settlement probing."""
-        if str(event.get("status") or "").lower() != "ended":
+        """Return True ONLY when an ended Spot event is deleted/tombstoned or past the 20-day retention window."""
+        st_str = str(event.get("status") or "").lower()
+        if st_str == "deleted":
+            return True
+        if st_str != "ended":
             return False
         now_dt = now_utc or datetime.now(timezone.utc)
         if now_dt.tzinfo is None:
@@ -2701,55 +2702,30 @@ class LeaderboardChecker:
             )
             if now_dt > end_utc + timedelta(hours=self.post_end_window_hours):
                 return True
-        st = self._post_end_state.get(str(event_id))
-        if st and st.get("settled"):
-            return True
-        if detail:
-            after_meta = (detail.get("extra_json") or {}).get("leaderboard_after_1000")
-            if isinstance(after_meta, dict) and after_meta.get("final_settled"):
-                return True
+        _ = (event_id, detail)
         return False
 
     async def _persist_post_end_settled(self, event_id: str) -> None:
-        """Persist final_settled=True in event_details so restarts do not re-probe settled ended events."""
-        if not hasattr(self.db, "get_event_detail") or not hasattr(self.db, "upsert_event_detail"):
-            return
-        for lang in ("en", "bn"):
-            det = await self.db.get_event_detail(event_id, lang)
-            if not det:
-                continue
-            extra = dict(det.get("extra_json") or {})
-            after_meta = dict(extra.get("leaderboard_after_1000") or {})
-            after_meta["final_settled"] = True
-            extra["leaderboard_after_1000"] = after_meta
-            await self.db.upsert_event_detail(event_id, lang, {**det, "extra_json": extra})
+        """Kept for retention/test compatibility; Section 9 keeps ended Spot events active for 20 days."""
+        return None
 
     async def _record_post_end_probe_outcome(
         self, event_id: str, event: dict[str, Any], outcome: str
     ) -> None:
-        """Update bounded post-end settlement counter after each probe of an ended Spot event."""
+        """Track post-end probe statistics cleanly without cutting off probing before 20-day retention."""
         if str(event.get("status") or "").lower() != "ended":
             return
         ev_id = str(event_id)
         st = self._post_end_state.setdefault(
             ev_id,
-            {"post_end_changed": False, "unchanged_after_change": 0, "settled": False},
+            {"post_end_changed": False, "post_end_updates": 0, "unchanged_probes": 0},
         )
         if outcome == "updated":
             st["post_end_changed"] = True
-            st["unchanged_after_change"] = 0
-            st["settled"] = False
+            st["post_end_updates"] = int(st.get("post_end_updates") or 0) + 1
+            st["unchanged_probes"] = 0
         elif outcome in ("unchanged", "signal_unchanged_hash"):
-            if st["post_end_changed"]:
-                st["unchanged_after_change"] += 1
-                if st["unchanged_after_change"] >= self.post_end_settle_unchanged_probes:
-                    st["settled"] = True
-                    await self._persist_post_end_settled(ev_id)
-                    logger.info(
-                        "Post-end Spot leaderboard settled for event_id=%s after %d unchanged probes",
-                        ev_id,
-                        st["unchanged_after_change"],
-                    )
+            st["unchanged_probes"] = int(st.get("unchanged_probes") or 0) + 1
 
     async def probe_event(
         self,

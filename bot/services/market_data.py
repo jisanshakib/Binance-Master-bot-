@@ -20,7 +20,8 @@ import statistics
 import struct
 import time
 import zlib
-from collections import deque
+from collections import OrderedDict, deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -31,6 +32,7 @@ import httpx
 from bot.checkers.http_client import FetchError, OfficialBinanceClient
 from bot.formatting import DHAKA_TZ, ensure_utc, escape
 from bot.i18n import normalize_lang, to_bn_digits
+from bot.perf import GLOBAL_PERF, get_current_tap
 
 logger = logging.getLogger(__name__)
 
@@ -45,12 +47,28 @@ ALPHA_EXCHANGE_INFO_URL = "https://www.binance.com/bapi/defi/v1/public/alpha-tra
 
 COINGECKO_BASE_URL = "https://api.coingecko.com/api/v3"
 
-# Strict cache TTLs (Section 5)
+# Strict cache TTLs (Section 5 & v2.1.2 SWR + LRU caps)
 ALPHA_LIST_TTL_SECONDS = 60
+ALPHA_LIST_SWR_GRACE_SECONDS = 300
 ALPHA_TICKER_TTL_SECONDS = 30
+ALPHA_TICKER_SWR_GRACE_SECONDS = 300
 ALPHA_KLINES_SHORT_TTL_SECONDS = 60  # 15m, 1h
 ALPHA_KLINES_LONG_TTL_SECONDS = 300  # 4h, 1d
+ALPHA_KLINES_SWR_GRACE_SECONDS = 300
 ALPHA_EXCHANGE_INFO_TTL_SECONDS = 600
+ALPHA_COLD_WAIT_TIMEOUT_SECONDS = 8.0
+SPOT_PRICE_TIMEOUT_SECONDS = 0.8
+PROJECT_ENRICH_TIMEOUT_SECONDS = 2.5
+
+LRU_TICKER_CAP = 500
+LRU_KLINES_CAP = 300
+LRU_PNG_CAP = 200
+LRU_PHOTO_FILE_ID_CAP = 300
+LRU_CG_DETAIL_CAP = 500
+LRU_CG_SEARCH_CAP = 200
+LRU_BN_DESC_CAP = 500
+LRU_SPOT_PRICE_CAP = 500
+
 COINGECKO_MARKETS_TTL_SECONDS = 300
 COINGECKO_DETAIL_TTL_SECONDS = 86_400
 COINGECKO_SEARCH_TTL_SECONDS = 86_400
@@ -393,7 +411,7 @@ class UpstreamResult:
 class UpstreamHttpClient:
     """Single shared HTTP client wrapper delegating Binance traffic through OfficialBinanceClient."""
 
-    USER_AGENT = "BinanceMasterEventBot/2.1.1 (+https://t.me/BinanceMasterEventbot)"
+    USER_AGENT = "BinanceMasterEventBot/2.1.2 (+https://t.me/BinanceMasterEventbot)"
 
     def __init__(self, http_client: Any | None = None, *, follow_redirects: bool = True) -> None:
         self._client = http_client
@@ -1048,6 +1066,77 @@ class CachedFetchResult:
     source: str = "binance_alpha"
 
 
+def _lru_get(cache: OrderedDict[Any, Any], key: Any) -> Any | None:
+    if key not in cache:
+        return None
+    cache.move_to_end(key)
+    return cache[key]
+
+
+def _lru_set(cache: OrderedDict[Any, Any], key: Any, value: Any, cap: int) -> None:
+    if key in cache:
+        cache.move_to_end(key)
+    cache[key] = value
+    while len(cache) > cap:
+        cache.popitem(last=False)
+
+
+@dataclass(frozen=True)
+class AlphaMarketSnapshot:
+    """Immutable L1 Alpha market snapshot with precomputed O(1)/fast lookup indexes."""
+
+    fetched_at: datetime
+    rows: tuple[dict[str, Any], ...]
+    by_token_id: dict[str, dict[str, Any]]
+    hot_tokens: tuple[dict[str, Any], ...]
+    gainers_default: tuple[dict[str, Any], ...]
+    losers_default: tuple[dict[str, Any], ...]
+    search_index: tuple[tuple[int, str, str, str, Decimal, dict[str, Any]], ...]
+
+    @classmethod
+    def from_rows(cls, fetched_at: datetime, rows: list[dict[str, Any]]) -> "AlphaMarketSnapshot":
+        frozen_rows = tuple(rows)
+        by_id: dict[str, dict[str, Any]] = {}
+        live_for_hot: list[tuple[Decimal, str, dict[str, Any]]] = []
+        eligible_movers: list[tuple[Decimal, Decimal, str, dict[str, Any]]] = []
+        search_idx: list[tuple[int, str, str, str, Decimal, dict[str, Any]]] = []
+
+        for tk in frozen_rows:
+            tid = str(tk.get("token_id") or "")
+            if tid:
+                by_id[tid] = tk
+            is_dead = 1 if (tk.get("offline") or tk.get("offsell")) else 0
+            sym = str(tk.get("symbol") or "")
+            name_l = str(tk.get("name") or "").lower()
+            contract_l = str(tk.get("contract_address") or "").lower()
+            vol = to_decimal(tk.get("volume_24h")) or Decimal("0")
+            search_idx.append((is_dead, sym.lower(), name_l, contract_l, vol, tk))
+
+            if is_dead:
+                continue
+            price = to_decimal(tk.get("price"))
+            if price is not None:
+                live_for_hot.append((vol, sym, tk))
+            pct = to_decimal(tk.get("percent_change_24h"))
+            vol_raw = to_decimal(tk.get("volume_24h"))
+            if price is not None and price > 0 and pct is not None and vol_raw is not None and vol_raw >= TOP_LOSERS_MIN_VOLUME_USD:
+                eligible_movers.append((pct, vol_raw, tid, tk))
+
+        live_for_hot.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        gainers_sorted = sorted(eligible_movers, key=lambda item: (-item[0], -item[1], item[2]))
+        losers_sorted = sorted(eligible_movers, key=lambda item: (item[0], -item[1], item[2]))
+
+        return cls(
+            fetched_at=ensure_utc(fetched_at),
+            rows=frozen_rows,
+            by_token_id=by_id,
+            hot_tokens=tuple(item[2] for item in live_for_hot[:50]),
+            gainers_default=tuple(item[3] for item in gainers_sorted[:50]),
+            losers_default=tuple(item[3] for item in losers_sorted[:50]),
+            search_index=tuple(search_idx),
+        )
+
+
 class MarketDataService:
     """Unified cached market data service powering Tools, Alerts, and Details."""
 
@@ -1086,21 +1175,33 @@ class MarketDataService:
         self._unlocks_provider_configured = bool((unlocks_provider_key or "").strip())
         self._upcoming_provider_configured = bool((upcoming_provider_key or "").strip())
 
-        # Shared RAM caches + singleflight locks (100 simultaneous taps -> 1 upstream call!)
+        # Shared L1 immutable snapshot + singleflight locks + SWR background tasks
         self._alpha_list_lock = asyncio.Lock()
-        self._alpha_list_cache: tuple[datetime, list[dict[str, Any]]] | None = None
+        self._alpha_snapshot: AlphaMarketSnapshot | None = None
+        self._alpha_refresh_task: asyncio.Task[Any] | None = None
+        self._alpha_db_task: asyncio.Task[Any] | None = None
         self._alpha_list_backoff_until: float = 0.0
         self._alpha_list_last_error: str | None = None
 
-        self._ticker_cache: dict[str, tuple[datetime, dict[str, Any]]] = {}
-        self._klines_cache: dict[tuple[str, str, int], tuple[datetime, list[dict[str, Any]]]] = {}
+        self._ticker_locks: dict[str, asyncio.Lock] = {}
+        self._ticker_refresh_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._klines_locks: dict[tuple[str, str, int], asyncio.Lock] = {}
+        self._klines_refresh_tasks: dict[tuple[str, str, int], asyncio.Task[Any]] = {}
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+
+        self._ticker_cache: OrderedDict[str, tuple[datetime, dict[str, Any]]] = OrderedDict()
+        self._klines_cache: OrderedDict[tuple[str, str, int], tuple[datetime, list[dict[str, Any]]]] = OrderedDict()
         self._exchange_info_cache: tuple[datetime, set[str]] | None = None
-        self._chart_png_cache: dict[tuple[str, str, int], bytes] = {}
-        self._hourly_png_cache: dict[tuple[str, int], bytes] = {}
-        self._cg_detail_cache: dict[str, tuple[datetime, dict[str, Any]]] = {}
-        self._cg_search_cache: dict[str, tuple[datetime, list[dict[str, Any]]]] = {}
-        self._bn_desc_cache: dict[tuple[str, str], str] = {}
-        self._spot_price_cache: dict[str, tuple[datetime, Decimal | None]] = {}
+        self._chart_png_cache: OrderedDict[tuple[str, str, int], bytes] = OrderedDict()
+        self._hourly_png_cache: OrderedDict[tuple[str, int], bytes] = OrderedDict()
+        self._photo_file_id_cache: OrderedDict[tuple[str, str, str, int], str] = OrderedDict()
+        self._cg_detail_cache: OrderedDict[str, tuple[datetime, dict[str, Any]]] = OrderedDict()
+        self._cg_search_cache: OrderedDict[str, tuple[datetime, list[dict[str, Any]]]] = OrderedDict()
+        self._bn_desc_cache: OrderedDict[tuple[str, str], str] = OrderedDict()
+        self._spot_price_cache: OrderedDict[str, tuple[datetime, Decimal | None]] = OrderedDict()
+
+        # Bounded off-loop executor for pure-Python PNG chart rendering
+        self._png_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="bme_png")
 
         # Health telemetry
         self.binance_last_list_ok: datetime | None = None
@@ -1117,7 +1218,37 @@ class MarketDataService:
             "coingecko": 0,
         }
 
+    @property
+    def _alpha_list_cache(self) -> tuple[datetime, list[dict[str, Any]]] | None:
+        if self._alpha_snapshot is None:
+            return None
+        return (self._alpha_snapshot.fetched_at, list(self._alpha_snapshot.rows))
+
+    @_alpha_list_cache.setter
+    def _alpha_list_cache(self, val: tuple[datetime, list[dict[str, Any]]] | None) -> None:
+        if val is None:
+            self._alpha_snapshot = None
+        else:
+            fetched_at, rows = val
+            self._alpha_snapshot = AlphaMarketSnapshot.from_rows(fetched_at, list(rows))
+
+    def _track_bg_task(self, coro: Any, *, name: str) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro, name=name)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return task
+
     async def close(self) -> None:
+        for task in list(self._bg_tasks):
+            if not task.done():
+                task.cancel()
+        if self._bg_tasks:
+            await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
+        self._bg_tasks.clear()
+        try:
+            self._png_executor.shutdown(wait=False, cancel_futures=True)
+        except Exception:  # noqa: BLE001
+            pass
         await self._cg_http.close()
         await self.http.close()
 
@@ -1207,35 +1338,145 @@ class MarketDataService:
             ),
         }
 
-    # --- 1. Shared Alpha Token List (60s TTL + singleflight + stale-while-error) ---
+    def is_alpha_list_cold(self, *, now_utc: datetime | None = None) -> bool:
+        """True when neither a fresh nor an SWR-servable L1 snapshot is present."""
+        snap = self._alpha_snapshot
+        if snap is None:
+            return True
+        now_dt = ensure_utc(now_utc) if now_utc else datetime.now(timezone.utc)
+        age_s = max(0.0, (now_dt - snap.fetched_at).total_seconds())
+        return age_s >= ALPHA_LIST_SWR_GRACE_SECONDS and time.monotonic() >= self._alpha_list_backoff_until
+
+    def is_klines_cold(self, token: dict[str, Any], interval: str, *, limit: int = 96, now_utc: datetime | None = None) -> bool:
+        iv = VALID_CHART_INTERVALS.get(str(interval or "").strip().lower())
+        pair = self.resolve_alpha_pair_symbol(token)
+        if not iv or not pair:
+            return False
+        ck = (pair, iv, int(limit))
+        hit = self._klines_cache.get(ck)
+        if hit is None:
+            return True
+        now_dt = ensure_utc(now_utc) if now_utc else datetime.now(timezone.utc)
+        return max(0.0, (now_dt - hit[0]).total_seconds()) >= ALPHA_KLINES_SWR_GRACE_SECONDS
+
+    def get_cached_photo_file_id(self, kind: str, token_id: str, variant: str, bucket_ms: int) -> str | None:
+        return _lru_get(self._photo_file_id_cache, (kind, str(token_id), str(variant), int(bucket_ms)))
+
+    def cache_photo_file_id(self, kind: str, token_id: str, variant: str, bucket_ms: int, file_id: str) -> None:
+        if file_id:
+            _lru_set(
+                self._photo_file_id_cache,
+                (kind, str(token_id), str(variant), int(bucket_ms)),
+                str(file_id),
+                LRU_PHOTO_FILE_ID_CAP,
+            )
+
+    def _schedule_alpha_db_upsert(self, rows: list[dict[str, Any]], fetched_at: datetime) -> None:
+        if self.db is None or not hasattr(self.db, "upsert_alpha_tokens"):
+            return
+        if self._alpha_db_task is not None and not self._alpha_db_task.done():
+            return
+
+        async def _persist() -> None:
+            try:
+                await self.db.upsert_alpha_tokens(rows, now_utc=fetched_at)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("alpha_tokens DB upsert skipped: %s", type(exc).__name__)
+
+        self._alpha_db_task = self._track_bg_task(_persist(), name="alpha_db_upsert")
+
+    def _schedule_alpha_refresh(self) -> None:
+        if self._alpha_refresh_task is not None and not self._alpha_refresh_task.done():
+            return
+        if time.monotonic() < self._alpha_list_backoff_until:
+            return
+
+        async def _bg() -> None:
+            try:
+                await self.get_alpha_token_list(force_refresh=True)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Background Alpha SWR refresh skipped: %s", type(exc).__name__)
+
+        self._alpha_refresh_task = self._track_bg_task(_bg(), name="alpha_swr_refresh")
+
+    async def warmup(self) -> dict[str, Any]:
+        """Startup / background prewarm: L2 DB -> L1 RAM immediately, then upstream refresh."""
+        now_dt = datetime.now(timezone.utc)
+        if self._alpha_snapshot is None and self.db is not None and hasattr(self.db, "list_alpha_tokens"):
+            try:
+                db_rows = await self.db.list_alpha_tokens(include_offline=True)
+                if db_rows:
+                    fb_dt = ensure_utc(db_rows[0].get("raw_updated_at") or now_dt)
+                    self._alpha_snapshot = AlphaMarketSnapshot.from_rows(fb_dt, db_rows)
+                    self.binance_token_count = len(db_rows)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Alpha L2 DB prewarm skipped: %s", type(exc).__name__)
+        res = await self.get_alpha_token_list(force_refresh=True)
+        if self._alpha_db_task is not None and not self._alpha_db_task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(self._alpha_db_task), timeout=5.0)
+            except Exception:  # noqa: BLE001
+                pass
+        return {"count": len(res.data or []), "stale": res.stale}
+
+    async def _fetch_alpha_list_upstream(self, now_dt: datetime) -> UpstreamResult:
+        self.upstream_calls["alpha_list"] += 1
+        t_up0 = time.monotonic()
+        try:
+            res = await asyncio.wait_for(
+                self.http.get_json(ALPHA_TOKEN_LIST_URL, retries=1),
+                timeout=ALPHA_COLD_WAIT_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            res = UpstreamResult(ok=False, error_class="network")
+        GLOBAL_PERF.record_upstream("alpha_token_list", (time.monotonic() - t_up0) * 1000.0)
+        return res
+
+    # --- 1. Shared Alpha Token List (60s fresh, 300s SWR + singleflight + stale-while-error) ---
     async def get_alpha_token_list(
         self, *, force_refresh: bool = False, now_utc: datetime | None = None
     ) -> CachedFetchResult:
         now_dt = ensure_utc(now_utc) if now_utc else datetime.now(timezone.utc)
-        if not force_refresh and self._alpha_list_cache is not None:
-            fetched_at, cached_rows = self._alpha_list_cache
-            if (now_dt - fetched_at).total_seconds() < ALPHA_LIST_TTL_SECONDS:
-                return CachedFetchResult(data=cached_rows, fetched_at=fetched_at, stale=False)
+        snap = self._alpha_snapshot
+        if not force_refresh and snap is not None:
+            age_s = max(0.0, (now_dt - snap.fetched_at).total_seconds())
+            if age_s < ALPHA_LIST_TTL_SECONDS:
+                GLOBAL_PERF.record_cache("memory_hit", age_s=int(age_s))
+                return CachedFetchResult(data=list(snap.rows), fetched_at=snap.fetched_at, stale=False)
+            if age_s < ALPHA_LIST_SWR_GRACE_SECONDS or time.monotonic() < self._alpha_list_backoff_until:
+                GLOBAL_PERF.record_cache("stale_hit", age_s=int(age_s))
+                self._schedule_alpha_refresh()
+                err_cls = "rate_limited" if time.monotonic() < self._alpha_list_backoff_until else None
+                return CachedFetchResult(data=list(snap.rows), fetched_at=snap.fetched_at, stale=True, error_class=err_cls)
 
         async with self._alpha_list_lock:
             now_dt = ensure_utc(now_utc) if now_utc else datetime.now(timezone.utc)
-            if not force_refresh and self._alpha_list_cache is not None:
-                fetched_at, cached_rows = self._alpha_list_cache
-                if (now_dt - fetched_at).total_seconds() < ALPHA_LIST_TTL_SECONDS:
-                    return CachedFetchResult(data=cached_rows, fetched_at=fetched_at, stale=False)
+            snap = self._alpha_snapshot
+            if not force_refresh and snap is not None:
+                age_s = max(0.0, (now_dt - snap.fetched_at).total_seconds())
+                if age_s < ALPHA_LIST_TTL_SECONDS:
+                    GLOBAL_PERF.record_cache("memory_hit", age_s=int(age_s))
+                    return CachedFetchResult(data=list(snap.rows), fetched_at=snap.fetched_at, stale=False)
+                if age_s < ALPHA_LIST_SWR_GRACE_SECONDS or time.monotonic() < self._alpha_list_backoff_until:
+                    GLOBAL_PERF.record_cache("stale_hit", age_s=int(age_s))
+                    self._schedule_alpha_refresh()
+                    err_cls = "rate_limited" if time.monotonic() < self._alpha_list_backoff_until else None
+                    return CachedFetchResult(data=list(snap.rows), fetched_at=snap.fetched_at, stale=True, error_class=err_cls)
 
-            if time.monotonic() < self._alpha_list_backoff_until and self._alpha_list_cache is not None:
-                fetched_at, cached_rows = self._alpha_list_cache
+            if time.monotonic() < self._alpha_list_backoff_until and snap is not None:
+                age_s = max(0.0, (now_dt - snap.fetched_at).total_seconds())
+                GLOBAL_PERF.record_cache("stale_hit", age_s=int(age_s))
                 return CachedFetchResult(
-                    data=cached_rows,
-                    fetched_at=fetched_at,
+                    data=list(snap.rows),
+                    fetched_at=snap.fetched_at,
                     stale=True,
                     error_class="rate_limited",
                 )
 
-            self.upstream_calls["alpha_list"] += 1
-            res = await self.http.get_json(ALPHA_TOKEN_LIST_URL, retries=1)
+            GLOBAL_PERF.record_cache("cold_miss")
+            res = await self._fetch_alpha_list_upstream(now_dt)
             if res.ok and isinstance(res.data, dict) and isinstance(res.data.get("data"), list):
+                t_parse0 = time.monotonic()
                 norm_rows: list[dict[str, Any]] = []
                 for item in res.data["data"]:
                     if isinstance(item, dict):
@@ -1243,15 +1484,15 @@ class MarketDataService:
                         if nr is not None:
                             norm_rows.append(nr)
                 if norm_rows:
-                    self._alpha_list_cache = (now_dt, norm_rows)
+                    new_snap = AlphaMarketSnapshot.from_rows(now_dt, norm_rows)
+                    self._alpha_snapshot = new_snap
                     self.binance_last_list_ok = now_dt
                     self.binance_token_count = len(norm_rows)
                     self._alpha_list_last_error = None
-                    if self.db is not None and hasattr(self.db, "upsert_alpha_tokens"):
-                        try:
-                            await self.db.upsert_alpha_tokens(norm_rows, now_utc=now_dt)
-                        except Exception as exc:  # noqa: BLE001
-                            logger.debug("alpha_tokens DB upsert skipped: %s", type(exc).__name__)
+                    if (tm := get_current_tap()) is not None:
+                        tm.parse_ms += max(0.0, (time.monotonic() - t_parse0) * 1000.0)
+                    # Persist L2 asynchronously so cold/refreshing taps never wait on DB write RTT
+                    self._schedule_alpha_db_upsert(norm_rows, now_dt)
                     return CachedFetchResult(data=norm_rows, fetched_at=now_dt, stale=False)
                 err_cls = "bad_payload"
             else:
@@ -1263,18 +1504,24 @@ class MarketDataService:
                 self._alpha_list_backoff_until = time.monotonic() + min(wait_s, 300.0)
 
             # Stale-while-error fallback (RAM cache -> DB alpha_tokens)
-            if self._alpha_list_cache is not None:
-                fetched_at, cached_rows = self._alpha_list_cache
-                return CachedFetchResult(data=cached_rows, fetched_at=fetched_at, stale=True, error_class=err_cls)
+            if self._alpha_snapshot is not None:
+                fb_snap = self._alpha_snapshot
+                return CachedFetchResult(data=list(fb_snap.rows), fetched_at=fb_snap.fetched_at, stale=True, error_class=err_cls)
             if self.db is not None and hasattr(self.db, "list_alpha_tokens"):
                 db_rows = await self.db.list_alpha_tokens(include_offline=True)
                 if db_rows:
-                    fb_dt = db_rows[0].get("raw_updated_at") or now_dt
-                    return CachedFetchResult(data=db_rows, fetched_at=ensure_utc(fb_dt), stale=True, error_class=err_cls)
+                    fb_dt = ensure_utc(db_rows[0].get("raw_updated_at") or now_dt)
+                    self._alpha_snapshot = AlphaMarketSnapshot.from_rows(fb_dt, db_rows)
+                    return CachedFetchResult(data=db_rows, fetched_at=fb_dt, stale=True, error_class=err_cls)
             return CachedFetchResult(data=[], fetched_at=now_dt, stale=True, error_class=err_cls)
 
     async def get_token_by_id(self, token_id: str) -> tuple[dict[str, Any] | None, datetime, bool]:
         res = await self.get_alpha_token_list()
+        snap = self._alpha_snapshot
+        if snap is not None and snap.fetched_at == res.fetched_at:
+            row = snap.by_token_id.get(str(token_id))
+            if row is not None:
+                return row, res.fetched_at, res.stale
         for row in res.data:
             if str(row.get("token_id")) == str(token_id):
                 return row, res.fetched_at, res.stale
@@ -1294,36 +1541,56 @@ class MarketDataService:
         if not q:
             return [], res.fetched_at, res.stale
 
+        snap = self._alpha_snapshot
         scored: list[tuple[int, int, Decimal, dict[str, Any]]] = []
-        for tk in res.data:
-            sym = str(tk.get("symbol") or "").lower()
-            name = str(tk.get("name") or "").lower()
-            contract = str(tk.get("contract_address") or "").lower()
-            is_dead = 1 if (tk.get("offline") or tk.get("offsell")) else 0
-            vol = to_decimal(tk.get("volume_24h")) or Decimal("0")
-
-            rank: int | None = None
-            if contract and contract == q:
-                rank = 0
-            elif sym == q:
-                rank = 1
-            elif sym.startswith(q):
-                rank = 2
-            elif contract and contract.startswith(q) and len(q) >= 6:
-                rank = 3
-            elif q in name:
-                rank = 4
-            elif q in sym:
-                rank = 5
-
-            if rank is not None:
-                scored.append((is_dead, rank, -vol, tk))
+        if snap is not None and snap.fetched_at == res.fetched_at:
+            for is_dead, sym, name, contract, vol, tk in snap.search_index:
+                rank: int | None = None
+                if contract and contract == q:
+                    rank = 0
+                elif sym == q:
+                    rank = 1
+                elif sym.startswith(q):
+                    rank = 2
+                elif contract and contract.startswith(q) and len(q) >= 6:
+                    rank = 3
+                elif q in name:
+                    rank = 4
+                elif q in sym:
+                    rank = 5
+                if rank is not None:
+                    scored.append((is_dead, rank, -vol, tk))
+        else:
+            for tk in res.data:
+                sym = str(tk.get("symbol") or "").lower()
+                name = str(tk.get("name") or "").lower()
+                contract = str(tk.get("contract_address") or "").lower()
+                is_dead = 1 if (tk.get("offline") or tk.get("offsell")) else 0
+                vol = to_decimal(tk.get("volume_24h")) or Decimal("0")
+                rank = None
+                if contract and contract == q:
+                    rank = 0
+                elif sym == q:
+                    rank = 1
+                elif sym.startswith(q):
+                    rank = 2
+                elif contract and contract.startswith(q) and len(q) >= 6:
+                    rank = 3
+                elif q in name:
+                    rank = 4
+                elif q in sym:
+                    rank = 5
+                if rank is not None:
+                    scored.append((is_dead, rank, -vol, tk))
 
         scored.sort(key=lambda item: (item[0], item[1], item[2], str(item[3].get("symbol") or "")))
         return [item[3] for item in scored[:limit]], res.fetched_at, res.stale
 
     async def get_hot_tokens(self, *, limit: int = 8) -> tuple[list[dict[str, Any]], datetime, bool]:
         res = await self.get_alpha_token_list()
+        snap = self._alpha_snapshot
+        if snap is not None and snap.fetched_at == res.fetched_at and limit <= len(snap.hot_tokens):
+            return list(snap.hot_tokens[:limit]), res.fetched_at, res.stale
         live = [
             tk
             for tk in res.data
@@ -1343,6 +1610,19 @@ class MarketDataService:
         top_n: int = 5,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], datetime, bool]:
         res = await self.get_alpha_token_list()
+        snap = self._alpha_snapshot
+        if (
+            snap is not None
+            and snap.fetched_at == res.fetched_at
+            and min_volume_usd == TOP_LOSERS_MIN_VOLUME_USD
+            and top_n <= 50
+        ):
+            return (
+                list(snap.gainers_default[:top_n]),
+                list(snap.losers_default[:top_n]),
+                res.fetched_at,
+                res.stale,
+            )
         eligible: list[dict[str, Any]] = []
         for tk in res.data:
             if tk.get("offline") or tk.get("offsell"):
@@ -1375,27 +1655,73 @@ class MarketDataService:
         )[:top_n]
         return gainers, losers, res.fetched_at, res.stale
 
-    # --- 4. Optional Separate Spot Price Lookup (Never Mixed With Alpha) ---
+    # --- 4. Optional Separate Spot Price Lookup (Bounded + Resting-Source Skip, Never Mixed With Alpha) ---
+    @staticmethod
+    def _extract_spot_quote_decimal(quote: Any) -> Decimal | None:
+        if quote and getattr(quote, "price_usdt", None) is not None:
+            src = str(getattr(quote, "source", "") or "").lower()
+            if "binance" in src or "spot" in src or "okx" in src or "bybit" in src:
+                return to_decimal(quote.price_usdt)
+        return None
+
     async def get_spot_price_if_available(self, symbol: str) -> Decimal | None:
         sym = str(symbol or "").strip().upper()
         if not sym or self.price_service is None:
             return None
         now_dt = datetime.now(timezone.utc)
-        hit = self._spot_price_cache.get(sym)
+        hit = _lru_get(self._spot_price_cache, sym)
         if hit is not None and (now_dt - hit[0]).total_seconds() < 60:
             return hit[1]
+
         try:
-            if hasattr(self.price_service, "get_token_usdt_price"):
-                quote = await self.price_service.get_token_usdt_price(sym)
-                if quote and getattr(quote, "price_usdt", None) is not None:
-                    src = str(getattr(quote, "source", "") or "").lower()
-                    if "binance" in src or "spot" in src or "okx" in src or "bybit" in src:
-                        val = to_decimal(quote.price_usdt)
-                        self._spot_price_cache[sym] = (now_dt, val)
-                        return val
-        except Exception as exc:  # noqa: BLE001
+            # 1. Zero-latency shared TokenPriceService cache read
+            if hasattr(self.price_service, "get_cached_quote"):
+                cached_q = self.price_service.get_cached_quote(sym, allow_stale=False)
+                val = self._extract_spot_quote_decimal(cached_q)
+                if val is not None:
+                    _lru_set(self._spot_price_cache, sym, (now_dt, val), LRU_SPOT_PRICE_CAP)
+                    return val
+
+            # 2. Skip network immediately (0ms) if all configured Spot sources are resting (e.g. Binance 418 60m rest)
+            if hasattr(self.price_service, "source_block_remaining"):
+                spot_sources = ("binance_gcp", "okx", "bybit", "kraken", "coinbase")
+                if all(self.price_service.source_block_remaining(s) > 0 for s in spot_sources):
+                    fallback_q = (
+                        self.price_service.get_cached_quote(sym, allow_stale=True)
+                        if hasattr(self.price_service, "get_cached_quote")
+                        else None
+                    )
+                    val = self._extract_spot_quote_decimal(fallback_q)
+                    _lru_set(self._spot_price_cache, sym, (now_dt, val), LRU_SPOT_PRICE_CAP)
+                    return val
+
+            # 3. Real TokenPriceService bounded refresh (<= 800ms cap)
+            if hasattr(self.price_service, "refresh_tokens"):
+                await asyncio.wait_for(
+                    self.price_service.refresh_tokens([sym]),
+                    timeout=SPOT_PRICE_TIMEOUT_SECONDS,
+                )
+                refreshed_q = (
+                    self.price_service.get_cached_quote(sym, allow_stale=True)
+                    if hasattr(self.price_service, "get_cached_quote")
+                    else None
+                )
+                val = self._extract_spot_quote_decimal(refreshed_q)
+                if val is not None:
+                    _lru_set(self._spot_price_cache, sym, (now_dt, val), LRU_SPOT_PRICE_CAP)
+                    return val
+            elif hasattr(self.price_service, "get_token_usdt_price"):
+                quote = await asyncio.wait_for(
+                    self.price_service.get_token_usdt_price(sym),
+                    timeout=SPOT_PRICE_TIMEOUT_SECONDS,
+                )
+                val = self._extract_spot_quote_decimal(quote)
+                if val is not None:
+                    _lru_set(self._spot_price_cache, sym, (now_dt, val), LRU_SPOT_PRICE_CAP)
+                    return val
+        except (asyncio.TimeoutError, Exception) as exc:  # noqa: BLE001
             logger.debug("Optional Spot price lookup skipped for %s: %s", sym, type(exc).__name__)
-        self._spot_price_cache[sym] = (now_dt, None)
+        _lru_set(self._spot_price_cache, sym, (now_dt, None), LRU_SPOT_PRICE_CAP)
         return None
 
     # --- 5. Alpha Ticker, Klines & Agg-Trades ---
@@ -1406,24 +1732,71 @@ class MarketDataService:
             return None
         return f"{aid}USDT"
 
-    async def get_alpha_ticker(self, token: dict[str, Any]) -> CachedFetchResult:
+    def _schedule_ticker_refresh(self, token: dict[str, Any], pair: str) -> None:
+        t = self._ticker_refresh_tasks.get(pair)
+        if t is not None and not t.done():
+            return
+
+        async def _bg() -> None:
+            try:
+                await self.get_alpha_ticker(token, force_refresh=True)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Background ticker SWR skipped for %s: %s", pair, type(exc).__name__)
+
+        self._ticker_refresh_tasks[pair] = self._track_bg_task(_bg(), name=f"alpha_ticker_swr:{pair}")
+
+    async def get_alpha_ticker(self, token: dict[str, Any], *, force_refresh: bool = False) -> CachedFetchResult:
         pair = self.resolve_alpha_pair_symbol(token)
         now_dt = datetime.now(timezone.utc)
         if not pair:
             return CachedFetchResult(data=None, fetched_at=now_dt, stale=True, error_class="not_found")
-        hit = self._ticker_cache.get(pair)
-        if hit is not None and (now_dt - hit[0]).total_seconds() < ALPHA_TICKER_TTL_SECONDS:
-            return CachedFetchResult(data=hit[1], fetched_at=hit[0], stale=False)
-        self.upstream_calls["alpha_ticker"] += 1
-        res = await self.http.get_json(ALPHA_TICKER_URL, params={"symbol": pair}, retries=1)
-        if res.ok and isinstance(res.data, dict) and isinstance(res.data.get("data"), dict):
-            d = res.data["data"]
-            self._ticker_cache[pair] = (now_dt, d)
-            self.binance_last_ticker_ok = now_dt
-            return CachedFetchResult(data=d, fetched_at=now_dt, stale=False)
-        if hit is not None:
-            return CachedFetchResult(data=hit[1], fetched_at=hit[0], stale=True, error_class=res.error_class)
-        return CachedFetchResult(data=None, fetched_at=now_dt, stale=True, error_class=res.error_class)
+        hit = _lru_get(self._ticker_cache, pair)
+        if not force_refresh and hit is not None:
+            age_s = max(0.0, (now_dt - hit[0]).total_seconds())
+            if age_s < ALPHA_TICKER_TTL_SECONDS:
+                GLOBAL_PERF.record_cache("memory_hit", age_s=int(age_s))
+                return CachedFetchResult(data=hit[1], fetched_at=hit[0], stale=False)
+            if age_s < ALPHA_TICKER_SWR_GRACE_SECONDS:
+                GLOBAL_PERF.record_cache("stale_hit", age_s=int(age_s))
+                self._schedule_ticker_refresh(token, pair)
+                return CachedFetchResult(data=hit[1], fetched_at=hit[0], stale=True)
+
+        lock = self._ticker_locks.setdefault(pair, asyncio.Lock())
+        async with lock:
+            now_dt = datetime.now(timezone.utc)
+            hit = _lru_get(self._ticker_cache, pair)
+            if not force_refresh and hit is not None:
+                age_s = max(0.0, (now_dt - hit[0]).total_seconds())
+                if age_s < ALPHA_TICKER_TTL_SECONDS:
+                    GLOBAL_PERF.record_cache("memory_hit", age_s=int(age_s))
+                    return CachedFetchResult(data=hit[1], fetched_at=hit[0], stale=False)
+
+            GLOBAL_PERF.record_cache("cold_miss")
+            self.upstream_calls["alpha_ticker"] += 1
+            t_up0 = time.monotonic()
+            res = await self.http.get_json(ALPHA_TICKER_URL, params={"symbol": pair}, retries=1)
+            GLOBAL_PERF.record_upstream("alpha_ticker", (time.monotonic() - t_up0) * 1000.0)
+            if res.ok and isinstance(res.data, dict) and isinstance(res.data.get("data"), dict):
+                d = res.data["data"]
+                _lru_set(self._ticker_cache, pair, (now_dt, d), LRU_TICKER_CAP)
+                self.binance_last_ticker_ok = now_dt
+                return CachedFetchResult(data=d, fetched_at=now_dt, stale=False)
+            if hit is not None:
+                return CachedFetchResult(data=hit[1], fetched_at=hit[0], stale=True, error_class=res.error_class)
+            return CachedFetchResult(data=None, fetched_at=now_dt, stale=True, error_class=res.error_class)
+
+    def _schedule_klines_refresh(self, token: dict[str, Any], interval: str, limit: int, ck: tuple[str, str, int]) -> None:
+        t = self._klines_refresh_tasks.get(ck)
+        if t is not None and not t.done():
+            return
+
+        async def _bg() -> None:
+            try:
+                await self.get_alpha_klines(token, interval, limit=limit, force_refresh=True)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Background klines SWR skipped for %s: %s", ck, type(exc).__name__)
+
+        self._klines_refresh_tasks[ck] = self._track_bg_task(_bg(), name=f"alpha_klines_swr:{ck[0]}:{ck[1]}")
 
     async def get_alpha_klines(
         self,
@@ -1432,6 +1805,7 @@ class MarketDataService:
         *,
         limit: int = 96,
         now_utc: datetime | None = None,
+        force_refresh: bool = False,
     ) -> CachedFetchResult:
         iv = VALID_CHART_INTERVALS.get(str(interval or "").strip().lower())
         now_dt = ensure_utc(now_utc) if now_utc else datetime.now(timezone.utc)
@@ -1442,55 +1816,78 @@ class MarketDataService:
             return CachedFetchResult(data=[], fetched_at=now_dt, stale=True, error_class="not_found")
         ttl = ALPHA_KLINES_SHORT_TTL_SECONDS if iv in ("15m", "1h") else ALPHA_KLINES_LONG_TTL_SECONDS
         ck = (pair, iv, int(limit))
-        hit = self._klines_cache.get(ck)
-        if hit is not None and (now_dt - hit[0]).total_seconds() < ttl:
-            return CachedFetchResult(data=hit[1], fetched_at=hit[0], stale=False)
+        hit = _lru_get(self._klines_cache, ck)
+        if not force_refresh and hit is not None:
+            age_s = max(0.0, (now_dt - hit[0]).total_seconds())
+            if age_s < ttl:
+                GLOBAL_PERF.record_cache("memory_hit", age_s=int(age_s))
+                return CachedFetchResult(data=hit[1], fetched_at=hit[0], stale=False)
+            if age_s < ALPHA_KLINES_SWR_GRACE_SECONDS:
+                GLOBAL_PERF.record_cache("stale_hit", age_s=int(age_s))
+                self._schedule_klines_refresh(token, iv, limit, ck)
+                return CachedFetchResult(data=hit[1], fetched_at=hit[0], stale=True)
 
-        self.upstream_calls["alpha_klines"] += 1
-        res = await self.http.get_json(
-            ALPHA_KLINES_URL,
-            params={"symbol": pair, "interval": iv, "limit": int(limit)},
-            retries=1,
-        )
-        if res.ok and isinstance(res.data, dict) and isinstance(res.data.get("data"), list):
-            parsed: list[dict[str, Any]] = []
-            for row in res.data["data"]:
-                if not isinstance(row, (list, tuple)) or len(row) < 8:
-                    continue
-                o_p = to_decimal(row[1])
-                h_p = to_decimal(row[2])
-                l_p = to_decimal(row[3])
-                c_p = to_decimal(row[4])
-                v_base = to_decimal(row[5]) or Decimal("0")
-                v_quote = to_decimal(row[7]) or Decimal("0")
-                if None in (o_p, h_p, l_p, c_p):
-                    continue
-                try:
-                    ot_ms = int(row[0])
-                    ct_ms = int(row[6])
-                except (TypeError, ValueError):
-                    continue
-                parsed.append(
-                    {
-                        "open_time_ms": ot_ms,
-                        "close_time_ms": ct_ms,
-                        "open_time_dt": datetime.fromtimestamp(ot_ms / 1000.0, tz=timezone.utc),
-                        "close_time_dt": datetime.fromtimestamp(ct_ms / 1000.0, tz=timezone.utc),
-                        "open": o_p,
-                        "high": h_p,
-                        "low": l_p,
-                        "close": c_p,
-                        "volume": v_base,
-                        "quote_volume": v_quote,
-                    }
-                )
-            self._klines_cache[ck] = (now_dt, parsed)
-            self.binance_last_klines_ok = now_dt
-            return CachedFetchResult(data=parsed, fetched_at=now_dt, stale=False)
+        lock = self._klines_locks.setdefault(ck, asyncio.Lock())
+        async with lock:
+            now_dt = ensure_utc(now_utc) if now_utc else datetime.now(timezone.utc)
+            hit = _lru_get(self._klines_cache, ck)
+            if not force_refresh and hit is not None:
+                age_s = max(0.0, (now_dt - hit[0]).total_seconds())
+                if age_s < ttl:
+                    GLOBAL_PERF.record_cache("memory_hit", age_s=int(age_s))
+                    return CachedFetchResult(data=hit[1], fetched_at=hit[0], stale=False)
 
-        if hit is not None:
-            return CachedFetchResult(data=hit[1], fetched_at=hit[0], stale=True, error_class=res.error_class)
-        return CachedFetchResult(data=[], fetched_at=now_dt, stale=True, error_class=res.error_class)
+            GLOBAL_PERF.record_cache("cold_miss")
+            self.upstream_calls["alpha_klines"] += 1
+            t_up0 = time.monotonic()
+            res = await self.http.get_json(
+                ALPHA_KLINES_URL,
+                params={"symbol": pair, "interval": iv, "limit": int(limit)},
+                retries=1,
+            )
+            GLOBAL_PERF.record_upstream("alpha_klines", (time.monotonic() - t_up0) * 1000.0)
+            if res.ok and isinstance(res.data, dict) and isinstance(res.data.get("data"), list):
+                t_parse0 = time.monotonic()
+                parsed: list[dict[str, Any]] = []
+                for row in res.data["data"]:
+                    if not isinstance(row, (list, tuple)) or len(row) < 8:
+                        continue
+                    o_p = to_decimal(row[1])
+                    h_p = to_decimal(row[2])
+                    l_p = to_decimal(row[3])
+                    c_p = to_decimal(row[4])
+                    v_base = to_decimal(row[5]) or Decimal("0")
+                    v_quote = to_decimal(row[7]) or Decimal("0")
+                    if None in (o_p, h_p, l_p, c_p):
+                        continue
+                    try:
+                        ot_ms = int(row[0])
+                        ct_ms = int(row[6])
+                    except (TypeError, ValueError):
+                        continue
+                    parsed.append(
+                        {
+                            "open_time_ms": ot_ms,
+                            "close_time_ms": ct_ms,
+                            "open_time_dt": datetime.fromtimestamp(ot_ms / 1000.0, tz=timezone.utc),
+                            "close_time_dt": datetime.fromtimestamp(ct_ms / 1000.0, tz=timezone.utc),
+                            "open": o_p,
+                            "high": h_p,
+                            "low": l_p,
+                            "close": c_p,
+                            "volume": v_base,
+                            "quote_volume": v_quote,
+                        }
+                    )
+                if (tm := get_current_tap()) is not None:
+                    tm.parse_ms += max(0.0, (time.monotonic() - t_parse0) * 1000.0)
+                _lru_set(self._klines_cache, ck, (now_dt, parsed), LRU_KLINES_CAP)
+                self.binance_last_klines_ok = now_dt
+                return CachedFetchResult(data=parsed, fetched_at=now_dt, stale=False)
+
+            if hit is not None:
+                return CachedFetchResult(data=hit[1], fetched_at=hit[0], stale=True, error_class=res.error_class)
+            return CachedFetchResult(data=[], fetched_at=now_dt, stale=True, error_class=res.error_class)
 
     async def get_alpha_agg_trades(
         self, token: dict[str, Any], *, from_id: int | None = None, limit: int = 50
@@ -1508,7 +1905,7 @@ class MarketDataService:
             return UpstreamResult(ok=True, status_code=200, data=res.data["data"])
         return UpstreamResult(ok=False, status_code=res.status_code, error_class=res.error_class or "bad_payload")
 
-    # --- 6. Chart PNG (Cached per token+interval+last-candle-time) ---
+    # --- 6. Chart PNG (Off-loop ThreadPoolExecutor + LRU cached per token+interval+last-candle-time) ---
     async def get_chart_png(
         self, token: dict[str, Any], interval: str
     ) -> tuple[bytes | None, list[dict[str, Any]], datetime, bool]:
@@ -1520,12 +1917,15 @@ class MarketDataService:
             return None, [], kl_res.fetched_at, kl_res.stale
         last_ot = int(klines[-1]["open_time_ms"])
         ck = (str(token["token_id"]), iv, last_ot)
-        if ck in self._chart_png_cache:
-            return self._chart_png_cache[ck], klines, kl_res.fetched_at, kl_res.stale
-        png = render_candlestick_png(str(token["symbol"]), iv, klines)
-        self._chart_png_cache[ck] = png
-        if len(self._chart_png_cache) > 250:
-            self._chart_png_cache.clear()
+        cached_png = _lru_get(self._chart_png_cache, ck)
+        if cached_png is not None:
+            return cached_png, klines, kl_res.fetched_at, kl_res.stale
+        t_ren0 = time.monotonic()
+        loop = asyncio.get_running_loop()
+        png = await loop.run_in_executor(self._png_executor, render_candlestick_png, str(token["symbol"]), iv, klines)
+        if (tm := get_current_tap()) is not None:
+            tm.render_ms += max(0.0, (time.monotonic() - t_ren0) * 1000.0)
+        _lru_set(self._chart_png_cache, ck, png, LRU_PNG_CAP)
         return png, klines, kl_res.fetched_at, kl_res.stale
 
     # --- 7. Hourly Volume Summary + Unit-Mismatch Guard + Bar PNG (Section 7.3) ---
@@ -1617,14 +2017,20 @@ class MarketDataService:
             return None, metrics, kl_res.fetched_at, kl_res.stale
         last_ot = int(bars[-1]["open_time_ms"])
         ck = (str(token["token_id"]), last_ot)
-        if ck in self._hourly_png_cache:
-            return self._hourly_png_cache[ck], metrics, kl_res.fetched_at, kl_res.stale
-        png = render_hourly_volume_png(
-            str(token["symbol"]), bars, median_vol=metrics.get("median_prev")
+        cached_png = _lru_get(self._hourly_png_cache, ck)
+        if cached_png is not None:
+            return cached_png, metrics, kl_res.fetched_at, kl_res.stale
+        t_ren0 = time.monotonic()
+        loop = asyncio.get_running_loop()
+        sym = str(token["symbol"])
+        med = metrics.get("median_prev")
+        png = await loop.run_in_executor(
+            self._png_executor,
+            lambda: render_hourly_volume_png(sym, bars, median_vol=med),
         )
-        self._hourly_png_cache[ck] = png
-        if len(self._hourly_png_cache) > 250:
-            self._hourly_png_cache.clear()
+        if (tm := get_current_tap()) is not None:
+            tm.render_ms += max(0.0, (time.monotonic() - t_ren0) * 1000.0)
+        _lru_set(self._hourly_png_cache, ck, png, LRU_PNG_CAP)
         return png, metrics, kl_res.fetched_at, kl_res.stale
 
     # --- 8. Verified CoinGecko Project Enrichment (24h Cache, Contract-Exact Match Only!) ---
@@ -1665,11 +2071,17 @@ class MarketDataService:
             if not platform or not contract or not self.cg_pool.has_any_key:
                 return None
             self.upstream_calls["coingecko"] += 1
-            res = await self.cg_pool.get_json(
-                f"coins/{platform}/contract/{contract.lower()}",
-                params={"localization": "false", "tickers": "false", "community_data": "false", "developer_data": "false"},
-                now_utc=now_dt,
-            )
+            try:
+                res = await asyncio.wait_for(
+                    self.cg_pool.get_json(
+                        f"coins/{platform}/contract/{contract.lower()}",
+                        params={"localization": "false", "tickers": "false", "community_data": "false", "developer_data": "false"},
+                        now_utc=now_dt,
+                    ),
+                    timeout=PROJECT_ENRICH_TIMEOUT_SECONDS,
+                )
+            except asyncio.TimeoutError:
+                res = UpstreamResult(ok=False, error_class="network")
             if res.ok and isinstance(res.data, dict) and res.data.get("id"):
                 cg_id = str(res.data["id"]).strip()
                 if self.db is not None and hasattr(self.db, "upsert_coingecko_id_map"):
@@ -1682,7 +2094,7 @@ class MarketDataService:
                         now_utc=now_dt,
                     )
                 detail = self._extract_cg_detail(res.data, now_dt)
-                self._cg_detail_cache[cg_id] = (now_dt, detail)
+                _lru_set(self._cg_detail_cache, cg_id, (now_dt, detail), LRU_CG_DETAIL_CAP)
                 return detail
             if res.error_class == "not_found" and self.db is not None and hasattr(self.db, "upsert_coingecko_id_map"):
                 await self.db.upsert_coingecko_id_map(
@@ -1696,8 +2108,9 @@ class MarketDataService:
             return None
 
         # Fetch /coins/{id} from 24h RAM/DB cache or upstream
-        hit = self._cg_detail_cache.get(cg_id)
+        hit = _lru_get(self._cg_detail_cache, cg_id)
         if hit is not None and (now_dt - hit[0]).total_seconds() < COINGECKO_DETAIL_TTL_SECONDS * ttl_mult:
+            GLOBAL_PERF.record_cache("memory_hit", age_s=int((now_dt - hit[0]).total_seconds()))
             return hit[1]
 
         cache_key = f"cg:coin:{cg_id}"
@@ -1707,7 +2120,8 @@ class MarketDataService:
                 detail = dict(mc["payload"])
                 detail["fetched_at"] = ensure_utc(mc["fetched_at"])
                 detail["stale"] = False
-                self._cg_detail_cache[cg_id] = (detail["fetched_at"], detail)
+                _lru_set(self._cg_detail_cache, cg_id, (detail["fetched_at"], detail), LRU_CG_DETAIL_CAP)
+                GLOBAL_PERF.record_cache("db_hit", age_s=int(max(0, (now_dt - detail["fetched_at"]).total_seconds())))
                 return detail
 
         if not self.cg_pool.has_any_key:
@@ -1718,20 +2132,26 @@ class MarketDataService:
             return None
 
         self.upstream_calls["coingecko"] += 1
-        res = await self.cg_pool.get_json(
-            f"coins/{cg_id}",
-            params={
-                "localization": "false",
-                "tickers": "false",
-                "market_data": "false",
-                "community_data": "false",
-                "developer_data": "false",
-            },
-            now_utc=now_dt,
-        )
+        try:
+            res = await asyncio.wait_for(
+                self.cg_pool.get_json(
+                    f"coins/{cg_id}",
+                    params={
+                        "localization": "false",
+                        "tickers": "false",
+                        "market_data": "false",
+                        "community_data": "false",
+                        "developer_data": "false",
+                    },
+                    now_utc=now_dt,
+                ),
+                timeout=PROJECT_ENRICH_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            res = UpstreamResult(ok=False, error_class="network")
         if res.ok and isinstance(res.data, dict):
             detail = self._extract_cg_detail(res.data, now_dt)
-            self._cg_detail_cache[cg_id] = (now_dt, detail)
+            _lru_set(self._cg_detail_cache, cg_id, (now_dt, detail), LRU_CG_DETAIL_CAP)
             if self.db is not None and hasattr(self.db, "set_market_cache"):
                 await self.db.set_market_cache(
                     cache_key,
@@ -1786,11 +2206,17 @@ class MarketDataService:
         if not q or not self.cg_pool.has_any_key:
             return []
         now_dt = ensure_utc(now_utc) if now_utc else datetime.now(timezone.utc)
-        hit = self._cg_search_cache.get(q)
+        hit = _lru_get(self._cg_search_cache, q)
         if hit is not None and (now_dt - hit[0]).total_seconds() < COINGECKO_SEARCH_TTL_SECONDS:
             return hit[1]
         self.upstream_calls["coingecko"] += 1
-        res = await self.cg_pool.get_json("search", params={"query": q}, now_utc=now_dt)
+        try:
+            res = await asyncio.wait_for(
+                self.cg_pool.get_json("search", params={"query": q}, now_utc=now_dt),
+                timeout=PROJECT_ENRICH_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            res = UpstreamResult(ok=False, error_class="network")
         if res.ok and isinstance(res.data, dict) and isinstance(res.data.get("coins"), list):
             coins = [
                 {
@@ -1801,7 +2227,7 @@ class MarketDataService:
                 for c in res.data["coins"][:8]
                 if c.get("id") and c.get("symbol")
             ]
-            self._cg_search_cache[q] = (now_dt, coins)
+            _lru_set(self._cg_search_cache, q, (now_dt, coins), LRU_CG_SEARCH_CAP)
             return coins
         return hit[1] if hit is not None else []
 
@@ -1813,24 +2239,31 @@ class MarketDataService:
             return desc_en, False
         d_hash = hashlib.sha256(desc_en.encode("utf-8")).hexdigest()[:16]
         ck = (str(coingecko_id), d_hash)
-        if ck in self._bn_desc_cache:
-            return self._bn_desc_cache[ck], False
+        cached_bn = _lru_get(self._bn_desc_cache, ck)
+        if cached_bn is not None:
+            return cached_bn, False
         if self.gemini is None:
             return desc_en, True
         try:
             translated = None
             if hasattr(self.gemini, "translate_text_bn"):
-                translated = await self.gemini.translate_text_bn(desc_en)
+                translated = await asyncio.wait_for(
+                    self.gemini.translate_text_bn(desc_en),
+                    timeout=PROJECT_ENRICH_TIMEOUT_SECONDS,
+                )
             elif hasattr(self.gemini, "generate_text"):
                 prompt = (
                     "Translate this crypto project description into natural concise Bengali. "
                     "Keep ALL numbers, percentages, token symbols, names and URLs EXACTLY unchanged:\n\n"
                     + desc_en
                 )
-                translated = await self.gemini.generate_text(prompt)
+                translated = await asyncio.wait_for(
+                    self.gemini.generate_text(prompt),
+                    timeout=PROJECT_ENRICH_TIMEOUT_SECONDS,
+                )
             if isinstance(translated, str) and verify_translation_preserves_numbers_and_urls(desc_en, translated):
                 clean_bn = translated.strip()
-                self._bn_desc_cache[ck] = clean_bn
+                _lru_set(self._bn_desc_cache, ck, clean_bn, LRU_BN_DESC_CAP)
                 return clean_bn, False
             logger.warning("Discarded BN project translation for %s (number/URL integrity check failed)", coingecko_id)
         except Exception as exc:  # noqa: BLE001

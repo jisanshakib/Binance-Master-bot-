@@ -729,6 +729,12 @@ def render_leaderboard_notification_short(
         event, norm, now_utc=now_utc, is_final=is_final
     )
     header_group = [header_line, countdown_line] if countdown_line else [header_line]
+    if is_final:
+        header_group.append(
+            "Event শেষ হওয়ার পর Binance leaderboard আবার update করেছে।"
+            if norm == "bn"
+            else "Binance updated the leaderboard after the event ended."
+        )
 
     stats_lines: list[str] = []
     if eff_count is not None and int(eff_count) > 0 and eff_vol is not None and eff_vol > 0:
@@ -797,7 +803,7 @@ def render_leaderboard_notification_short(
         eff_received,
         norm,
         now_utc=now_utc,
-        is_ended=bool(is_final or str(event.get("status") or "").lower() == "ended"),
+        is_ended=False,
         check_age_against_now=(now_utc is not None),
     )
     if not time_lines:

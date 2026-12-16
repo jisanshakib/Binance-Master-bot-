@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import html
 import json
 import logging
 import re
+import time
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_FLOOR
@@ -3219,12 +3221,33 @@ class AnnouncementChecker:
         candidates.sort(key=lambda c: 0 if _has_any_eq_defi(c) else 1)
         return candidates
 
-    async def run_once(self, *, now_utc: datetime | None = None) -> int:
+    async def run_once(
+        self, *, now_utc: datetime | None = None, soft_budget_seconds: float = 45.0
+    ) -> int:
         processed = 0
+        t0 = time.monotonic()
         try:
             articles = await self.fetch_recent_articles(raise_on_error=True)
             parsed_batch: list[EventCandidate] = []
-            for art in articles:
+            for idx, art in enumerate(articles):
+                if idx > 0 and idx % 20 == 0:
+                    await asyncio.sleep(0)
+                if soft_budget_seconds > 0 and (time.monotonic() - t0) >= soft_budget_seconds:
+                    logger.info(
+                        "Announcement cycle reached %.1fs soft budget at article %d/%d; resuming next cycle",
+                        soft_budget_seconds,
+                        idx,
+                        len(articles),
+                    )
+                    break
+                if hasattr(self.http, "backoff_remaining"):
+                    rem = float(self.http.backoff_remaining(CMS_DETAIL_URL) or 0.0)
+                    if rem > 5.0:
+                        logger.info(
+                            "CMS detail endpoint resting for %.1fs; yielding announcement article scan cleanly",
+                            rem,
+                        )
+                        break
                 code = str(art.get("code") or art.get("id") or "").strip()
                 title = str(art.get("title") or "").strip()
                 if not code or not title:
