@@ -719,7 +719,7 @@ class InMemoryDatabase:
 
     async def list_recently_ended_spot_events(
         self,
-        within_hours: int = 6,
+        within_hours: int = 480,
         now_utc: datetime | None = None,
     ) -> list[dict[str, Any]]:
         now_dt = now_utc or datetime.now(timezone.utc)
@@ -2553,6 +2553,65 @@ class InMemoryDatabase:
         self.store.whale_seen_trades.add(k)
         return True
 
+    async def mark_whale_trades_seen_batch(
+        self, token_id: str, aggregate_trade_ids: list[int]
+    ) -> set[int]:
+        fresh: set[int] = set()
+        for aid in aggregate_trade_ids:
+            if await self.mark_whale_trade_seen(token_id, int(aid)):
+                fresh.add(int(aid))
+        return fresh
+
+    async def get_users_map(self, user_ids: Iterable[int]) -> dict[int, dict[str, Any]]:
+        out: dict[int, dict[str, Any]] = {}
+        for uid in user_ids:
+            u_int = int(uid)
+            u = self.store.users.get(u_int)
+            if u is not None:
+                out[u_int] = copy.deepcopy(u)
+        return out
+
+    async def get_user_alert_settings_map(self, user_ids: Iterable[int]) -> dict[int, dict[str, Any]]:
+        out: dict[int, dict[str, Any]] = {}
+        for uid in user_ids:
+            u_int = int(uid)
+            row = self.store.user_alert_settings.get(u_int)
+            if row:
+                out[u_int] = copy.deepcopy(row)
+            else:
+                out[u_int] = {
+                    "user_id": u_int,
+                    "price_alert_enabled": False,
+                    "whale_alert_enabled": False,
+                    "spike_alert_enabled": False,
+                    "initialized": False,
+                    "updated_at": None,
+                }
+        return out
+
+    async def get_active_subscriptions_map(
+        self, user_ids: Iterable[int], *, now_utc: datetime | None = None
+    ) -> dict[int, dict[str, Any]]:
+        now_dt = now_utc or datetime.now(timezone.utc)
+        out: dict[int, dict[str, Any]] = {}
+        for uid in user_ids:
+            u_int = int(uid)
+            sub = self.store.subscriptions.get(u_int)
+            if sub and sub.get("status") == "active":
+                exp = sub.get("expires_at")
+                if sub.get("unlimited") or (isinstance(exp, datetime) and exp > now_dt):
+                    out[u_int] = copy.deepcopy(sub)
+        return out
+
+    async def bulk_update_price_alert_checked(
+        self, updates: list[tuple[str, Decimal]]
+    ) -> int:
+        for aid, p in updates:
+            row = self.store.price_alerts.get(str(aid))
+            if row is not None:
+                row["last_checked_price"] = Decimal(str(p))
+        return len(updates)
+
     async def create_spike_alert(
         self,
         *,
@@ -2891,6 +2950,12 @@ class FakeBot:
     undeletable_ids: set[int] = field(default_factory=set)
     uneditable_ids: set[int] = field(default_factory=set)
     not_modified_ids: set[int] = field(default_factory=set)
+    sent_chat_actions: list[tuple[int, str]] = field(default_factory=list)
+
+    async def send_chat_action(self, chat_id: int, action: str, **kwargs: Any) -> bool:
+        _ = kwargs
+        self.sent_chat_actions.append((int(chat_id), str(action)))
+        return True
 
     async def send_message(self, chat_id: int, text: str, **kwargs: Any) -> dict[str, Any]:
         if chat_id in self.blocked_user_ids:

@@ -632,8 +632,8 @@ async def test_admin_preview_parity_and_alpha_short_notifications_preserve_spot_
     assert "👥 Top 1,000-এর পরে: <b>৫৯৮ জন</b>" in spot_style_a
 
     # 4. Version bump check
-    assert BOT_VERSION == "2.1.1"
-    assert HealthState().build_payload()["version"] == "2.1.1"
+    assert BOT_VERSION == "2.1.2"
+    assert HealthState().build_payload()["version"] == "2.1.2"
 
 
 # ===========================================================================
@@ -986,8 +986,8 @@ async def test_join_guide_and_effective_volume_calculator_share_full_schedule_bn
 
 def test_version_bump_v1140_and_single_schema_sql() -> None:
     """Confirm BOT_VERSION, HealthState payload, and db/schema.sql are bumped to 1.23.0."""
-    assert BOT_VERSION == "2.1.1"
-    assert HealthState().build_payload()["version"] == "2.1.1"
+    assert BOT_VERSION == "2.1.2"
+    assert HealthState().build_payload()["version"] == "2.1.2"
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
     assert "Schema Version : 2.1.0" in raw_sql[:400]
 
@@ -1628,8 +1628,8 @@ def test_alpha_points_join_guide_covers_all_verified_rules_bn_and_en() -> None:
 
 def test_schema_sql_v190_alpha_claim_sub_and_alert_kinds_idempotent() -> None:
     """Verify db/schema.sql v1.9.0 adds sub_alpha_claim and Alpha Claim notification kinds idempotently."""
-    assert BOT_VERSION == "2.1.1"
-    assert HealthState().build_payload()["version"] == "2.1.1"
+    assert BOT_VERSION == "2.1.2"
+    assert HealthState().build_payload()["version"] == "2.1.2"
 
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
     assert "Schema Version : 2.1.0" in raw_sql
@@ -2308,9 +2308,11 @@ async def test_event_ended_immediate_and_post_end_spot_probing_final_notificatio
     final_bn = next(m["text"] for m in bot.sent_messages if m["chat_id"] == _3_USER_BN)
     final_en = next(m["text"] for m in bot.sent_messages if m["chat_id"] == _3_USER_EN)
     assert "🏆 <b>Season 16 Final Leaderboard Update</b>" in final_bn
+    assert "Event শেষ হওয়ার পর Binance leaderboard আবার update করেছে।" in final_bn
     assert "👥 Top 1,000-এর পরে: <b>৫১০ জন</b>" in final_bn
     assert "🕐 " in final_bn and "-এর হিসাব" in final_bn
     assert "🏆 <b>Season 16 Final Leaderboard Update</b>" in final_en
+    assert "Binance updated the leaderboard after the event ended." in final_en
     assert "👥 After Top 1,000: <b>510 users</b>" in final_en
     assert "🕐 Data as of " in final_en
 
@@ -2328,38 +2330,74 @@ async def test_event_ended_immediate_and_post_end_spot_probing_final_notificatio
     r_calc_final = await tap_button(_3_USER_EN, "1000", ctx)
     assert "(Final snapshot)" in r_calc_final["text"]
 
-    # Cycle 2 (20m after end): unchanged #1 after post-end change -> NOT settled yet
+    # Cycle 2 (20m after end): unchanged #1 after post-end change -> continues probing (0 duplicate notify)
     bot.sent_messages.clear()
     s2 = await lb.run_probe_cycle(stagger=False, now_utc=end_at + timedelta(minutes=20))
     assert s2["probed"] == 1 and s2["updated"] == 0
     assert bot.sent_messages == []
 
-    # Cycle 3 (25m after end): unchanged #2 after post-end change -> SETTLED!
+    # Cycle 3 (25m after end): unchanged #2 -> STILL NOT settled inside 20-day retention window!
     s3 = await lb.run_probe_cycle(stagger=False, now_utc=end_at + timedelta(minutes=25))
-    assert s3["probed"] == 1
-    assert lb.is_post_end_settled(ev["id"], ev_ended, await db.get_event_detail(ev["id"], "en"), now_utc=end_at + timedelta(minutes=25))
+    assert s3["probed"] == 1 and s3["updated"] == 0
+    assert not lb.is_post_end_settled(
+        ev["id"], ev_ended, await db.get_event_detail(ev["id"], "en"), now_utc=end_at + timedelta(minutes=25)
+    )
 
-    # Cycle 4 (30m after end): settled -> ZERO probes executed!
-    calls_before = probe_calls
-    s4 = await lb.run_probe_cycle(stagger=False, now_utc=end_at + timedelta(minutes=30))
-    assert s4["probed"] == 0 and probe_calls == calls_before
+    # Cycle 4 (12h after end): second late correction from Binance -> probes and notifies ONCE more!
+    async def _late_second_probe(_client: Any, rid: int) -> LightProbeSignal:
+        nonlocal probe_calls
+        probe_calls += 1
+        return LightProbeSignal(
+            resource_id=rid,
+            updated_at=end_at + timedelta(hours=11, minutes=59),
+            eligible_user_count=1520,
+            list_total=1520,
+            page_size_used=10,
+            duration_seconds=0.05,
+        )
 
-    # 4. Bounded 6h window stop rule: even without any post-end change, probing stops after 6h!
+    async def _late_second_full(_self: Any, _ev: dict[str, Any], detail: Any = None) -> LeaderboardFetchResult:
+        return LeaderboardFetchResult(
+            top_10=[{"rank": 1, "user_masked": "aa***1", "volume": "$550,000", "reward": "4 BNB"}],
+            total_participants=1520,
+            total_volume=Decimal("1080000"),
+            ranked_total=1520,
+            after_1000_count=520,
+            after_1000_total_volume=Decimal("420000"),
+            binance_updated_at=end_at + timedelta(hours=11, minutes=59),
+            eligible_user_count=1520,
+            list_total=1520,
+            resource_id=100048970,
+            source="growth_paas",
+        )
+
+    monkeypatch.setattr("bot.checkers.leaderboard.fetch_light_probe_signal", _late_second_probe)
+    monkeypatch.setattr(LeaderboardChecker, "fetch_official_leaderboard", _late_second_full)
+    s4 = await lb.run_probe_cycle(stagger=False, now_utc=end_at + timedelta(hours=12))
+    assert s4["probed"] == 1 and s4["updated"] == 1
+    assert any(m["chat_id"] == _3_USER_EN and "520 users" in m["text"] for m in bot.sent_messages)
+
+    # Stops permanently ONLY after the 20-day (480h) retention window elapses!
     lb_fresh = LeaderboardChecker(http_client=None, db=db, notifier=notifier, cache=cache)
+    assert not lb_fresh.is_post_end_settled(
+        "unseen-ev",
+        ev_ended,
+        detail=None,
+        now_utc=end_at + timedelta(days=19, hours=23),
+    )
     assert lb_fresh.is_post_end_settled(
         "unseen-ev",
         ev_ended,
         detail=None,
         now_utc=end_at + timedelta(hours=POST_END_PROBE_WINDOW_HOURS, minutes=1),
     )
-    assert POST_END_PROBE_WINDOW_HOURS == 6
-    assert POST_END_SETTLE_UNCHANGED_PROBES == 2
+    assert POST_END_PROBE_WINDOW_HOURS == 480
 
 
 def test_schema_sql_v180_subscriptions_and_alert_kinds_idempotent() -> None:
     """Verify db/schema.sql has idempotent subscription columns, expanded notification kinds, and version 1.8.0."""
-    assert BOT_VERSION == "2.1.1"
-    assert HealthState().build_payload()["version"] == "2.1.1"
+    assert BOT_VERSION == "2.1.2"
+    assert HealthState().build_payload()["version"] == "2.1.2"
 
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
     assert "Schema Version : 2.1.0" in raw_sql

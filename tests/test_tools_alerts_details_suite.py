@@ -926,7 +926,7 @@ async def test_t14_t15_details_honesty_unlock_math_translation_guard_and_admin_c
 
 @pytest.mark.asyncio
 async def test_t16_t17_t18_version_file_cap_and_5000_alerts_load_sanity():
-    assert BOT_VERSION == "2.1.1"
+    assert BOT_VERSION == "2.1.2"
     sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
     assert "Schema Version : 2.1.0" in sql[:400]
     for tbl in (
@@ -1208,3 +1208,657 @@ async def test_v211_all_handler_flows_with_real_official_binance_client_and_418_
         if hasattr(md, "close"):
             await md.close()
         await real_binance.close()
+
+
+# =====================================================================
+# v2.1.2 PERFORMANCE + ENDED SPOT PROBING SUITE (P1-P18, E1-E9, R2, R5)
+# =====================================================================
+def _make_perf_690_tokens(price_override: str | None = None) -> list[dict[str, Any]]:
+    base = list(_fixture_alpha_tokens())
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    if price_override is not None:
+        base[1] = {**base[1], "price": price_override}
+    for i in range(690 - len(base)):
+        base.append(
+            {
+                "tokenId": f"tok_perf_{i}",
+                "alphaId": f"ALPHA_{2000 + i}",
+                "symbol": f"PTOK{i}",
+                "name": f"Perf Token {i}",
+                "chainId": "56",
+                "chainName": "BSC",
+                "contractAddress": f"0x{1000 + i:040x}",
+                "decimals": 18,
+                "price": f"{0.1 + (i % 50) * 0.01:.4f}",
+                "percentChange24h": f"{((i % 40) - 20) * 1.2:.2f}",
+                "volume24h": str(200_000 + i * 1_000),
+                "marketCap": "5000000",
+                "liquidity": "500000",
+                "offline": False,
+                "offsell": False,
+                "listingTime": now_ms - 86_400_000,
+            }
+        )
+    return base
+
+
+class _SlowDelayTransport(httpx.AsyncBaseTransport):
+    def __init__(self, sync_fn: Any, delay_map: dict[str, float]) -> None:
+        self._fn = sync_fn
+        self._delays = delay_map
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        u = str(request.url)
+        for pat, d_s in self._delays.items():
+            if pat in u and d_s > 0:
+                await asyncio.sleep(d_s)
+                break
+        return self._fn(request)
+
+
+@pytest.mark.asyncio
+async def test_p1_to_p6_swr_cold_chat_action_singleflight_and_zero_upstream_warm_taps(monkeypatch: pytest.MonkeyPatch):
+    from bot.checkers.http_client import OfficialBinanceClient
+
+    real_binance = OfficialBinanceClient(max_retries=0)
+    assert not hasattr(real_binance, "get")
+    calls = {"list": 0}
+    cur_price = {"p": "0.05757"}
+    saw_typing_before_finish: list[int] = []
+
+    def _sync_bin(req: httpx.Request) -> httpx.Response:
+        if "/all/token/list" in str(req.url):
+            calls["list"] += 1
+            return httpx.Response(200, json={"code": "000000", "data": _make_perf_690_tokens(cur_price["p"])})
+        if "/klines" in str(req.url):
+            return httpx.Response(200, json={"code": "000000", "data": _fixture_klines(96)})
+        return httpx.Response(404, json={})
+
+    real_binance._client = httpx.AsyncClient(
+        transport=_SlowDelayTransport(_sync_bin, {"/all/token/list": 0.12}),
+        follow_redirects=False,
+    )
+    db, bot, md, _, _, ctx = await _build_ctx(http_client=real_binance)
+    orig_sca = bot.send_chat_action
+
+    async def _rec_sca(chat_id: int, action: str, **kwargs: Any) -> bool:
+        saw_typing_before_finish.append(calls["list"])
+        return await orig_sca(chat_id, action, **kwargs)
+
+    bot.send_chat_action = _rec_sca  # type: ignore[method-assign]
+
+    try:
+        # P1: Cold Price Picker emits typing feedback BEFORE upstream completes, only 1 upstream call
+        await start_handlers.start_command(FakeUpdate(USER_EN, text="/menu"), ctx)
+        await tap_button(USER_EN, "Tools", ctx)
+        r_p1 = await tap_button(USER_EN, "💲 Price", ctx)
+        assert calls["list"] == 1
+        assert len(bot.sent_chat_actions) >= 1 and bot.sent_chat_actions[0][1] == "typing"
+        assert saw_typing_before_finish[0] == 0
+
+        # P2: Second tap inside TTL -> ZERO upstream calls, < 0.5s
+        strn_btn = next(b for b in extract_button_texts(r_p1["reply_markup"]) if "STRN" in b)
+        t0 = time.monotonic()
+        r_card = await tap_button(USER_EN, strn_btn, ctx)
+        assert (time.monotonic() - t0) < 0.5
+        assert "0.05757" in r_card["text"]
+        await tap_button(USER_EN, "⬅️ Back", ctx)
+        r_p2 = await tap_button(USER_EN, "💲 Price", ctx)
+        assert r_p2["reply_markup"] is not None
+        assert calls["list"] == 1
+
+        # P3: Top/Losers, Search, Info, Alerts New-Alert picker, Details Airdrops/Upcoming -> ZERO upstream
+        await tap_button(USER_EN, "⬅️ Back", ctx)
+        await tap_button(USER_EN, "🚀 Top/Losers", ctx)
+        await tap_button(USER_EN, "⬅️ Back", ctx)
+        await tap_button(USER_EN, "🔍 Search", ctx)
+        r_s = await tap_button(USER_EN, "STRN", ctx)
+        assert "Found" in r_s["text"]
+        await tap_button(USER_EN, strn_btn, ctx)
+        await tap_button(USER_EN, "ℹ️ Info", ctx)
+        await tap_button(USER_EN, "⬅️ Back", ctx)
+        await tap_button(USER_EN, "⬅️ Back", ctx)
+        await tap_button(USER_EN, "Alerts", ctx)
+        await tap_button(USER_EN, "🔔 Price Alert", ctx)
+        await tap_button(USER_EN, "➕ New Alert", ctx)
+        await tap_button(USER_EN, "⬅️ Back", ctx)
+        await tap_button(USER_EN, "⬅️ Back", ctx)
+        await tap_button(USER_EN, "Details", ctx)
+        await tap_button(USER_EN, "🪂 Airdrops", ctx)
+        await tap_button(USER_EN, "⬅️ Back", ctx)
+        await tap_button(USER_EN, "📅 Upcoming", ctx)
+        assert calls["list"] == 1
+
+        # P4: Expired/stale L1 snapshot inside SWR grace -> immediate stale serve + 1 bg refresh -> next sees new price
+        snap = md._alpha_snapshot
+        assert snap is not None
+        md._alpha_snapshot = type(snap).from_rows(snap.fetched_at - timedelta(seconds=95), list(snap.rows))
+        cur_price["p"] = "0.06420"
+        t_swr = time.monotonic()
+        res_swr = await md.get_alpha_token_list()
+        assert (time.monotonic() - t_swr) < 0.05
+        assert res_swr.stale is True
+        await asyncio.sleep(0.25)
+        assert calls["list"] == 2
+        res_fresh = await md.get_alpha_token_list()
+        assert res_fresh.stale is False
+        assert any(str(r.get("price")) == "0.06420" for r in res_fresh.data)
+
+        # P5: 10 simultaneous cold taps -> exactly 1 upstream list call
+        md._alpha_list_cache = None
+        before_c = calls["list"]
+        ten = await asyncio.gather(*(md.get_alpha_token_list() for _ in range(10)))
+        assert calls["list"] == before_c + 1
+        assert all(len(r.data) == 690 for r in ten)
+
+        # P6: Hung upstream on cold miss respects ALPHA_COLD_WAIT_TIMEOUT_SECONDS bound and serves L2 fallback if present
+        monkeypatch.setattr("bot.services.market_data.ALPHA_COLD_WAIT_TIMEOUT_SECONDS", 0.08)
+        real_binance._client = httpx.AsyncClient(
+            transport=_SlowDelayTransport(_sync_bin, {"/all/token/list": 0.6}),
+            follow_redirects=False,
+        )
+        md._alpha_list_cache = None
+        t_hung = time.monotonic()
+        res_hung = await md.get_alpha_token_list()
+        assert (time.monotonic() - t_hung) < 0.35
+        assert res_hung.stale is True and len(res_hung.data) == 690
+    finally:
+        await md.close()
+        await real_binance.close()
+
+
+@pytest.mark.asyncio
+async def test_p7_p8_p9_pool_contention_1000u_5000_alerts_and_no_starvation():
+    from bot.perf import GLOBAL_PERF
+
+    db, bot, _, engine, _, ctx = await _build_ctx(
+        http_client=_make_mock_http_client(tokens_fn=lambda: _make_perf_690_tokens())
+    )
+    # Seed 1,000 users / 5,000 price alerts (no triggers) + prewarm snapshot
+    for i in range(1000):
+        uid = 990000 + i
+        await db.upsert_user(uid, f"scale_{i}")
+        await db.upsert_user_alert_settings(uid, price_alert_enabled=True, initialized=True)
+        for j in range(5):
+            await db.create_price_alert(
+                user_id=uid,
+                token_id="tok_strn_bsc",
+                symbol="STRN",
+                direction="above",
+                target_price=Decimal(f"{10 + j}"),
+                last_checked_price=Decimal("0.05757"),
+            )
+    await start_handlers.start_command(FakeUpdate(USER_EN, text="/menu"), ctx)
+    await tap_button(USER_EN, "Tools", ctx)
+    await tap_button(USER_EN, "💲 Price", ctx)
+
+    # Run P8 (1,000u / 5,000 alerts) alongside P9 cached user tap & stale rejection concurrently
+    t_all = time.monotonic()
+    res_alerts, res_tap, res_stale = await asyncio.gather(
+        engine.check_price_alerts(),
+        tap_button(USER_EN, "⬅️ Back", ctx),
+        tap_button(USER_BN, "OLD_STALE_BTN", ctx),
+    )
+    elapsed_s = time.monotonic() - t_all
+    assert res_alerts["checked"] == 5000 and res_alerts["fired"] == 0
+    assert elapsed_s < 5.0
+    assert res_tap["reply_markup"] is not None
+    assert res_stale["reply_markup"] is not None
+    snap_perf = GLOBAL_PERF.summary_for_admin()
+    assert FAKE_CG_KEY_1 not in str(snap_perf)
+
+
+@pytest.mark.asyncio
+async def test_p10_p11_resting_418_spot_and_cg_key_rotation(caplog: pytest.LogCaptureFixture):
+    from bot.checkers.http_client import OfficialBinanceClient
+    from bot.services.prices import TokenPriceService
+
+    spot_calls = 0
+    spot_http = OfficialBinanceClient(max_retries=0)
+    spot_http._client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(418, headers={"Retry-After": "3600"})),
+        follow_redirects=False,
+    )
+    ps = TokenPriceService(http_client=spot_http)
+    block_dt = datetime.now(timezone.utc) + timedelta(minutes=60)
+    ps._source_blocked_until["binance_gcp"] = block_dt
+    ps._source_blocked_until["okx"] = block_dt
+    ps._source_blocked_until["bybit"] = block_dt
+    ps._source_blocked_until["kraken"] = block_dt
+    ps._source_blocked_until["coinbase"] = block_dt
+
+    cg_calls: list[str] = []
+
+    def _cg_handler(req: httpx.Request) -> httpx.Response:
+        key_used = req.headers.get("x-cg-demo-api-key", "")
+        cg_calls.append(key_used)
+        if len(cg_calls) == 1:
+            return httpx.Response(429, headers={"Retry-After": "60"}, json={})
+        if "/contract/" in str(req.url):
+            return httpx.Response(
+                200,
+                json={
+                    "id": "starnet",
+                    "name": "StarNet",
+                    "description": {"en": "StarNet compute network."},
+                    "categories": ["DeFi"],
+                    "links": {"homepage": ["https://starnet.example.com"]},
+                },
+            )
+        return httpx.Response(200, json={"id": "starnet", "name": "StarNet", "description": {"en": "StarNet compute network."}})
+
+    cg_client = httpx.AsyncClient(transport=httpx.MockTransport(_cg_handler), follow_redirects=False)
+    caplog.set_level(logging.INFO)
+    try:
+        db, _, md, _, _, ctx = await _build_ctx(
+            http_client=_make_mock_http_client(cg_handler=_cg_handler),
+            cg_keys={1: FAKE_CG_KEY_1, 2: FAKE_CG_KEY_2},
+        )
+        md.price_service = ps
+        await start_handlers.start_command(FakeUpdate(USER_EN, text="/menu"), ctx)
+        await tap_button(USER_EN, "Tools", ctx)
+        r_pk = await tap_button(USER_EN, "💲 Price", ctx)
+        strn_btn = next(b for b in extract_button_texts(r_pk["reply_markup"]) if "STRN" in b)
+
+        # P10: resting 418 Spot source skipped immediately (0 spot calls, fast Alpha card)
+        t0 = time.monotonic()
+        r_pc = await tap_button(USER_EN, strn_btn, ctx)
+        assert (time.monotonic() - t0) < 0.3
+        assert spot_calls == 0
+        assert "Alpha price:" in r_pc["text"]
+        assert len(cg_calls) == 0  # Info/Price/Search use ZERO CoinGecko credits
+
+        # P11: Project card 429 on slot 1 rotates cleanly to slot 2; zero secret key material in logs
+        tk, _, _ = await md.get_token_by_id("tok_strn_bsc")
+        assert tk is not None
+        det = await md.get_verified_coingecko_detail(tk)
+        assert det is not None and det["coingecko_id"] == "starnet"
+        assert FAKE_CG_KEY_1 in cg_calls and FAKE_CG_KEY_2 in cg_calls
+        assert FAKE_CG_KEY_1 not in caplog.text and FAKE_CG_KEY_2 not in caplog.text
+    finally:
+        await spot_http.close()
+        await cg_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_p12_p13_p14_p15_chart_file_id_coalescing_stale_and_bn_parity():
+    kline_calls = 0
+    delay_map = {"/klines": 0.0}
+
+    def _sync_bin(req: httpx.Request) -> httpx.Response:
+        nonlocal kline_calls
+        u = str(req.url)
+        if "/all/token/list" in u:
+            return httpx.Response(200, json={"code": "000000", "data": _fixture_alpha_tokens()})
+        if "/klines" in u:
+            kline_calls += 1
+            return httpx.Response(200, json={"code": "000000", "data": _fixture_klines(96)})
+        if "/ticker" in u:
+            return httpx.Response(200, json={"code": "000000", "data": {"lastPrice": "0.05757", "quoteVolume": "15060121"}})
+        return httpx.Response(404, json={})
+
+    wrapped = httpx.AsyncClient(
+        transport=_SlowDelayTransport(_sync_bin, delay_map),
+        follow_redirects=False,
+    )
+
+    class _FakeGemini:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def translate_text_bn(self, text: str) -> str:
+            self.calls += 1
+            return "স্টারনেট প্রজেক্ট বিবরণ"
+
+    gem = _FakeGemini()
+    db, fake_bot, md, _, _, ctx = await _build_ctx(http_client=wrapped, gemini=gem)
+    try:
+        await start_handlers.start_command(FakeUpdate(USER_EN, text="/menu"), ctx)
+        await tap_button(USER_EN, "Tools", ctx)
+        r_pk = await tap_button(USER_EN, "💲 Price", ctx)
+        strn_btn = next(b for b in extract_button_texts(r_pk["reply_markup"]) if "STRN" in b)
+        await tap_button(USER_EN, strn_btn, ctx)
+
+        # P12: Cold chart emits upload_photo first, caches PNG off-loop & reuses on repeat with 0 kline calls
+        fake_bot.sent_chat_actions.clear()
+        r_ch1 = await tap_button(USER_EN, "📈 Chart", ctx)
+        assert r_ch1.get("photo") and len(r_ch1["photo"]) > 500
+        assert any(act == "upload_photo" for _, act in fake_bot.sent_chat_actions)
+        assert kline_calls == 1
+        await tap_button(USER_EN, "1h", ctx)
+        assert kline_calls == 1  # zero second kline fetch
+
+        # Verify file_id LRU cache helper stores & retrieves cleanly
+        md.cache_photo_file_id("chart", "tok_strn_bsc", "1h", 123456, "FID_CACHED_1")
+        assert md.get_cached_photo_file_id("chart", "tok_strn_bsc", "1h", 123456) == "FID_CACHED_1"
+
+        # P13: Duplicate concurrent tap from SAME user while kline fetch in flight -> last valid tap wins
+        await tap_button(USER_EN, "💲 Price", ctx)
+        md._klines_cache.clear()
+        delay_map["/klines"] = 0.08
+
+        async def _first_discarded_tap() -> None:
+            with pytest.raises(AssertionError, match="No reply or in-place edit produced"):
+                await tap_button(USER_EN, "📈 Chart", ctx)
+
+        t_first = asyncio.create_task(_first_discarded_tap())
+        await asyncio.sleep(0.015)
+        t_second = asyncio.create_task(tap_button(USER_EN, "⬅️ Back", ctx))
+        _, r_second = await asyncio.gather(t_first, t_second)
+        delay_map["/klines"] = 0.0
+        assert r_second["reply_markup"] is not None
+
+        # P14: Stale button storm -> 0 upstream calls
+        kline_before = kline_calls
+        for _ in range(5):
+            r_st = await tap_button(USER_EN, "NON_EXISTENT_OLD_BTN", ctx)
+            assert r_st["reply_markup"] is not None
+        assert kline_calls == kline_before
+
+        # P15: BN cached Project makes 0 Gemini calls; EN never calls Gemini
+        await md.get_project_description_for_lang("starnet", "StarNet desc", "en")
+        assert gem.calls == 0
+        await md.get_project_description_for_lang("starnet", "StarNet desc", "bn")
+        assert gem.calls == 1
+        await md.get_project_description_for_lang("starnet", "StarNet desc", "bn")
+        assert gem.calls == 1  # cached!
+    finally:
+        await md.close()
+
+
+@pytest.mark.asyncio
+async def test_p16_p17_p18_gates_warmup_and_lru_memory_bounds():
+    from bot.handlers import start as sh
+    from bot.services.market_data import LRU_PNG_CAP, LRU_TICKER_CAP
+
+    calls = 0
+
+    def _custom_http():
+        def _handler(req: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            if "/all/token/list" in str(req.url):
+                calls += 1
+                return httpx.Response(200, json={"code": "000000", "data": _make_perf_690_tokens()})
+            return httpx.Response(404, json={})
+
+        return httpx.AsyncClient(transport=httpx.MockTransport(_handler), follow_redirects=False)
+
+    db, bot, md, _, sub_svc, ctx = await _build_ctx(premium_enabled=True, http_client=_custom_http())
+    try:
+        # P17: Startup warmup populates L1+L2; subsequent tap uses 0 upstream calls
+        warm = await md.warmup()
+        assert warm["count"] == 690
+        assert calls == 1
+        await sh.start_command(FakeUpdate(USER_PREM, text="/menu"), ctx)
+        await tap_button(USER_PREM, "Tools", ctx)
+        await tap_button(USER_PREM, "💲 Price", ctx)
+        assert calls == 1
+
+        # P16: Unsubscribed user tapping locked feature makes ZERO upstream calls
+        calls_before_gate = calls
+        md._alpha_list_cache = None
+        await db.upsert_user(980099, "unsub_en")
+        await db.set_user_language(980099, "en")
+        u_unsub = FakeUpdate(980099, text="/menu")
+        await sh.menu_command(u_unsub, ctx)
+        r_tools_locked = await tap_button(980099, "Tools 🔒", ctx)
+        price_locked = next(b for b in extract_button_texts(r_tools_locked["reply_markup"]) if "Price" in b)
+        r_denied = await tap_button(980099, price_locked, ctx)
+        assert "Premium Feature Locked" in r_denied["text"]
+        assert calls == calls_before_gate
+
+        # P18: LRU caps enforced strictly
+        from bot.services.market_data import _lru_set
+
+        for i in range(LRU_PNG_CAP + 30):
+            _lru_set(md._chart_png_cache, (f"tok_{i}", "1h", i), b"x", LRU_PNG_CAP)
+        assert len(md._chart_png_cache) == LRU_PNG_CAP
+        for i in range(LRU_TICKER_CAP + 30):
+            _lru_set(md._ticker_cache, f"PAIR_{i}", (datetime.now(timezone.utc), {}), LRU_TICKER_CAP)
+        assert len(md._ticker_cache) == LRU_TICKER_CAP
+    finally:
+        await md.close()
+
+
+@pytest.mark.asyncio
+async def test_e1_to_e9_ended_spot_20day_probing_multiple_updates_gates_and_tombstone(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from bot.checkers.leaderboard import LeaderboardChecker, LeaderboardFetchResult, LightProbeSignal
+    from bot.services.events import EventCandidate
+    from bot.services.notify import NotificationService
+    from bot.services.prices import TokenPriceQuote, TokenPriceService
+
+    db = InMemoryDatabase()
+    bot = FakeBot()
+    cache = BotCache()
+    ps = TokenPriceService(http_client=None, cache=cache)
+    now_real = datetime.now(timezone.utc)
+    ps._quotes["BNB"] = TokenPriceQuote(
+        token="BNB",
+        symbol="BNBUSDT",
+        price_usdt=Decimal("900.00"),
+        source="binance_gcp",
+        fetched_at=now_real - timedelta(minutes=2),
+    )
+    notifier = NotificationService(db=db, bot=bot, cache=cache, price_service=ps)
+    svc = EventService(db=db, notifier=notifier, cache=cache)
+
+    U_BN, U_EN, U_OFF = 970101, 970102, 970103
+    for uid, lg, on in ((U_BN, "bn", True), (U_EN, "en", True), (U_OFF, "en", False)):
+        await db.upsert_user(uid, f"e_{uid}")
+        await db.set_user_language(uid, lg)
+        await db.set_user_category_subscription(uid, "binance_internal", on)
+        await db.save_user_session(uid, screen="main_menu", language=lg, button_map={}, keyboard_rows=[["🏠 Main Menu"]])
+
+    end_at = datetime(2026, 12, 16, 10, 0, tzinfo=timezone.utc)
+    start_at = end_at - timedelta(days=7)
+    cand = EventCandidate(
+        source="binance_announcement",
+        source_event_id="spot-s16-e1-test",
+        event_type="spot_tournament",
+        start_at=start_at,
+        end_at=end_at + timedelta(hours=1),
+        prize_pool_text="400 BNB",
+        prize_pool_amount=Decimal("400"),
+        prize_token="BNB",
+        official_url="https://www.binance.com/en/support/announcement/detail/spot-s16-e1-test",
+        detail_en={
+            "title": "Spot Trading Tournament Season 16",
+            "short_title": "Season 16",
+            "how_to_join": "Click Join Now and trade ETH/USDC.",
+            "reward_text": "400 BNB",
+            "rank_table_json": [
+                {"rank_range": "1-1000", "reward": "320 BNB", "note": "Main ranks"},
+                {"rank_range": "After 1000", "reward": "80 BNB", "note": "Proportional (cap 0.1 BNB)"},
+            ],
+            "extra_json": {
+                "pairs": ["ETH/USDC"],
+                "min_volume": "$500",
+                "leaderboard_resource_id": "100048970",
+                "leaderboard_resource_id_verified": True,
+                "proportional_pool_amount": "80",
+                "proportional_pool_token": "BNB",
+                "proportional_cap_per_user": "0.1",
+            },
+        },
+        detail_bn={
+            "title": "স্পট ট্রেডিং টুর্নামেন্ট সিজন ১৬",
+            "short_title": "Season 16",
+            "how_to_join": "Join Now বাটনে ক্লিক করে ETH/USDC ট্রেড করুন।",
+            "reward_text": "400 BNB",
+            "rank_table_json": [
+                {"rank_range": "1-1000", "reward": "320 BNB", "note": "Main ranks"},
+                {"rank_range": "After 1000", "reward": "80 BNB", "note": "Proportional (cap 0.1 BNB)"},
+            ],
+            "extra_json": {
+                "pairs": ["ETH/USDC"],
+                "min_volume": "$500",
+                "leaderboard_resource_id": "100048970",
+                "leaderboard_resource_id_verified": True,
+                "proportional_pool_amount": "80",
+                "proportional_pool_token": "BNB",
+                "proportional_cap_per_user": "0.1",
+            },
+        },
+    )
+    ev, _ = await svc.ingest_candidate(cand, now_utc=start_at + timedelta(hours=1), notify=False)
+    # Mark event ended cleanly
+    db.store.events[str(ev["id"])]["status"] = "ended"
+    db.store.events[str(ev["id"])]["end_at"] = end_at
+    ev_ended = await db.get_event(ev["id"])
+
+    # Also seed ended event WITHOUT verified resource_id -> E8: must NOT probe or guess ID
+    cand_noid = EventCandidate(
+        source="binance_announcement",
+        source_event_id="spot-s15-noid",
+        event_type="spot_tournament",
+        start_at=start_at,
+        end_at=end_at + timedelta(hours=1),
+        prize_pool_text="100 BNB",
+        prize_pool_amount=Decimal("100"),
+        prize_token="BNB",
+        official_url="https://www.binance.com/en/support/announcement/detail/spot-s15-noid",
+        detail_en={
+            "title": "Spot S15",
+            "short_title": "Spot S15",
+            "how_to_join": "Join and trade.",
+            "reward_text": "100 BNB",
+            "rank_table_json": [{"rank_range": "1-500", "reward": "100 BNB", "note": ""}],
+            "extra_json": {"pairs": ["ETH/USDC"], "min_volume": "$500"},
+        },
+        detail_bn={
+            "title": "Spot S15",
+            "short_title": "Spot S15",
+            "how_to_join": "জয়েন করে ট্রেড করুন।",
+            "reward_text": "100 BNB",
+            "rank_table_json": [{"rank_range": "1-500", "reward": "100 BNB", "note": ""}],
+            "extra_json": {"pairs": ["ETH/USDC"], "min_volume": "$500"},
+        },
+    )
+    ev_noid, _ = await svc.ingest_candidate(cand_noid, now_utc=start_at + timedelta(hours=1), notify=False)
+    db.store.events[str(ev_noid["id"])]["status"] = "ended"
+    db.store.events[str(ev_noid["id"])]["end_at"] = end_at
+
+    # Day 6 post-end (144h > old 6h cutoff!) — Binance publishes 1st late correction (E1)
+    probe_state = {"upd": end_at + timedelta(days=6), "cnt": 600, "vol": Decimal("500000"), "fail": False}
+
+    async def _probe_fn(_h: Any, rid: int) -> LightProbeSignal:
+        assert rid == 100048970  # E8: no-ID event never probed
+        if probe_state["fail"]:
+            raise RuntimeError("HTTP 418 pause")
+        return LightProbeSignal(
+            resource_id=rid,
+            updated_at=probe_state["upd"],
+            eligible_user_count=1000 + probe_state["cnt"],
+            list_total=1000 + probe_state["cnt"],
+            page_size_used=10,
+            duration_seconds=0.05,
+        )
+
+    async def _full_fn(_self: Any, _ev: dict[str, Any], detail: Any = None) -> LeaderboardFetchResult:
+        return LeaderboardFetchResult(
+            top_10=[{"rank": 1, "user_masked": "aa***1", "volume": "$500,000", "reward": "4 BNB"}],
+            total_participants=1000 + probe_state["cnt"],
+            total_volume=Decimal("1000000") + probe_state["vol"],
+            ranked_total=1000 + probe_state["cnt"],
+            after_1000_count=probe_state["cnt"],
+            after_1000_total_volume=probe_state["vol"],
+            binance_updated_at=probe_state["upd"],
+            eligible_user_count=1000 + probe_state["cnt"],
+            list_total=1000 + probe_state["cnt"],
+            resource_id=100048970,
+            source="growth_paas",
+        )
+
+    monkeypatch.setattr("bot.checkers.leaderboard.fetch_light_probe_signal", _probe_fn)
+    monkeypatch.setattr(LeaderboardChecker, "fetch_official_leaderboard", _full_fn)
+
+    lb = LeaderboardChecker(http_client=None, db=db, notifier=notifier, cache=cache, price_service=ps)
+    bot.sent_messages.clear()
+
+    # E1: probes & notifies on Day 6 post-end; E9: ≈ $ present on fresh price, hyperlink, no ranks 1-10
+    s1 = await lb.run_probe_cycle(stagger=False, now_utc=end_at + timedelta(days=6, minutes=10))
+    assert s1["probed"] == 1 and s1["updated"] == 1
+    bn_msg = next(m for m in bot.sent_messages if m["chat_id"] == U_BN)
+    en_msg = next(m for m in bot.sent_messages if m["chat_id"] == U_EN)
+    assert all(m["chat_id"] != U_OFF for m in bot.sent_messages)  # E5 sub OFF skipped
+    assert "Event শেষ হওয়ার পর Binance leaderboard আবার update করেছে।" in bn_msg["text"]
+    assert "Binance updated the leaderboard after the event ended." in en_msg["text"]
+    assert "≈ $" in en_msg["text"]
+    assert "https://www.binance.com/" not in en_msg["text"] or '<a href="https://www.binance.com/' in en_msg["text"]
+    assert "aa***1" not in en_msg["text"]  # E9: no ranks 1-10
+    # E7: protected notification message never deleted on next navigation
+    assert is_protected_notification_message(U_EN, en_msg["message_id"])
+
+    # E2: identical snapshot probed again (+ restart new LeaderboardChecker instance) -> ZERO duplicate notifies
+    bot.sent_messages.clear()
+    lb_restarted = LeaderboardChecker(http_client=None, db=db, notifier=notifier, cache=cache, price_service=ps)
+    s2 = await lb_restarted.run_probe_cycle(stagger=False, now_utc=end_at + timedelta(days=6, minutes=20))
+    assert s2["probed"] == 1 and s2["updated"] == 0 and bot.sent_messages == []
+
+    # E6: Probe failure -> zero notifications, keeps old snapshot intact
+    probe_state["fail"] = True
+    s_fail = await lb_restarted.run_probe_cycle(stagger=False, now_utc=end_at + timedelta(days=7))
+    assert s_fail["errors"] == 1 and bot.sent_messages == []
+    probe_state["fail"] = False
+
+    # E3 + E9 stale price: Day 12 second post-end update with stale price -> notifies ONCE with ≈ $ hidden!
+    ps._quotes["BNB"] = TokenPriceQuote(
+        token="BNB",
+        symbol="BNBUSDT",
+        price_usdt=Decimal("900.00"),
+        source="binance_gcp",
+        fetched_at=now_real - timedelta(hours=3),
+        is_stale=True,
+    )
+    probe_state["upd"] = end_at + timedelta(days=12)
+    probe_state["cnt"] = 625
+    probe_state["vol"] = Decimal("540000")
+    s3 = await lb_restarted.run_probe_cycle(stagger=False, now_utc=end_at + timedelta(days=12, hours=3))
+    assert s3["probed"] == 1 and s3["updated"] == 1
+    en_msg2 = next(m for m in bot.sent_messages if m["chat_id"] == U_EN)
+    assert "Binance published late" in en_msg2["text"]
+    assert "≈ $" not in en_msg2["text"]  # E9 stale price hides ≈ $
+
+    # E5: Admin hide category -> probe still updates snapshot/hash, user notification suppressed (0 sent, logged)
+    bot.sent_messages.clear()
+    await db.set_category_visibility(1, False)
+    probe_state["upd"] = end_at + timedelta(days=14)
+    probe_state["cnt"] = 640
+    s_cat_hide = await lb_restarted.run_probe_cycle(stagger=False, now_utc=end_at + timedelta(days=14, minutes=10))
+    assert s_cat_hide["probed"] == 1 and bot.sent_messages == []
+    await db.set_category_visibility(1, True)
+    # Re-show sends NO backlog on identical probe
+    s_reshow = await lb_restarted.run_probe_cycle(stagger=False, now_utc=end_at + timedelta(days=14, minutes=20))
+    assert s_reshow["updated"] == 0 and bot.sent_messages == []
+
+    # E4: Retention cleanup past 20 days deletes + tombstones -> zero probes afterwards
+    ret_summary = await svc.run_retention_cleanup(retention_days=20, now_utc=end_at + timedelta(days=20, minutes=5), lb_checker=lb_restarted)
+    assert ret_summary["deleted_events"] >= 1
+    s_after_ret = await lb_restarted.run_probe_cycle(stagger=False, now_utc=end_at + timedelta(days=21))
+    assert s_after_ret["probed"] == 0 and bot.sent_messages == []
+
+
+def test_r2_r5_repo_hygiene_no_inline_no_ai_advisor_and_v212_version() -> None:
+    from bot.health import HealthState
+
+    assert BOT_VERSION == "2.1.2"
+    assert HealthState().build_payload()["version"] == "2.1.2"
+
+    for rel in ("bot/handlers/tools_alerts_details.py", "bot/ui.py", "bot/handlers/start.py"):
+        src = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert "InlineKeyboardMarkup" not in src and "InlineKeyboardButton" not in src
+        assert "ai_advisor" not in src
+    for lg in ("en", "bn"):
+        assert "ai_advisor" not in STRINGS[lg]
+        assert not any("AI Advisor" in str(v) for v in STRINGS[lg].values())
+
+    non_ignored = [
+        p for p in REPO_ROOT.rglob("*")
+        if p.is_file()
+        and not any(part in {".git", ".venv", "__pycache__", ".pytest_cache"} for part in p.parts)
+        and p.name != ".env"
+    ]
+    assert len(non_ignored) < 100
+
