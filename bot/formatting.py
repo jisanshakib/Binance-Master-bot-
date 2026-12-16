@@ -632,6 +632,7 @@ def render_leaderboard_notification_short(
     is_final: bool = False,
     detail_en: dict[str, Any] | None = None,
     now_utc: datetime | None = None,
+    show_price_unavailable: bool = False,
 ) -> str:
     """Render the locked Style A leaderboard update notification (BN + EN).
 
@@ -775,6 +776,12 @@ def render_leaderboard_notification_short(
                     )
                 )
                 stats_lines.append(f"🔒 Cap: {cap_val}")
+            if (
+                show_price_unavailable
+                and not is_stablecoin_token(str(token_sym))
+                and not _is_fresh_non_stable_price_quote(price_quote, str(token_sym))
+            ):
+                stats_lines.append(format_price_unavailable_line(str(token_sym), norm))
     elif under_1000 and eff_ranked is not None:
         if norm == "bn":
             ranked_bn = escape(to_bn_digits(f"{int(eff_ranked):,}"))
@@ -823,6 +830,7 @@ def render_spot_countdown_alert(
     price_quote: TokenPriceQuote | None = None,
     now_utc: datetime | None = None,
     detail_en: dict[str, Any] | None = None,
+    show_price_unavailable: bool = False,
 ) -> str:
     """Locked Internal (Spot) Ending Countdown alert template (2:00, 1:30, 1:00, 0:30 remaining).
 
@@ -895,6 +903,12 @@ def render_spot_countdown_alert(
                     format_cap_value_only(cap, tok_str, price_quote=price_quote)
                 )
                 group2.append(f"🔒 Cap: {cap_val}")
+            if (
+                show_price_unavailable
+                and not is_stablecoin_token(tok_str)
+                and not _is_fresh_non_stable_price_quote(price_quote, tok_str)
+            ):
+                group2.append(format_price_unavailable_line(tok_str, norm))
         if norm == "bn":
             cnt_bn = escape(to_bn_digits(f"{cnt_int:,}"))
             group2.append(f"👥 Top 1,000-এর পরে: {cnt_bn} জন · {vol_str} volume")
@@ -938,13 +952,20 @@ def render_event_ended_notification(
     price_quote: TokenPriceQuote | None = None,
     now_utc: datetime | None = None,
     detail_en: dict[str, Any] | None = None,
+    show_price_unavailable: bool = False,
 ) -> str:
     """Immediate event-ended notification (all categories; shows ≈$ on non-stablecoin amounts when fresh)."""
     norm = normalize_lang(lang)
     det = detail or {}
     if event.get("event_type") == "alpha_trading":
         return render_alpha_trading_notification_short(
-            event, det, norm, kind="ended", price_quote=price_quote, now_utc=now_utc
+            event,
+            det,
+            norm,
+            kind="ended",
+            price_quote=price_quote,
+            now_utc=now_utc,
+            show_price_unavailable=show_price_unavailable,
         )
 
     is_spot = event.get("event_type") == "spot_tournament"
@@ -954,26 +975,12 @@ def render_event_ended_notification(
         else str(det.get("title") or det.get("short_title") or "Binance Event").strip()
     )
     prize_raw = str(event.get("prize_pool_text") or "").strip() or t(norm, "not_published")
-    prize_disp = escape(prize_raw)
-    prize_tok = str(event.get("prize_token") or "").strip().upper()
-    prize_amt_raw = event.get("prize_pool_amount")
-    if (
-        prize_amt_raw is not None
-        and prize_tok
-        and _is_fresh_non_stable_price_quote(price_quote, prize_tok)
-        and price_quote is not None
-    ):
-        try:
-            p_amt = (
-                prize_amt_raw
-                if isinstance(prize_amt_raw, Decimal)
-                else Decimal(str(prize_amt_raw))
-            )
-            if p_amt > 0:
-                usd_pool = escape(format_usd_value(p_amt * price_quote.price_usdt))
-                prize_disp = f"{prize_disp} ≈ {usd_pool}"
-        except InvalidOperation:
-            pass
+    prize_disp, parsed_pool_tok, pool_missing_usd = format_nonstable_reward_value(
+        prize_raw,
+        event.get("prize_pool_amount"),
+        event.get("prize_token"),
+        price_quote=price_quote,
+    )
 
     end_str = escape(format_dhaka_date_clock_alpha(event.get("end_at"), norm))
 
@@ -1031,6 +1038,14 @@ def render_event_ended_notification(
             group2.append(
                 "ℹ️ Final leaderboard may still update — we'll notify you once it settles."
             )
+
+    if show_price_unavailable:
+        miss_tok = parsed_pool_tok
+        if not miss_tok and is_spot:
+            _, prop_t, _ = extract_proportional_tier(det, event)
+            miss_tok = prop_t or event.get("prize_token")
+        if miss_tok and not is_stablecoin_token(str(miss_tok)) and not _is_fresh_non_stable_price_quote(price_quote, str(miss_tok)):
+            group2.append(format_price_unavailable_line(str(miss_tok), norm))
 
     group3 = [format_official_hyperlink(event.get("official_url"), norm, with_icon=True)]
     return "\n\n".join("\n".join(g) for g in (group1, group2, group3) if g)
@@ -1154,17 +1169,77 @@ def format_usd_value(value: Decimal | int | float | str) -> str:
     return f"${s}"
 
 
+def format_price_unavailable_line(token: str | None, lang: str = "en") -> str:
+    """Explicit BN/EN unavailable-price line (Section 5.3) — never silently omit USDT."""
+    norm = normalize_lang(lang)
+    tok = str(token or "").strip().lstrip("$").upper() or "TOKEN"
+    if norm == "bn":
+        return f"💱 {escape(tok)}-এর দাম এখন পাওয়া যাচ্ছে না, USDT value একটু পরে আবার দেখুন"
+    return f"💱 {escape(tok)} price unavailable right now, check the USDT value again shortly"
+
+
 def _is_fresh_non_stable_price_quote(
     price_quote: TokenPriceQuote | None, token: str | None
 ) -> bool:
     """Return True ONLY when price_quote is a fresh (not stale), positive, non-stable quote."""
-    return (
-        price_quote is not None
-        and not price_quote.is_stable
-        and not price_quote.is_stale
-        and not is_stablecoin_token(token)
-        and price_quote.price_usdt > 0
-    )
+    if price_quote is None or price_quote.is_stable or price_quote.is_stale or price_quote.price_usdt <= 0:
+        return False
+    tok_norm = str(token or "").strip().lstrip("$").upper()
+    if is_stablecoin_token(tok_norm):
+        return False
+    if tok_norm and price_quote.token and tok_norm != str(price_quote.token).strip().upper():
+        return False
+    return True
+
+
+def extract_nonstable_amount_and_token(
+    raw_text: Any,
+    fallback_amt: Decimal | int | float | str | None = None,
+    fallback_tok: str | None = None,
+) -> tuple[Decimal | None, str | None]:
+    """Extract (amount, non-stable token symbol) if raw_text denotes a token amount (not USD)."""
+    txt = str(raw_text or "").strip()
+    if txt and "$" not in txt:
+        m = re.match(r"^\s*([0-9][0-9,]*(?:\.[0-9]+)?)\s*([A-Za-z][A-Za-z0-9._-]{0,19})\b", txt)
+        if m:
+            try:
+                dec = Decimal(m.group(1).replace(",", ""))
+                tok = m.group(2).strip().upper()
+                if dec > 0 and tok and not is_stablecoin_token(tok):
+                    return dec, tok
+            except InvalidOperation:
+                pass
+    if fallback_amt is not None and fallback_tok:
+        tok = str(fallback_tok).strip().lstrip("$").upper()
+        if tok and not is_stablecoin_token(tok):
+            try:
+                dec = fallback_amt if isinstance(fallback_amt, Decimal) else Decimal(str(fallback_amt))
+                if dec > 0:
+                    return dec, tok
+            except InvalidOperation:
+                pass
+    return None, None
+
+
+def format_nonstable_reward_value(
+    raw_text: Any,
+    fallback_amt: Decimal | int | float | str | None = None,
+    fallback_tok: str | None = None,
+    *,
+    price_quote: TokenPriceQuote | None = None,
+    paren: bool = False,
+) -> tuple[str, str | None, bool]:
+    """Return (escaped_text, nonstable_token, missing_usdt) attaching ≈ $ when fresh price matches."""
+    disp = str(raw_text or "").strip()
+    amt, tok = extract_nonstable_amount_and_token(raw_text, fallback_amt, fallback_tok)
+    if amt is None or not tok:
+        return escape(disp), None, False
+    if _is_fresh_non_stable_price_quote(price_quote, tok) and price_quote is not None:
+        usd = format_usd_value(amt * price_quote.price_usdt)
+        if paren:
+            return f"{escape(disp)} (≈ {escape(usd)})", tok, False
+        return f"{escape(disp)} ≈ {escape(usd)}", tok, False
+    return escape(disp), tok, True
 
 
 def format_per_1000_value_only(
@@ -1496,6 +1571,7 @@ def render_spot_tournament(
     *,
     price_quote: TokenPriceQuote | None = None,
     now_utc: datetime | None = None,
+    show_price_unavailable: bool = False,
 ) -> str:
     """Locked Style 1 Spot Trading Tournament detail card (BN + EN, identical grouping)
     with live countdown and leaderboard time clarity.
@@ -1511,6 +1587,12 @@ def render_spot_tournament(
         prize_pool = format_money(
             event.get("prize_pool_amount"), event.get("prize_token"), norm
         )
+    prize_disp, pool_tok, pool_missing_usd = format_nonstable_reward_value(
+        prize_pool,
+        event.get("prize_pool_amount"),
+        event.get("prize_token"),
+        price_quote=price_quote,
+    )
     countdown_lines = build_event_countdown_lines(
         str(event.get("status") or "running"),
         event.get("start_at"),
@@ -1521,7 +1603,7 @@ def render_spot_tournament(
 
     group1 = [
         f"🏆 <b>{escape(short_title)}</b>",
-        f"💰 Prize: {escape(prize_pool)}",
+        f"💰 Prize: {prize_disp}",
         *countdown_lines,
     ]
 
@@ -1632,6 +1714,17 @@ def render_spot_tournament(
                 is_ended=(str(event.get("status") or "").lower() == "ended"),
             )
         )
+
+    if show_price_unavailable:
+        miss_tok = None
+        if after_stats is not None and after_stats.get("reward_per_1000") is not None and after_stats.get("token"):
+            cand_t = str(after_stats["token"])
+            if not is_stablecoin_token(cand_t) and not _is_fresh_non_stable_price_quote(price_quote, cand_t):
+                miss_tok = cand_t
+        elif pool_tok and pool_missing_usd:
+            miss_tok = pool_tok
+        if miss_tok:
+            group4.append(format_price_unavailable_line(miss_tok, norm))
 
     group4.append(format_official_hyperlink(event.get("official_url"), norm, with_icon=True))
 
@@ -2184,7 +2277,13 @@ def _format_alpha_prize_line(
                 pass
 
     if pw_dec is None or not tok:
-        return f"💰 Prize: {pool_disp}"
+        pool_disp_val, _, _ = format_nonstable_reward_value(
+            pool_text,
+            event.get("prize_pool_amount"),
+            event.get("prize_token"),
+            price_quote=price_quote,
+        )
+        return f"💰 Prize: {pool_disp_val}"
 
     if is_stable:
         pw_val = (
@@ -2479,6 +2578,7 @@ def render_alpha_trading(
     *,
     price_quote: TokenPriceQuote | None = None,
     now_utc: datetime | None = None,
+    show_price_unavailable: bool = False,
 ) -> str:
     """Locked Alpha Trading Competition card (BN + EN, identical compact 3-group layout).
 
@@ -2560,9 +2660,10 @@ def render_alpha_trading(
             group2.append(f"⏰ Reward claim by: {escape(claim_str)}")
 
     # Group 3: Official Binance hyperlink (no raw URL, preview disabled)
-    group3: list[str] = [
-        format_official_hyperlink(event.get("official_url"), norm, with_icon=True)
-    ]
+    group3: list[str] = []
+    if show_price_unavailable and tok and not is_stablecoin_token(tok) and not _is_fresh_non_stable_price_quote(price_quote, tok):
+        group3.append(format_price_unavailable_line(tok, norm))
+    group3.append(format_official_hyperlink(event.get("official_url"), norm, with_icon=True))
 
     return "\n\n".join("\n".join(g) for g in (group1, group2, group3) if g)
 
@@ -2575,12 +2676,13 @@ def render_alpha_trading_notification_short(
     *,
     price_quote: TokenPriceQuote | None = None,
     now_utc: datetime | None = None,
+    show_price_unavailable: bool = False,
 ) -> str:
     """Compact Alpha Trading short notification matching locked card visual language (BN + EN)."""
     norm = normalize_lang(lang)
     det = detail or {}
     extra = det.get("extra_json") or {}
-    header_title, _ = _alpha_card_header(event, det, norm)
+    header_title, tok = _alpha_card_header(event, det, norm)
 
     if kind == "ending_soon":
         title_line = (
@@ -2642,9 +2744,10 @@ def render_alpha_trading_notification_short(
             else f"⏰ Reward claim by: {escape(claim_str)}"
         )
 
-    group3: list[str] = [
-        format_official_hyperlink(event.get("official_url"), norm, with_icon=True)
-    ]
+    group3: list[str] = []
+    if show_price_unavailable and tok and not is_stablecoin_token(tok) and not _is_fresh_non_stable_price_quote(price_quote, tok):
+        group3.append(format_price_unavailable_line(tok, norm))
+    group3.append(format_official_hyperlink(event.get("official_url"), norm, with_icon=True))
     return "\n\n".join("\n".join(g) for g in (group1, group2, group3) if g)
 
 
@@ -2676,12 +2779,13 @@ def render_alpha_round_start_alert(
     *,
     price_quote: TokenPriceQuote | None = None,
     now_utc: datetime | None = None,
+    show_price_unavailable: bool = False,
 ) -> str:
     """Alpha Trading Round Start notification (token, round no, countdown + Dhaka end, reward+≈$, active Early Bird, Join-first)."""
     norm = normalize_lang(lang)
     det = detail or {}
     extra = det.get("extra_json") or {}
-    header_title, _ = _alpha_card_header(event, det, norm)
+    header_title, tok = _alpha_card_header(event, det, norm)
     r_num = int(round_info.get("round_number") or 1)
 
     if norm == "bn":
@@ -2725,7 +2829,10 @@ def render_alpha_round_start_alert(
             else "1️⃣ Remember to tap Join first before trading!"
         )
 
-    group3 = [format_official_hyperlink(event.get("official_url"), norm, with_icon=True)]
+    group3: list[str] = []
+    if show_price_unavailable and tok and not is_stablecoin_token(tok) and not _is_fresh_non_stable_price_quote(price_quote, tok):
+        group3.append(format_price_unavailable_line(tok, norm))
+    group3.append(format_official_hyperlink(event.get("official_url"), norm, with_icon=True))
     return "\n\n".join("\n".join(g) for g in (group1, group2, group3) if g)
 
 
@@ -2770,11 +2877,12 @@ def render_alpha_round_end_alert(
     *,
     price_quote: TokenPriceQuote | None = None,
     now_utc: datetime | None = None,
+    show_price_unavailable: bool = False,
 ) -> str:
     """Alpha Trading Round End warning (24h or 1h before round end)."""
     norm = normalize_lang(lang)
     det = detail or {}
-    header_title, _ = _alpha_card_header(event, det, norm)
+    header_title, tok = _alpha_card_header(event, det, norm)
     r_num = int(round_info.get("round_number") or 1)
 
     if norm == "bn":
@@ -2799,7 +2907,10 @@ def render_alpha_round_end_alert(
         )
     )
 
-    group2 = [format_official_hyperlink(event.get("official_url"), norm, with_icon=True)]
+    group2: list[str] = []
+    if show_price_unavailable and tok and not is_stablecoin_token(tok) and not _is_fresh_non_stable_price_quote(price_quote, tok):
+        group2.append(format_price_unavailable_line(tok, norm))
+    group2.append(format_official_hyperlink(event.get("official_url"), norm, with_icon=True))
     return "\n\n".join("\n".join(g) for g in (group1, group2) if g)
 
 
@@ -2811,11 +2922,12 @@ def render_alpha_claim_deadline_alert(
     hours_left: int,
     *,
     price_quote: TokenPriceQuote | None = None,
+    show_price_unavailable: bool = False,
 ) -> str:
     """Alpha Trading Claim Deadline warning (48h or 24h before parsed claim expiry)."""
     norm = normalize_lang(lang)
     det = detail or {}
-    header_title, _ = _alpha_card_header(event, det, norm)
+    header_title, tok = _alpha_card_header(event, det, norm)
     claim_str = escape(format_dhaka_date_clock_alpha(claim_dt, norm))
 
     if norm == "bn":
@@ -2834,7 +2946,10 @@ def render_alpha_claim_deadline_alert(
         else f"⏰ Reward claim by: {claim_str}"
     )
 
-    group2 = [format_official_hyperlink(event.get("official_url"), norm, with_icon=True)]
+    group2: list[str] = []
+    if show_price_unavailable and tok and not is_stablecoin_token(tok) and not _is_fresh_non_stable_price_quote(price_quote, tok):
+        group2.append(format_price_unavailable_line(tok, norm))
+    group2.append(format_official_hyperlink(event.get("official_url"), norm, with_icon=True))
     return "\n\n".join("\n".join(g) for g in (group1, group2) if g)
 
 
@@ -3064,6 +3179,7 @@ def render_alpha_points(
     *,
     price_quote: TokenPriceQuote | None = None,
     now_utc: datetime | None = None,
+    show_price_unavailable: bool = False,
 ) -> str:
     """Owner-locked Binance Alpha Points Airdrop / TGE / Box card (v1.9.0; BN + EN).
 
@@ -3072,7 +3188,7 @@ def render_alpha_points(
     norm = normalize_lang(lang)
     now_dt = ensure_utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
     extra = detail.get("extra_json") or {}
-    header_title, _ = _alpha_points_card_header(event, detail, norm)
+    header_title, tok = _alpha_points_card_header(event, detail, norm)
     ps = _resolve_alpha_points_phase_state(event, extra, now_dt)
 
     lines: list[str] = [f"🔺 <b>{header_title}</b>"]
@@ -3196,6 +3312,16 @@ def render_alpha_points(
     else:
         lines.append("⚠️ Binance does not publish remaining slots — check in the App")
 
+    if (
+        show_price_unavailable
+        and reward_line is not None
+        and tok
+        and not is_stablecoin_token(tok)
+        and not _is_fresh_non_stable_price_quote(price_quote, tok)
+        and (price_quote is not None and price_quote.is_stale)
+    ):
+        lines.append(format_price_unavailable_line(tok, norm))
+
     lines.append(format_official_hyperlink(event.get("official_url"), norm, with_icon=True))
     return "\n".join(lines)
 
@@ -3207,6 +3333,7 @@ def render_alpha_points_details_alert(
     *,
     price_quote: TokenPriceQuote | None = None,
     now_utc: datetime | None = None,
+    show_price_unavailable: bool = False,
 ) -> str:
     """Stage 1 Alpha Points notification ('নতুন Alpha Claim আসছে' / 'New Alpha Claim Coming')."""
     norm = normalize_lang(lang)
@@ -3294,7 +3421,10 @@ def render_alpha_points_details_alert(
             f"⏰ Live সময়: {live_str}" if norm == "bn" else f"⏰ Goes live: {live_str}"
         )
 
-    group2 = [format_official_hyperlink(event.get("official_url"), norm, with_icon=True)]
+    group2: list[str] = []
+    if show_price_unavailable and tok and not is_stablecoin_token(tok) and not _is_fresh_non_stable_price_quote(price_quote, tok):
+        group2.append(format_price_unavailable_line(tok, norm))
+    group2.append(format_official_hyperlink(event.get("official_url"), norm, with_icon=True))
     return "\n\n".join("\n".join(g) for g in (group1, group2) if g)
 
 
@@ -3306,6 +3436,7 @@ def render_alpha_points_live_alert(
     price_quote: TokenPriceQuote | None = None,
     now_utc: datetime | None = None,
     is_catchup: bool = False,
+    show_price_unavailable: bool = False,
 ) -> str:
     """Stage 2 Alpha Points notification ('Claim এখন live, দ্রুত করো, slot সীমিত')."""
     norm = normalize_lang(lang)
@@ -3367,7 +3498,10 @@ def render_alpha_points_live_alert(
             )
         )
 
-    group2 = [format_official_hyperlink(event.get("official_url"), norm, with_icon=True)]
+    group2: list[str] = []
+    if show_price_unavailable and tok and not is_stablecoin_token(tok) and not _is_fresh_non_stable_price_quote(price_quote, tok):
+        group2.append(format_price_unavailable_line(tok, norm))
+    group2.append(format_official_hyperlink(event.get("official_url"), norm, with_icon=True))
     return "\n\n".join("\n".join(g) for g in (group1, group2) if g)
 
 
@@ -3379,6 +3513,7 @@ def render_alpha_points_phase_alert(
     price_quote: TokenPriceQuote | None = None,
     now_utc: datetime | None = None,
     is_catchup: bool = False,
+    show_price_unavailable: bool = False,
 ) -> str:
     """Phase 1 -> Phase 2 threshold drop alert for Alpha Points claim events."""
     norm = normalize_lang(lang)
@@ -3447,7 +3582,10 @@ def render_alpha_points_phase_alert(
             )
         )
 
-    group2 = [format_official_hyperlink(event.get("official_url"), norm, with_icon=True)]
+    group2: list[str] = []
+    if show_price_unavailable and tok and not is_stablecoin_token(tok) and not _is_fresh_non_stable_price_quote(price_quote, tok):
+        group2.append(format_price_unavailable_line(tok, norm))
+    group2.append(format_official_hyperlink(event.get("official_url"), norm, with_icon=True))
     return "\n\n".join("\n".join(g) for g in (group1, group2) if g)
 
 
@@ -3459,6 +3597,7 @@ def render_alpha_points_ending_alert(
     *,
     price_quote: TokenPriceQuote | None = None,
     now_utc: datetime | None = None,
+    show_price_unavailable: bool = False,
 ) -> str:
     """Alpha Points claim-end warning (e.g. 1h before claim window closes)."""
     norm = normalize_lang(lang)
@@ -3499,7 +3638,10 @@ def render_alpha_points_ending_alert(
             )
         )
 
-    group2 = [format_official_hyperlink(event.get("official_url"), norm, with_icon=True)]
+    group2: list[str] = []
+    if show_price_unavailable and tok and not is_stablecoin_token(tok) and not _is_fresh_non_stable_price_quote(price_quote, tok):
+        group2.append(format_price_unavailable_line(tok, norm))
+    group2.append(format_official_hyperlink(event.get("official_url"), norm, with_icon=True))
     return "\n\n".join("\n".join(g) for g in (group1, group2) if g)
 
 
@@ -3749,7 +3891,9 @@ def render_defi_event(
     onchain_stats: dict[str, Any] | None,
     lang: str,
     *,
+    price_quote: TokenPriceQuote | None = None,
     now_utc: datetime | None = None,
+    show_price_unavailable: bool = False,
 ) -> str:
     """Owner-locked MINIMAL DeFi Event card (BN + EN).
 
@@ -3763,9 +3907,22 @@ def render_defi_event(
     eq_scope, _ = get_defi_equal_share_sessions(event, detail, vault)
 
     title_disp = _extract_short_defi_title(detail, event)
-    prize_disp = _clean_defi_prize_display(
+    prize_raw = _clean_defi_prize_display(
         event.get("prize_pool_text") or detail.get("reward_text"), norm
     )
+    prize_disp = prize_raw
+    defi_pool_tok: str | None = None
+    defi_missing_usd = False
+    if prize_raw:
+        p_amt, p_tok = extract_nonstable_amount_and_token(
+            prize_raw, event.get("prize_pool_amount"), event.get("prize_token")
+        )
+        if p_amt is not None and p_tok:
+            defi_pool_tok = p_tok
+            if _is_fresh_non_stable_price_quote(price_quote, p_tok) and price_quote is not None:
+                prize_disp = f"{prize_raw} ≈ {format_usd_value(p_amt * price_quote.price_usdt)}"
+            else:
+                defi_missing_usd = True
     lines: list[str] = [f"🌐 <b>{escape(title_disp)}</b>"]
     status_line = _build_defi_minimal_status_line(
         event, extra, norm, now_utc=now_utc, prize_disp=prize_disp
@@ -3834,6 +3991,9 @@ def render_defi_event(
                 oc_line += f" · ~${format_decimal(est_raw, max_decimals=2)}/user"
         lines.append(oc_line)
 
+    if show_price_unavailable and defi_pool_tok and defi_missing_usd:
+        lines.append(format_price_unavailable_line(defi_pool_tok, norm))
+
     link_label = "অফিসিয়াল লিংক" if norm == "bn" else "Official Link"
     link_html = format_official_hyperlink(
         event.get("official_url"), norm, with_icon=True, label=link_label
@@ -3850,7 +4010,9 @@ def render_defi_equal_share_notification(
     *,
     vault: dict[str, Any] | None = None,
     onchain_stats: dict[str, Any] | None = None,
+    price_quote: TokenPriceQuote | None = None,
     now_utc: datetime | None = None,
+    show_price_unavailable: bool = False,
 ) -> str:
     """Priority BN/EN notification for Equal-Share DeFi events using the exact locked priority block.
 
@@ -3861,9 +4023,22 @@ def render_defi_equal_share_notification(
     det = detail or {}
     extra = det.get("extra_json") or {}
     title_disp = _extract_short_defi_title(det, event)
-    prize_disp = _clean_defi_prize_display(
+    prize_raw = _clean_defi_prize_display(
         event.get("prize_pool_text") or det.get("reward_text"), norm
     )
+    prize_disp = prize_raw
+    defi_n_tok: str | None = None
+    defi_n_missing = False
+    if prize_raw:
+        p_amt, p_tok = extract_nonstable_amount_and_token(
+            prize_raw, event.get("prize_pool_amount"), event.get("prize_token")
+        )
+        if p_amt is not None and p_tok:
+            defi_n_tok = p_tok
+            if _is_fresh_non_stable_price_quote(price_quote, p_tok) and price_quote is not None:
+                prize_disp = f"{prize_raw} ≈ {format_usd_value(p_amt * price_quote.price_usdt)}"
+            else:
+                defi_n_missing = True
     eq_scope, eq_sessions = get_defi_equal_share_sessions(event, det, vault)
 
     lines: list[str] = [f"🌐 <b>{escape(title_disp)}</b>"]
@@ -3916,6 +4091,9 @@ def render_defi_equal_share_notification(
             if est_raw is not None:
                 oc_line += f" · ~${format_decimal(est_raw, max_decimals=2)}/user"
         lines.append(oc_line)
+
+    if show_price_unavailable and defi_n_tok and defi_n_missing:
+        lines.append(format_price_unavailable_line(defi_n_tok, norm))
 
     link_label = "অফিসিয়াল লিংক" if norm == "bn" else "Official Link"
     link_html = format_official_hyperlink(
@@ -3987,7 +4165,9 @@ def render_booster_campaign(
     detail: dict[str, Any],
     lang: str,
     *,
+    price_quote: TokenPriceQuote | None = None,
     now_utc: datetime | None = None,
+    show_price_unavailable: bool = False,
 ) -> str:
     """Owner-locked Booster Campaign template (BN + EN) with live participant counts,
     optional verified eligible count, optional slots/remaining math, grouped sectors/tasks,
@@ -4015,11 +4195,19 @@ def render_booster_campaign(
     reward_disp = _clean_defi_prize_display(
         detail.get("reward_text") or event.get("prize_pool_text"), norm
     )
+    booster_tok: str | None = None
+    booster_missing_usd = False
     if reward_disp:
+        rew_html, booster_tok, booster_missing_usd = format_nonstable_reward_value(
+            reward_disp,
+            event.get("prize_pool_amount"),
+            extra.get("token") or event.get("prize_token"),
+            price_quote=price_quote,
+        )
         if norm == "bn":
-            group1.append(f"🎁 মোট reward: <b>{escape(reward_disp)}</b>")
+            group1.append(f"🎁 মোট reward: <b>{rew_html}</b>")
         else:
-            group1.append(f"🎁 Total reward: <b>{escape(reward_disp)}</b>")
+            group1.append(f"🎁 Total reward: <b>{rew_html}</b>")
 
     joined = extra.get("joined_count")
     data_at = _parse_iso_or_utc_dt(extra.get("booster_data_at"))
@@ -4089,6 +4277,9 @@ def render_booster_campaign(
                     group1.append(f"🎟️ মোট slot: <b>{ts_int:,}</b>")
                 else:
                     group1.append(f"🎟️ Total slots: <b>{ts_int:,}</b>")
+
+    if show_price_unavailable and booster_tok and booster_missing_usd:
+        group1.append(format_price_unavailable_line(booster_tok, norm))
 
     if is_stale:
         group1.append(
@@ -4282,7 +4473,9 @@ def render_pre_tge_event(
     detail: dict[str, Any],
     lang: str,
     *,
+    price_quote: TokenPriceQuote | None = None,
     now_utc: datetime | None = None,
+    show_price_unavailable: bool = False,
 ) -> str:
     """Owner-locked minimal Web3 Pre-TGE event card (BN + EN, strictly separate from Booster)."""
     norm = normalize_lang(lang)
@@ -4298,19 +4491,39 @@ def render_pre_tge_event(
     if raise_line:
         lines.append(raise_line)
 
+    pre_missing_tokens: list[str] = []
     tokens_txt = str(
         extra.get("total_tokens_text") or detail.get("reward_text") or event.get("prize_pool_text") or ""
     ).strip()
     if tokens_txt and tokens_txt.lower() not in ("not published", "প্রকাশিত হয়নি") and tokens_txt != str(extra.get("total_raise_text") or "").strip():
+        tok_html, pre_tok, pre_tok_miss = format_nonstable_reward_value(
+            tokens_txt,
+            None,
+            extra.get("token") or event.get("prize_token"),
+            price_quote=price_quote,
+        )
+        if pre_tok and pre_tok_miss:
+            pre_missing_tokens.append(pre_tok)
         lines.append(
-            f"🪙 মোট token: {escape(tokens_txt)}"
+            f"🪙 মোট token: {tok_html}"
             if norm == "bn"
-            else f"🪙 Total tokens: {escape(tokens_txt)}"
+            else f"🪙 Total tokens: {tok_html}"
         )
 
-    cap_line = _format_pre_tge_cap_alloc_line(extra, norm)
-    if cap_line:
-        lines.append(cap_line)
+    cap_raw = str(extra.get("per_user_cap") or "").strip()
+    alloc_raw = str(extra.get("allocation_rule") or "").strip().lower()
+    cap_parts: list[str] = []
+    if cap_raw:
+        cap_html, cap_tok, cap_miss = format_nonstable_reward_value(
+            cap_raw, None, extra.get("raise_asset"), price_quote=price_quote
+        )
+        if cap_tok and cap_miss and cap_tok not in pre_missing_tokens:
+            pre_missing_tokens.append(cap_tok)
+        cap_parts.append(f"👤 সর্বোচ্চ: {cap_html}" if norm == "bn" else f"👤 Max: {cap_html}")
+    if alloc_raw == "pro_rata":
+        cap_parts.append("ভাগ: জমা অনুযায়ী" if norm == "bn" else "Allocation: Pro-rata")
+    if cap_parts:
+        lines.append(" · ".join(cap_parts))
 
     alpha_raw = str(extra.get("alpha_threshold") or "").strip()
     if not alpha_raw and extra.get("alpha_points_threshold") is not None:
@@ -4347,6 +4560,9 @@ def render_pre_tge_event(
             else "🔒 Tokens stay locked, not immediately tradable"
         )
 
+    if show_price_unavailable and pre_missing_tokens:
+        lines.append(format_price_unavailable_line(pre_missing_tokens[0], norm))
+
     link_label = "অফিসিয়াল লিংক" if norm == "bn" else "Official Link"
     lines.append(format_official_hyperlink(event.get("official_url"), norm, with_icon=True, label=link_label))
     return "\n".join(lines)
@@ -4357,12 +4573,21 @@ def render_pre_tge_new_notification(
     detail: dict[str, Any] | None,
     lang: str,
     *,
+    price_quote: TokenPriceQuote | None = None,
     now_utc: datetime | None = None,
+    show_price_unavailable: bool = False,
 ) -> str:
     """Notification 1: New Pre-TGE detected (BN + EN)."""
     norm = normalize_lang(lang)
     det = detail or {}
-    card = render_pre_tge_event(event, det, norm, now_utc=now_utc)
+    card = render_pre_tge_event(
+        event,
+        det,
+        norm,
+        price_quote=price_quote,
+        now_utc=now_utc,
+        show_price_unavailable=show_price_unavailable,
+    )
     name = _pre_tge_display_name(event, det)
     new_hdr = (
         f"🌱 <b>নতুন Pre-TGE — {escape(name)}</b>"
@@ -4788,33 +5013,78 @@ def render_event_detail(
     onchain_stats: dict[str, Any] | None = None,
     price_quote: TokenPriceQuote | None = None,
     now_utc: datetime | None = None,
+    show_price_unavailable: bool = False,
 ) -> str:
     """Dispatch to the exact event-type template (§4)."""
     norm = normalize_lang(lang)
     etype = event.get("event_type")
     if etype == "spot_tournament":
         text = render_spot_tournament(
-            event, detail, snapshot, norm, price_quote=price_quote, now_utc=now_utc
+            event,
+            detail,
+            snapshot,
+            norm,
+            price_quote=price_quote,
+            now_utc=now_utc,
+            show_price_unavailable=show_price_unavailable,
         )
     elif etype == "alpha_trading":
         text = render_alpha_trading(
-            event, detail, snapshot, norm, price_quote=price_quote, now_utc=now_utc
+            event,
+            detail,
+            snapshot,
+            norm,
+            price_quote=price_quote,
+            now_utc=now_utc,
+            show_price_unavailable=show_price_unavailable,
         )
     elif etype == "alpha_points":
         text = render_alpha_points(
-            event, detail, norm, price_quote=price_quote, now_utc=now_utc
+            event,
+            detail,
+            norm,
+            price_quote=price_quote,
+            now_utc=now_utc,
+            show_price_unavailable=show_price_unavailable,
         )
     elif etype == "defi":
         text = render_defi_event(
-            event, detail, vault, onchain_stats, norm, now_utc=now_utc
+            event,
+            detail,
+            vault,
+            onchain_stats,
+            norm,
+            price_quote=price_quote,
+            now_utc=now_utc,
+            show_price_unavailable=show_price_unavailable,
         )
     elif etype == "booster":
-        text = render_booster_campaign(event, detail, norm, now_utc=now_utc)
+        text = render_booster_campaign(
+            event,
+            detail,
+            norm,
+            price_quote=price_quote,
+            now_utc=now_utc,
+            show_price_unavailable=show_price_unavailable,
+        )
     elif etype == "pre_tge":
-        text = render_pre_tge_event(event, detail, norm, now_utc=now_utc)
+        text = render_pre_tge_event(
+            event,
+            detail,
+            norm,
+            price_quote=price_quote,
+            now_utc=now_utc,
+            show_price_unavailable=show_price_unavailable,
+        )
     else:
         text = render_spot_tournament(
-            event, detail, snapshot, norm, price_quote=price_quote, now_utc=now_utc
+            event,
+            detail,
+            snapshot,
+            norm,
+            price_quote=price_quote,
+            now_utc=now_utc,
+            show_price_unavailable=show_price_unavailable,
         )
 
     if len(text) > TELEGRAM_MAX_LEN:

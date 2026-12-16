@@ -17,6 +17,7 @@ from bot.formatting import (
     _render_leaderboard_block,
     ensure_utc,
     escape,
+    extract_nonstable_amount_and_token,
     extract_short_event_label,
     format_alpha_multiplier_schedule_lines,
     format_official_hyperlink,
@@ -344,25 +345,70 @@ def _build_detail_rows_and_map(
     return rows, bmap
 
 
+def _extract_event_reward_token(event: dict[str, Any], detail: dict[str, Any]) -> str | None:
+    """Resolve the non-stable reward token symbol for any event type (or None)."""
+    etype = str(event.get("event_type") or "")
+    extra = (detail.get("extra_json") or {}) if detail else {}
+    if etype == "spot_tournament":
+        _, prop_tok, _ = extract_proportional_tier(detail, event)
+        return str(prop_tok or event.get("prize_token") or "").strip() or None
+    if etype in ("alpha_trading", "alpha_points", "booster"):
+        return str(extra.get("token") or event.get("prize_token") or "").strip() or None
+    if etype == "defi":
+        _, tok = extract_nonstable_amount_and_token(
+            event.get("prize_pool_text") or (detail or {}).get("reward_text"),
+            event.get("prize_pool_amount"),
+            event.get("prize_token"),
+        )
+        return tok
+    if etype == "pre_tge":
+        _, tok = extract_nonstable_amount_and_token(
+            extra.get("total_tokens_text") or (detail or {}).get("reward_text") or event.get("prize_pool_text"),
+            None,
+            extra.get("token") or event.get("prize_token"),
+        )
+        if tok:
+            return tok
+        _, cap_tok = extract_nonstable_amount_and_token(
+            extra.get("per_user_cap"), None, extra.get("raise_asset")
+        )
+        return cap_tok
+    return str(event.get("prize_token") or "").strip() or None
+
+
 def _resolve_cached_price_quote(
     price_service: Any | None,
     event: dict[str, Any],
     detail: dict[str, Any],
 ) -> Any | None:
-    """Pure in-memory price quote lookup — user taps NEVER trigger HTTP price fetches."""
+    """Pure in-memory price quote lookup."""
     if price_service is None:
         return None
-    etype = event.get("event_type")
-    if etype == "spot_tournament":
-        _, prop_tok, _ = extract_proportional_tier(detail, event)
-        tok = prop_tok or event.get("prize_token")
-        if tok:
-            return price_service.get_cached_quote(tok)
-    elif etype in ("alpha_trading", "alpha_points"):
-        tok = (detail.get("extra_json") or {}).get("token") or event.get("prize_token")
-        if tok:
-            return price_service.get_cached_quote(str(tok))
+    tok = _extract_event_reward_token(event, detail)
+    if tok:
+        return price_service.get_cached_quote(str(tok))
     return None
+
+
+async def _resolve_live_or_cached_price_quote(
+    price_service: Any | None,
+    token: str | None,
+    *,
+    surface: str,
+    market_data: Any | None = None,
+    now_utc: datetime | None = None,
+) -> Any | None:
+    """Resolve a fresh USDT quote via cache + bounded multi-source fallback (zero wait on resting hosts)."""
+    if price_service is None or not token:
+        return None
+    tok = str(token).strip()
+    if not tok:
+        return None
+    if hasattr(price_service, "resolve_reward_quote"):
+        return await price_service.resolve_reward_quote(
+            tok, surface=surface, market_data=market_data, now_utc=now_utc
+        )
+    return price_service.get_cached_quote(tok, now_utc=now_utc)
 
 
 async def show_event_detail(
@@ -408,7 +454,14 @@ async def show_event_detail(
             if "event" in cached_payload and "detail" in cached_payload:
                 cached_ev = cached_payload["event"]
                 cached_det = cached_payload["detail"]
-                price_quote = _resolve_cached_price_quote(price_service, cached_ev, cached_det)
+                ev_tok = _extract_event_reward_token(cached_ev, cached_det)
+                price_quote = await _resolve_live_or_cached_price_quote(
+                    price_service,
+                    ev_tok,
+                    surface="event_detail",
+                    market_data=context.bot_data.get("market_data"),
+                    now_utc=now_utc,
+                )
                 body = render_event_detail(
                     event=cached_ev,
                     detail=cached_det,
@@ -418,6 +471,7 @@ async def show_event_detail(
                     onchain_stats=cached_payload.get("onchain_stats"),
                     price_quote=price_quote,
                     now_utc=now_utc,
+                    show_price_unavailable=(price_service is not None),
                 )
             else:
                 body = cached_payload["text"]
@@ -494,7 +548,14 @@ async def show_event_detail(
                 if cache is not None:
                     cache.set_onchain_stats(event_id, onchain_stats)
 
-    price_quote = _resolve_cached_price_quote(price_service, event, detail)
+    ev_tok = _extract_event_reward_token(event, detail)
+    price_quote = await _resolve_live_or_cached_price_quote(
+        price_service,
+        ev_tok,
+        surface="event_detail",
+        market_data=context.bot_data.get("market_data"),
+        now_utc=now_utc,
+    )
 
     text = render_event_detail(
         event=event,
@@ -505,6 +566,7 @@ async def show_event_detail(
         onchain_stats=onchain_stats,
         price_quote=price_quote,
         now_utc=now_utc,
+        show_price_unavailable=(price_service is not None),
     )
 
     if cache is not None:
@@ -653,7 +715,13 @@ async def show_event_join_guide(
             _, prop_tok, _ = extract_proportional_tier(det, ev)
             tok = prop_tok or ev.get("prize_token")
             if tok:
-                price_quote = price_service.get_cached_quote(tok)
+                price_quote = await _resolve_live_or_cached_price_quote(
+                    price_service,
+                    str(tok),
+                    surface="join_guide",
+                    market_data=context.bot_data.get("market_data"),
+                    now_utc=now_utc,
+                )
 
     text = render_event_join_guide_view(
         ev, det, lang, snapshot=snapshot, price_quote=price_quote, now_utc=now_utc
@@ -1175,11 +1243,13 @@ async def handle_spot_calculator_input(
 
     calc_res = calculate_spot_reward(calc_ctx, vol_dec)
 
-    # Pure in-memory price cache lookup (ZERO HTTP calls on user tap!)
-    price_quote = None
-    price_service = context.bot_data.get("price_service")
-    if price_service is not None:
-        price_quote = price_service.get_cached_quote(calc_ctx.token)
+    price_quote = await _resolve_live_or_cached_price_quote(
+        context.bot_data.get("price_service"),
+        calc_ctx.token,
+        surface="reward_calculator",
+        market_data=context.bot_data.get("market_data"),
+        now_utc=now_dt,
+    )
 
     result_text = render_spot_calculator_result(
         ev,
@@ -1188,6 +1258,7 @@ async def handle_spot_calculator_input(
         calc_res,
         lang,
         price_quote=price_quote,
+        show_price_unavailable=True,
     )
     again_lbl = t(lang, "btn_calc_again")
     back_ev_lbl = t(lang, "btn_back_to_event")

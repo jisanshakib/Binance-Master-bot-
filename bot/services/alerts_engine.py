@@ -470,6 +470,7 @@ class AlertsEngine:
         else:
             settings_map = {uid: await self.db.get_user_alert_settings(uid) for uid in candidate_uids}
 
+        bulk_checked_updates: list[tuple[str, Decimal]] = []
         enabled_alerts: list[tuple[dict[str, Any], dict[str, Any], Decimal]] = []
         eligible_uids: set[int] = set()
         for al, tk, cur_price in live_alerts:
@@ -477,13 +478,21 @@ class AlertsEngine:
             if settings_map.get(uid, {}).get("price_alert_enabled", False):
                 enabled_alerts.append((al, tk, cur_price))
                 eligible_uids.add(uid)
+            else:
+                # Keep last_checked_price current while paused by master switch so re-enabling cannot fire backlog crossings.
+                bulk_checked_updates.append((str(al["id"]), cur_price))
 
         if not enabled_alerts:
+            if bulk_checked_updates:
+                if hasattr(self.db, "bulk_update_price_alert_checked"):
+                    await self.db.bulk_update_price_alert_checked(bulk_checked_updates)
+                else:
+                    for aid, cp in bulk_checked_updates:
+                        await self.db.update_price_alert(aid, last_checked_price=cp)
             return {"checked": checked, "fired": 0}
 
         user_cache, access_cache = await self._batch_access_map(eligible_uids, "alerts_price", now_utc=now_dt)
 
-        bulk_checked_updates: list[tuple[str, Decimal]] = []
         rearm_updates: list[tuple[str, Decimal]] = []
         pending_triggers: list[tuple[dict[str, Any], dict[str, Any], Decimal, Decimal, str, bool]] = []
 
@@ -492,6 +501,8 @@ class AlertsEngine:
                 await asyncio.sleep(0)
             uid = int(al["user_id"])
             if not access_cache.get(uid, False):
+                # Keep last_checked_price current while locked/expired so renewing cannot fire backlog crossings.
+                bulk_checked_updates.append((str(al["id"]), cur_price))
                 continue
 
             target = to_decimal(al.get("target_price"))

@@ -1813,15 +1813,21 @@ async def _show_admin_preview_card(
 
     price_quote = None
     price_service = context.bot_data.get("price_service")
-    if price_service is not None and ev.get("event_type") == "spot_tournament":
-        _, prop_tok, _ = extract_proportional_tier(det, ev)
-        tok = prop_tok or ev.get("prize_token")
+    if price_service is not None:
+        tok = None
+        if ev.get("event_type") == "spot_tournament":
+            _, prop_tok, _ = extract_proportional_tier(det, ev)
+            tok = prop_tok or ev.get("prize_token")
+        elif ev.get("event_type") in ("alpha_trading", "alpha_points", "booster", "defi", "pre_tge"):
+            extra_adm = (det or {}).get("extra_json") or {}
+            tok = extra_adm.get("token") or extra_adm.get("raise_asset") or ev.get("prize_token")
         if tok:
-            price_quote = price_service.get_cached_quote(tok)
-    elif price_service is not None and ev.get("event_type") in ("alpha_trading", "alpha_points"):
-        tok = (det.get("extra_json") or {}).get("token") or ev.get("prize_token")
-        if tok:
-            price_quote = price_service.get_cached_quote(str(tok))
+            if hasattr(price_service, "resolve_reward_quote"):
+                price_quote = await price_service.resolve_reward_quote(
+                    str(tok), surface="admin_preview", market_data=context.bot_data.get("market_data")
+                )
+            else:
+                price_quote = price_service.get_cached_quote(str(tok))
 
     card_text = render_event_detail(
         event=ev,
@@ -1831,6 +1837,7 @@ async def _show_admin_preview_card(
         vault=vault,
         onchain_stats=onchain_stats,
         price_quote=price_quote,
+        show_price_unavailable=(price_service is not None),
     )
     switch_lbl = (
         t(admin_lang, "wiz_btn_preview_en")
@@ -5702,16 +5709,28 @@ async def _wiz_step_13_preview(
     det = cand.detail_bn if preview_lang == "bn" else cand.detail_en
     price_quote = None
     price_service = context.bot_data.get("price_service")
-    if price_service is not None and fake_ev.get("event_type") == "spot_tournament":
-        _, prop_tok, _ = extract_proportional_tier(det, fake_ev)
-        tok = prop_tok or fake_ev.get("prize_token")
+    if price_service is not None:
+        tok = None
+        if fake_ev.get("event_type") == "spot_tournament":
+            _, prop_tok, _ = extract_proportional_tier(det, fake_ev)
+            tok = prop_tok or fake_ev.get("prize_token")
+        elif fake_ev.get("event_type") in ("alpha_trading", "alpha_points", "booster", "defi", "pre_tge"):
+            extra_adm = (det or {}).get("extra_json") or {}
+            tok = extra_adm.get("token") or extra_adm.get("raise_asset") or fake_ev.get("prize_token")
         if tok:
-            price_quote = price_service.get_cached_quote(tok)
-    elif price_service is not None and fake_ev.get("event_type") in ("alpha_trading", "alpha_points"):
-        tok = (det.get("extra_json") or {}).get("token") or fake_ev.get("prize_token")
-        if tok:
-            price_quote = price_service.get_cached_quote(str(tok))
-    preview_text = render_event_detail(fake_ev, det, preview_lang, price_quote=price_quote)
+            if hasattr(price_service, "resolve_reward_quote"):
+                price_quote = await price_service.resolve_reward_quote(
+                    str(tok), surface="admin_wiz_preview", market_data=context.bot_data.get("market_data")
+                )
+            else:
+                price_quote = price_service.get_cached_quote(str(tok))
+    preview_text = render_event_detail(
+        fake_ev,
+        det,
+        preview_lang,
+        price_quote=price_quote,
+        show_price_unavailable=(price_service is not None),
+    )
 
     token = uuid.uuid4().hex[:12]
     switch_lbl = (

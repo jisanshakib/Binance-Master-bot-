@@ -490,6 +490,7 @@ def build_application(
             unlocks_provider_key=settings.unlocks_provider_api_key,
             upcoming_provider_key=settings.upcoming_provider_api_key,
         )
+        price_service.market_data = market_data
         alerts_engine = AlertsEngine(
             db=db,
             bot=app.bot,

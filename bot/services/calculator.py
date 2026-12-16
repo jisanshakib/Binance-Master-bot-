@@ -20,6 +20,7 @@ from bot.formatting import (
     format_decimal,
     format_dhaka_time_short,
     format_per_1000_value_only,
+    format_price_unavailable_line,
     format_reward_estimate,
     format_usd_amount,
     format_usd_value,
@@ -243,6 +244,7 @@ def render_spot_calculator_result(
     lang: str,
     *,
     price_quote: TokenPriceQuote | None = None,
+    show_price_unavailable: bool = False,
 ) -> str:
     """Render the locked Reward Calculator result card (BN + EN, identical blank-line grouping)."""
     norm = normalize_lang(lang)
@@ -320,6 +322,13 @@ def render_spot_calculator_result(
     # Group 3: Current rate, leaderboard time & honest disclaimer (zero profit promises)
     rate_str = escape(_format_rate_token_only(ctx.rate_per_1000, ctx.token, price_quote))
     group3: list[str] = []
+    if (
+        show_price_unavailable
+        and not is_stable
+        and not res.is_below_min
+        and not _is_fresh_non_stable_price_quote(price_quote, ctx.token)
+    ):
+        group3.append(format_price_unavailable_line(ctx.token, norm))
     if norm == "bn":
         group3.append(f"📈 বর্তমান হিসাব: প্রতি 1,000 volume-এ {rate_str}")
         if ctx.leaderboard_updated_at is not None:

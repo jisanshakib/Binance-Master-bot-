@@ -33,6 +33,7 @@ from bot.checkers.http_client import FetchError, OfficialBinanceClient
 from bot.formatting import DHAKA_TZ, ensure_utc, escape
 from bot.i18n import normalize_lang, to_bn_digits
 from bot.perf import GLOBAL_PERF, get_current_tap
+from bot.services.prices import ALL_PUBLIC_SOURCES, SOURCE_STABLECOIN
 
 logger = logging.getLogger(__name__)
 
@@ -80,8 +81,63 @@ COINGECKO_MONTHLY_CREDIT_LIMIT = 10_000
 COINGECKO_WARN_70_CREDITS = 7_000
 COINGECKO_WARN_90_CREDITS = 9_000
 
-# Documented Top/Losers minimum 24h volume floor (Section 7.6)
+# Documented Top/Losers & Hype minimum 24h volume floor (Section 7.1 & 7.6)
 TOP_LOSERS_MIN_VOLUME_USD = Decimal("10000")
+HYPE_MIN_VOLUME_USD = TOP_LOSERS_MIN_VOLUME_USD
+HYPE_PICKER_FIRST_SCREEN_COUNT = 10  # 5 rows x 2 buttons (between 8 and 12 per Section 7.2)
+HYPE_FIRST_SCREEN_MAJORS_CAP = 6     # BTC, BNB, ETH, SOL, XRP, DOGE + top 4 moving Alpha tokens
+
+# Canonical large-cap majors in fixed Section 7.1 priority order
+HYPE_MAJORS: tuple[tuple[str, str], ...] = (
+    ("BTC", "Bitcoin"),
+    ("BNB", "BNB"),
+    ("ETH", "Ethereum"),
+    ("SOL", "Solana"),
+    ("XRP", "XRP"),
+    ("DOGE", "Dogecoin"),
+    ("ADA", "Cardano"),
+    ("TRX", "Tron"),
+    ("LINK", "Chainlink"),
+    ("AVAX", "Avalanche"),
+)
+HYPE_MAJOR_NAME_BY_SYM: dict[str, str] = {s: n for s, n in HYPE_MAJORS}
+HYPE_MAJOR_ALIASES: dict[str, str] = {
+    "bitcoin": "BTC",
+    "btc": "BTC",
+    "bnb": "BNB",
+    "binance coin": "BNB",
+    "binancecoin": "BNB",
+    "ethereum": "ETH",
+    "eth": "ETH",
+    "ether": "ETH",
+    "solana": "SOL",
+    "sol": "SOL",
+    "ripple": "XRP",
+    "xrp": "XRP",
+    "dogecoin": "DOGE",
+    "doge": "DOGE",
+    "cardano": "ADA",
+    "ada": "ADA",
+    "tron": "TRX",
+    "trx": "TRX",
+    "chainlink": "LINK",
+    "link": "LINK",
+    "avalanche": "AVAX",
+    "avax": "AVAX",
+}
+
+FEATURE_SUPPORT_CLASS: dict[str, str] = {
+    "tools_price": "class_a",
+    "tools_info": "class_a",
+    "tools_chart": "class_b_feed",
+    "tools_hourly": "class_b_feed",
+    "alerts_price": "class_b_alpha",
+    "alerts_whale": "class_b_feed",
+    "alerts_spike": "class_b_feed",
+    "details_project": "class_c",
+    "details_backers": "class_c",
+    "details_unlocks": "class_c",
+}
 VALID_CHART_INTERVALS: dict[str, str] = {
     "15m": "15m",
     "1h": "1h",
@@ -411,7 +467,7 @@ class UpstreamResult:
 class UpstreamHttpClient:
     """Single shared HTTP client wrapper delegating Binance traffic through OfficialBinanceClient."""
 
-    USER_AGENT = "BinanceMasterEventBot/2.1.2 (+https://t.me/BinanceMasterEventbot)"
+    USER_AGENT = "BinanceMasterEventBot/2.1.3 (+https://t.me/BinanceMasterEventbot)"
 
     def __init__(self, http_client: Any | None = None, *, follow_redirects: bool = True) -> None:
         self._client = http_client
@@ -1081,48 +1137,220 @@ def _lru_set(cache: OrderedDict[Any, Any], key: Any, value: Any, cap: int) -> No
         cache.popitem(last=False)
 
 
+def resolve_picker_support_class(feature: str) -> str:
+    return FEATURE_SUPPORT_CLASS.get(str(feature or "").strip(), "class_a")
+
+
+def build_spot_major_row(symbol: str) -> dict[str, Any]:
+    """Synthetic honest Spot-served major descriptor (no fabricated Alpha/price fields)."""
+    sym = str(symbol or "").strip().upper()
+    name = HYPE_MAJOR_NAME_BY_SYM.get(sym, sym)
+    return {
+        "token_id": f"spot:{sym}",
+        "alpha_id": None,
+        "symbol": sym,
+        "name": name,
+        "chain_id": None,
+        "chain_name": "Spot",
+        "contract_address": None,
+        "icon_url": None,
+        "decimals": None,
+        "denomination": None,
+        "mul_point": None,
+        "offline": False,
+        "offsell": False,
+        "listing_time": None,
+        "price": None,
+        "percent_change_24h": None,
+        "volume_24h": None,
+        "market_cap": None,
+        "fdv": None,
+        "liquidity": None,
+        "total_supply": None,
+        "circulating_supply": None,
+        "holders": None,
+        "price_high_24h": None,
+        "price_low_24h": None,
+        "online_tge": False,
+        "online_airdrop": False,
+        "is_spot_only": True,
+        "source": "binance_spot",
+    }
+
+
+def damerau_levenshtein(a: str, b: str) -> int:
+    """Optimal String Alignment distance (pure Python stdlib, transpositions cost 1)."""
+    la, lb = len(a), len(b)
+    if a == b:
+        return 0
+    if la == 0:
+        return lb
+    if lb == 0:
+        return la
+    d = [[0] * (lb + 1) for _ in range(la + 1)]
+    for i in range(la + 1):
+        d[i][0] = i
+    for j in range(lb + 1):
+        d[0][j] = j
+    for i in range(1, la + 1):
+        ai = a[i - 1]
+        for j in range(1, lb + 1):
+            cost = 0 if ai == b[j - 1] else 1
+            best = min(
+                d[i - 1][j] + 1,
+                d[i][j - 1] + 1,
+                d[i - 1][j - 1] + cost,
+            )
+            if i > 1 and j > 1 and ai == b[j - 2] and a[i - 2] == b[j - 1]:
+                best = min(best, d[i - 2][j - 2] + 1)
+            d[i][j] = best
+    return d[la][lb]
+
+
+def _sound_normalize_fuzzy(s: str) -> str:
+    """Cheap sound-alike & double-letter normalizer for deterministic typo matching."""
+    cleaned = re.sub(r"[^a-z0-9]", "", (s or "").lower())
+    if not cleaned:
+        return ""
+    cleaned = cleaned.replace("ph", "f").replace("c", "k")
+    return re.sub(r"(.)\1+", r"\1", cleaned)
+
+
+def _common_prefix_len(a: str, b: str) -> int:
+    n = min(len(a), len(b))
+    for i in range(n):
+        if a[i] != b[i]:
+            return i
+    return n
+
+
+def normalize_picker_query(raw: str, known_symbols_upper: set[str] | frozenset[str]) -> tuple[str, str, bool]:
+    """Normalize token search input (Section 8.2): trim, collapse spaces, strip $, strip USDT/USDC if base known."""
+    collapsed = re.sub(r"\s+", " ", (raw or "").strip())
+    if collapsed.startswith("$"):
+        collapsed = collapsed[1:].strip()
+    upper = collapsed.upper()
+    if (
+        len(upper) > 4
+        and " " not in upper
+        and (upper.endswith("USDT") or upper.endswith("USDC"))
+        and upper not in known_symbols_upper
+    ):
+        cand_base = upper[:-4]
+        if cand_base in known_symbols_upper:
+            collapsed = cand_base
+            upper = cand_base
+    low = collapsed.lower()
+    is_contract = (
+        (low.startswith("0x") and len(low) >= 8 and all(c in "0123456789abcdefx" for c in low))
+        or (len(low) >= 20 and " " not in low and low.isalnum())
+    )
+    return low, collapsed, is_contract
+
+
+@dataclass(frozen=True)
+class PickerSearchOutcome:
+    kind: str  # exact_list | suggestions | no_match | not_supported_here
+    matches: tuple[dict[str, Any], ...] = ()
+    suggestions: tuple[dict[str, Any], ...] = ()
+    defaults: tuple[dict[str, Any], ...] = ()
+    not_supported_symbol: str | None = None
+    is_contract_query: bool = False
+    fetched_at: datetime | None = None
+    stale: bool = False
+
+
 @dataclass(frozen=True)
 class AlphaMarketSnapshot:
-    """Immutable L1 Alpha market snapshot with precomputed O(1)/fast lookup indexes."""
+    """Immutable L1 Alpha market snapshot with precomputed O(1)/fast lookup, hype & fuzzy indexes."""
 
     fetched_at: datetime
     rows: tuple[dict[str, Any], ...]
     by_token_id: dict[str, dict[str, Any]]
+    by_alpha_id: dict[str, dict[str, Any]]
     hot_tokens: tuple[dict[str, Any], ...]
+    hype_alpha_live: tuple[dict[str, Any], ...]
+    hype_alpha_feed: tuple[dict[str, Any], ...]
+    live_symbols_upper: frozenset[str]
+    all_symbols_upper: frozenset[str]
     gainers_default: tuple[dict[str, Any], ...]
     losers_default: tuple[dict[str, Any], ...]
-    search_index: tuple[tuple[int, str, str, str, Decimal, dict[str, Any]], ...]
+    search_index: tuple[tuple[int, str, str, str, str, Decimal, Decimal, dict[str, Any]], ...]
+    fuzzy_index: tuple[tuple[str, str, str, str, str, str, int, int, dict[str, Any]], ...]
 
     @classmethod
     def from_rows(cls, fetched_at: datetime, rows: list[dict[str, Any]]) -> "AlphaMarketSnapshot":
         frozen_rows = tuple(rows)
         by_id: dict[str, dict[str, Any]] = {}
-        live_for_hot: list[tuple[Decimal, str, dict[str, Any]]] = []
+        by_aid: dict[str, dict[str, Any]] = {}
+        live_for_hot: list[tuple[Decimal, Decimal, str, str, dict[str, Any]]] = []
         eligible_movers: list[tuple[Decimal, Decimal, str, dict[str, Any]]] = []
-        search_idx: list[tuple[int, str, str, str, Decimal, dict[str, Any]]] = []
+        search_idx: list[tuple[int, str, str, str, str, Decimal, Decimal, dict[str, Any]]] = []
+        live_syms: set[str] = set()
+        all_syms: set[str] = {s for s, _ in HYPE_MAJORS}
 
         for tk in frozen_rows:
             tid = str(tk.get("token_id") or "")
             if tid:
                 by_id[tid] = tk
+            aid = str(tk.get("alpha_id") or "").strip().lower()
+            if aid:
+                by_aid[aid] = tk
             is_dead = 1 if (tk.get("offline") or tk.get("offsell")) else 0
-            sym = str(tk.get("symbol") or "")
+            sym = str(tk.get("symbol") or "").strip()
+            sym_u = sym.upper()
+            if sym_u:
+                all_syms.add(sym_u)
+                if not is_dead:
+                    live_syms.add(sym_u)
             name_l = str(tk.get("name") or "").lower()
             contract_l = str(tk.get("contract_address") or "").lower()
             vol = to_decimal(tk.get("volume_24h")) or Decimal("0")
-            search_idx.append((is_dead, sym.lower(), name_l, contract_l, vol, tk))
+            mcap = to_decimal(tk.get("market_cap")) or Decimal("0")
+            search_idx.append((is_dead, sym.lower(), name_l, aid, contract_l, vol, mcap, tk))
 
             if is_dead:
                 continue
             price = to_decimal(tk.get("price"))
-            if price is not None:
-                live_for_hot.append((vol, sym, tk))
+            if price is not None and price > 0:
+                live_for_hot.append((vol, mcap, sym_u, tid, tk))
             pct = to_decimal(tk.get("percent_change_24h"))
             vol_raw = to_decimal(tk.get("volume_24h"))
             if price is not None and price > 0 and pct is not None and vol_raw is not None and vol_raw >= TOP_LOSERS_MIN_VOLUME_USD:
                 eligible_movers.append((pct, vol_raw, tid, tk))
 
-        live_for_hot.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        # Deterministic hype ranking: 24h volume desc -> market_cap desc -> symbol asc -> token_id asc
+        live_for_hot.sort(key=lambda item: (-item[0], -item[1], item[2], item[3]))
+        floored = tuple(item[4] for item in live_for_hot if item[0] >= HYPE_MIN_VOLUME_USD)
+        if not floored:
+            floored = tuple(item[4] for item in live_for_hot if item[0] > 0)
+        hype_live = floored[:100]
+        hype_feed = tuple(tk for tk in hype_live if tk.get("alpha_id"))
+
+        # Precompute fuzzy candidate index once per snapshot (pure stdlib tuples)
+        hype_pos = {str(tk.get("token_id") or ""): i for i, tk in enumerate(hype_live)}
+        fuzzy_rows: list[tuple[str, str, str, str, str, str, int, int, dict[str, Any]]] = []
+        for idx, (is_dead, sym_l, name_l, _aid, _cl, _vol, _mcap, tk) in enumerate(search_idx):
+            if not sym_l:
+                continue
+            tid = str(tk.get("token_id") or "")
+            h_rank = hype_pos.get(tid, 1000 + idx)
+            s_clean = re.sub(r"[^a-z0-9]", "", sym_l)
+            n_clean = re.sub(r"[^a-z0-9]", "", name_l)
+            fuzzy_rows.append(
+                (
+                    sym_l,
+                    s_clean,
+                    _sound_normalize_fuzzy(sym_l),
+                    name_l,
+                    n_clean,
+                    _sound_normalize_fuzzy(name_l),
+                    is_dead,
+                    h_rank,
+                    tk,
+                )
+            )
+
         gainers_sorted = sorted(eligible_movers, key=lambda item: (-item[0], -item[1], item[2]))
         losers_sorted = sorted(eligible_movers, key=lambda item: (item[0], -item[1], item[2]))
 
@@ -1130,10 +1358,16 @@ class AlphaMarketSnapshot:
             fetched_at=ensure_utc(fetched_at),
             rows=frozen_rows,
             by_token_id=by_id,
-            hot_tokens=tuple(item[2] for item in live_for_hot[:50]),
+            by_alpha_id=by_aid,
+            hot_tokens=tuple(item[4] for item in live_for_hot[:50]),
+            hype_alpha_live=hype_live,
+            hype_alpha_feed=hype_feed,
+            live_symbols_upper=frozenset(live_syms),
+            all_symbols_upper=frozenset(all_syms),
             gainers_default=tuple(item[3] for item in gainers_sorted[:50]),
             losers_default=tuple(item[3] for item in losers_sorted[:50]),
             search_index=tuple(search_idx),
+            fuzzy_index=tuple(fuzzy_rows),
         )
 
 
@@ -1517,88 +1751,362 @@ class MarketDataService:
 
     async def get_token_by_id(self, token_id: str) -> tuple[dict[str, Any] | None, datetime, bool]:
         res = await self.get_alpha_token_list()
+        tid = str(token_id or "").strip()
+        if tid.upper().startswith("SPOT:"):
+            sym_u = tid.split(":", 1)[1].strip().upper()
+            if sym_u in HYPE_MAJOR_NAME_BY_SYM:
+                return build_spot_major_row(sym_u), res.fetched_at, res.stale
         snap = self._alpha_snapshot
         if snap is not None and snap.fetched_at == res.fetched_at:
-            row = snap.by_token_id.get(str(token_id))
+            row = snap.by_token_id.get(tid)
             if row is not None:
                 return row, res.fetched_at, res.stale
         for row in res.data:
-            if str(row.get("token_id")) == str(token_id):
+            if str(row.get("token_id")) == tid:
                 return row, res.fetched_at, res.stale
         if self.db is not None and hasattr(self.db, "get_alpha_token"):
-            db_row = await self.db.get_alpha_token(token_id)
+            db_row = await self.db.get_alpha_token(tid)
             if db_row:
                 return db_row, ensure_utc(db_row.get("raw_updated_at") or res.fetched_at), True
         return None, res.fetched_at, res.stale
 
+    @staticmethod
+    def _resolve_major_for_class(
+        snap: AlphaMarketSnapshot | None,
+        sym: str,
+        support_class: str,
+    ) -> dict[str, Any] | None:
+        sym_u = sym.upper()
+        # Look for a genuinely liquid, live Alpha row matching sym
+        if snap is not None:
+            for tk in snap.hype_alpha_live:
+                if str(tk.get("symbol") or "").strip().upper() != sym_u:
+                    continue
+                if support_class == "class_b_feed" and not tk.get("alpha_id"):
+                    continue
+                vol = to_decimal(tk.get("volume_24h")) or Decimal("0")
+                if vol >= Decimal("100000"):
+                    return tk
+        if support_class in ("class_a", "class_c"):
+            return build_spot_major_row(sym_u)
+        return None
+
+    async def get_hype_picker_defaults(
+        self,
+        feature: str = "tools_price",
+        *,
+        page: int = 0,
+        page_size: int = HYPE_PICKER_FIRST_SCREEN_COUNT,
+    ) -> tuple[list[dict[str, Any]], int, datetime, bool]:
+        """Return precomputed hype default tokens for the requested feature support class (zero per-tap sort)."""
+        t0 = time.monotonic()
+        res = await self.get_alpha_token_list()
+        snap = self._alpha_snapshot
+        if snap is None or snap.fetched_at != res.fetched_at:
+            snap = AlphaMarketSnapshot.from_rows(res.fetched_at, list(res.data or []))
+            self._alpha_snapshot = snap
+
+        s_class = resolve_picker_support_class(feature)
+        alpha_pool = snap.hype_alpha_feed if s_class == "class_b_feed" else snap.hype_alpha_live
+
+        majors_resolved: list[dict[str, Any]] = []
+        major_tids: set[str] = set()
+        major_syms: set[str] = set()
+        for m_sym, _ in HYPE_MAJORS:
+            m_row = self._resolve_major_for_class(snap, m_sym, s_class)
+            if m_row is not None:
+                majors_resolved.append(m_row)
+                major_tids.add(str(m_row.get("token_id") or ""))
+                major_syms.add(m_sym)
+
+        movers_filtered = [
+            tk
+            for tk in alpha_pool
+            if str(tk.get("token_id") or "") not in major_tids
+            and str(tk.get("symbol") or "").strip().upper() not in major_syms
+        ]
+
+        # On first screen: up to 6 majors + top live moving Alpha tokens (= 10 buttons total),
+        # remaining canonical majors join page 1+ before additional Alpha movers.
+        if s_class in ("class_a", "class_c"):
+            head_majors = majors_resolved[:HYPE_FIRST_SCREEN_MAJORS_CAP]
+            tail_majors = majors_resolved[HYPE_FIRST_SCREEN_MAJORS_CAP:]
+            need_head_movers = max(0, page_size - len(head_majors))
+            full_list = head_majors + movers_filtered[:need_head_movers] + tail_majors + movers_filtered[need_head_movers:]
+        else:
+            full_list = majors_resolved + movers_filtered
+
+        total_pages = max(1, (len(full_list) + page_size - 1) // page_size)
+        p = max(0, min(int(page), total_pages - 1))
+        chunk = full_list[p * page_size : (p + 1) * page_size]
+        if (tm := get_current_tap()) is not None:
+            tm.parse_ms += max(0.0, (time.monotonic() - t0) * 1000.0)
+        return chunk, total_pages, res.fetched_at, res.stale
+
+    async def search_tokens_unified(
+        self,
+        raw_query: str,
+        *,
+        feature: str = "tools_price",
+        limit: int = 10,
+    ) -> PickerSearchOutcome:
+        """Shared deterministic token search + stdlib typo suggestions on L1 snapshot (0 upstream calls)."""
+        res = await self.get_alpha_token_list()
+        snap = self._alpha_snapshot
+        if snap is None or snap.fetched_at != res.fetched_at:
+            snap = AlphaMarketSnapshot.from_rows(res.fetched_at, list(res.data or []))
+            self._alpha_snapshot = snap
+
+        s_class = resolve_picker_support_class(feature)
+        q, q_disp, is_contract_q = normalize_picker_query(raw_query, snap.all_symbols_upper)
+        defaults_page, _, _, _ = await self.get_hype_picker_defaults(feature, page=0)
+        if not q:
+            return PickerSearchOutcome(
+                kind="no_match",
+                defaults=tuple(defaults_page),
+                fetched_at=res.fetched_at,
+                stale=res.stale,
+            )
+
+        # Build supported canonical majors map for matching Steps 3-6
+        supported_majors: list[dict[str, Any]] = []
+        unsupported_major_sym: str | None = None
+        for m_sym, m_name in HYPE_MAJORS:
+            m_row = self._resolve_major_for_class(snap, m_sym, s_class)
+            if m_row is not None:
+                supported_majors.append(m_row)
+            else:
+                if q == m_sym.lower() or q == m_name.lower() or HYPE_MAJOR_ALIASES.get(q) == m_sym:
+                    unsupported_major_sym = m_sym
+
+        scored: list[tuple[int, int, Decimal, str, str, dict[str, Any]]] = []
+        seen_ids: set[str] = set()
+
+        def _consider(rank: int, is_dead: int, vol: Decimal, tk: dict[str, Any]) -> None:
+            tid = str(tk.get("token_id") or "")
+            if tid and tid in seen_ids:
+                return
+            if tid:
+                seen_ids.add(tid)
+            scored.append((is_dead, rank, -vol, str(tk.get("symbol") or "").upper(), tid, tk))
+
+        # Supported majors in Steps 3-6 (ranked identically by symbol/name accuracy; canonical high cap priority)
+        alias_sym = HYPE_MAJOR_ALIASES.get(q)
+        for idx, m_tk in enumerate(supported_majors):
+            m_sym_l = str(m_tk.get("symbol") or "").lower()
+            m_name_l = str(m_tk.get("name") or "").lower()
+            is_dead = 1 if (m_tk.get("offline") or m_tk.get("offsell")) else 0
+            canonical_vol = Decimal("999999999999") - Decimal(idx)
+            if m_sym_l == q or (alias_sym and alias_sym.lower() == m_sym_l and q in HYPE_MAJOR_ALIASES and m_name_l != q):
+                # Distinguish symbol exact (rank 2) vs alias/name exact (rank 3)
+                r = 2 if m_sym_l == q else 3
+                _consider(r, is_dead, canonical_vol, m_tk)
+            elif m_name_l == q:
+                _consider(3, is_dead, canonical_vol, m_tk)
+            elif m_sym_l.startswith(q):
+                _consider(4, is_dead, canonical_vol, m_tk)
+            elif m_name_l.startswith(q):
+                _consider(5, is_dead, canonical_vol, m_tk)
+            elif len(q) >= 2 and (q in m_name_l or q in m_sym_l):
+                _consider(6, is_dead, canonical_vol, m_tk)
+
+        # Alpha index: 0=contract exact, 1=contract prefix, 1b=alphaId exact, 2=sym exact, 3=name exact, 4=sym prefix, 5=name prefix, 6=name/sym substr
+        for is_dead, sym_l, name_l, aid_l, contract_l, vol, _mcap, tk in snap.search_index:
+            if s_class == "class_b_feed" and (is_dead or not aid_l):
+                continue
+            if s_class == "class_b_alpha" and (is_dead or to_decimal(tk.get("price")) is None):
+                continue
+            rk: int | None = None
+            if contract_l and contract_l == q:
+                rk = 0
+            elif contract_l and contract_l.startswith(q) and len(q) >= 6:
+                rk = 1
+            elif aid_l and aid_l == q:
+                rk = 1
+            elif sym_l == q:
+                rk = 2
+            elif name_l == q:
+                rk = 3
+            elif sym_l.startswith(q):
+                rk = 4
+            elif name_l.startswith(q):
+                rk = 5
+            elif q in name_l or q in sym_l:
+                rk = 6
+            if rk is not None:
+                _consider(rk, is_dead, vol, tk)
+
+        if scored:
+            scored.sort(key=lambda item: (item[0], item[1], item[2], item[3], item[4]))
+            return PickerSearchOutcome(
+                kind="exact_list",
+                matches=tuple(item[5] for item in scored[:limit]),
+                defaults=tuple(defaults_page),
+                fetched_at=res.fetched_at,
+                stale=res.stale,
+            )
+
+        # If exact query matched an unsupported Spot major on Class B -> explicit not-supported-here
+        if unsupported_major_sym:
+            return PickerSearchOutcome(
+                kind="not_supported_here",
+                not_supported_symbol=unsupported_major_sym,
+                defaults=tuple(defaults_page),
+                fetched_at=res.fetched_at,
+                stale=res.stale,
+            )
+
+        # Never fuzzy-suggest contracts on near-miss contract addresses (Section 9.4)
+        if is_contract_q:
+            return PickerSearchOutcome(
+                kind="no_match",
+                defaults=tuple(defaults_page),
+                is_contract_query=True,
+                fetched_at=res.fetched_at,
+                stale=res.stale,
+            )
+
+        # Step 7: Deterministic stdlib typo suggestions ONLY when steps 1-6 found nothing
+        q_clean = re.sub(r"[^a-z0-9]", "", q)
+        q_sound = _sound_normalize_fuzzy(q)
+        if not q_clean:
+            return PickerSearchOutcome(
+                kind="no_match",
+                defaults=tuple(defaults_page),
+                fetched_at=res.fetched_at,
+                stale=res.stale,
+            )
+
+        # Build pool: supported majors + class-filtered fuzzy_index
+        cand_entries: list[tuple[str, str, str, str, str, str, int, int, dict[str, Any]]] = []
+        for idx, m_tk in enumerate(supported_majors):
+            s_l = str(m_tk.get("symbol") or "").lower()
+            n_l = str(m_tk.get("name") or "").lower()
+            cand_entries.append(
+                (
+                    s_l,
+                    re.sub(r"[^a-z0-9]", "", s_l),
+                    _sound_normalize_fuzzy(s_l),
+                    n_l,
+                    re.sub(r"[^a-z0-9]", "", n_l),
+                    _sound_normalize_fuzzy(n_l),
+                    0,
+                    -100 + idx,
+                    m_tk,
+                )
+            )
+        for entry in snap.fuzzy_index:
+            tk_f = entry[8]
+            if s_class == "class_b_feed" and (entry[6] or not tk_f.get("alpha_id")):
+                continue
+            if s_class == "class_b_alpha" and (entry[6] or to_decimal(tk_f.get("price")) is None):
+                continue
+            cand_entries.append(entry)
+
+        best_by_tid: dict[str, tuple[tuple[int, int, int, int, int, int, str], dict[str, Any]]] = {}
+        q_len = len(q_clean)
+        for sym_l, s_clean, s_sound, _name_l, n_clean, n_sound, is_dead, h_rank, tk in cand_entries:
+            if not s_clean:
+                continue
+            max_sym_dist = 1 if len(s_clean) <= 4 else 2
+            max_name_dist = 1 if q_len <= 4 else 2
+
+            d_sym = damerau_levenshtein(q_clean, s_clean) if abs(q_len - len(s_clean)) <= max_sym_dist else 99
+            d_s_sound = damerau_levenshtein(q_sound, s_sound) if (q_sound and s_sound and abs(len(q_sound) - len(s_sound)) <= 1) else 99
+            sym_hit = (d_sym <= max_sym_dist) or (d_s_sound == 0) or (d_s_sound == 1 and q_len >= 3 and q_clean[0] == s_clean[0])
+
+            d_name = 99
+            if n_clean and q_len >= 4 and len(n_clean) >= 4:
+                if abs(q_len - len(n_clean)) <= max_name_dist:
+                    d_name = damerau_levenshtein(q_clean, n_clean)
+                d_n_sound = damerau_levenshtein(q_sound, n_sound) if (q_sound and n_sound and abs(len(q_sound) - len(n_sound)) <= 1) else 99
+                if d_n_sound < d_name and (d_n_sound == 0 or (q_clean[0] == n_clean[0])):
+                    d_name = min(d_name, d_n_sound)
+            name_hit = d_name <= max_name_dist
+
+            if not (sym_hit or name_hit):
+                continue
+
+            # Score tuple: smaller is better
+            eff_dist = min(
+                d_sym if sym_hit else 99,
+                d_s_sound if (d_s_sound <= 1 and sym_hit) else 99,
+                d_name if name_hit else 99,
+            )
+            # First-char check for tiny short queries (avoid false positives like zzzzqq matching anything!)
+            if q_len <= 4 and eff_dist >= 2:
+                continue
+            first_miss = 0 if (q_clean[0] == s_clean[0] or (n_clean and q_clean[0] == n_clean[0])) else 1
+            max_cp = max(_common_prefix_len(q_clean, s_clean), _common_prefix_len(q_clean, n_clean))
+            score = (
+                is_dead,
+                eff_dist,
+                first_miss,
+                -max_cp,
+                0 if sym_hit else 1,
+                h_rank,
+                sym_l,
+            )
+            tid = str(tk.get("token_id") or sym_l)
+            prev_s = best_by_tid.get(tid)
+            if prev_s is None or score < prev_s[0]:
+                best_by_tid[tid] = (score, tk)
+
+        if best_by_tid:
+            ordered_sugg = [
+                item[1]
+                for item in sorted(best_by_tid.values(), key=lambda x: x[0])[:5]
+            ]
+            return PickerSearchOutcome(
+                kind="suggestions",
+                suggestions=tuple(ordered_sugg),
+                defaults=tuple(defaults_page),
+                fetched_at=res.fetched_at,
+                stale=res.stale,
+            )
+
+        # Also check if a typo was close to an unsupported Spot major in Class B (e.g. "Bitcon" in Whale Alert)
+        if s_class.startswith("class_b"):
+            for m_sym, m_name in HYPE_MAJORS:
+                d_m_s = damerau_levenshtein(q_clean, m_sym.lower())
+                d_m_n = damerau_levenshtein(q_clean, m_name.lower()) if q_len >= 4 else 99
+                if (d_m_s <= 1 and q_clean[0] == m_sym.lower()[0]) or d_m_n <= 2:
+                    return PickerSearchOutcome(
+                        kind="not_supported_here",
+                        not_supported_symbol=m_sym,
+                        defaults=tuple(defaults_page),
+                        fetched_at=res.fetched_at,
+                        stale=res.stale,
+                    )
+
+        return PickerSearchOutcome(
+            kind="no_match",
+            defaults=tuple(defaults_page),
+            fetched_at=res.fetched_at,
+            stale=res.stale,
+        )
+
     # --- 2. Search (Binance Alpha only by default — ZERO CoinGecko credits!) ---
     async def search_alpha_tokens(self, query: str, *, limit: int = 10) -> tuple[list[dict[str, Any]], datetime, bool]:
-        q_raw = (query or "").strip()
-        if q_raw.startswith("$"):
-            q_raw = q_raw[1:].strip()
-        q = q_raw.lower()
-        res = await self.get_alpha_token_list()
-        if not q:
-            return [], res.fetched_at, res.stale
-
-        snap = self._alpha_snapshot
-        scored: list[tuple[int, int, Decimal, dict[str, Any]]] = []
-        if snap is not None and snap.fetched_at == res.fetched_at:
-            for is_dead, sym, name, contract, vol, tk in snap.search_index:
-                rank: int | None = None
-                if contract and contract == q:
-                    rank = 0
-                elif sym == q:
-                    rank = 1
-                elif sym.startswith(q):
-                    rank = 2
-                elif contract and contract.startswith(q) and len(q) >= 6:
-                    rank = 3
-                elif q in name:
-                    rank = 4
-                elif q in sym:
-                    rank = 5
-                if rank is not None:
-                    scored.append((is_dead, rank, -vol, tk))
-        else:
-            for tk in res.data:
-                sym = str(tk.get("symbol") or "").lower()
-                name = str(tk.get("name") or "").lower()
-                contract = str(tk.get("contract_address") or "").lower()
-                is_dead = 1 if (tk.get("offline") or tk.get("offsell")) else 0
-                vol = to_decimal(tk.get("volume_24h")) or Decimal("0")
-                rank = None
-                if contract and contract == q:
-                    rank = 0
-                elif sym == q:
-                    rank = 1
-                elif sym.startswith(q):
-                    rank = 2
-                elif contract and contract.startswith(q) and len(q) >= 6:
-                    rank = 3
-                elif q in name:
-                    rank = 4
-                elif q in sym:
-                    rank = 5
-                if rank is not None:
-                    scored.append((is_dead, rank, -vol, tk))
-
-        scored.sort(key=lambda item: (item[0], item[1], item[2], str(item[3].get("symbol") or "")))
-        return [item[3] for item in scored[:limit]], res.fetched_at, res.stale
+        outcome = await self.search_tokens_unified(query, feature="alerts_price", limit=limit)
+        return list(outcome.matches), ensure_utc(outcome.fetched_at) if outcome.fetched_at else datetime.now(timezone.utc), outcome.stale
 
     async def get_hot_tokens(self, *, limit: int = 8) -> tuple[list[dict[str, Any]], datetime, bool]:
         res = await self.get_alpha_token_list()
         snap = self._alpha_snapshot
-        if snap is not None and snap.fetched_at == res.fetched_at and limit <= len(snap.hot_tokens):
-            return list(snap.hot_tokens[:limit]), res.fetched_at, res.stale
+        if snap is not None and snap.fetched_at == res.fetched_at and limit <= len(snap.hype_alpha_live):
+            return list(snap.hype_alpha_live[:limit]), res.fetched_at, res.stale
         live = [
             tk
             for tk in res.data
             if not tk.get("offline") and not tk.get("offsell") and to_decimal(tk.get("price")) is not None
         ]
         live.sort(
-            key=lambda tk: (to_decimal(tk.get("volume_24h")) or Decimal("0"), str(tk.get("symbol") or "")),
-            reverse=True,
+            key=lambda tk: (
+                -(to_decimal(tk.get("volume_24h")) or Decimal("0")),
+                -(to_decimal(tk.get("market_cap")) or Decimal("0")),
+                str(tk.get("symbol") or ""),
+            ),
         )
         return live[:limit], res.fetched_at, res.stale
 
@@ -1658,9 +2166,9 @@ class MarketDataService:
     # --- 4. Optional Separate Spot Price Lookup (Bounded + Resting-Source Skip, Never Mixed With Alpha) ---
     @staticmethod
     def _extract_spot_quote_decimal(quote: Any) -> Decimal | None:
-        if quote and getattr(quote, "price_usdt", None) is not None:
+        if quote and getattr(quote, "price_usdt", None) is not None and not getattr(quote, "is_stale", False):
             src = str(getattr(quote, "source", "") or "").lower()
-            if "binance" in src or "spot" in src or "okx" in src or "bybit" in src:
+            if src and src != SOURCE_STABLECOIN and src != "alpha_list":
                 return to_decimal(quote.price_usdt)
         return None
 
@@ -1676,33 +2184,37 @@ class MarketDataService:
         try:
             # 1. Zero-latency shared TokenPriceService cache read
             if hasattr(self.price_service, "get_cached_quote"):
-                cached_q = self.price_service.get_cached_quote(sym, allow_stale=False)
+                cached_q = self.price_service.get_cached_quote(sym, now_utc=now_dt)
                 val = self._extract_spot_quote_decimal(cached_q)
                 if val is not None:
                     _lru_set(self._spot_price_cache, sym, (now_dt, val), LRU_SPOT_PRICE_CAP)
                     return val
 
-            # 2. Skip network immediately (0ms) if all configured Spot sources are resting (e.g. Binance 418 60m rest)
+            # 2. Skip network immediately (0ms) if all active Spot sources are resting
             if hasattr(self.price_service, "source_block_remaining"):
-                spot_sources = ("binance_gcp", "okx", "bybit", "kraken", "coinbase")
-                if all(self.price_service.source_block_remaining(s) > 0 for s in spot_sources):
-                    fallback_q = (
-                        self.price_service.get_cached_quote(sym, allow_stale=True)
-                        if hasattr(self.price_service, "get_cached_quote")
-                        else None
-                    )
-                    val = self._extract_spot_quote_decimal(fallback_q)
-                    _lru_set(self._spot_price_cache, sym, (now_dt, val), LRU_SPOT_PRICE_CAP)
-                    return val
+                if all(self.price_service.source_block_remaining(s, now_utc=now_dt) > 0 for s in ALL_PUBLIC_SOURCES):
+                    _lru_set(self._spot_price_cache, sym, (now_dt, None), LRU_SPOT_PRICE_CAP)
+                    return None
 
             # 3. Real TokenPriceService bounded refresh (<= 800ms cap)
-            if hasattr(self.price_service, "refresh_tokens"):
+            if hasattr(self.price_service, "resolve_reward_quote"):
+                resolved_q = await asyncio.wait_for(
+                    self.price_service.resolve_reward_quote(
+                        sym, surface="tools_spot_price", timeout_seconds=SPOT_PRICE_TIMEOUT_SECONDS, now_utc=now_dt
+                    ),
+                    timeout=SPOT_PRICE_TIMEOUT_SECONDS + 0.1,
+                )
+                val = self._extract_spot_quote_decimal(resolved_q)
+                if val is not None:
+                    _lru_set(self._spot_price_cache, sym, (now_dt, val), LRU_SPOT_PRICE_CAP)
+                    return val
+            elif hasattr(self.price_service, "refresh_tokens"):
                 await asyncio.wait_for(
                     self.price_service.refresh_tokens([sym]),
                     timeout=SPOT_PRICE_TIMEOUT_SECONDS,
                 )
                 refreshed_q = (
-                    self.price_service.get_cached_quote(sym, allow_stale=True)
+                    self.price_service.get_cached_quote(sym, now_utc=now_dt)
                     if hasattr(self.price_service, "get_cached_quote")
                     else None
                 )

@@ -27,6 +27,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -46,6 +47,15 @@ KRAKEN_TICKER_URL = "https://api.kraken.com/0/public/Ticker"
 COINBASE_TICKER_BASE_URL = "https://api.exchange.coinbase.com/products"
 FUTURES_TICKER_URL = "https://fapi.binance.com/fapi/v1/ticker/price"
 COINGECKO_SIMPLE_PRICE_URL = "https://api.coingecko.com/api/v3/simple/price"
+MEXC_TICKER_URL = "https://api.mexc.com/api/v3/ticker/price"
+GATEIO_TICKER_URL = "https://api.gateio.ws/api/v4/spot/tickers"
+KUCOIN_TICKER_URL = "https://api.kucoin.com/api/v1/market/orderbook/level1"
+BITGET_TICKER_URL = "https://api.bitget.com/api/v2/spot/market/tickers"
+BINGX_TICKER_URL = "https://open-api.bingx.com/openApi/spot/v1/ticker/price"
+HTX_TICKER_URL = "https://api.huobi.pro/market/detail/merged"
+GEMINI_TICKER_BASE_URL = "https://api.gemini.com/v1/pubticker"
+DEXSCREENER_TOKENS_BASE_URL = "https://api.dexscreener.com/latest/dex/tokens"
+GECKOTERMINAL_NETWORKS_BASE_URL = "https://api.geckoterminal.com/api/v2/networks"
 
 # Backwards-compatible aliases
 SPOT_TICKER_PRIMARY_URL = SPOT_TICKER_GCP_URL
@@ -59,6 +69,16 @@ SOURCE_KRAKEN = "kraken"
 SOURCE_COINBASE = "coinbase"
 SOURCE_BINANCE_FUTURES = "binance_futures"
 SOURCE_COINGECKO = "coingecko"
+SOURCE_MEXC = "mexc"
+SOURCE_GATEIO = "gateio"
+SOURCE_KUCOIN = "kucoin"
+SOURCE_BITGET = "bitget"
+SOURCE_BINGX = "bingx"
+SOURCE_HTX = "htx"
+SOURCE_GEMINI = "gemini"
+SOURCE_ALPHA_LIST = "alpha_list"
+SOURCE_DEXSCREENER = "dexscreener"
+SOURCE_GECKOTERMINAL = "geckoterminal"
 SOURCE_STABLECOIN = "stablecoin"
 
 ALL_PUBLIC_SOURCES: tuple[str, ...] = (
@@ -69,6 +89,16 @@ ALL_PUBLIC_SOURCES: tuple[str, ...] = (
     SOURCE_COINBASE,
     SOURCE_BINANCE_FUTURES,
     SOURCE_COINGECKO,
+    SOURCE_MEXC,
+    SOURCE_GATEIO,
+    SOURCE_KUCOIN,
+    SOURCE_BITGET,
+    SOURCE_BINGX,
+    SOURCE_HTX,
+    SOURCE_GEMINI,
+    SOURCE_ALPHA_LIST,
+    SOURCE_DEXSCREENER,
+    SOURCE_GECKOTERMINAL,
 )
 
 PRICE_SOURCE_LABELS: dict[str, str] = {
@@ -79,6 +109,16 @@ PRICE_SOURCE_LABELS: dict[str, str] = {
     SOURCE_COINBASE: "Coinbase Spot",
     SOURCE_BINANCE_FUTURES: "Binance Futures (approx)",
     SOURCE_COINGECKO: "CoinGecko",
+    SOURCE_MEXC: "MEXC Spot",
+    SOURCE_GATEIO: "Gate.io Spot",
+    SOURCE_KUCOIN: "KuCoin Spot",
+    SOURCE_BITGET: "Bitget Spot",
+    SOURCE_BINGX: "BingX Spot",
+    SOURCE_HTX: "HTX Spot",
+    SOURCE_GEMINI: "Gemini Spot (approx)",
+    SOURCE_ALPHA_LIST: "Binance Alpha List",
+    SOURCE_DEXSCREENER: "DexScreener (DEX)",
+    SOURCE_GECKOTERMINAL: "GeckoTerminal (DEX)",
     SOURCE_STABLECOIN: "Stablecoin ($1)",
 }
 
@@ -89,8 +129,47 @@ ALLOWED_EXTERNAL_PRICE_HOSTS: frozenset[str] = frozenset(
         "api.kraken.com",
         "api.exchange.coinbase.com",
         "api.coingecko.com",
+        "api.mexc.com",
+        "api.gateio.ws",
+        "api.kucoin.com",
+        "api.bitget.com",
+        "open-api.bingx.com",
+        "api.huobi.pro",
+        "api.gemini.com",
+        "api.dexscreener.com",
+        "api.geckoterminal.com",
     }
 )
+
+DEFAULT_REWARD_VALUATION_TIMEOUT_SECONDS = 0.8
+PER_SOURCE_VALUATION_TIMEOUT_SECONDS = 0.35
+DEX_MIN_LIQUIDITY_USD = Decimal("10000")
+CROSS_CHECK_MAX_DEVIATION_RATIO = Decimal("0.50")
+ALL_FAILED_RETRY_COOLDOWN_SECONDS = 10.0
+
+GECKOTERMINAL_NETWORK_BY_CHAIN: dict[str, str] = {
+    "56": "bsc",
+    "bsc": "bsc",
+    "bnb": "bsc",
+    "bnb smart chain": "bsc",
+    "1": "eth",
+    "eth": "eth",
+    "ethereum": "eth",
+    "8453": "base",
+    "base": "base",
+    "42161": "arbitrum",
+    "arbitrum": "arbitrum",
+    "ct_501": "solana",
+    "501": "solana",
+    "sol": "solana",
+    "solana": "solana",
+    "137": "polygon_pos",
+    "polygon": "polygon_pos",
+    "43114": "avax",
+    "avax": "avax",
+    "10": "optimism",
+    "optimism": "optimism",
+}
 
 DEFAULT_PRICE_TTL_SECONDS = 300.0        # 5 minutes for exchange spot tickers
 COINGECKO_PRICE_TTL_SECONDS = 600.0      # 10 minutes for CoinGecko public API
@@ -269,6 +348,224 @@ def parse_coinbase_ticker(payload: Any) -> tuple[Decimal | None, bool]:
     return _parse_positive_decimal(payload.get("price")), False
 
 
+def parse_mexc_ticker(
+    payload: Any, *, expected_symbol: str | None = None
+) -> tuple[Decimal | None, bool]:
+    """Parse MEXC /api/v3/ticker/price JSON -> (price_dec, is_unlisted)."""
+    if not isinstance(payload, dict):
+        return None, False
+    if payload.get("code") in (-1121, -1100) or "invalid symbol" in str(payload.get("msg") or "").lower():
+        return None, True
+    sym = str(payload.get("symbol") or "").strip().upper()
+    if expected_symbol and sym and sym != expected_symbol.upper():
+        return None, False
+    return _parse_positive_decimal(payload.get("price")), False
+
+
+def parse_gateio_ticker(
+    payload: Any, *, expected_pair: str | None = None
+) -> tuple[Decimal | None, bool]:
+    """Parse Gate.io /api/v4/spot/tickers JSON -> (price_dec, is_unlisted)."""
+    if isinstance(payload, dict):
+        lbl = str(payload.get("label") or "").upper()
+        if "INVALID_CURRENCY" in lbl or "NOT_FOUND" in lbl:
+            return None, True
+        return None, False
+    if not isinstance(payload, list) or not payload:
+        return None, True
+    first = payload[0]
+    if not isinstance(first, dict):
+        return None, False
+    pair = str(first.get("currency_pair") or "").strip().upper()
+    if expected_pair and pair and pair != expected_pair.upper():
+        return None, False
+    return _parse_positive_decimal(first.get("last")), False
+
+
+def parse_kucoin_ticker(payload: Any) -> tuple[Decimal | None, bool]:
+    """Parse KuCoin /api/v1/market/orderbook/level1 JSON -> (price_dec, is_unlisted)."""
+    if not isinstance(payload, dict):
+        return None, False
+    code = str(payload.get("code") or "")
+    if code and code != "200000":
+        return None, False
+    data = payload.get("data")
+    if data is None:
+        return None, True
+    if not isinstance(data, dict):
+        return None, False
+    return _parse_positive_decimal(data.get("price")), False
+
+
+def parse_bitget_ticker(
+    payload: Any, *, expected_symbol: str | None = None
+) -> tuple[Decimal | None, bool]:
+    """Parse Bitget /api/v2/spot/market/tickers JSON -> (price_dec, is_unlisted)."""
+    if not isinstance(payload, dict):
+        return None, False
+    code = str(payload.get("code") or "")
+    if code in ("40034", "40001") or "does not exist" in str(payload.get("msg") or "").lower():
+        return None, True
+    if code != "00000":
+        return None, False
+    items = payload.get("data")
+    if not isinstance(items, list) or not items:
+        return None, True
+    first = items[0]
+    if not isinstance(first, dict):
+        return None, False
+    sym = str(first.get("symbol") or "").strip().upper()
+    if expected_symbol and sym and sym != expected_symbol.upper():
+        return None, False
+    return _parse_positive_decimal(first.get("lastPr")), False
+
+
+def parse_bingx_ticker(
+    payload: Any, *, expected_symbol: str | None = None
+) -> tuple[Decimal | None, bool]:
+    """Parse BingX /openApi/spot/v1/ticker/price JSON -> (price_dec, is_unlisted)."""
+    if not isinstance(payload, dict):
+        return None, False
+    code = payload.get("code")
+    if code == 100204 or "not found" in str(payload.get("msg") or "").lower():
+        return None, True
+    if code != 0:
+        return None, False
+    items = payload.get("data")
+    if not isinstance(items, list) or not items:
+        return None, True
+    first = items[0]
+    if not isinstance(first, dict):
+        return None, False
+    if expected_symbol:
+        got = str(first.get("symbol") or "").strip().upper().replace("_", "").replace("-", "")
+        if got and got != expected_symbol.upper().replace("_", "").replace("-", ""):
+            return None, False
+    trades = first.get("trades")
+    if isinstance(trades, list) and trades and isinstance(trades[0], dict):
+        return _parse_positive_decimal(trades[0].get("price")), False
+    return _parse_positive_decimal(first.get("price")), False
+
+
+def parse_htx_ticker(
+    payload: Any, *, expected_ch: str | None = None
+) -> tuple[Decimal | None, bool]:
+    """Parse HTX /market/detail/merged JSON -> (price_dec, is_unlisted)."""
+    if not isinstance(payload, dict):
+        return None, False
+    if str(payload.get("status") or "").lower() == "error":
+        err_code = str(payload.get("err-code") or "").lower()
+        if "invalid-parameter" in err_code or "invalid" in err_code:
+            return None, True
+        return None, False
+    if expected_ch:
+        ch = str(payload.get("ch") or "").strip().lower()
+        if ch and ch != expected_ch.lower():
+            return None, False
+    tick = payload.get("tick")
+    if not isinstance(tick, dict):
+        return None, False
+    return _parse_positive_decimal(tick.get("close")), False
+
+
+def parse_gemini_ticker(payload: Any) -> tuple[Decimal | None, bool]:
+    """Parse Gemini /v1/pubticker/<sym>usd JSON -> (price_dec, is_unlisted)."""
+    if not isinstance(payload, dict):
+        return None, False
+    if str(payload.get("result") or "").lower() == "error":
+        return None, True
+    return _parse_positive_decimal(payload.get("last")), False
+
+
+def parse_dexscreener_tokens(
+    payload: Any,
+    *,
+    contract_address: str,
+    min_liquidity_usd: Decimal = DEX_MIN_LIQUIDITY_USD,
+) -> tuple[Decimal | None, bool]:
+    """Contract-exact DexScreener parser with liquidity sanity guard (>= $10k)."""
+    if not isinstance(payload, dict):
+        return None, False
+    pairs = payload.get("pairs")
+    if not isinstance(pairs, list) or not pairs:
+        return None, True
+    target = contract_address.strip().lower()
+    best_price: Decimal | None = None
+    best_liq = Decimal("-1")
+    matched_contract = False
+    for pair in pairs:
+        if not isinstance(pair, dict):
+            continue
+        base_addr = str(((pair.get("baseToken") or {}) if isinstance(pair.get("baseToken"), dict) else {}).get("address") or "").strip().lower()
+        if base_addr != target:
+            continue
+        matched_contract = True
+        liq_raw = ((pair.get("liquidity") or {}) if isinstance(pair.get("liquidity"), dict) else {}).get("usd")
+        liq = _parse_positive_decimal(liq_raw) or Decimal("0")
+        if liq < min_liquidity_usd:
+            continue
+        price_d = _parse_positive_decimal(pair.get("priceUsd"))
+        if price_d is not None and liq > best_liq:
+            best_liq = liq
+            best_price = price_d
+    if not matched_contract:
+        return None, True
+    return best_price, False
+
+
+def parse_geckoterminal_token(
+    payload: Any,
+    *,
+    contract_address: str,
+    min_liquidity_usd: Decimal = DEX_MIN_LIQUIDITY_USD,
+) -> tuple[Decimal | None, bool]:
+    """Contract-exact GeckoTerminal parser with reserve/liquidity sanity guard."""
+    if not isinstance(payload, dict):
+        return None, False
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        return None, True
+    attrs = data.get("attributes")
+    if not isinstance(attrs, dict):
+        return None, False
+    got_addr = str(attrs.get("address") or "").strip().lower()
+    if got_addr and got_addr != contract_address.strip().lower():
+        return None, True
+    reserve = _parse_positive_decimal(attrs.get("total_reserve_in_usd")) or Decimal("0")
+    if reserve < min_liquidity_usd:
+        return None, False
+    return _parse_positive_decimal(attrs.get("price_usd")), False
+
+
+def cross_check_consensus_quotes(
+    quotes: list[TokenPriceQuote],
+    *,
+    max_deviation_ratio: Decimal = CROSS_CHECK_MAX_DEVIATION_RATIO,
+) -> tuple[TokenPriceQuote | None, list[TokenPriceQuote]]:
+    """Compare healthy peer quotes via median and filter out impostor outliers.
+
+    Returns (winning_quote, rejected_outliers).
+    """
+    valid = [q for q in quotes if q.price_usdt > 0]
+    if not valid:
+        return None, []
+    if len(valid) == 1:
+        return valid[0], []
+    ordered_prices = sorted(q.price_usdt for q in valid)
+    mid = ordered_prices[len(ordered_prices) // 2]
+    if mid <= 0:
+        return valid[0], []
+    accepted: list[TokenPriceQuote] = []
+    rejected: list[TokenPriceQuote] = []
+    for q in valid:
+        dev = abs(q.price_usdt - mid) / mid
+        if dev <= max_deviation_ratio:
+            accepted.append(q)
+        else:
+            rejected.append(q)
+    return (accepted[0] if accepted else None), rejected
+
+
 @dataclass(frozen=True)
 class TokenPriceQuote:
     """Cached USDT/USD price for a single reward token (Decimal only)."""
@@ -296,9 +593,20 @@ class TokenPriceService:
         coinbase_base_url: str | None = COINBASE_TICKER_BASE_URL,
         futures_url: str | None = FUTURES_TICKER_URL,
         coingecko_url: str | None = COINGECKO_SIMPLE_PRICE_URL,
+        mexc_url: str | None = None,
+        gateio_url: str | None = None,
+        kucoin_url: str | None = None,
+        bitget_url: str | None = None,
+        bingx_url: str | None = None,
+        htx_url: str | None = None,
+        gemini_base_url: str | None = None,
+        dexscreener_tokens_base_url: str | None = None,
+        geckoterminal_networks_base_url: str | None = None,
+        extended_sources_enabled: bool | None = None,
         coingecko_api_key: str = "",
         public_http_client: httpx.AsyncClient | None = None,
         coingecko_http_client: httpx.AsyncClient | None = None,
+        market_data: Any | None = None,
         ttl_seconds: float = DEFAULT_PRICE_TTL_SECONDS,
         coingecko_ttl_seconds: float = COINGECKO_PRICE_TTL_SECONDS,
         max_stale_seconds: float = MAX_STALE_SECONDS,
@@ -316,6 +624,52 @@ class TokenPriceService:
         self.futures_url = futures_url
         self.coingecko_url = coingecko_url
         self._coingecko_api_key = (coingecko_api_key or "").strip()
+
+        # Preserve isolated legacy unit-test configurations that explicitly disable all 4
+        # legacy external CEX URLs without enabling new sources explicitly.
+        all_legacy_ext_disabled = (
+            okx_url is None
+            and bybit_url is None
+            and kraken_url is None
+            and coinbase_base_url is None
+        )
+        explicit_new_url = any(
+            x is not None
+            for x in (
+                mexc_url,
+                gateio_url,
+                kucoin_url,
+                bitget_url,
+                bingx_url,
+                htx_url,
+                gemini_base_url,
+                dexscreener_tokens_base_url,
+                geckoterminal_networks_base_url,
+            )
+        )
+        if extended_sources_enabled is None:
+            self.extended_sources_enabled = bool(explicit_new_url or not all_legacy_ext_disabled)
+        else:
+            self.extended_sources_enabled = bool(extended_sources_enabled)
+
+        self.mexc_url = mexc_url if mexc_url is not None else (MEXC_TICKER_URL if self.extended_sources_enabled else None)
+        self.gateio_url = gateio_url if gateio_url is not None else (GATEIO_TICKER_URL if self.extended_sources_enabled else None)
+        self.kucoin_url = kucoin_url if kucoin_url is not None else (KUCOIN_TICKER_URL if self.extended_sources_enabled else None)
+        self.bitget_url = bitget_url if bitget_url is not None else (BITGET_TICKER_URL if self.extended_sources_enabled else None)
+        self.bingx_url = bingx_url if bingx_url is not None else (BINGX_TICKER_URL if self.extended_sources_enabled else None)
+        self.htx_url = htx_url if htx_url is not None else (HTX_TICKER_URL if self.extended_sources_enabled else None)
+        self.gemini_base_url = gemini_base_url if gemini_base_url is not None else (GEMINI_TICKER_BASE_URL if self.extended_sources_enabled else None)
+        self.dexscreener_tokens_base_url = (
+            dexscreener_tokens_base_url
+            if dexscreener_tokens_base_url is not None
+            else (DEXSCREENER_TOKENS_BASE_URL if self.extended_sources_enabled else None)
+        )
+        self.geckoterminal_networks_base_url = (
+            geckoterminal_networks_base_url
+            if geckoterminal_networks_base_url is not None
+            else (GECKOTERMINAL_NETWORKS_BASE_URL if self.extended_sources_enabled else None)
+        )
+        self.market_data = market_data
 
         shared_ext = public_http_client or coingecko_http_client
         self._owns_ext_client = shared_ext is None
@@ -339,10 +693,14 @@ class TokenPriceService:
         self.cache = cache
 
         self._quotes: dict[str, TokenPriceQuote] = {}
+        self._reference_prices: dict[str, Decimal] = {}
         self._unknown_until: dict[tuple[str, str], datetime] = {}  # (source, token) -> until
+        self._all_failed_until: dict[str, datetime] = {}
         self._incident_logged: set[str] = set()
         self._source_blocked_until: dict[str, datetime] = {}
         self._source_last_status: dict[str, str] = {}
+        self._source_last_success_at: dict[str, datetime] = {}
+        self._source_last_error_class: dict[str, str] = {}
         self._refresh_lock = asyncio.Lock()
         self.last_success_source: str | None = None
         self.last_success_at: datetime | None = None
@@ -431,6 +789,7 @@ class TokenPriceService:
         delay = max(base, float(retry_after)) if retry_after is not None else base
         self._source_blocked_until[source] = now + timedelta(seconds=delay)
         self._source_last_status[source] = f"blocked_http_{status_code}"
+        self._source_last_error_class[source] = "rate_limited" if status_code == 429 else f"http_{status_code}"
         logger.warning(
             "Price source %s returned HTTP %d; resting for %d min",
             source,
@@ -439,9 +798,15 @@ class TokenPriceService:
         )
         return delay
 
+    def _record_source_error(self, source: str, error_class: str, status_label: str | None = None) -> None:
+        self._source_last_error_class[source] = error_class
+        self._source_last_status[source] = status_label or error_class
+
     def _record_source_success(self, source: str, now: datetime) -> None:
         self._source_blocked_until.pop(source, None)
         self._source_last_status[source] = "ok"
+        self._source_last_success_at[source] = now
+        self._source_last_error_class.pop(source, None)
         self.last_success_source = source
         self.last_success_at = now
         self._incident_logged.discard("all_failed")
@@ -601,6 +966,7 @@ class TokenPriceService:
         headers: dict[str, str] | None = None,
         client: httpx.AsyncClient | None = None,
         now: datetime,
+        timeout_seconds: float | None = None,
     ) -> tuple[int, Any | None, str | None]:
         """Polite read-only GET against an allowlisted public exchange/aggregator host.
 
@@ -612,9 +978,16 @@ class TokenPriceService:
         if eff_client is None:
             return 0, None, None
         try:
-            resp = await eff_client.get(url, params=params, headers=headers)
+            coro = eff_client.get(url, params=params, headers=headers)
+            if timeout_seconds is not None and timeout_seconds > 0:
+                resp = await asyncio.wait_for(coro, timeout=timeout_seconds)
+            else:
+                resp = await coro
+        except asyncio.TimeoutError:
+            self._record_source_error(source, "timeout", "error_timeout")
+            return 0, None, f"{source} error: timeout"
         except Exception as exc:  # noqa: BLE001
-            self._source_last_status[source] = "error_net"
+            self._record_source_error(source, type(exc).__name__, "error_net")
             return 0, None, f"{source} error: {self._redact_key(type(exc).__name__)}"
 
         status = resp.status_code
@@ -641,13 +1014,15 @@ class TokenPriceService:
             except ValueError:
                 return status, None, None
         if status != 200:
-            self._source_last_status[source] = f"error_{status}"
+            self._record_source_error(source, f"http_{status}", f"error_{status}")
             return status, None, f"{source} HTTP {status}"
         if len(resp.content) > PUBLIC_MAX_RESPONSE_BYTES:
+            self._record_source_error(source, "payload_too_large", "error_size")
             return status, None, f"{source} response exceeded size cap"
         try:
             return status, resp.json(), None
         except ValueError:
+            self._record_source_error(source, "bad_payload", "error_json")
             return status, None, f"{source} invalid JSON"
 
     # ------------------------------------------------------------------
@@ -1019,6 +1394,203 @@ class TokenPriceService:
             self._record_source_success(SOURCE_COINGECKO, now)
         return fetched, None
 
+    def _accept_candidate_price(
+        self,
+        tok: str,
+        dec: Decimal,
+        source: str,
+        now: datetime,
+        *,
+        reference_price: Decimal | None = None,
+    ) -> TokenPriceQuote | None:
+        """Validate candidate price against reference (prevents same-symbol wrong-token pricing)."""
+        ref = reference_price or self._reference_prices.get(tok)
+        if ref is not None and ref > 0:
+            dev = abs(dec - ref) / ref
+            if dev > CROSS_CHECK_MAX_DEVIATION_RATIO:
+                logger.warning(
+                    "Rejected outlier price from %s for %s: %s vs ref %s",
+                    source,
+                    tok,
+                    dec,
+                    ref,
+                )
+                self._record_source_error(source, "cross_check_outlier", "error_outlier")
+                return None
+        q = self.set_quote(tok, dec, fetched_at=now, source=source)
+        if q is not None:
+            self._reference_prices[tok] = dec
+            self._all_failed_until.pop(tok, None)
+        return q
+
+    async def _try_single_pair_exchange(
+        self,
+        source: str,
+        base_url: str | None,
+        to_fetch: dict[str, str],
+        now: datetime,
+        *,
+        build_req: Any,
+        parse_fn: Any,
+        timeout_seconds: float | None = None,
+        deadline_mono: float | None = None,
+        reference_prices: dict[str, Decimal] | None = None,
+    ) -> tuple[dict[str, TokenPriceQuote], str | None]:
+        if not base_url or self.source_block_remaining(source, now_utc=now) > 0:
+            return {}, None
+        fetched: dict[str, TokenPriceQuote] = {}
+        last_err: str | None = None
+        for tok in sorted(set(to_fetch.values())):
+            if self._is_known_unknown(source, tok, now):
+                continue
+            if self.source_block_remaining(source, now_utc=now) > 0:
+                break
+            eff_to = timeout_seconds
+            if deadline_mono is not None:
+                rem_budget = deadline_mono - time.monotonic()
+                if rem_budget <= 0.04:
+                    break
+                eff_to = min(eff_to or rem_budget, rem_budget)
+            req_url, req_params = build_req(base_url, tok)
+            status, payload, err = await self._public_get_json(
+                source, req_url, params=req_params, now=now, timeout_seconds=eff_to
+            )
+            if err:
+                last_err = err
+                if status in (403, 418, 429):
+                    break
+                continue
+            price, unlisted = parse_fn(payload, tok)
+            if unlisted or status in (400, 404):
+                self._mark_unknown(source, tok, now)
+                continue
+            if price is not None:
+                ref_p = (reference_prices or {}).get(tok)
+                q = self._accept_candidate_price(
+                    tok, price, source, now, reference_price=ref_p
+                )
+                if q is not None:
+                    fetched[q.token] = q
+                    self._record_source_success(source, now)
+                else:
+                    last_err = f"{source} cross_check_outlier"
+        return fetched, last_err
+
+    async def _try_alpha_list_source(
+        self,
+        to_fetch: dict[str, str],
+        now: datetime,
+        *,
+        contract_hint: str | None = None,
+        market_data: Any | None = None,
+    ) -> tuple[dict[str, TokenPriceQuote], str | None]:
+        md = market_data or self.market_data
+        if md is None:
+            return {}, None
+        snap = getattr(md, "_alpha_snapshot", None)
+        rows = getattr(snap, "rows", None)
+        if not rows:
+            return {}, None
+        fetched: dict[str, TokenPriceQuote] = {}
+        wanted_contract = (contract_hint or "").strip().lower()
+        for tok in sorted(set(to_fetch.values())):
+            matches = [
+                r
+                for r in rows
+                if not r.get("offline")
+                and not r.get("offsell")
+                and (
+                    (wanted_contract and str(r.get("contract_address") or "").strip().lower() == wanted_contract)
+                    or (not wanted_contract and str(r.get("symbol") or "").strip().upper() == tok)
+                )
+            ]
+            if len(matches) == 1:
+                row = matches[0]
+            elif len(matches) > 1 and not wanted_contract:
+                # Only use unambiguous high-volume match if symbol collides across chains
+                live_high = sorted(
+                    matches,
+                    key=lambda x: x.get("volume_24h") or Decimal("0"),
+                    reverse=True,
+                )
+                if (live_high[0].get("volume_24h") or Decimal("0")) < DEX_MIN_LIQUIDITY_USD:
+                    continue
+                row = live_high[0]
+            else:
+                continue
+            p_dec = _parse_positive_decimal(row.get("price"))
+            if p_dec is None:
+                continue
+            q = self._accept_candidate_price(tok, p_dec, SOURCE_ALPHA_LIST, now)
+            if q is not None:
+                fetched[q.token] = q
+                self._record_source_success(SOURCE_ALPHA_LIST, now)
+        return fetched, None
+
+    async def _try_dex_contract_fallback(
+        self,
+        tok: str,
+        contract_address: str | None,
+        chain_hint: str | None,
+        now: datetime,
+        *,
+        deadline_mono: float | None = None,
+        per_source_timeout: float = PER_SOURCE_VALUATION_TIMEOUT_SECONDS,
+    ) -> tuple[TokenPriceQuote | None, str | None]:
+        ca = (contract_address or "").strip()
+        if not ca:
+            return None, None
+        errs: list[str] = []
+
+        # 1. DexScreener contract-exact
+        if self.dexscreener_tokens_base_url and self.source_block_remaining(SOURCE_DEXSCREENER, now_utc=now) <= 0:
+            rem = (deadline_mono - time.monotonic()) if deadline_mono is not None else per_source_timeout
+            if rem > 0.05:
+                ds_url = f"{self.dexscreener_tokens_base_url.rstrip('/')}/{ca}"
+                st, payload, err = await self._public_get_json(
+                    SOURCE_DEXSCREENER,
+                    ds_url,
+                    now=now,
+                    timeout_seconds=min(per_source_timeout, rem),
+                )
+                if err:
+                    errs.append(err)
+                else:
+                    price, unlisted = parse_dexscreener_tokens(payload, contract_address=ca)
+                    if price is not None:
+                        q = self._accept_candidate_price(tok, price, SOURCE_DEXSCREENER, now)
+                        if q is not None:
+                            self._record_source_success(SOURCE_DEXSCREENER, now)
+                            return q, None
+                    elif unlisted:
+                        self._mark_unknown(SOURCE_DEXSCREENER, tok, now)
+
+        # 2. GeckoTerminal contract-exact
+        net = GECKOTERMINAL_NETWORK_BY_CHAIN.get(str(chain_hint or "").strip().lower())
+        if net and self.geckoterminal_networks_base_url and self.source_block_remaining(SOURCE_GECKOTERMINAL, now_utc=now) <= 0:
+            rem = (deadline_mono - time.monotonic()) if deadline_mono is not None else per_source_timeout
+            if rem > 0.05:
+                gt_url = f"{self.geckoterminal_networks_base_url.rstrip('/')}/{net}/tokens/{ca}"
+                st, payload, err = await self._public_get_json(
+                    SOURCE_GECKOTERMINAL,
+                    gt_url,
+                    now=now,
+                    timeout_seconds=min(per_source_timeout, rem),
+                )
+                if err:
+                    errs.append(err)
+                else:
+                    price, unlisted = parse_geckoterminal_token(payload, contract_address=ca)
+                    if price is not None:
+                        q = self._accept_candidate_price(tok, price, SOURCE_GECKOTERMINAL, now)
+                        if q is not None:
+                            self._record_source_success(SOURCE_GECKOTERMINAL, now)
+                            return q, None
+                    elif unlisted:
+                        self._mark_unknown(SOURCE_GECKOTERMINAL, tok, now)
+
+        return None, ("; ".join(errs) if errs else None)
+
     async def refresh_tokens(
         self,
         tokens: Iterable[str | None],
@@ -1026,11 +1598,24 @@ class TokenPriceService:
         force: bool = False,
         recheck_unlisted: bool | Iterable[str] = False,
         now_utc: datetime | None = None,
+        total_timeout_seconds: float | None = None,
+        per_source_timeout_seconds: float | None = None,
+        reference_prices: dict[str, Decimal] | None = None,
     ) -> dict[str, TokenPriceQuote]:
-        """Refresh USDT prices in order: Binance GCP -> OKX -> Bybit -> Kraken -> Coinbase -> Binance Futures -> CoinGecko."""
+        """Refresh USDT prices across all verified sources, skipping resting/blocked hosts immediately."""
         async with self._refresh_lock:
             now = self._ensure_utc(now_utc)
             self._prune_memory(now)
+            deadline_mono = (
+                time.monotonic() + float(total_timeout_seconds)
+                if total_timeout_seconds is not None and total_timeout_seconds > 0
+                else None
+            )
+            src_timeout = (
+                float(per_source_timeout_seconds)
+                if per_source_timeout_seconds is not None and per_source_timeout_seconds > 0
+                else None
+            )
             results: dict[str, TokenPriceQuote] = {}
             remaining: dict[str, str] = {}  # sym -> norm_token
             recheck_all = recheck_unlisted is True
@@ -1066,27 +1651,113 @@ class TokenPriceService:
                 return results
 
             errors: list[str] = []
-            source_chain = (
-                self._try_binance_gcp,
-                self._try_okx,
-                self._try_bybit,
-                self._try_kraken,
-                self._try_coinbase,
-                self._try_binance_futures,
-                self._try_coingecko,
-            )
-            for fetcher in source_chain:
+            refs = reference_prices or self._reference_prices
+
+            async def _wrap_legacy(fn: Any) -> tuple[dict[str, TokenPriceQuote], str | None]:
+                if deadline_mono is not None:
+                    rem = deadline_mono - time.monotonic()
+                    if rem <= 0.04:
+                        return {}, None
+                    try:
+                        return await asyncio.wait_for(fn(remaining, now), timeout=min(src_timeout or rem, rem))
+                    except asyncio.TimeoutError:
+                        return {}, f"{getattr(fn, '__name__', 'source')} timeout"
+                return await fn(remaining, now)
+
+            def _make_single_pair_fetcher(source: str, base_url: str | None, build_req: Any, parse_fn: Any) -> Any:
+                async def _run() -> tuple[dict[str, TokenPriceQuote], str | None]:
+                    return await self._try_single_pair_exchange(
+                        source,
+                        base_url,
+                        remaining,
+                        now,
+                        build_req=build_req,
+                        parse_fn=parse_fn,
+                        timeout_seconds=src_timeout,
+                        deadline_mono=deadline_mono,
+                        reference_prices=refs,
+                    )
+
+                return _run
+
+            source_runners: list[Any] = [
+                lambda f=self._try_binance_gcp: _wrap_legacy(f),
+                lambda f=self._try_okx: _wrap_legacy(f),
+                lambda f=self._try_bybit: _wrap_legacy(f),
+                lambda f=self._try_kraken: _wrap_legacy(f),
+                lambda f=self._try_coinbase: _wrap_legacy(f),
+                lambda f=self._try_binance_futures: _wrap_legacy(f),
+                lambda f=self._try_coingecko: _wrap_legacy(f),
+            ]
+
+            if self.extended_sources_enabled:
+                source_runners.extend(
+                    [
+                        _make_single_pair_fetcher(
+                            SOURCE_MEXC,
+                            self.mexc_url,
+                            lambda u, t: (u, {"symbol": f"{t}USDT"}),
+                            lambda p, t: parse_mexc_ticker(p, expected_symbol=f"{t}USDT"),
+                        ),
+                        _make_single_pair_fetcher(
+                            SOURCE_GATEIO,
+                            self.gateio_url,
+                            lambda u, t: (u, {"currency_pair": f"{t}_USDT"}),
+                            lambda p, t: parse_gateio_ticker(p, expected_pair=f"{t}_USDT"),
+                        ),
+                        _make_single_pair_fetcher(
+                            SOURCE_KUCOIN,
+                            self.kucoin_url,
+                            lambda u, t: (u, {"symbol": f"{t}-USDT"}),
+                            lambda p, _t: parse_kucoin_ticker(p),
+                        ),
+                        _make_single_pair_fetcher(
+                            SOURCE_BITGET,
+                            self.bitget_url,
+                            lambda u, t: (u, {"symbol": f"{t}USDT"}),
+                            lambda p, t: parse_bitget_ticker(p, expected_symbol=f"{t}USDT"),
+                        ),
+                        _make_single_pair_fetcher(
+                            SOURCE_BINGX,
+                            self.bingx_url,
+                            lambda u, t: (u, {"symbol": f"{t}-USDT"}),
+                            lambda p, t: parse_bingx_ticker(p, expected_symbol=f"{t}_USDT"),
+                        ),
+                        _make_single_pair_fetcher(
+                            SOURCE_HTX,
+                            self.htx_url,
+                            lambda u, t: (u, {"symbol": f"{t.lower()}usdt"}),
+                            lambda p, t: parse_htx_ticker(p, expected_ch=f"market.{t.lower()}usdt.detail.merged"),
+                        ),
+                        _make_single_pair_fetcher(
+                            SOURCE_GEMINI,
+                            self.gemini_base_url,
+                            lambda u, t: (f"{u.rstrip('/')}/{t.lower()}usd", None),
+                            lambda p, _t: parse_gemini_ticker(p),
+                        ),
+                        lambda: self._try_alpha_list_source(remaining, now),
+                    ]
+                )
+
+            for runner in source_runners:
                 if not remaining:
                     break
-                got, err = await fetcher(remaining, now)
+                if deadline_mono is not None and (deadline_mono - time.monotonic()) <= 0.04:
+                    break
+                got, err = await runner()
                 if err:
                     errors.append(err)
                 for tok, q in got.items():
+                    ref_p = refs.get(tok)
+                    if ref_p is not None and ref_p > 0 and abs(q.price_usdt - ref_p) / ref_p > CROSS_CHECK_MAX_DEVIATION_RATIO:
+                        self._quotes.pop(tok, None)
+                        self._record_source_error(q.source, "cross_check_outlier", "error_outlier")
+                        errors.append(f"{q.source} outlier rejected for {tok}")
+                        continue
+                    self._reference_prices[tok] = q.price_usdt
                     results[tok] = q
                 remaining = {s: t for s, t in remaining.items() if t not in results}
 
-            # Log 1 incident ONLY when transport/block errors prevented resolving remaining tokens
-            # (purely unlisted tokens fall through silently without error spam).
             if remaining and errors:
                 await self._log_incident_once(
                     "all_failed",
@@ -1099,6 +1770,122 @@ class TokenPriceService:
                 if stale_q is not None:
                     results[tok] = stale_q
             return results
+
+    async def resolve_reward_quote(
+        self,
+        token: str | None,
+        *,
+        contract_address: str | None = None,
+        chain_id: str | None = None,
+        chain_name: str | None = None,
+        surface: str = "reward",
+        timeout_seconds: float = DEFAULT_REWARD_VALUATION_TIMEOUT_SECONDS,
+        now_utc: datetime | None = None,
+        market_data: Any | None = None,
+    ) -> TokenPriceQuote | None:
+        """Resolve a reward token's USDT quote using cache + full fallback chain within <=800ms cap.
+
+        Never blocks notifications on resting sources; briefly cools down after all-failed
+        (10s) and retries cleanly on the next render/probe.
+        """
+        norm = normalize_reward_token(token)
+        if not norm:
+            return None
+        now = self._ensure_utc(now_utc)
+        if norm in STABLECOIN_TOKENS:
+            return self.get_cached_quote(norm, now_utc=now)
+
+        cached = self.get_cached_quote(norm, now_utc=now)
+        if cached is not None and not cached.is_stale:
+            return cached
+
+        md = market_data or self.market_data
+        # Check warm L1 Alpha snapshot directly if token has contract hint or isn't in cache yet
+        if contract_address and md is not None:
+            got_a, _ = await self._try_alpha_list_source(
+                {f"{norm}USDT": norm}, now, contract_hint=contract_address, market_data=md
+            )
+            if norm in got_a:
+                return got_a[norm]
+
+        # Skip redundant immediate network retries inside the brief 10s all-failed window
+        fail_until = self._all_failed_until.get(norm)
+        if fail_until is not None and now < fail_until:
+            return cached
+        if fail_until is not None and now >= fail_until:
+            self._all_failed_until.pop(norm, None)
+
+        deadline_mono = time.monotonic() + max(0.1, float(timeout_seconds))
+        per_src_cap = min(PER_SOURCE_VALUATION_TIMEOUT_SECONDS, max(0.1, float(timeout_seconds) * 0.5))
+
+        # When caller supplies a verified on-chain contract_address, prefer contract-exact DEX sources
+        # (DexScreener / GeckoTerminal) before symbol-only CEX lookups so same-symbol impostors cannot win.
+        ca = (contract_address or "").strip()
+        ch = str(chain_id or chain_name or "").strip()
+        if ca and self.extended_sources_enabled and (deadline_mono - time.monotonic()) > 0.05:
+            q_dex_first, _ = await self._try_dex_contract_fallback(
+                norm, ca, ch, now, deadline_mono=deadline_mono, per_source_timeout=per_src_cap
+            )
+            if q_dex_first is not None:
+                return q_dex_first
+
+        try:
+            refreshed = await asyncio.wait_for(
+                self.refresh_tokens(
+                    [norm],
+                    now_utc=now,
+                    total_timeout_seconds=timeout_seconds,
+                    per_source_timeout_seconds=per_src_cap,
+                ),
+                timeout=max(0.1, float(timeout_seconds)),
+            )
+            q = refreshed.get(norm)
+            if q is not None and not q.is_stale:
+                return q
+        except (asyncio.TimeoutError, Exception) as exc:  # noqa: BLE001
+            logger.debug("Reward valuation CEX lookup interrupted (%s/%s): %s", surface, norm, type(exc).__name__)
+
+        # Check Alpha token list even if contract wasn't passed (if extended fallback didn't already run)
+        if md is not None:
+            got_a, _ = await self._try_alpha_list_source({f"{norm}USDT": norm}, now, market_data=md)
+            if norm in got_a:
+                return got_a[norm]
+
+        # Optional DEX contract-exact lookup via Alpha snapshot contract (if caller didn't provide contract_address)
+        if not ca and md is not None:
+            snap = getattr(md, "_alpha_snapshot", None)
+            for r in getattr(snap, "rows", ()) or ():
+                if (
+                    not r.get("offline")
+                    and not r.get("offsell")
+                    and str(r.get("symbol") or "").strip().upper() == norm
+                    and r.get("contract_address")
+                ):
+                    ca = str(r["contract_address"]).strip()
+                    ch = str(r.get("chain_id") or r.get("chain_name") or "").strip()
+                    break
+            if ca and self.extended_sources_enabled and (deadline_mono - time.monotonic()) > 0.05:
+                q_dex, _ = await self._try_dex_contract_fallback(
+                    norm, ca, ch, now, deadline_mono=deadline_mono, per_source_timeout=per_src_cap
+                )
+                if q_dex is not None:
+                    return q_dex
+
+        # Final check: if still unresolved, log structured warning and retry after 10s
+        fallback_q = self.get_cached_quote(norm, now_utc=now)
+        if fallback_q is None or fallback_q.is_stale:
+            self._all_failed_until[norm] = now + timedelta(seconds=ALL_FAILED_RETRY_COOLDOWN_SECONDS)
+            err_snap = {
+                s: ("resting" if self.source_block_remaining(s, now_utc=now) > 0 else self._source_last_error_class.get(s, self._source_last_status.get(s, "unlisted_or_idle")))
+                for s in ALL_PUBLIC_SOURCES
+            }
+            logger.warning(
+                "Reward USDT valuation unavailable: surface=%s token=%s sources=%s",
+                surface,
+                norm,
+                err_snap,
+            )
+        return fallback_q
 
     def status_summary(self, now_utc: datetime | None = None) -> dict[str, Any]:
         """Secret-free status snapshot for Admin Stats & diagnostics."""
@@ -1118,10 +1905,13 @@ class TokenPriceService:
         sources_state: dict[str, dict[str, Any]] = {}
         for src in ALL_PUBLIC_SOURCES:
             rem = int(round(self.source_block_remaining(src, now_utc=now)))
+            last_ok = self._source_last_success_at.get(src)
             sources_state[src] = {
                 "label": format_price_source_label(src),
                 "status": "resting" if rem > 0 else self._source_last_status.get(src, "idle"),
                 "rest_seconds": rem,
+                "last_success_at": last_ok.isoformat() if isinstance(last_ok, datetime) else None,
+                "last_error_class": self._source_last_error_class.get(src),
             }
         return {
             "last_success_source": self.last_success_source,

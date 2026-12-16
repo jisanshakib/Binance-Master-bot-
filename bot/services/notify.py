@@ -18,7 +18,10 @@ from bot.formatting import (
     _parse_iso_or_utc_dt,
     build_event_countdown_lines,
     escape,
+    extract_nonstable_amount_and_token,
+    format_nonstable_reward_value,
     format_official_hyperlink,
+    format_price_unavailable_line,
     format_utc_dhaka,
     get_alpha_early_bird_segments,
     is_defi_equal_share,
@@ -537,6 +540,24 @@ class NotificationService:
         finally:
             self._in_flight_dedupes.discard(dedupe_tuple)
 
+    async def _resolve_shared_quote(
+        self,
+        token: str | None,
+        *,
+        surface: str,
+        now_utc: datetime | None = None,
+    ) -> Any | None:
+        if self.price_service is None or not token:
+            return None
+        tok = str(token).strip()
+        if not tok:
+            return None
+        if hasattr(self.price_service, "resolve_reward_quote"):
+            return await self.price_service.resolve_reward_quote(
+                tok, surface=surface, now_utc=now_utc
+            )
+        return self.price_service.get_cached_quote(tok, now_utc=now_utc)
+
     async def notify_new_event(
         self,
         event: dict[str, Any],
@@ -547,32 +568,61 @@ class NotificationService:
         event_id = str(event["id"])
         subcat = await self.db.get_subcategory(event["subcategory_id"])
         raw_official_url = event.get("official_url") or ""
+        det_en = await self.db.get_event_detail(event_id, "en")
+        shared_tok: str | None = None
+        etype = str(event.get("event_type") or "")
+        extra_en = (det_en or {}).get("extra_json") or {}
+        if etype in ("alpha_trading", "alpha_points", "booster"):
+            shared_tok = str(extra_en.get("token") or event.get("prize_token") or "").strip() or None
+        elif etype == "pre_tge":
+            _, shared_tok = extract_nonstable_amount_and_token(
+                extra_en.get("total_tokens_text") or (det_en or {}).get("reward_text") or event.get("prize_pool_text"),
+                None,
+                extra_en.get("token") or extra_en.get("raise_asset") or event.get("prize_token"),
+            )
+        else:
+            _, shared_tok = extract_nonstable_amount_and_token(
+                event.get("prize_pool_text") or (det_en or {}).get("reward_text"),
+                event.get("prize_pool_amount"),
+                event.get("prize_token"),
+            )
+        shared_quote = await self._resolve_shared_quote(
+            shared_tok, surface=f"notify_new_{etype or 'event'}", now_utc=now_utc
+        )
 
         async def _build(lang: str) -> str:
-            detail = await self.db.get_event_detail(event_id, lang) or await self.db.get_event_detail(
-                event_id, "en"
+            detail = (
+                det_en
+                if lang == "en"
+                else (await self.db.get_event_detail(event_id, lang) or det_en)
             )
             if event.get("event_type") == "alpha_trading":
-                price_quote = None
-                if self.price_service is not None:
-                    tok = ((detail or {}).get("extra_json") or {}).get("token") or event.get("prize_token")
-                    if tok:
-                        price_quote = self.price_service.get_cached_quote(str(tok), now_utc=now_utc)
                 return render_alpha_trading_notification_short(
-                    event, detail, lang, kind="new_event", price_quote=price_quote, now_utc=now_utc
+                    event,
+                    detail,
+                    lang,
+                    kind="new_event",
+                    price_quote=shared_quote,
+                    now_utc=now_utc,
+                    show_price_unavailable=(self.price_service is not None),
                 )
             if event.get("event_type") == "alpha_points":
-                price_quote = None
-                if self.price_service is not None:
-                    tok = ((detail or {}).get("extra_json") or {}).get("token") or event.get("prize_token")
-                    if tok:
-                        price_quote = self.price_service.get_cached_quote(str(tok), now_utc=now_utc)
                 return render_alpha_points_details_alert(
-                    event, detail, lang, price_quote=price_quote, now_utc=now_utc
+                    event,
+                    detail,
+                    lang,
+                    price_quote=shared_quote,
+                    now_utc=now_utc,
+                    show_price_unavailable=(self.price_service is not None),
                 )
             if event.get("event_type") == "pre_tge":
                 return render_pre_tge_new_notification(
-                    event, detail, lang, now_utc=now_utc
+                    event,
+                    detail,
+                    lang,
+                    price_quote=shared_quote,
+                    now_utc=now_utc,
+                    show_price_unavailable=(self.price_service is not None),
                 )
             if event.get("event_type") == "defi":
                 vault = (
@@ -592,7 +642,9 @@ class NotificationService:
                         lang,
                         vault=vault,
                         onchain_stats=onchain_stats,
+                        price_quote=shared_quote,
                         now_utc=now_utc,
+                        show_price_unavailable=(self.price_service is not None),
                     )
             title = (detail or {}).get("title") or "Binance Event"
             cat_label = (
@@ -623,15 +675,25 @@ class NotificationService:
                 if cd_lines
                 else f"⏰ {t(lang, 'ends_label')}: {escape(format_utc_dhaka(event.get('end_at'), lang))}"
             )
-            return t(
+            raw_pool = event.get("prize_pool_text") or t(lang, "not_published")
+            prize_disp, pool_tok, pool_miss = format_nonstable_reward_value(
+                raw_pool,
+                event.get("prize_pool_amount"),
+                event.get("prize_token"),
+                price_quote=shared_quote,
+            )
+            msg = t(
                 lang,
                 "notif_new_event",
                 title=escape(title),
                 category=escape(cat_label),
-                prize_pool=escape(event.get("prize_pool_text") or t(lang, "not_published")),
+                prize_pool=prize_disp,
                 end_time=end_block,
                 official_url=format_official_hyperlink(raw_official_url, lang, with_icon=False),
             )
+            if pool_tok and pool_miss:
+                msg = f"{msg}\n{format_price_unavailable_line(pool_tok, lang)}"
+            return msg
 
         return await self.broadcast(
             event, "new_event", dedupe_key, _build, subcat=subcat
@@ -1052,6 +1114,13 @@ class NotificationService:
         event_id = str(event["id"])
         snap = await self.db.get_latest_leaderboard(event_id)
         detail_en = await self.db.get_event_detail(event_id, "en")
+        _, prop_tok, _ = extract_proportional_tier(detail_en or {}, event)
+        shared_tok = prop_tok or event.get("prize_token")
+        shared_quote = await self._resolve_shared_quote(
+            str(shared_tok) if shared_tok else None,
+            surface=("final_leaderboard" if is_final else "leaderboard_update"),
+            now_utc=now_utc,
+        )
 
         async def _build(lang: str) -> str:
             detail = (
@@ -1059,15 +1128,6 @@ class NotificationService:
                 if lang == "en"
                 else (await self.db.get_event_detail(event_id, lang) or detail_en)
             )
-            price_quote = None
-            if self.price_service is not None:
-                _, prop_tok, _ = extract_proportional_tier(detail or {}, event)
-                if not prop_tok and detail_en is not None:
-                    _, prop_tok, _ = extract_proportional_tier(detail_en, event)
-                tok = prop_tok or event.get("prize_token")
-                if tok:
-                    # Pure in-memory read: NEVER wait for price fetch during notification
-                    price_quote = self.price_service.get_cached_quote(tok)
             return render_leaderboard_notification_short(
                 event,
                 detail,
@@ -1078,10 +1138,11 @@ class NotificationService:
                 after_1000_count=after_1000_count,
                 after_1000_total_volume=after_1000_total_volume,
                 ranked_total=ranked_total,
-                price_quote=price_quote,
+                price_quote=shared_quote,
                 is_final=is_final,
                 detail_en=detail_en,
                 now_utc=now_utc,
+                show_price_unavailable=(self.price_service is not None),
             )
 
         kind = "final_leaderboard" if is_final else "leaderboard"
@@ -1098,6 +1159,13 @@ class NotificationService:
         event_id = str(event["id"])
         snap = await self.db.get_latest_leaderboard(event_id)
         detail_en = await self.db.get_event_detail(event_id, "en")
+        _, prop_tok, _ = extract_proportional_tier(detail_en or {}, event)
+        shared_tok = prop_tok or event.get("prize_token")
+        shared_quote = await self._resolve_shared_quote(
+            str(shared_tok) if shared_tok else None,
+            surface="spot_countdown",
+            now_utc=now_utc,
+        )
 
         async def _build(lang: str) -> str:
             detail = (
@@ -1105,23 +1173,16 @@ class NotificationService:
                 if lang == "en"
                 else (await self.db.get_event_detail(event_id, lang) or detail_en)
             )
-            price_quote = None
-            if self.price_service is not None:
-                _, prop_tok, _ = extract_proportional_tier(detail or {}, event)
-                if not prop_tok and detail_en is not None:
-                    _, prop_tok, _ = extract_proportional_tier(detail_en, event)
-                tok = prop_tok or event.get("prize_token")
-                if tok:
-                    price_quote = self.price_service.get_cached_quote(tok)
             return render_spot_countdown_alert(
                 event,
                 detail,
                 lang,
                 remaining_minutes,
                 snapshot=snap,
-                price_quote=price_quote,
+                price_quote=shared_quote,
                 now_utc=now_utc,
                 detail_en=detail_en,
+                show_price_unavailable=(self.price_service is not None),
             )
 
         dedupe_key = f"countdown_{int(remaining_minutes)}m"
@@ -1136,18 +1197,24 @@ class NotificationService:
     ) -> tuple[int, int]:
         event_id = str(event["id"])
         r_num = int(round_info.get("round_number") or 1)
+        det_en = await self.db.get_event_detail(event_id, "en")
+        shared_tok = ((det_en or {}).get("extra_json") or {}).get("token") or event.get("prize_token")
+        shared_quote = await self._resolve_shared_quote(
+            str(shared_tok) if shared_tok else None,
+            surface="alpha_round_start",
+            now_utc=now_utc,
+        )
 
         async def _build(lang: str) -> str:
-            detail = await self.db.get_event_detail(event_id, lang) or await self.db.get_event_detail(
-                event_id, "en"
-            )
-            price_quote = None
-            if self.price_service is not None:
-                tok = ((detail or {}).get("extra_json") or {}).get("token") or event.get("prize_token")
-                if tok:
-                    price_quote = self.price_service.get_cached_quote(str(tok))
+            detail = det_en if lang == "en" else (await self.db.get_event_detail(event_id, lang) or det_en)
             return render_alpha_round_start_alert(
-                event, detail, lang, round_info, price_quote=price_quote, now_utc=now_utc
+                event,
+                detail,
+                lang,
+                round_info,
+                price_quote=shared_quote,
+                now_utc=now_utc,
+                show_price_unavailable=(self.price_service is not None),
             )
 
         return await self.broadcast(event, "alpha_round_start", f"round_{r_num}_start", _build)
@@ -1185,24 +1252,25 @@ class NotificationService:
     ) -> tuple[int, int]:
         event_id = str(event["id"])
         r_num = int(round_info.get("round_number") or 1)
+        det_en = await self.db.get_event_detail(event_id, "en")
+        shared_tok = ((det_en or {}).get("extra_json") or {}).get("token") or event.get("prize_token")
+        shared_quote = await self._resolve_shared_quote(
+            str(shared_tok) if shared_tok else None,
+            surface="alpha_round_end",
+            now_utc=now_utc,
+        )
 
         async def _build(lang: str) -> str:
-            detail = await self.db.get_event_detail(event_id, lang) or await self.db.get_event_detail(
-                event_id, "en"
-            )
-            price_quote = None
-            if self.price_service is not None:
-                tok = ((detail or {}).get("extra_json") or {}).get("token") or event.get("prize_token")
-                if tok:
-                    price_quote = self.price_service.get_cached_quote(str(tok))
+            detail = det_en if lang == "en" else (await self.db.get_event_detail(event_id, lang) or det_en)
             return render_alpha_round_end_alert(
                 event,
                 detail,
                 lang,
                 round_info,
                 hours_left,
-                price_quote=price_quote,
+                price_quote=shared_quote,
                 now_utc=now_utc,
+                show_price_unavailable=(self.price_service is not None),
             )
 
         return await self.broadcast(
@@ -1217,17 +1285,23 @@ class NotificationService:
     ) -> tuple[int, int]:
         event_id = str(event["id"])
 
+        det_en = await self.db.get_event_detail(event_id, "en")
+        shared_tok = ((det_en or {}).get("extra_json") or {}).get("token") or event.get("prize_token")
+        shared_quote = await self._resolve_shared_quote(
+            str(shared_tok) if shared_tok else None,
+            surface="alpha_claim_deadline",
+        )
+
         async def _build(lang: str) -> str:
-            detail = await self.db.get_event_detail(event_id, lang) or await self.db.get_event_detail(
-                event_id, "en"
-            )
-            price_quote = None
-            if self.price_service is not None:
-                tok = ((detail or {}).get("extra_json") or {}).get("token") or event.get("prize_token")
-                if tok:
-                    price_quote = self.price_service.get_cached_quote(str(tok))
+            detail = det_en if lang == "en" else (await self.db.get_event_detail(event_id, lang) or det_en)
             return render_alpha_claim_deadline_alert(
-                event, detail, lang, claim_dt, hours_left, price_quote=price_quote
+                event,
+                detail,
+                lang,
+                claim_dt,
+                hours_left,
+                price_quote=shared_quote,
+                show_price_unavailable=(self.price_service is not None),
             )
 
         return await self.broadcast(
@@ -1244,22 +1318,24 @@ class NotificationService:
         """Stage 2 Alpha Points notification when claim window opens live (deduped across restarts)."""
         event_id = str(event["id"])
 
+        det_en = await self.db.get_event_detail(event_id, "en")
+        shared_tok = ((det_en or {}).get("extra_json") or {}).get("token") or event.get("prize_token")
+        shared_quote = await self._resolve_shared_quote(
+            str(shared_tok) if shared_tok else None,
+            surface="alpha_points_live",
+            now_utc=now_utc,
+        )
+
         async def _build(lang: str) -> str:
-            detail = await self.db.get_event_detail(event_id, lang) or await self.db.get_event_detail(
-                event_id, "en"
-            )
-            price_quote = None
-            if self.price_service is not None:
-                tok = ((detail or {}).get("extra_json") or {}).get("token") or event.get("prize_token")
-                if tok:
-                    price_quote = self.price_service.get_cached_quote(str(tok))
+            detail = det_en if lang == "en" else (await self.db.get_event_detail(event_id, lang) or det_en)
             return render_alpha_points_live_alert(
                 event,
                 detail,
                 lang,
-                price_quote=price_quote,
+                price_quote=shared_quote,
                 now_utc=now_utc,
                 is_catchup=is_catchup,
+                show_price_unavailable=(self.price_service is not None),
             )
 
         return await self.broadcast(event, "alpha_claim_live", "alpha_claim_live", _build)
@@ -1274,22 +1350,24 @@ class NotificationService:
         """Phase 1 -> Phase 2 threshold drop notification for Alpha Points claims."""
         event_id = str(event["id"])
 
+        det_en = await self.db.get_event_detail(event_id, "en")
+        shared_tok = ((det_en or {}).get("extra_json") or {}).get("token") or event.get("prize_token")
+        shared_quote = await self._resolve_shared_quote(
+            str(shared_tok) if shared_tok else None,
+            surface="alpha_points_phase",
+            now_utc=now_utc,
+        )
+
         async def _build(lang: str) -> str:
-            detail = await self.db.get_event_detail(event_id, lang) or await self.db.get_event_detail(
-                event_id, "en"
-            )
-            price_quote = None
-            if self.price_service is not None:
-                tok = ((detail or {}).get("extra_json") or {}).get("token") or event.get("prize_token")
-                if tok:
-                    price_quote = self.price_service.get_cached_quote(str(tok))
+            detail = det_en if lang == "en" else (await self.db.get_event_detail(event_id, lang) or det_en)
             return render_alpha_points_phase_alert(
                 event,
                 detail,
                 lang,
-                price_quote=price_quote,
+                price_quote=shared_quote,
                 now_utc=now_utc,
                 is_catchup=is_catchup,
+                show_price_unavailable=(self.price_service is not None),
             )
 
         return await self.broadcast(event, "alpha_claim_phase", "alpha_claim_phase_2", _build)
@@ -1303,23 +1381,24 @@ class NotificationService:
     ) -> tuple[int, int]:
         """Claim-end warning (e.g. 1h before claim window closes) for Alpha Points claims."""
         event_id = str(event["id"])
+        det_en = await self.db.get_event_detail(event_id, "en")
+        shared_tok = ((det_en or {}).get("extra_json") or {}).get("token") or event.get("prize_token")
+        shared_quote = await self._resolve_shared_quote(
+            str(shared_tok) if shared_tok else None,
+            surface="alpha_points_ending",
+            now_utc=now_utc,
+        )
 
         async def _build(lang: str) -> str:
-            detail = await self.db.get_event_detail(event_id, lang) or await self.db.get_event_detail(
-                event_id, "en"
-            )
-            price_quote = None
-            if self.price_service is not None:
-                tok = ((detail or {}).get("extra_json") or {}).get("token") or event.get("prize_token")
-                if tok:
-                    price_quote = self.price_service.get_cached_quote(str(tok))
+            detail = det_en if lang == "en" else (await self.db.get_event_detail(event_id, lang) or det_en)
             return render_alpha_points_ending_alert(
                 event,
                 detail,
                 lang,
                 hours_left=hours_left,
-                price_quote=price_quote,
+                price_quote=shared_quote,
                 now_utc=now_utc,
+                show_price_unavailable=(self.price_service is not None),
             )
 
         return await self.broadcast(
@@ -1331,19 +1410,31 @@ class NotificationService:
     ) -> tuple[int, int]:
         event_id = str(event["id"])
         raw_official_url = event.get("official_url") or ""
+        det_en = await self.db.get_event_detail(event_id, "en")
+        shared_tok = ((det_en or {}).get("extra_json") or {}).get("token") or event.get("prize_token")
+        if not shared_tok:
+            _, shared_tok = extract_nonstable_amount_and_token(
+                event.get("prize_pool_text") or (det_en or {}).get("reward_text"),
+                event.get("prize_pool_amount"),
+                event.get("prize_token"),
+            )
+        shared_quote = await self._resolve_shared_quote(
+            str(shared_tok) if shared_tok else None,
+            surface="ending_soon",
+            now_utc=now_utc,
+        )
 
         async def _build(lang: str) -> str:
-            detail = await self.db.get_event_detail(event_id, lang) or await self.db.get_event_detail(
-                event_id, "en"
-            )
+            detail = det_en if lang == "en" else (await self.db.get_event_detail(event_id, lang) or det_en)
             if event.get("event_type") == "alpha_trading":
-                price_quote = None
-                if self.price_service is not None:
-                    tok = ((detail or {}).get("extra_json") or {}).get("token") or event.get("prize_token")
-                    if tok:
-                        price_quote = self.price_service.get_cached_quote(str(tok))
                 return render_alpha_trading_notification_short(
-                    event, detail, lang, kind="ending_soon", price_quote=price_quote, now_utc=now_utc
+                    event,
+                    detail,
+                    lang,
+                    kind="ending_soon",
+                    price_quote=shared_quote,
+                    now_utc=now_utc,
+                    show_price_unavailable=(self.price_service is not None),
                 )
             title = (detail or {}).get("title") or "Binance Event"
             extra = (detail or {}).get("extra_json") or {}
@@ -1367,14 +1458,24 @@ class NotificationService:
                 if cd_lines
                 else f"⏰ {t(lang, 'ends_label')}: {escape(format_utc_dhaka(event.get('end_at'), lang))}"
             )
-            return t(
+            raw_pool = event.get("prize_pool_text") or t(lang, "not_published")
+            prize_disp, pool_tok, pool_miss = format_nonstable_reward_value(
+                raw_pool,
+                event.get("prize_pool_amount"),
+                event.get("prize_token"),
+                price_quote=shared_quote,
+            )
+            msg = t(
                 lang,
                 "notif_ending_soon",
                 title=escape(title),
-                prize_pool=escape(event.get("prize_pool_text") or t(lang, "not_published")),
+                prize_pool=prize_disp,
                 end_time=end_block,
                 official_url=format_official_hyperlink(raw_official_url, lang, with_icon=False),
             )
+            if pool_tok and pool_miss:
+                msg = f"{msg}\n{format_price_unavailable_line(pool_tok, lang)}"
+            return msg
 
         return await self.broadcast(event, "ending_soon", "ending_soon_24h", _build)
 
@@ -1384,6 +1485,16 @@ class NotificationService:
         event_id = str(event["id"])
         snap = await self.db.get_latest_leaderboard(event_id)
         detail_en = await self.db.get_event_detail(event_id, "en")
+        if event.get("event_type") in ("alpha_trading", "alpha_points", "booster"):
+            shared_tok = ((detail_en or {}).get("extra_json") or {}).get("token") or event.get("prize_token")
+        else:
+            _, prop_tok, _ = extract_proportional_tier(detail_en or {}, event)
+            shared_tok = prop_tok or event.get("prize_token")
+        shared_quote = await self._resolve_shared_quote(
+            str(shared_tok) if shared_tok else None,
+            surface="event_ended",
+            now_utc=now_utc,
+        )
 
         async def _build(lang: str) -> str:
             detail = (
@@ -1391,29 +1502,15 @@ class NotificationService:
                 if lang == "en"
                 else (await self.db.get_event_detail(event_id, lang) or detail_en)
             )
-            price_quote = None
-            if self.price_service is not None:
-                if event.get("event_type") in ("alpha_trading", "alpha_points"):
-                    tok = (
-                        ((detail or {}).get("extra_json") or {}).get("token")
-                        or ((detail_en or {}).get("extra_json") or {}).get("token")
-                        or event.get("prize_token")
-                    )
-                else:
-                    _, prop_tok, _ = extract_proportional_tier(detail or {}, event)
-                    if not prop_tok and detail_en is not None:
-                        _, prop_tok, _ = extract_proportional_tier(detail_en, event)
-                    tok = prop_tok or event.get("prize_token")
-                if tok:
-                    price_quote = self.price_service.get_cached_quote(str(tok))
             return render_event_ended_notification(
                 event,
                 detail,
                 lang,
                 snapshot=snap,
-                price_quote=price_quote,
+                price_quote=shared_quote,
                 now_utc=now_utc,
                 detail_en=detail_en,
+                show_price_unavailable=(self.price_service is not None),
             )
 
         return await self.broadcast(event, "ended", "ended", _build)
