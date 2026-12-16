@@ -800,9 +800,9 @@ async def test_html_escaping_and_entity_error_plain_fallback_without_raw_url() -
 
 def test_version_bumped_and_dhaka_compact_time_formatting() -> None:
     """Verify BOT_VERSION bumped to 1.4.5 for deploy verification and exact BN/EN Dhaka formatting."""
-    assert BOT_VERSION == "2.1.2"
+    assert BOT_VERSION == "2.1.3"
     hs = HealthState()
-    assert hs.build_payload()["version"] == "2.1.2"
+    assert hs.build_payload()["version"] == "2.1.3"
 
     dt_afternoon = datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc)
     dt_morning = datetime(2026, 12, 13, 0, 59, tzinfo=timezone.utc)
@@ -983,8 +983,8 @@ def _non_spot_candidates() -> list[EventCandidate]:
 
 def test_parse_volume_bengali_digits_commas_invalid_and_version_148() -> None:
     """Volume parser accepts Bengali digits, commas, $, USD and rejects invalid/negative/zero/huge inputs."""
-    assert BOT_VERSION == "2.1.2"
-    assert HealthState().build_payload()["version"] == "2.1.2"
+    assert BOT_VERSION == "2.1.3"
+    assert HealthState().build_payload()["version"] == "2.1.3"
 
     assert parse_calculator_volume_usd("5000") == (Decimal("5000"), None)
     assert parse_calculator_volume_usd("5,000") == (Decimal("5000"), None)
@@ -1582,7 +1582,7 @@ def test_exact_locked_spot_card_style1_bn_and_en() -> None:
     )
     expected_bn = (
         "🏆 <b>Spot Season 15</b>\n"
-        "💰 Prize: 8,000,000 SENT\n"
+        "💰 Prize: 8,000,000 SENT ≈ $212,240.00\n"
         "🟢 চলছে · শেষ হতে বাকি ৩ দিন ৪ ঘণ্টা ২২ মিনিট\n"
         "শেষ: ১৬ ডিসেম্বর বিকাল ৪:০০ Dhaka\n"
         "\n"
@@ -1604,7 +1604,7 @@ def test_exact_locked_spot_card_style1_bn_and_en() -> None:
     )
     expected_en = (
         "🏆 <b>Spot Season 15</b>\n"
-        "💰 Prize: 8,000,000 SENT\n"
+        "💰 Prize: 8,000,000 SENT ≈ $212,240.00\n"
         "🟢 Running · Ends in 3d 4h 22m\n"
         "Ends: 16 Dec 16:00 Dhaka\n"
         "\n"
@@ -1892,8 +1892,8 @@ async def test_escaping_fallback_and_admin_preview_matches_user_view_with_price(
 
 def test_other_four_event_templates_share_consistent_visual_language_and_version_145() -> None:
     """Alpha Trading, Alpha Points, DeFi, and Booster templates use consistent emoji + bold values + grouping."""
-    assert BOT_VERSION == "2.1.2"
-    assert HealthState().build_payload()["version"] == "2.1.2"
+    assert BOT_VERSION == "2.1.3"
+    assert HealthState().build_payload()["version"] == "2.1.3"
 
     now = datetime(2026, 12, 13, 6, 0, tzinfo=timezone.utc)
     base = {
@@ -2622,7 +2622,7 @@ def test_v1220_spot_card_no_price_time_line_keeps_usdt_and_shows_stale_badge_ove
 
 def test_version_bump_v1130_and_single_schema_sql() -> None:
     """Confirm BOT_VERSION, HealthState payload, and db/schema.sql are all bumped to 1.23.0."""
-    assert BOT_VERSION == "2.1.2"
-    assert HealthState().build_payload()["version"] == "2.1.2"
+    assert BOT_VERSION == "2.1.3"
+    assert HealthState().build_payload()["version"] == "2.1.3"
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
     assert "Schema Version : 2.1.0" in raw_sql[:400]

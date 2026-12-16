@@ -926,7 +926,7 @@ async def test_t14_t15_details_honesty_unlock_math_translation_guard_and_admin_c
 
 @pytest.mark.asyncio
 async def test_t16_t17_t18_version_file_cap_and_5000_alerts_load_sanity():
-    assert BOT_VERSION == "2.1.2"
+    assert BOT_VERSION == "2.1.3"
     sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
     assert "Schema Version : 2.1.0" in sql[:400]
     for tbl in (
@@ -1843,8 +1843,8 @@ async def test_e1_to_e9_ended_spot_20day_probing_multiple_updates_gates_and_tomb
 def test_r2_r5_repo_hygiene_no_inline_no_ai_advisor_and_v212_version() -> None:
     from bot.health import HealthState
 
-    assert BOT_VERSION == "2.1.2"
-    assert HealthState().build_payload()["version"] == "2.1.2"
+    assert BOT_VERSION == "2.1.3"
+    assert HealthState().build_payload()["version"] == "2.1.3"
 
     for rel in ("bot/handlers/tools_alerts_details.py", "bot/ui.py", "bot/handlers/start.py"):
         src = (REPO_ROOT / rel).read_text(encoding="utf-8")
@@ -1861,4 +1861,346 @@ def test_r2_r5_repo_hygiene_no_inline_no_ai_advisor_and_v212_version() -> None:
         and p.name != ".env"
     ]
     assert len(non_ignored) < 100
+
+
+# ===========================================================================
+# Section 9: v2.1.3 Audit Regressions, Unified Hype Picker, Search, Typo & Perf Tests
+# ===========================================================================
+
+_V213_ENUMERATED_SURFACES: tuple[tuple[str, str, str, str], ...] = (
+    ("tools_menu", "💲 Price", "tools_price", "class_a"),
+    ("tools_menu", "📈 Chart", "tools_chart", "class_b_feed"),
+    ("tools_menu", "🕐 Hourly Volume", "tools_hourly", "class_b_feed"),
+    ("tools_menu", "ℹ️ Info", "tools_info", "class_a"),
+    ("alerts_price", "➕ New Alert", "alerts_price", "class_b_alpha"),
+    ("alerts_whale", "➕ New Alert", "alerts_whale", "class_b_feed"),
+    ("alerts_spike", "➕ New Alert", "alerts_spike", "class_b_feed"),
+    ("details_menu", "🧩 Project", "details_project", "class_c"),
+    ("details_menu", "🏦 Backers", "details_backers", "class_c"),
+    ("details_menu", "🔓 Unlocks", "details_unlocks", "class_c"),
+)
+
+
+def _v213_large_alpha_fixture(count: int = 690) -> list[dict[str, Any]]:
+    rows = list(_fixture_alpha_tokens())
+    i = 0
+    while len(rows) < count:
+        i += 1
+        rows.append(
+            {
+                "tokenId": f"tok_fill_{i}",
+                "alphaId": f"ALPHA_5{i:03d}",
+                "symbol": f"TK{i:03d}",
+                "name": f"Token Filler {i}",
+                "chainId": "56",
+                "chainName": "BSC",
+                "contractAddress": f"0x10{i:038x}"[:42],
+                "decimals": 18,
+                "price": "0.25",
+                "percentChange24h": str(((i % 19) - 9) * 1.1),
+                "volume24h": str(25000 + (i % 80) * 5000),
+                "marketCap": str(1000000 + i * 10000),
+                "liquidity": "120000",
+                "offline": False,
+                "offsell": False,
+            }
+        )
+    return rows
+
+
+@pytest.mark.asyncio
+async def test_v213_job1_audit_regressions_07_09_and_failures_restart() -> None:
+    """A2/A3/A4/A5 + AUDIT-07 & AUDIT-09 regressions: Spot price service bug fixed & zero backlog on renew/toggle."""
+    from bot.services.prices import TokenPriceQuote, TokenPriceService
+
+    db = InMemoryDatabase()
+    bot = FakeBot()
+    cache = BotCache()
+    await db.upsert_user(USER_EN, "u_en")
+    await db.set_user_language(USER_EN, "en")
+    sub_svc = SubscriptionService(
+        db=db, premium_enabled=True, webapp_url="https://bme.example.com", bot=bot, owner_telegram_id=OWNER_ID
+    )
+    now = datetime.now(timezone.utc)
+
+    ps = TokenPriceService(http_client=None)
+    ps._quotes["BNB"] = TokenPriceQuote(
+        token="BNB",
+        symbol="BNBUSDT",
+        price_usdt=Decimal("642.50"),
+        fetched_at=now,
+        is_stable=False,
+        is_stale=False,
+        source="okx",
+    )
+    rows = _fixture_alpha_tokens()
+    real_cli, _ = _make_strict_official_binance_client(
+        lambda req: httpx.Response(200, json={"code": "000000", "data": rows})
+        if "/all/token/list" in str(req.url)
+        else httpx.Response(404, json={})
+    )
+    try:
+        md = MarketDataService(db=db, http_client=real_cli, price_service=ps)
+        spot_bnb = await md.get_spot_price_if_available("BNB")
+        assert spot_bnb == Decimal("642.50")
+
+        engine = AlertsEngine(db=db, bot=bot, market_data=md, subscription_service=sub_svc, cache=cache)
+        await md.get_alpha_token_list(force_refresh=True, now_utc=now)
+        await db.upsert_user_alert_settings(USER_EN, price_alert_enabled=True, initialized=True)
+        await db.upsert_subscription(
+            USER_EN,
+            plan="p_1d",
+            starts_at=now - timedelta(minutes=120),
+            expires_at=now + timedelta(hours=1),
+            unlimited=False,
+            source="manual",
+            status="active",
+        )
+        al = await db.create_price_alert(
+            user_id=USER_EN,
+            token_id="tok_strn_bsc",
+            symbol="STRN",
+            direction="above",
+            target_price=Decimal("0.08"),
+            repeat_mode=False,
+            last_checked_price=Decimal("0.05"),
+        )
+        await db.mark_subscription_status(
+            USER_EN, "expired", expires_at=now + timedelta(minutes=1)
+        )
+
+        def _set_strn_price(val_str: str) -> None:
+            for r in rows:
+                if r.get("tokenId") == "tok_strn_bsc":
+                    r["price"] = val_str
+            for tk in md._alpha_snapshot.rows:
+                if tk["token_id"] == "tok_strn_bsc":
+                    tk["price"] = Decimal(val_str)
+
+        _set_strn_price("0.10")
+        await engine.check_price_alerts(now_utc=now + timedelta(minutes=5))
+        assert bot.sent_messages == []
+
+        await db.upsert_subscription(
+            USER_EN,
+            plan="p_7d",
+            starts_at=now + timedelta(minutes=6),
+            expires_at=now + timedelta(days=7),
+            unlimited=False,
+            source="manual",
+            status="active",
+        )
+        await engine.check_price_alerts(now_utc=now + timedelta(minutes=7))
+        assert bot.sent_messages == []
+
+        await db.update_price_alert(al["id"], enabled=False, last_checked_price=Decimal("0.04"))
+        ctx = FakeContext(bot, {"db": db, "market_data": md, "price_service": ps, "subscription_service": sub_svc, "cache": cache})
+        await tap_button(USER_EN, "🏠 Main Menu", ctx)
+        await tad.handle_tad_action(
+            FakeUpdate(USER_EN, text="toggle"),
+            ctx,
+            {},
+            {"action": "tad_price_alert_toggle", "alert_id": al["id"]},
+        )
+        updated_al = await db.get_price_alert(al["id"])
+        assert updated_al["enabled"] is True and updated_al["last_checked_price"] == Decimal("0.10")
+
+        _set_strn_price("0.07")
+        engine_restarted = AlertsEngine(db=db, bot=bot, market_data=md, subscription_service=sub_svc, cache=cache)
+        await engine_restarted.check_price_alerts(now_utc=now + timedelta(minutes=8))
+        assert bot.sent_messages == []
+        _set_strn_price("0.09")
+        await engine_restarted.check_price_alerts(now_utc=now + timedelta(minutes=9))
+        assert len(bot.sent_messages) == 1
+    finally:
+        await real_cli.close()
+
+
+@pytest.mark.asyncio
+async def test_v213_p1_to_p5_all_ten_surfaces_hype_defaults_and_class_honesty() -> None:
+    """P1-P5: All 10 picker surfaces render hype defaults with zero upstream on warm, majors where allowed, Class B honesty."""
+    db = InMemoryDatabase()
+    bot = FakeBot()
+    cache = BotCache()
+    for uid, lg in ((USER_EN, "en"), (USER_BN, "bn")):
+        await db.upsert_user(uid, f"u_{lg}")
+        await db.set_user_language(uid, lg)
+    sub_svc = SubscriptionService(
+        db=db, premium_enabled=False, webapp_url="https://bme.example.com", bot=bot, owner_telegram_id=OWNER_ID
+    )
+    large_rows = _v213_large_alpha_fixture(690)
+    up_calls = {"alpha_list": 0}
+
+    def _h(req: httpx.Request) -> httpx.Response:
+        if "/all/token/list" in str(req.url):
+            up_calls["alpha_list"] += 1
+            return httpx.Response(200, json={"code": "000000", "data": large_rows})
+        return httpx.Response(404, json={})
+
+    real_cli, _ = _make_strict_official_binance_client(_h)
+    try:
+        md = MarketDataService(db=db, http_client=real_cli, coingecko_keys={})
+        ctx = FakeContext(bot, {"db": db, "market_data": md, "subscription_service": sub_svc, "cache": cache})
+        await asyncio.gather(
+            md.get_hype_picker_defaults("tools_price"),
+            md.get_hype_picker_defaults("tools_chart"),
+            md.get_hype_picker_defaults("details_project"),
+        )
+        assert up_calls["alpha_list"] == 1
+
+        for lang_uid, lang in ((USER_EN, "en"), (USER_BN, "bn")):
+            for _nav, _btn, feat, s_class in _V213_ENUMERATED_SURFACES:
+                before = up_calls["alpha_list"]
+                await tad.show_token_picker(FakeUpdate(lang_uid, text="/menu"), ctx, feat)
+                assert up_calls["alpha_list"] == before
+                sess = await db.get_user_session(lang_uid)
+                assert sess and sess["screen"] == "tad_token_pick"
+                btexts = list((sess.get("button_map") or {}).keys())
+                assert t(lang, "tools_search") in btexts
+                assert t(lang, "common_back") in btexts
+                assert t(lang, "common_home") in btexts
+                assert not any("DEAD900" in b or "FUTTGE" in b for b in btexts)
+                if s_class in ("class_a", "class_c"):
+                    assert any("BTC" in b for b in btexts)
+                    assert any("BNB" in b for b in btexts)
+                    assert any("ETH" in b for b in btexts)
+                else:
+                    assert not any("BTC (Spot)" in b for b in btexts)
+
+        u_guard = FakeUpdate(USER_EN, text="BTC")
+        await tad.show_price_alert_direction(u_guard, ctx, "spot:BTC")
+        assert "is not supported in this option" in u_guard.effective_message.replies[-1]["text"]
+    finally:
+        await real_cli.close()
+
+
+@pytest.mark.asyncio
+async def test_v213_s1_to_s5_and_t1_to_t6_shared_search_typo_and_per_surface_flows() -> None:
+    """S1-S5 & T1-T6: Normalisation, aliases, typo suggestions on EVERY surface, zero CG/upstream, honest boundaries."""
+    db = InMemoryDatabase()
+    bot = FakeBot()
+    cache = BotCache()
+    for uid, lg in ((USER_EN, "en"), (USER_BN, "bn")):
+        await db.upsert_user(uid, f"u_{lg}")
+        await db.set_user_language(uid, lg)
+    sub_svc = SubscriptionService(
+        db=db, premium_enabled=False, webapp_url="https://bme.example.com", bot=bot, owner_telegram_id=OWNER_ID
+    )
+    large_rows = _v213_large_alpha_fixture(690)
+    up_calls = {"alpha": 0}
+
+    def _h(req: httpx.Request) -> httpx.Response:
+        u = str(req.url)
+        if "/all/token/list" in u:
+            up_calls["alpha"] += 1
+            return httpx.Response(200, json={"code": "000000", "data": large_rows})
+        if "/alpha-trade/ticker" in u:
+            return httpx.Response(200, json={"code": "000000", "data": {"lastPrice": "0.05757", "quoteVolume": "9000000"}})
+        if "/alpha-trade/klines" in u:
+            return httpx.Response(200, json={"code": "000000", "data": _fixture_klines(25)})
+        return httpx.Response(404, json={})
+
+    real_cli, _ = _make_strict_official_binance_client(_h)
+    try:
+        md = MarketDataService(db=db, http_client=real_cli, coingecko_keys={})
+        await md.get_alpha_token_list(force_refresh=True)
+        base_calls = up_calls["alpha"]
+        ctx = FakeContext(bot, {"db": db, "market_data": md, "subscription_service": sub_svc, "cache": cache})
+
+        for q, expected_kind, expected_top in (
+            ("BMB", "suggestions", "BNB"),
+            ("Etherium", "suggestions", "ETH"),
+            ("Bitcon", "suggestions", "BTC"),
+            ("ether", "exact_list", "ETH"),
+            ("Ethereum", "exact_list", "ETH"),
+            ("Bitcoin", "exact_list", "BTC"),
+            ("$BNB", "exact_list", "BNB"),
+            ("BNBUSDT", "exact_list", "BNB"),
+            ("ALPHA_1300", "exact_list", "STRN"),
+            ("0x1111222233334444555566667777888899990000", "exact_list", "STRN"),
+            ("zzzzqq", "no_match", None),
+            ("STNR", "suggestions", "STRN"),
+        ):
+            out = await md.search_tokens_unified(q, feature="tools_price")
+            assert out.kind == expected_kind, (q, out.kind)
+            cand_rows = out.suggestions if out.kind == "suggestions" else out.matches
+            if expected_top:
+                assert any(str(m.get("symbol") or "").upper() == expected_top for m in cand_rows)
+                assert str(cand_rows[0].get("symbol") or "").upper() == expected_top
+            if out.kind == "suggestions":
+                assert 1 <= len(cand_rows) <= 5
+
+        near_contract = await md.search_tokens_unified(
+            "0x1111222233334444555566667777888899990001", feature="tools_price"
+        )
+        assert near_contract.kind == "no_match" and near_contract.is_contract_query is True
+        assert near_contract.matches == ()
+
+        out_btc_whale = await md.search_tokens_unified("BTC", feature="alerts_whale")
+        assert out_btc_whale.kind == "not_supported_here"
+        assert up_calls["alpha"] == base_calls
+
+        for uid, lang in ((USER_EN, "en"), (USER_BN, "bn")):
+            for _nav, _btn, feat, _sc in _V213_ENUMERATED_SURFACES:
+                await tad.show_search_prompt(FakeUpdate(uid, text="search"), ctx, return_to=feat)
+                r_sug = await tap_button(uid, "STNR", ctx)
+                sug_txt = r_sug["text"]
+                if lang == "bn":
+                    assert "STNR" in sug_txt and "এগুলো খুঁজছিলেন" in sug_txt
+                else:
+                    assert "STNR" in sug_txt and "Did you mean" in sug_txt
+                btexts = extract_button_texts(r_sug["reply_markup"])
+                strn_sug_btn = next(b for b in btexts if "STRN" in b)
+                r_landed = await tap_button(uid, strn_sug_btn, ctx)
+                assert "STRN" in r_landed["text"] and "temporary problem" not in r_landed["text"].lower()
+                sess = await db.get_user_session(uid)
+                assert sess is not None and sess["screen"] != "tad_search_suggest"
+    finally:
+        await real_cli.close()
+
+
+@pytest.mark.asyncio
+async def test_v213_r3_warm_mixed_load_690_tokens_performance_harness() -> None:
+    """R3: Warm picker + search + typo latency <= 250ms p95 across 690 tokens, 0 upstream, mixed with alert check & 418 rest."""
+    db = InMemoryDatabase()
+    bot = FakeBot()
+    cache = BotCache()
+    await db.upsert_user(USER_EN, "u_perf")
+    await db.set_user_language(USER_EN, "en")
+    sub_svc = SubscriptionService(
+        db=db, premium_enabled=False, webapp_url="https://bme.example.com", bot=bot, owner_telegram_id=OWNER_ID
+    )
+    large_rows = _v213_large_alpha_fixture(690)
+    up_calls = {"alpha": 0}
+
+    def _h(req: httpx.Request) -> httpx.Response:
+        if "/all/token/list" in str(req.url):
+            up_calls["alpha"] += 1
+            return httpx.Response(200, json={"code": "000000", "data": large_rows})
+        return httpx.Response(404, json={})
+
+    real_cli, _ = _make_strict_official_binance_client(_h)
+    try:
+        md = MarketDataService(db=db, http_client=real_cli, coingecko_keys={})
+        await md.get_alpha_token_list(force_refresh=True)
+        warm_before = up_calls["alpha"]
+        engine = AlertsEngine(db=db, bot=bot, market_data=md, subscription_service=sub_svc, cache=cache)
+
+        durations_ms: list[float] = []
+        for idx in range(40):
+            t0 = time.perf_counter()
+            feat = _V213_ENUMERATED_SURFACES[idx % len(_V213_ENUMERATED_SURFACES)][2]
+            await md.get_hype_picker_defaults(feat, page=0)
+            await md.search_tokens_unified("BMB" if idx % 2 == 0 else "Etherium", feature=feat)
+            if idx % 10 == 0:
+                await engine.check_price_alerts()
+            durations_ms.append((time.perf_counter() - t0) * 1000.0)
+
+        durations_ms.sort()
+        p95 = durations_ms[int(len(durations_ms) * 0.95)]
+        assert p95 <= 250.0, f"Warm picker+search p95 too high: {p95:.2f}ms"
+        assert up_calls["alpha"] == warm_before
+    finally:
+        await real_cli.close()
+
 

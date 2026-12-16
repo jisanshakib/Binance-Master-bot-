@@ -255,7 +255,7 @@ async def _seed_all_event_types(db: InMemoryDatabase) -> dict[str, dict[str, Any
 # 1. Exact 10-Feature Catalog, Schema v2.0.3 & Template Lock Verification
 # =====================================================================
 def test_v203_catalog_schema_and_locked_templates() -> None:
-    assert BOT_VERSION == "2.1.2"
+    assert BOT_VERSION == "2.1.3"
     assert len(CONTROLLED_FEATURES) == 24
     assert CONTROLLED_FEATURE_KEYS == (
         "spot_tournament",
@@ -294,7 +294,7 @@ def test_v203_catalog_schema_and_locked_templates() -> None:
     assert "feature-control-card" in html
     assert "feature-toggle-sheet" in html
     assert "/api/webapp/admin/features/toggle" in html
-    assert "BME WebApp v2.1.2" in html
+    assert "BME WebApp v2.1.3" in html
 
     # Verify locked BN & EN templates for ALL 10 features
     for key in CONTROLLED_FEATURE_KEYS:

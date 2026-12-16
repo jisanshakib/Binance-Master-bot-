@@ -273,7 +273,7 @@ async def test_bn_en_detail_card_notification_explanation_admin_and_zero_http_on
         bn_lines = [strip_html_to_plain_text(x) for x in u_bn.effective_message.replies[0]["text"].split("\n")]
         assert en_lines == [
             "🏆 Spot Season 16",
-            "💰 Prize: 400 BNB",
+            "💰 Prize: 400 BNB ≈ $36,120.00",
             "🟢 Running · Ends in 4d 9h 1m",
             "Ends: 17 Dec 16:00 Dhaka",
             "",
@@ -290,7 +290,7 @@ async def test_bn_en_detail_card_notification_explanation_admin_and_zero_http_on
         ]
         assert bn_lines == [
             "🏆 Spot Season 16",
-            "💰 Prize: 400 BNB",
+            "💰 Prize: 400 BNB ≈ $36,120.00",
             "🟢 চলছে · শেষ হতে বাকি ৪ দিন ৯ ঘণ্টা ১ মিনিট",
             "শেষ: ১৭ ডিসেম্বর বিকাল ৪:০০ Dhaka",
             "",
@@ -575,9 +575,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 @pytest.mark.asyncio
 async def test_gemini_default_model_35_flash_lite_request_shape_and_model_not_found_cooldown() -> None:
     """Default model is gemini-3.5-flash-lite; model_not_found triggers 1h cooldown and stops backfill loops."""
-    assert BOT_VERSION == "2.1.2"
+    assert BOT_VERSION == "2.1.3"
     assert DEFAULT_GEMINI_MODEL == "gemini-3.5-flash-lite"
-    assert HealthState().build_payload()["version"] == "2.1.2"
+    assert HealthState().build_payload()["version"] == "2.1.3"
 
     cfg = Settings(
         bot_token="123456789:ABCDEF1234567890ABCDEF1234567890",
@@ -960,8 +960,8 @@ from tests.test_acceptance import OWNER_ID
 @pytest.mark.asyncio
 async def test_three_source_price_order_60min_418_rest_and_coingecko_fallback() -> None:
     """Verify exact order api-gcp -> fapi -> CoinGecko, 60-min rest after 418, CoinGecko 10-min TTL, unknown hides $."""
-    assert BOT_VERSION == "2.1.2"
-    assert HealthState().build_payload()["version"] == "2.1.2"
+    assert BOT_VERSION == "2.1.3"
+    assert HealthState().build_payload()["version"] == "2.1.3"
     assert token_to_coingecko_id("BNB") == "binancecoin"
     assert token_to_coingecko_id("SENT") == "sentient"
     assert token_to_coingecko_id("USDT") is None
@@ -1221,8 +1221,8 @@ FAKE_CG_KEY = "CG-DemoSecretKey987654321XYZ"
 
 def test_exchange_ticker_parser_fixtures_and_symbol_mapping() -> None:
     """Verify exact live JSON shapes & unlisted-token handling for OKX, Bybit, Kraken, Coinbase."""
-    assert BOT_VERSION == "2.1.2"
-    assert HealthState().build_payload()["version"] == "2.1.2"
+    assert BOT_VERSION == "2.1.3"
+    assert HealthState().build_payload()["version"] == "2.1.3"
 
     # OKX fixture (BNB + SENT + unlisted)
     assert parse_okx_ticker(
@@ -1547,7 +1547,7 @@ async def test_gemini_missing_key_shows_not_configured_bn_en_and_logs_without_cr
     health.set_bot_polling(True)
     health.set_gemini(gemini)
     payload = health.build_payload()
-    assert payload["version"] == BOT_VERSION == "2.1.2"
+    assert payload["version"] == BOT_VERSION == "2.1.3"
     assert payload["gemini"]["configured"] is False
     assert payload["gemini"]["model"] == "gemini-2.5-flash"
 
@@ -2074,8 +2074,8 @@ def _fake_bn_translate_payload(fields: dict[str, str]) -> dict[str, str]:
 
 def test_validation_preserves_numbers_dates_pairs_tokens_urls_and_rejects_alterations() -> None:
     """Strict field validator catches altered numbers, dates, pairs, tokens, URLs, truncation & promises."""
-    assert BOT_VERSION == "2.1.2"
-    assert HealthState().build_payload()["version"] == "2.1.2"
+    assert BOT_VERSION == "2.1.3"
+    assert HealthState().build_payload()["version"] == "2.1.3"
 
     en = (
         "Trade 500 USD on ETH/USDC by 2026-12-17 10:00 for 400 BNB (15% bonus). "
@@ -3852,3 +3852,294 @@ async def test_update_leaderboard_button_progress_rich_bn_en_summary_and_public_
         assert any("সেকেন্ড অপেক্ষা করুন" in r["text"] for r in upd_cd.effective_message.replies)
     finally:
         await client.close()
+
+
+# ===========================================================================
+# Section 11: v2.1.3 Job 1B Widened Free Fallback Chain, Cross-Check & All Reward USDT Surfaces
+# ===========================================================================
+
+
+@pytest.mark.asyncio
+async def test_v213_v2_v3_extended_source_chain_resting_skip_and_cross_check_outlier() -> None:
+    """V2/V3: Resting GCP skipped at 0 calls; every extended CEX/DEX source succeeds on fallback; bad/outlier rejected."""
+    now = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+    src_calls: list[str] = []
+    mode: dict[str, Any] = {"ok": "mexc", "xdp_liq": 500000, "outlier_bad": False}
+
+    def _mock_handler(req: httpx.Request) -> httpx.Response:
+        u = str(req.url)
+        src_calls.append(u)
+        if "api.binance.com" in u or "okx.com" in u or "bybit.com" in u:
+            return httpx.Response(429, headers={"Retry-After": "120"}, json={})
+        if "kraken.com" in u:
+            return httpx.Response(503, json={})
+        if "coinbase.com" in u:
+            return httpx.Response(200, json={"data": {"amount": "not_a_number"}})
+        if "fapi.binance.com" in u:
+            return httpx.Response(418, headers={"Retry-After": "120"}, json={})
+        if "api.mexc.com" in u:
+            if mode["ok"] == "mexc":
+                return httpx.Response(200, json={"symbol": "FOOUSDT", "price": "2.50"})
+            if mode["ok"] == "outlier_check":
+                return httpx.Response(200, json={"symbol": "XDPUSDT", "price": "999.00" if mode["outlier_bad"] else "0.0105"})
+            return httpx.Response(400, json={"code": -1121})
+        if "gateio.ws" in u:
+            if mode["ok"] == "gateio":
+                return httpx.Response(200, json=[{"currency_pair": "FOO_USDT", "last": "2.52"}])
+            return httpx.Response(400, json={"label": "INVALID_CURRENCY"})
+        if "kucoin.com" in u:
+            if mode["ok"] == "kucoin":
+                return httpx.Response(200, json={"code": "200000", "data": {"price": "2.53"}})
+            return httpx.Response(200, json={"code": "200000", "data": None})
+        if "bitget.com" in u:
+            if mode["ok"] == "bitget":
+                return httpx.Response(200, json={"code": "00000", "data": [{"symbol": "FOOUSDT", "lastPr": "2.54"}]})
+            return httpx.Response(400, json={"code": "40034"})
+        if "bingx.com" in u:
+            if mode["ok"] == "bingx":
+                return httpx.Response(200, json={"code": 0, "data": [{"symbol": "FOO_USDT", "trades": [{"price": "2.55"}]}]})
+            return httpx.Response(200, json={"code": 100204})
+        if "huobi.pro" in u:
+            if mode["ok"] == "htx":
+                return httpx.Response(200, json={"status": "ok", "tick": {"close": 2.56}})
+            return httpx.Response(200, json={"status": "error"})
+        if "gemini.com" in u:
+            if mode["ok"] == "gemini":
+                return httpx.Response(200, json={"bid": "2.57", "ask": "2.59", "last": "2.58"})
+            return httpx.Response(404, json={"result": "error"})
+        if "dexscreener.com" in u:
+            return httpx.Response(
+                200,
+                json={
+                    "pairs": [
+                        {
+                            "chainId": "base",
+                            "baseToken": {"address": "0xabc123", "symbol": "XDP"},
+                            "priceUsd": "0.01052",
+                            "liquidity": {"usd": mode["xdp_liq"]},
+                        }
+                    ]
+                },
+            )
+        if "geckoterminal.com" in u:
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "attributes": {
+                            "symbol": "XDP",
+                            "price_usd": "0.01050",
+                            "total_reserve_in_usd": "367468",
+                        }
+                    }
+                },
+            )
+        return httpx.Response(404, json={})
+
+    class _OfflineBinanceStub:
+        async def get_json(self, _url: str, **_kw: Any) -> Any:
+            return type("_R", (), {"ok": False, "status_code": 418, "error_class": "rate_limited", "retry_after": 3600.0, "data": None})()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_mock_handler)) as cl:
+        ps = TokenPriceService(http_client=_OfflineBinanceStub(), public_http_client=cl, coingecko_http_client=cl)
+        ps._source_blocked_until["binance_gcp"] = now + timedelta(minutes=30)
+        q_mexc = await ps.resolve_reward_quote("FOO", surface="spot_card", timeout_seconds=0.8, now_utc=now)
+        assert q_mexc is not None and q_mexc.source == "mexc" and q_mexc.price_usdt == Decimal("2.50")
+        assert not any("api.binance.com" in u for u in src_calls)
+
+        for expected_src, expected_p in (
+            ("gateio", "2.52"),
+            ("kucoin", "2.53"),
+            ("bitget", "2.54"),
+            ("bingx", "2.55"),
+            ("htx", "2.56"),
+            ("gemini", "2.58"),
+        ):
+            ps_step = TokenPriceService(http_client=_OfflineBinanceStub(), public_http_client=cl, coingecko_http_client=cl)
+            ps_step._source_blocked_until["binance_gcp"] = now + timedelta(minutes=30)
+            mode["ok"] = expected_src
+            q = await ps_step.resolve_reward_quote("FOO", surface="test_step", timeout_seconds=0.8, now_utc=now)
+            assert q is not None and q.source == expected_src
+            assert q.price_usdt == Decimal(expected_p)
+
+        ps_dex = TokenPriceService(http_client=_OfflineBinanceStub(), public_http_client=cl, coingecko_http_client=cl)
+        ps_dex._source_blocked_until["binance_gcp"] = now + timedelta(minutes=30)
+        mode["ok"] = "none"
+        mode["xdp_liq"] = 5000  # below $10,000 floor -> DexScreener skipped -> GeckoTerminal succeeds!
+        q_gt = await ps_dex.resolve_reward_quote(
+            "XDP", contract_address="0xabc123", chain_id="8453", surface="alpha_dex", now_utc=now
+        )
+        assert q_gt is not None and q_gt.source == "geckoterminal" and q_gt.price_usdt == Decimal("0.01050")
+
+        # Cross-check outlier rejection:
+        # 1) Contract-exact token ignores symbol-only MEXC $999 impostor cleanly via DexScreener
+        ps_cc = TokenPriceService(http_client=_OfflineBinanceStub(), public_http_client=cl, coingecko_http_client=cl)
+        ps_cc._source_blocked_until["binance_gcp"] = now + timedelta(minutes=30)
+        mode["ok"] = "outlier_check"
+        mode["outlier_bad"] = True
+        mode["xdp_liq"] = 500000
+        q_clean = await ps_cc.resolve_reward_quote(
+            "XDP", contract_address="0xabc123", chain_id="8453", surface="cross_check", now_utc=now
+        )
+        assert q_clean is not None and q_clean.source in ("dexscreener", "geckoterminal")
+        assert q_clean.price_usdt < Decimal("1")
+
+        # 2) Even without contract_address, an established reference rejects a >50% outlier CEX quote
+        ps_ref = TokenPriceService(http_client=_OfflineBinanceStub(), public_http_client=cl, coingecko_http_client=cl)
+        ps_ref._source_blocked_until["binance_gcp"] = now + timedelta(minutes=30)
+        ps_ref._reference_prices["XDP"] = Decimal("0.0105")
+        q_rej = await ps_ref.resolve_reward_quote("XDP", surface="ref_guard", now_utc=now)
+        assert q_rej is None
+        assert ps_ref._source_last_status.get("mexc") == "error_outlier"
+        assert ps_ref._source_last_error_class.get("mexc") == "cross_check_outlier"
+
+
+@pytest.mark.asyncio
+async def test_v213_v1_v4_v5_all_reward_surfaces_and_explicit_unavailable_retry(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """V1/V4/V5 + AUDIT-06: All reward surfaces show approx USD or explicit BN/EN unavailable line + Admin Source Health."""
+    from bot.handlers import tools_alerts_details as tad
+    from bot.services.calculator import (
+        SpotCalculationResult,
+        SpotCalculatorContext,
+        render_spot_calculator_result,
+    )
+
+    now = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+    calls_count = {"n": 0, "fail_all": False}
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        calls_count["n"] += 1
+        if calls_count["fail_all"]:
+            return httpx.Response(503, json={})
+        if "api.mexc.com" in str(req.url) and "STRN" in str(req.url):
+            return httpx.Response(200, json={"symbol": "STRNUSDT", "price": "0.10"})
+        return httpx.Response(404, json={})
+
+    class _OfflineBinanceStub2:
+        async def get_json(self, _url: str, **_kw: Any) -> Any:
+            return type("_R", (), {"ok": False, "status_code": 503, "error_class": "upstream_5xx", "retry_after": None, "data": None})()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as cl:
+        ps = TokenPriceService(http_client=_OfflineBinanceStub2(), public_http_client=cl, coingecko_http_client=cl)
+        q_strn = await ps.resolve_reward_quote("STRN", surface="unit", now_utc=now)
+        assert q_strn is not None and q_strn.price_usdt == Decimal("0.10")
+        before_cache_calls = calls_count["n"]
+        q_cached = await ps.resolve_reward_quote("STRN", surface="unit_2", now_utc=now + timedelta(seconds=10))
+        assert q_cached is not None and calls_count["n"] == before_cache_calls
+
+        base_ev = {
+            "id": "e1",
+            "status": "running",
+            "start_at": now - timedelta(hours=1),
+            "end_at": now + timedelta(days=3),
+            "official_url": "https://www.binance.com/en/support/announcement/detail/strn-test",
+            "prize_pool_text": "1,000,000 STRN",
+            "prize_pool_amount": Decimal("1000000"),
+            "prize_token": "STRN",
+        }
+        at_txt = render_event_detail(
+            {**base_ev, "event_type": "alpha_trading"},
+            {"title": "STRN Comp", "extra_json": {"token": "STRN", "pool_per_round": "1,000,000 STRN", "per_winner_reward": "500 STRN", "winners_count": 2000}},
+            "en",
+            price_quote=q_strn,
+            now_utc=now,
+            show_price_unavailable=True,
+        )
+        assert "1,000,000 STRN · 500 STRN each ≈ $50.00" in at_txt
+        at_pool_only = render_event_detail(
+            {**base_ev, "event_type": "alpha_trading"},
+            {"title": "STRN Comp PoolOnly", "extra_json": {"token": "STRN", "pool_per_round": "1,000,000 STRN"}},
+            "en",
+            price_quote=q_strn,
+            now_utc=now,
+            show_price_unavailable=True,
+        )
+        assert "1,000,000 STRN ≈ $100,000.00" in at_pool_only
+
+        ap_txt = render_event_detail(
+            {**base_ev, "event_type": "alpha_points"},
+            {"title": "STRN Airdrop", "extra_json": {"token": "STRN", "threshold": 240, "cost_points": 15, "allocation": "200 STRN"}},
+            "bn",
+            price_quote=q_strn,
+            now_utc=now,
+            show_price_unavailable=True,
+        )
+        assert "200 STRN ≈ $20" in ap_txt
+
+        defi_txt = render_event_detail(
+            {**base_ev, "event_type": "defi"},
+            {"title": "Plume Vault", "extra_json": {"protocol": "Plume", "deposit_token": "USDC", "min_deposit": "100 USDC", "lock_period": "7d"}},
+            "en",
+            price_quote=q_strn,
+            now_utc=now,
+            show_price_unavailable=True,
+        )
+        assert "1,000,000 STRN ≈ $100,000.00" in defi_txt
+
+        usdt_ev = {**base_ev, "event_type": "defi", "prize_pool_text": "50,000 USDT", "prize_pool_amount": Decimal("50000"), "prize_token": "USDT"}
+        usdt_txt = render_event_detail(
+            usdt_ev,
+            {"title": "USDT Vault", "extra_json": {"protocol": "Vault", "deposit_token": "USDT"}},
+            "en",
+            price_quote=None,
+            now_utc=now,
+            show_price_unavailable=True,
+        )
+        assert "50,000 USDT" in usdt_txt and "unavailable" not in usdt_txt and "USDT ≈ $" not in usdt_txt
+
+        ps_down = TokenPriceService(http_client=_OfflineBinanceStub2(), public_http_client=cl, coingecko_http_client=cl)
+        calls_count["fail_all"] = True
+        with caplog.at_level("WARNING"):
+            q_miss = await ps_down.resolve_reward_quote("STRN", surface="lb_notif", timeout_seconds=0.8, now_utc=now)
+        assert q_miss is None
+        assert any("Reward USDT valuation unavailable" in rec.message and "STRN" in rec.message for rec in caplog.records)
+
+        calc_ctx = SpotCalculatorContext(
+            token="STRN",
+            proportional_pool=Decimal("100000"),
+            after_1000_total_volume=Decimal("50000"),
+            rate_per_1000=Decimal("2000"),
+            cap_per_user=Decimal("500"),
+            min_volume_usd=Decimal("500"),
+            after_1000_count=100,
+            leaderboard_updated_at=now,
+            is_ended=False,
+        )
+        calc_res = SpotCalculationResult(
+            user_volume_usd=Decimal("1000"),
+            uncapped_token=Decimal("2000"),
+            capped_token=Decimal("500"),
+            actual_token=Decimal("500"),
+            cap_volume_usd=Decimal("250"),
+            is_below_min=False,
+            is_cap_hit=True,
+            more_for_min_usd=Decimal("0"),
+            more_for_cap_usd=None,
+        )
+        calc_bn_down = render_spot_calculator_result(base_ev, {"title": "Spot S1"}, calc_ctx, calc_res, "bn", price_quote=None, show_price_unavailable=True)
+        calc_en_down = render_spot_calculator_result(base_ev, {"title": "Spot S1"}, calc_ctx, calc_res, "en", price_quote=None, show_price_unavailable=True)
+        assert "💱 STRN-এর দাম এখন পাওয়া যাচ্ছে না" in calc_bn_down
+        assert "💱 STRN price unavailable right now" in calc_en_down
+
+        calls_count["fail_all"] = False
+        ps_down._all_failed_until.pop("STRN", None)
+        q_recovered = await ps_down.resolve_reward_quote("STRN", surface="lb_notif_retry", now_utc=now + timedelta(seconds=15))
+        assert q_recovered is not None and q_recovered.price_usdt == Decimal("0.10")
+
+        db = InMemoryDatabase()
+        bot = FakeBot()
+        await db.upsert_user(OWNER_ID, "owner")
+        await db.set_user_language(OWNER_ID, "en")
+        await db.ensure_owner(OWNER_ID)
+        from bot.services.market_data import MarketDataService
+
+        md = MarketDataService(db=db, price_service=ps)
+        ctx = FakeContext(bot, {"db": db, "market_data": md, "price_service": ps, "owner_id": OWNER_ID})
+        u_own = FakeUpdate(OWNER_ID, text="🩺 Source Health")
+        await tad.show_admin_source_health(u_own, ctx)
+        sh_txt = u_own.effective_message.replies[-1]["text"]
+        assert "Token Price Sources (secret-free):" in sh_txt
+        assert "Latest Winning Source: <b>MEXC Spot</b>" in sh_txt
+        assert "Gate.io Spot" in sh_txt and "DexScreener" in sh_txt
