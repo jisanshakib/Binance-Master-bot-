@@ -8,7 +8,7 @@ import math
 import re
 import time
 import uuid
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -61,6 +61,8 @@ DEFAULT_RECEIPT_RETRY_DELAYS: tuple[float, ...] = (1.5, 2.0)
 VERIFY_RATE_LIMIT_MAX = 5
 VERIFY_RATE_LIMIT_WINDOW_SECONDS = 60.0
 CACHE_TTL_SECONDS = 25.0
+SUB_AUTH_CACHE_TTL_SECONDS = 5.0
+MAX_SUB_CACHE_ENTRIES = 5000
 
 ETH_ADDR_RE = re.compile(r"^0x[a-fA-F0-9]{40}$")
 TX_HASH_RE = re.compile(r"^0x[a-fA-F0-9]{64}$")
@@ -976,7 +978,7 @@ class SubscriptionService:
         self.cache = cache
         self._cache_ttl = max(1.0, float(cache_ttl_seconds))
         self._broadcast_rate_per_second = max(1, min(int(broadcast_rate_per_second), 28))
-        self._sub_cache: dict[int, tuple[float, dict[str, Any] | None]] = {}
+        self._sub_cache: OrderedDict[int, tuple[float, dict[str, Any] | None]] = OrderedDict()
         self._flags_cache: tuple[float, dict[str, bool]] | None = None
         self._settings_cache: tuple[float, dict[str, Any]] | None = None
         self._cache_epoch: int = 1
@@ -1002,16 +1004,22 @@ class SubscriptionService:
     def invalidate_flags(self) -> None:
         self._flags_cache = None
         self._cache_epoch += 1
+        if self.cache is not None and hasattr(self.cache, "invalidate_menus"):
+            self.cache.invalidate_menus()
 
     def invalidate_settings(self) -> None:
         self._settings_cache = None
         self._cache_epoch += 1
+        if self.cache is not None and hasattr(self.cache, "invalidate_menus"):
+            self.cache.invalidate_menus()
 
     def invalidate_all(self) -> None:
         self._sub_cache.clear()
         self._flags_cache = None
         self._settings_cache = None
         self._cache_epoch += 1
+        if self.cache is not None and hasattr(self.cache, "invalidate_menus"):
+            self.cache.invalidate_menus()
 
     async def get_settings(self, *, bypass_cache: bool = False) -> dict[str, Any]:
         now = time.monotonic()
@@ -1064,12 +1072,17 @@ class SubscriptionService:
     ) -> dict[str, Any] | None:
         uid = int(user_id)
         now = time.monotonic()
+        eff_sub_ttl = min(self._cache_ttl, SUB_AUTH_CACHE_TTL_SECONDS)
         if not bypass_cache and uid in self._sub_cache:
             ts, cached = self._sub_cache[uid]
-            if now - ts < self._cache_ttl:
+            if now - ts < eff_sub_ttl:
+                self._sub_cache.move_to_end(uid)
                 return dict(cached) if cached is not None else None
         row = await self.db.get_subscription(uid) if hasattr(self.db, "get_subscription") else None
         self._sub_cache[uid] = (now, dict(row) if row is not None else None)
+        self._sub_cache.move_to_end(uid)
+        while len(self._sub_cache) > MAX_SUB_CACHE_ENTRIES:
+            self._sub_cache.popitem(last=False)
         return dict(row) if row is not None else None
 
     async def is_user_premium(

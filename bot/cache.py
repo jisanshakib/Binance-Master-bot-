@@ -43,6 +43,11 @@ TTL_EVENT_DETAIL = 45.0      # Rendered event detail (BN & EN separate); invalid
 TTL_USER_PREFS = 300.0       # User language + notifications_on (5 min); updated immediately on change
 TTL_LEADERBOARD = 60.0       # Latest leaderboard snapshot per event; invalidated immediately on change
 TTL_ONCHAIN_STATS = 45.0     # Latest on-chain participant count per vault; invalidated on new scan
+TTL_ALERT_SETTINGS = 120.0   # Per-user alert master switches; invalidated on toggle
+TTL_USER_ALERTS = 120.0      # Per-user alerts list (price/whale/spike); invalidated on any mutation/fire
+TTL_CURATED_DETAILS = 120.0  # Curated details list/detail (30s negative empty state); invalidated on admin edit
+TTL_MENU_LAYOUTS = 300.0     # Role+lang menu keyboard layouts; invalidated on category/feature flip
+TTL_ADMIN_STATS = 10.0       # Brief admin overview counts cache (error logs & audit never cached)
 
 # NOTE: Admin/Owner authorization is intentionally NOT cached here — always verified live from DB.
 
@@ -137,6 +142,11 @@ class BotCache:
         self.onchain = _NamespaceCache(ttl_onchain, max_size=256)
         self.sessions = _NamespaceCache(120.0, max_size=5000)
         self.calc_home_lists = _NamespaceCache(ttl_event_list, max_size=32)
+        self.user_alert_settings = _NamespaceCache(TTL_ALERT_SETTINGS, max_size=5000)
+        self.user_alerts = _NamespaceCache(TTL_USER_ALERTS, max_size=5000)
+        self.curated_details = _NamespaceCache(TTL_CURATED_DETAILS, max_size=256)
+        self.menu_layouts = _NamespaceCache(TTL_MENU_LAYOUTS, max_size=64)
+        self.admin_stats = _NamespaceCache(TTL_ADMIN_STATS, max_size=16)
 
     # ---- Category & Subcategory helpers ----
     def get_categories(self) -> tuple[bool, list[dict[str, Any]] | None]:
@@ -156,12 +166,14 @@ class BotCache:
         self.subcategories.clear()
 
     def invalidate_category_visibility(self) -> None:
-        """Immediately evict categories + all public-facing lists/details/calculator caches on toggle."""
+        """Immediately evict categories + all public-facing lists/details/menus/calculator caches on toggle."""
         self.categories.clear()
         self.subcategories.clear()
         self.event_lists.clear()
         self.event_details.clear()
         self.calc_home_lists.clear()
+        self.menu_layouts.clear()
+        self.admin_stats.clear()
 
     # ---- Event list & rendered detail (strictly separate keys for BN and EN) ----
     def get_event_list(self, subcategory_id: int, lang: str) -> tuple[bool, Any]:
@@ -190,6 +202,7 @@ class BotCache:
         self.leaderboards.delete(ev_str)
         self.onchain.delete(ev_str)
         self.calc_home_lists.clear()
+        self.admin_stats.clear()
         if subcategory_id is not None:
             self.event_lists.delete((int(subcategory_id), "en"))
             self.event_lists.delete((int(subcategory_id), "bn"))
@@ -230,6 +243,50 @@ class BotCache:
     def invalidate_session(self, user_id: int) -> None:
         self.sessions.delete(int(user_id))
 
+    # ---- Alerts & Settings per-user caches (strictly keyed by user_id) ----
+    def get_user_alert_settings(self, user_id: int) -> tuple[bool, dict[str, Any] | None]:
+        return self.user_alert_settings.get(int(user_id))
+
+    def set_user_alert_settings(self, user_id: int, row: dict[str, Any]) -> None:
+        self.user_alert_settings.set(int(user_id), row)
+
+    def invalidate_alert_settings(self, user_id: int) -> None:
+        self.user_alert_settings.delete(int(user_id))
+
+    def get_user_alerts(self, kind: str, user_id: int) -> tuple[bool, list[dict[str, Any]] | None]:
+        return self.user_alerts.get((str(kind), int(user_id)))
+
+    def set_user_alerts(self, kind: str, user_id: int, rows: list[dict[str, Any]]) -> None:
+        self.user_alerts.set((str(kind), int(user_id)), rows)
+
+    def invalidate_user_alerts(self, user_id: int) -> None:
+        uid = int(user_id)
+        for k in ("price", "whale", "spike", "unlock"):
+            self.user_alerts.delete((k, uid))
+
+    # ---- Curated Details & Role-Separated Menus ----
+    def get_curated_list(self, kind: str, registry_id: str | None = None, symbol: str | None = None) -> tuple[bool, list[dict[str, Any]] | None]:
+        return self.curated_details.get((str(kind), str(registry_id or ""), str(symbol or "").upper()))
+
+    def set_curated_list(
+        self, kind: str, items: list[dict[str, Any]], *, registry_id: str | None = None, symbol: str | None = None
+    ) -> None:
+        # Negative cache empty states briefly (30s) so newly published entries appear fast
+        ttl = TTL_CURATED_DETAILS if items else 30.0
+        self.curated_details.set((str(kind), str(registry_id or ""), str(symbol or "").upper()), items, ttl=ttl)
+
+    def invalidate_curated(self) -> None:
+        self.curated_details.clear()
+
+    def get_menu_layout(self, scope: str, role: str, lang: str) -> tuple[bool, Any]:
+        return self.menu_layouts.get((str(scope), str(role), str(lang)))
+
+    def set_menu_layout(self, scope: str, role: str, lang: str, payload: Any) -> None:
+        self.menu_layouts.set((str(scope), str(role), str(lang)), payload)
+
+    def invalidate_menus(self) -> None:
+        self.menu_layouts.clear()
+
     def stats(self) -> dict[str, dict[str, int]]:
         return {
             name: {
@@ -247,5 +304,10 @@ class BotCache:
                 ("onchain", self.onchain),
                 ("sessions", self.sessions),
                 ("calc_home_lists", self.calc_home_lists),
+                ("user_alert_settings", self.user_alert_settings),
+                ("user_alerts", self.user_alerts),
+                ("curated_details", self.curated_details),
+                ("menu_layouts", self.menu_layouts),
+                ("admin_stats", self.admin_stats),
             )
         }

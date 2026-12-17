@@ -8,15 +8,18 @@ import random
 import re
 import signal
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from html import escape as _html_escape
 from typing import Any, Callable, Iterable
 
 import httpx
 from apscheduler.events import EVENT_JOB_MAX_INSTANCES, EVENT_JOB_MISSED
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from telegram import Update
+from telegram.constants import ParseMode
 from telegram.error import InvalidToken, NetworkError, RetryAfter, TelegramError, TimedOut
 from telegram.ext import Application, ApplicationBuilder
+from telegram.request import HTTPXRequest
 
 from bot.cache import BotCache
 from bot.checkers.announcements import AnnouncementChecker
@@ -31,6 +34,13 @@ from bot.config import (
     TELEGRAM_BOOTSTRAP_BACKOFF_JITTER_RATIO,
     TELEGRAM_BOOTSTRAP_BACKOFF_STEPS,
     TELEGRAM_BOOTSTRAP_PROLONGED_FAILURE_SECONDS,
+    TELEGRAM_CONNECTION_POOL_SIZE,
+    TELEGRAM_CONNECT_TIMEOUT,
+    TELEGRAM_GET_UPDATES_POOL_SIZE,
+    TELEGRAM_GET_UPDATES_READ_TIMEOUT,
+    TELEGRAM_POOL_TIMEOUT,
+    TELEGRAM_READ_TIMEOUT,
+    TELEGRAM_WRITE_TIMEOUT,
     configure_logging,
     load_settings,
 )
@@ -42,7 +52,7 @@ from bot.handlers.settings import register_settings_handlers
 from bot.handlers.start import register_fallback_handler, register_start_handlers
 from bot.health import HealthServer, HealthState, get_health_port
 from bot.i18n import normalize_lang, t
-from bot.perf import GLOBAL_PERF
+from bot.perf import GLOBAL_LAG_WATCHDOG, GLOBAL_PERF, bind_job_counters, reset_job_counters
 from bot.security import RateLimiter
 from bot.services.error_log import ErrorLogService
 from bot.services.events import EventService
@@ -155,8 +165,9 @@ async def handle_global_error(update: object, context: Any) -> None:
     comp = "db" if "psycopg" in type(err).__module__.lower() else "telegram"
     sev = "CRITICAL" if comp == "db" else "ERROR"
 
+    log_entry: dict[str, Any] | None = None
     if error_log is not None:
-        await error_log.log(
+        log_entry = await error_log.log(
             severity=sev,
             component=comp,
             error_type=err_type,
@@ -167,8 +178,10 @@ async def handle_global_error(update: object, context: Any) -> None:
     else:
         logger.exception("Unhandled Telegram update error: %s", err)
 
+    log_id = (log_entry or {}).get("log_id") if isinstance(log_entry, dict) else None
+
     # Show the affected user ONLY a generic friendly message in their language (no stack trace!)
-    if isinstance(update, Update) and update.effective_user is not None:
+    if (isinstance(update, Update) or (hasattr(update, "effective_user") and hasattr(update, "effective_message"))) and update.effective_user is not None:
         lang = "en"
         try:
             bot_data = context.bot_data if hasattr(context, "bot_data") and isinstance(context.bot_data, dict) else {}
@@ -190,7 +203,19 @@ async def handle_global_error(update: object, context: Any) -> None:
         try:
             friendly = t(lang, "generic_user_error")
             if update.effective_message is not None:
-                await update.effective_message.reply_text(friendly)
+                if log_id:
+                    safe_lid = _html_escape(str(log_id))
+                    lid_line = (
+                        f"\n🆔 লগ আইডি: <code>{safe_lid}</code>"
+                        if lang == "bn"
+                        else f"\n🆔 Log ID: <code>{safe_lid}</code>"
+                    )
+                    await update.effective_message.reply_text(
+                        f"{_html_escape(friendly)}{lid_line}",
+                        parse_mode=ParseMode.HTML,
+                    )
+                else:
+                    await update.effective_message.reply_text(friendly)
         except Exception as send_exc:  # noqa: BLE001
             logger.debug("Global error handler failed sending friendly reply: %s", type(send_exc).__name__)
 
@@ -234,41 +259,138 @@ def build_application(
     # Separate semaphore for slow Gemini backfill jobs so announcements are never starved
     gemini_sem = asyncio.Semaphore(1)
 
-    async def _bounded(coro_fn: Any, *, job_id: str = "checker", job_name: str = "Background Checker") -> Any:
-        t0 = GLOBAL_PERF.start_job(job_id, job_name)
+    def _extract_job_telemetry(res: Any, job_counters: dict[str, Any]) -> tuple[int, int, int, int, str]:
+        items = int(job_counters.get("items", 0) or 0)
+        db_q = int(job_counters.get("db_queries", 0) or 0)
+        up_c = int(job_counters.get("upstream_calls", 0) or 0)
+        deliv = int(job_counters.get("deliveries", 0) or 0)
         outcome = "ok"
+        if isinstance(res, int):
+            items = max(items, res)
+        elif isinstance(res, list):
+            items = max(items, len(res))
+        elif isinstance(res, dict):
+            for k in ("items", "probed", "checked", "tokens_polled", "translated", "generated"):
+                if isinstance(res.get(k), int):
+                    items = max(items, int(res[k]))
+            if isinstance(res.get("fired"), int):
+                deliv = max(deliv, int(res["fired"]))
+            if isinstance(res.get("outcome"), str) and res["outcome"]:
+                outcome = str(res["outcome"])
+            elif res.get("yielded_budget"):
+                outcome = "yielded_budget"
+        elif res is not None and hasattr(res, "data") and isinstance(getattr(res, "data"), list):
+            items = max(items, len(res.data))
+        return items, db_q, up_c, deliv, outcome
+
+    async def _bounded(coro_fn: Any, *, job_id: str = "checker", job_name: str = "Background Checker") -> Any:
+        t_sem0 = time.monotonic()
+        token_jc, jc = bind_job_counters()
+        outcome = "ok"
+        sem_wait_ms = 0.0
+        res: Any = None
+        t0: float | None = None
+        wait_reason: str | None = None
+        stage_timings: dict[str, float] = {}
         try:
             async with checker_sem:
-                return await coro_fn()
+                sem_wait_ms = max(0.0, (time.monotonic() - t_sem0) * 1000.0)
+                if sem_wait_ms > 50.0:
+                    wait_reason = "semaphore"
+                    stage_timings["sem_wait"] = round(sem_wait_ms, 1)
+                t0 = GLOBAL_PERF.start_job(job_id, job_name)
+                res = await coro_fn()
+                return res
         except Exception as exc:
             outcome = f"err:{type(exc).__name__}"
+            logger.exception("Background job %s failed (%s): %s", job_id, type(exc).__name__, exc)
             raise
         finally:
-            GLOBAL_PERF.finish_job(job_id, job_name, t0, outcome=outcome)
+            if t0 is None:
+                t0 = t_sem0
+            items, db_q, up_c, deliv, res_out = _extract_job_telemetry(res, jc)
+            final_outcome = res_out if outcome == "ok" else outcome
+            GLOBAL_PERF.finish_job(
+                job_id,
+                job_name,
+                t0,
+                outcome=final_outcome,
+                items=items,
+                db_queries=db_q,
+                upstream_calls=up_c,
+                deliveries=deliv,
+                wait_reason=wait_reason or ("zero_work" if items == 0 and (time.monotonic() - t0) > 1.5 else None),
+                stage_timings=stage_timings or None,
+            )
+            reset_job_counters(token_jc)
 
     async def _bounded_gemini(coro_fn: Any, *, job_id: str = "gemini", job_name: str = "Gemini Backfill") -> Any:
-        t0 = GLOBAL_PERF.start_job(job_id, job_name)
+        t_sem0 = time.monotonic()
+        token_jc, jc = bind_job_counters()
         outcome = "ok"
+        res: Any = None
+        t0: float | None = None
+        wait_reason: str | None = None
+        stage_timings: dict[str, float] = {}
         try:
             async with gemini_sem:
-                return await coro_fn()
+                sem_wait_ms = max(0.0, (time.monotonic() - t_sem0) * 1000.0)
+                if sem_wait_ms > 50.0:
+                    wait_reason = "semaphore"
+                    stage_timings["sem_wait"] = round(sem_wait_ms, 1)
+                t0 = GLOBAL_PERF.start_job(job_id, job_name)
+                res = await coro_fn()
+                return res
         except Exception as exc:
             outcome = f"err:{type(exc).__name__}"
+            logger.exception("Gemini job %s failed (%s): %s", job_id, type(exc).__name__, exc)
             raise
         finally:
-            GLOBAL_PERF.finish_job(job_id, job_name, t0, outcome=outcome)
+            if t0 is None:
+                t0 = t_sem0
+            items, db_q, up_c, deliv, res_out = _extract_job_telemetry(res, jc)
+            final_outcome = res_out if outcome == "ok" else outcome
+            GLOBAL_PERF.finish_job(
+                job_id,
+                job_name,
+                t0,
+                outcome=final_outcome,
+                items=items,
+                db_queries=db_q,
+                upstream_calls=up_c,
+                deliveries=deliv,
+                wait_reason=wait_reason,
+                stage_timings=stage_timings or None,
+            )
+            reset_job_counters(token_jc)
 
     def _run_perf_job(job_id: str, job_name: str, coro_fn: Any) -> Any:
         async def _runner() -> Any:
             t0 = GLOBAL_PERF.start_job(job_id, job_name)
+            token_jc, jc = bind_job_counters()
             outcome = "ok"
+            res: Any = None
             try:
-                return await coro_fn()
+                res = await coro_fn()
+                return res
             except Exception as exc:
                 outcome = f"err:{type(exc).__name__}"
+                logger.exception("Scheduled job %s failed (%s): %s", job_id, type(exc).__name__, exc)
                 raise
             finally:
-                GLOBAL_PERF.finish_job(job_id, job_name, t0, outcome=outcome)
+                items, db_q, up_c, deliv, res_out = _extract_job_telemetry(res, jc)
+                final_outcome = res_out if outcome == "ok" else outcome
+                GLOBAL_PERF.finish_job(
+                    job_id,
+                    job_name,
+                    t0,
+                    outcome=final_outcome,
+                    items=items,
+                    db_queries=db_q,
+                    upstream_calls=up_c,
+                    deliveries=deliv,
+                )
+                reset_job_counters(token_jc)
 
         _runner.__name__ = job_id
         _runner.__qualname__ = f"bme.job.{job_id}"
@@ -444,6 +566,7 @@ def build_application(
             error_log=error_log,
             price_service=price_service,
             probe_interval_seconds=settings.leaderboard_probe_seconds,
+            stagger_max_seconds=4,
         )
         onchain_checker = OnChainChecker(
             rpc_pool, db, cache=cache, error_log=error_log, notifier=notifier
@@ -521,20 +644,25 @@ def build_application(
 
         async def log_heartbeat() -> None:
             last_check = await db.get_last_check_time()
+            lag = GLOBAL_LAG_WATCHDOG.stats()
             logger.info(
-                "heartbeat ok, last check at %s | cache=%s",
+                "heartbeat ok, last check at %s | loop_lag_max=%.1fms stalls=%d | cache=%s",
                 format_utc_dhaka(last_check) if last_check else "none yet",
+                lag["loop_lag_max_ms"],
+                lag["stall_count_gt_200ms"],
                 cache.stats(),
             )
 
-        # Schedule background polling jobs for live-verified sources only (§1B, §9)
-        # Staggered jitter prevents simultaneous 5-minute thundering-herd DB/network spikes
+        # Schedule background polling jobs with staggered next_run_time offsets so jobs
+        # NEVER fire in one synchronous burst at second 0 (§1B, §9, v2.1.5).
+        boot_dt = datetime.now(timezone.utc)
         scheduler.add_job(
             _bounded,
             "interval",
             args=[ann_checker.run_once],
             kwargs={"job_id": "announcements", "job_name": "Binance Announcements"},
             seconds=settings.announcement_poll_seconds,
+            next_run_time=boot_dt + timedelta(seconds=22),
             jitter=5,
             id="announcements",
             name="Binance Announcements",
@@ -547,6 +675,7 @@ def build_application(
             args=[booster_checker.run_once],
             kwargs={"job_id": "booster_live", "job_name": "Booster Live Poll"},
             seconds=DEFAULT_BOOSTER_POLL_SECONDS,
+            next_run_time=boot_dt + timedelta(seconds=70),
             jitter=15,
             id="booster_live",
             name="Booster Live Poll",
@@ -559,6 +688,7 @@ def build_application(
             _run_perf_job("leaderboard_probe", "Leaderboard 5m Probe", lb_checker.run_probe_cycle),
             "interval",
             seconds=settings.leaderboard_probe_seconds,
+            next_run_time=boot_dt + timedelta(seconds=45),
             id="leaderboard_probe",
             name="Leaderboard 5m Probe",
             max_instances=1,
@@ -578,6 +708,7 @@ def build_application(
             _run_perf_job("price_refresh", "Spot Price Cache Refresh", lb_checker.refresh_active_token_prices),
             "interval",
             seconds=240,
+            next_run_time=boot_dt + timedelta(seconds=95),
             jitter=10,
             id="price_refresh",
             name="Spot Price Cache Refresh",
@@ -593,6 +724,7 @@ def build_application(
             ),
             "interval",
             seconds=55,
+            next_run_time=boot_dt + timedelta(seconds=38),
             jitter=4,
             id="alpha_market_prewarm",
             name="Alpha Market L1 Prewarm",
@@ -608,6 +740,7 @@ def build_application(
             ),
             "interval",
             minutes=60,
+            next_run_time=boot_dt + timedelta(seconds=210),
             jitter=30,
             id="world_catalog_refresh",
             name="World Token Registry Refresh",
@@ -620,6 +753,7 @@ def build_application(
             args=[onchain_checker.run_once],
             kwargs={"job_id": "onchain", "job_name": "DeFi On-Chain Scanner"},
             seconds=settings.defi_onchain_poll_seconds,
+            next_run_time=boot_dt + timedelta(seconds=120),
             jitter=30,
             id="onchain",
             name="DeFi On-Chain Scanner",
@@ -630,6 +764,7 @@ def build_application(
             _run_perf_job("lifecycle", "Event Lifecycle Notifications", notifier.process_lifecycle_notifications),
             "interval",
             seconds=60,
+            next_run_time=boot_dt + timedelta(seconds=30),
             id="lifecycle",
             name="Event Lifecycle Notifications",
             max_instances=1,
@@ -637,32 +772,94 @@ def build_application(
         )
         async def _run_price_spike_unlock_alerts() -> None:
             t0 = GLOBAL_PERF.start_job("alerts_price_spike_unlock", "Alerts Price/Spike/Unlock")
+            token_jc, jc = bind_job_counters()
             outcome = "ok"
+            total_items = 0
+            total_fired = 0
             try:
-                await alerts_engine.check_price_alerts()
-                await alerts_engine.check_spike_alerts()
-                await alerts_engine.check_unlock_reminders()
+                r1 = await alerts_engine.check_price_alerts()
+                r2 = await alerts_engine.check_spike_alerts()
+                r3 = await alerts_engine.check_unlock_reminders()
+                for r in (r1, r2, r3):
+                    if isinstance(r, dict):
+                        total_items += int(r.get("checked", 0) or 0)
+                        total_fired += int(r.get("fired", 0) or 0)
+                        if r.get("outcome") == "yielded_budget" or r.get("yielded_budget"):
+                            outcome = "yielded_budget"
             except Exception as exc:  # noqa: BLE001
                 outcome = f"err:{type(exc).__name__}"
-                logger.warning("Alerts engine 60s cycle failed: %s", type(exc).__name__)
+                logger.exception("Alerts engine 60s cycle failed (%s): %s", type(exc).__name__, exc)
+                if error_log is not None:
+                    try:
+                        await error_log.log(
+                            severity="ERROR",
+                            component="main",
+                            error_type=type(exc).__name__,
+                            message=f"Alerts 60s cycle failed: {exc}",
+                            exc=exc,
+                            bot_action="logged error and continued scheduler",
+                        )
+                    except Exception:
+                        pass
             finally:
-                GLOBAL_PERF.finish_job("alerts_price_spike_unlock", "Alerts Price/Spike/Unlock", t0, outcome=outcome)
+                GLOBAL_PERF.finish_job(
+                    "alerts_price_spike_unlock",
+                    "Alerts Price/Spike/Unlock",
+                    t0,
+                    outcome=outcome,
+                    items=max(total_items, int(jc.get("items", 0) or 0)),
+                    db_queries=int(jc.get("db_queries", 0) or 0),
+                    upstream_calls=int(jc.get("upstream_calls", 0) or 0),
+                    deliveries=max(total_fired, int(jc.get("deliveries", 0) or 0)),
+                )
+                reset_job_counters(token_jc)
 
         async def _run_whale_alerts() -> None:
             t0 = GLOBAL_PERF.start_job("alerts_whale", "Alerts Whale Poll")
+            token_jc, jc = bind_job_counters()
             outcome = "ok"
+            res_w: dict[str, Any] = {}
             try:
-                await alerts_engine.check_whale_alerts()
+                res_w = await alerts_engine.check_whale_alerts() or {}
+                if res_w.get("outcome"):
+                    outcome = str(res_w["outcome"])
             except Exception as exc:  # noqa: BLE001
                 outcome = f"err:{type(exc).__name__}"
-                logger.warning("Whale alerts cycle failed: %s", type(exc).__name__)
+                logger.exception(
+                    "Whale alerts cycle failed (stage=%s): %s",
+                    getattr(alerts_engine, "last_whale_stage", "unknown"),
+                    exc,
+                )
+                if error_log is not None:
+                    try:
+                        await error_log.log(
+                            severity="ERROR",
+                            component="main",
+                            error_type=type(exc).__name__,
+                            message=f"Whale alerts cycle failed (stage={getattr(alerts_engine, 'last_whale_stage', 'unknown')}): {exc}",
+                            exc=exc,
+                            bot_action="kept worker running, recorded whale failure telemetry",
+                        )
+                    except Exception:
+                        pass
             finally:
-                GLOBAL_PERF.finish_job("alerts_whale", "Alerts Whale Poll", t0, outcome=outcome)
+                GLOBAL_PERF.finish_job(
+                    "alerts_whale",
+                    "Alerts Whale Poll",
+                    t0,
+                    outcome=outcome,
+                    items=max(int(res_w.get("tokens_polled", 0) or 0), int(jc.get("items", 0) or 0)),
+                    db_queries=int(jc.get("db_queries", 0) or 0),
+                    upstream_calls=int(jc.get("upstream_calls", 0) or 0),
+                    deliveries=max(int(res_w.get("fired", 0) or 0), int(jc.get("deliveries", 0) or 0)),
+                )
+                reset_job_counters(token_jc)
 
         scheduler.add_job(
             _run_price_spike_unlock_alerts,
             "interval",
             seconds=settings.alerts_poll_seconds,
+            next_run_time=boot_dt + timedelta(seconds=15),
             jitter=5,
             id="alerts_price_spike_unlock",
             name="Alerts Price/Spike/Unlock",
@@ -673,6 +870,7 @@ def build_application(
             _run_whale_alerts,
             "interval",
             seconds=settings.whale_poll_seconds,
+            next_run_time=boot_dt + timedelta(seconds=5),
             jitter=3,
             id="alerts_whale",
             name="Alerts Whale Poll",
@@ -748,6 +946,7 @@ def build_application(
             args=[explanation_service.process_pending_and_backfill],
             kwargs={"job_id": "join_guide_backfill", "job_name": "Gemini Join Guide Backfill"},
             seconds=300,
+            next_run_time=boot_dt + timedelta(seconds=140),
             jitter=20,
             id="join_guide_backfill",
             name="Gemini Join Guide Backfill",
@@ -760,6 +959,7 @@ def build_application(
             args=[translation_service.process_pending_and_backfill],
             kwargs={"job_id": "bn_translation_backfill", "job_name": "Gemini BN Translation Backfill"},
             seconds=300,
+            next_run_time=boot_dt + timedelta(seconds=170),
             jitter=25,
             id="bn_translation_backfill",
             name="Gemini BN Translation Backfill",
@@ -774,6 +974,7 @@ def build_application(
             ),
             "interval",
             hours=1,
+            next_run_time=boot_dt + timedelta(seconds=240),
             jitter=60,
             id="subscription_lifecycle",
             name="Subscription Expiry & Reminders",
@@ -792,6 +993,7 @@ def build_application(
         )
         scheduler.start()
         leaderboard_scheduler.start()
+        GLOBAL_LAG_WATCHDOG.start()
 
         async def _staggered_startup(delay_seconds: float, fn: Any, *, gemini_job: bool = False) -> None:
             if delay_seconds > 0:
@@ -806,9 +1008,15 @@ def build_application(
                 await asyncio.sleep(delay_seconds)
             await lb_checker.run_startup_catchup_probe()
 
-        # Warm Alpha Market + Universal Registry L1/L2 cache + token prices immediately on boot (non-blocking)
+        # Warm Alpha Market + Universal Registry L1/L2 cache + token prices + menu locks immediately on boot
         async def _warmup_and_migrate() -> None:
             await market_data.warmup()
+            try:
+                await subscription_service.get_global_flags()
+                if hasattr(db, "list_categories"):
+                    await db.list_categories()
+            except Exception as w_exc:  # noqa: BLE001
+                logger.debug("Hot menu warmup note: %s", type(w_exc).__name__)
             if market_data._registry_snapshot is not None and hasattr(db, "migrate_legacy_alert_identities"):
                 try:
                     await db.migrate_legacy_alert_identities(market_data._registry_snapshot)
@@ -924,6 +1132,7 @@ def build_application(
                 )
             except asyncio.TimeoutError:
                 logger.warning("Timed out waiting for %d cancelled startup task(s)", len(pending_tasks))
+        GLOBAL_LAG_WATCHDOG.stop()
         if leaderboard_scheduler.running:
             leaderboard_scheduler.shutdown(wait=False)
         if scheduler.running:
@@ -969,10 +1178,26 @@ def build_application(
             except Exception:  # noqa: BLE001
                 pass
 
-    # Pure PTB default HTTPXRequest for both bot API and get_updates + bounded concurrent updates
+    # Explicit HTTPXRequest timeouts & pool sizes (v2.1.5): absorb transient API latency without stalling updates
+    api_request = HTTPXRequest(
+        connection_pool_size=TELEGRAM_CONNECTION_POOL_SIZE,
+        connect_timeout=TELEGRAM_CONNECT_TIMEOUT,
+        read_timeout=TELEGRAM_READ_TIMEOUT,
+        write_timeout=TELEGRAM_WRITE_TIMEOUT,
+        pool_timeout=TELEGRAM_POOL_TIMEOUT,
+    )
+    get_updates_request = HTTPXRequest(
+        connection_pool_size=TELEGRAM_GET_UPDATES_POOL_SIZE,
+        connect_timeout=TELEGRAM_CONNECT_TIMEOUT,
+        read_timeout=TELEGRAM_GET_UPDATES_READ_TIMEOUT,
+        write_timeout=TELEGRAM_WRITE_TIMEOUT,
+        pool_timeout=TELEGRAM_POOL_TIMEOUT,
+    )
     app = (
         ApplicationBuilder()
         .token(settings.bot_token)
+        .request(api_request)
+        .get_updates_request(get_updates_request)
         .concurrent_updates(32)
         .post_init(post_init)
         .post_shutdown(post_shutdown)

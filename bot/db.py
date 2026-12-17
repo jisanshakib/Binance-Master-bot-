@@ -30,7 +30,11 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
 from bot.config import EVENT_RETENTION_DAYS
-from bot.perf import GLOBAL_PERF
+from bot.formatting import ensure_utc
+from bot.perf import GLOBAL_PERF, get_current_tap, is_in_background_job
+
+INTERACTIVE_STATEMENT_TIMEOUT_MS = 8_000
+JOB_STATEMENT_TIMEOUT_MS = 12_000
 
 logger = logging.getLogger(__name__)
 
@@ -206,6 +210,7 @@ class Database:
         self._statement_timeout_ms = int(statement_timeout_ms)
         self._pool: AsyncConnectionPool | None = None
         self.missing_columns: list[str] = []
+        self.missing_tables: list[str] = []
         self.missing_error_log_components: list[str] = []
         self.schema_warnings: list[str] = []
 
@@ -224,12 +229,32 @@ class Database:
                 self.schema_warnings.append(warn)
             logger.warning(warn)
 
+    def _record_missing_table(self, table: str) -> None:
+        key = str(table).strip()
+        if key and key not in self.missing_tables:
+            self.missing_tables.append(key)
+            warn = (
+                f"Database table {key} is missing; degrading gracefully without crashing. "
+                "Re-run db/schema.sql in Supabase SQL Editor (safe, no data loss)."
+            )
+            if warn not in self.schema_warnings:
+                self.schema_warnings.append(warn)
+            logger.warning(warn)
+
     @staticmethod
     def _is_undefined_column_error(exc: Exception) -> bool:
         name = type(exc).__name__.lower()
         msg = str(exc).lower()
         return "undefinedcolumn" in name or (
             "column" in msg and "does not exist" in msg
+        )
+
+    @staticmethod
+    def _is_undefined_table_error(exc: Exception) -> bool:
+        name = type(exc).__name__.lower()
+        msg = str(exc).lower()
+        return "undefinedtable" in name or (
+            "relation" in msg and "does not exist" in msg
         )
 
     def build_connection_kwargs(self) -> dict[str, Any]:
@@ -301,12 +326,21 @@ class Database:
         return self._pool
 
     @asynccontextmanager
-    async def _tx(self) -> AsyncIterator[Any]:
+    async def _tx(self, *, timeout_ms: int | None = None) -> AsyncIterator[Any]:
         """Check out one connection and execute inside one explicit transaction.
 
-        Uses transaction-scoped `SET LOCAL statement_timeout` (strictly inside the
-        active transaction) so zero session-level state leaks across pooled backends.
+        Uses transaction-scoped `SET LOCAL statement_timeout` (8s interactive on user taps,
+        12s bounded in jobs, capped by `self._statement_timeout_ms`) so zero session-level
+        state leaks across pooled backends and no stuck query can pin a pool connection.
         """
+        eff_timeout = self._statement_timeout_ms
+        if timeout_ms is not None:
+            eff_timeout = min(eff_timeout, max(1000, int(timeout_ms)))
+        elif get_current_tap() is not None:
+            eff_timeout = min(eff_timeout, INTERACTIVE_STATEMENT_TIMEOUT_MS)
+        elif is_in_background_job():
+            eff_timeout = min(eff_timeout, JOB_STATEMENT_TIMEOUT_MS)
+
         t_wait_start = time.monotonic()
         async with self.pool.connection() as conn:
             wait_ms = max(0.0, (time.monotonic() - t_wait_start) * 1000.0)
@@ -314,7 +348,7 @@ class Database:
             try:
                 async with conn.transaction():
                     await conn.execute(
-                        f"SET LOCAL statement_timeout = {self._statement_timeout_ms}"
+                        f"SET LOCAL statement_timeout = {eff_timeout}"
                     )
                     yield mconn
             finally:
@@ -4653,18 +4687,26 @@ class Database:
         keys = sorted({str(x).strip() for x in trade_keys if str(x).strip()})
         if not keys:
             return set()
+        if "whale_seen_trade_keys" in self.missing_tables:
+            return set(keys)
         tks = [str(token_key)] * len(keys)
-        async with self._tx() as conn:
-            cur = await conn.execute(
-                """
-                INSERT INTO whale_seen_trade_keys (token_key, trade_key, seen_at)
-                SELECT t, k, now() FROM UNNEST(%s::text[], %s::text[]) AS x(t, k)
-                ON CONFLICT (token_key, trade_key) DO NOTHING
-                RETURNING trade_key
-                """,
-                (tks, keys),
-            )
-            return {str(r["trade_key"]) for r in await cur.fetchall()}
+        try:
+            async with self._tx() as conn:
+                cur = await conn.execute(
+                    """
+                    INSERT INTO whale_seen_trade_keys (token_key, trade_key, seen_at)
+                    SELECT t, k, now() FROM UNNEST(%s::text[], %s::text[]) AS x(t, k)
+                    ON CONFLICT (token_key, trade_key) DO NOTHING
+                    RETURNING trade_key
+                    """,
+                    (tks, keys),
+                )
+                return {str(r["trade_key"]) for r in await cur.fetchall()}
+        except Exception as exc:  # noqa: BLE001
+            if self._is_undefined_table_error(exc):
+                self._record_missing_table("whale_seen_trade_keys")
+                return set(keys)
+            raise
 
     async def save_market_snapshot(
         self,
@@ -4674,70 +4716,112 @@ class Database:
         item_count: int = 0,
         fetched_at: datetime | None = None,
     ) -> None:
+        if "market_snapshot_cache" in self.missing_tables:
+            return
         ts = fetched_at or datetime.now(timezone.utc)
-        async with self._tx() as conn:
-            await conn.execute(
-                """
-                INSERT INTO market_snapshot_cache (snapshot_key, payload_json, item_count, fetched_at, updated_at)
-                VALUES (%s, %s, %s, %s, now())
-                ON CONFLICT (snapshot_key) DO UPDATE SET
-                    payload_json = EXCLUDED.payload_json,
-                    item_count = EXCLUDED.item_count,
-                    fetched_at = EXCLUDED.fetched_at,
-                    updated_at = now()
-                """,
-                (str(snapshot_key), Jsonb(payload_json), int(item_count), ts),
-            )
+        try:
+            async with self._tx() as conn:
+                await conn.execute(
+                    """
+                    INSERT INTO market_snapshot_cache (snapshot_key, payload_json, item_count, fetched_at, updated_at)
+                    VALUES (%s, %s, %s, %s, now())
+                    ON CONFLICT (snapshot_key) DO UPDATE SET
+                        payload_json = EXCLUDED.payload_json,
+                        item_count = EXCLUDED.item_count,
+                        fetched_at = EXCLUDED.fetched_at,
+                        updated_at = now()
+                    """,
+                    (str(snapshot_key), Jsonb(payload_json), int(item_count), ts),
+                )
+        except Exception as exc:  # noqa: BLE001
+            if self._is_undefined_table_error(exc):
+                self._record_missing_table("market_snapshot_cache")
+                return
+            raise
 
     async def load_market_snapshot(self, snapshot_key: str) -> dict[str, Any] | None:
-        async with self._tx() as conn:
-            cur = await conn.execute(
-                "SELECT snapshot_key, payload_json, item_count, fetched_at FROM market_snapshot_cache WHERE snapshot_key = %s",
-                (str(snapshot_key),),
-            )
-            row = await cur.fetchone()
-            return dict(row) if row else None
+        if "market_snapshot_cache" in self.missing_tables:
+            return None
+        try:
+            async with self._tx() as conn:
+                cur = await conn.execute(
+                    "SELECT snapshot_key, payload_json, item_count, fetched_at FROM market_snapshot_cache WHERE snapshot_key = %s",
+                    (str(snapshot_key),),
+                )
+                row = await cur.fetchone()
+                return dict(row) if row else None
+        except Exception as exc:  # noqa: BLE001
+            if self._is_undefined_table_error(exc):
+                self._record_missing_table("market_snapshot_cache")
+                return None
+            raise
 
     async def migrate_legacy_alert_identities(self, registry_snapshot: Any) -> int:
-        """Idempotently backfill registry_id/coingecko_id/contract/alpha_id/spot_base on legacy alerts."""
+        """Idempotently backfill registry_id/coingecko_id/contract/alpha_id/spot_base via bulk UNNEST updates."""
         if registry_snapshot is None:
             return 0
         updated = 0
-        async with self._tx() as conn:
-            for tbl in ("price_alerts", "whale_alerts", "spike_alerts"):
-                cur = await conn.execute(
-                    f"SELECT id, token_id, symbol, registry_id FROM {tbl} WHERE registry_id IS NULL OR registry_id = ''"
-                )
-                rows = [dict(r) for r in await cur.fetchall()]
-                if not rows:
+        for tbl in ("price_alerts", "whale_alerts", "spike_alerts"):
+            if not self._has_column(tbl, "registry_id"):
+                continue
+            try:
+                async with self._tx() as conn:
+                    cur = await conn.execute(
+                        f"SELECT id, token_id FROM {tbl} WHERE registry_id IS NULL OR registry_id = '' LIMIT 1000"
+                    )
+                    rows = [dict(r) for r in await cur.fetchall()]
+            except Exception as exc:  # noqa: BLE001
+                if self._is_undefined_column_error(exc):
+                    self._record_missing_column(tbl, "registry_id")
                     continue
-                for r in rows:
-                    tid = str(r.get("token_id") or "").strip()
-                    tk = registry_snapshot.lookup(tid) if tid else None
-                    if tk is None:
-                        continue
+                raise
+            if not rows:
+                continue
+            ids: list[str] = []
+            rids: list[str | None] = []
+            cgids: list[str | None] = []
+            cas: list[str | None] = []
+            chids: list[str | None] = []
+            aids: list[str | None] = []
+            spots: list[str | None] = []
+            for r in rows:
+                tid = str(r.get("token_id") or "").strip()
+                tk = registry_snapshot.lookup(tid) if tid else None
+                if tk is None:
+                    continue
+                ids.append(str(r["id"]))
+                rids.append(str(tk.get("registry_id") or tid))
+                cgids.append(tk.get("coingecko_id"))
+                cas.append(tk.get("contract_address"))
+                chids.append(tk.get("chain_id"))
+                aids.append(tk.get("alpha_id"))
+                spots.append(tk.get("spot_base"))
+            if not ids:
+                continue
+            try:
+                async with self._tx() as conn:
                     await conn.execute(
                         f"""
-                        UPDATE {tbl}
-                        SET registry_id = COALESCE(NULLIF(registry_id, ''), %s),
-                            coingecko_id = COALESCE(coingecko_id, %s),
-                            contract_address = COALESCE(contract_address, %s),
-                            chain_id = COALESCE(chain_id, %s),
-                            alpha_id = COALESCE(alpha_id, %s),
-                            spot_base = COALESCE(spot_base, %s)
-                        WHERE id = %s::uuid
+                        UPDATE {tbl} AS t
+                        SET registry_id = COALESCE(NULLIF(t.registry_id, ''), v.rid),
+                            coingecko_id = COALESCE(t.coingecko_id, v.cgid),
+                            contract_address = COALESCE(t.contract_address, v.ca),
+                            chain_id = COALESCE(t.chain_id, v.chid),
+                            alpha_id = COALESCE(t.alpha_id, v.aid),
+                            spot_base = COALESCE(t.spot_base, v.sp)
+                        FROM UNNEST(
+                            %s::uuid[], %s::text[], %s::text[], %s::text[], %s::text[], %s::text[], %s::text[]
+                        ) AS v(id, rid, cgid, ca, chid, aid, sp)
+                        WHERE t.id = v.id
                         """,
-                        (
-                            str(tk.get("registry_id") or tid),
-                            tk.get("coingecko_id"),
-                            tk.get("contract_address"),
-                            tk.get("chain_id"),
-                            tk.get("alpha_id"),
-                            tk.get("spot_base"),
-                            str(r["id"]),
-                        ),
+                        (ids, rids, cgids, cas, chids, aids, spots),
                     )
-                    updated += 1
+                updated += len(ids)
+            except Exception as exc:  # noqa: BLE001
+                if self._is_undefined_column_error(exc):
+                    self._record_missing_column(tbl, "registry_id")
+                    continue
+                raise
         return updated
 
     async def get_users_map(self, user_ids: Iterable[int]) -> dict[int, dict[str, Any]]:

@@ -3294,6 +3294,13 @@ class LeaderboardChecker:
                     continue
                 probeable.append((ev, det))
 
+            try:
+                from bot.perf import record_job_items
+
+                record_job_items(len(probeable))
+            except Exception:
+                pass
+
             # Fire price refresh concurrently so price-source 418/403/429 backoff or
             # slow external APIs NEVER delay probe start or reschedule.
             price_task: asyncio.Task[None] | None = None

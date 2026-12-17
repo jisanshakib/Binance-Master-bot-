@@ -15,7 +15,7 @@ from typing import Any
 
 from telegram import ReplyKeyboardMarkup, Update
 from telegram.constants import ParseMode
-from telegram.error import BadRequest, Forbidden, TelegramError
+from telegram.error import BadRequest, Forbidden, NetworkError, TelegramError, TimedOut
 
 from bot.config import parse_bool_env
 from bot.formatting import strip_html_to_plain_text
@@ -444,6 +444,33 @@ def _is_html_entity_error(exc: Exception) -> bool:
     return any(k in err_low for k in ("parse entities", "can't parse", "entity", "html"))
 
 
+TELEGRAM_SEND_RETRY_DELAYS: tuple[float, ...] = (0.35, 0.85)
+TELEGRAM_DELETE_TIMEOUT_SECONDS = 2.0
+
+
+async def _send_with_transient_retry(coro_factory: Any, *, component: str = "telegram") -> Any:
+    """Retry transient Telegram TimedOut / NetworkError up to 2 times with bounded backoff."""
+    attempts = 1 + len(TELEGRAM_SEND_RETRY_DELAYS)
+    for idx in range(attempts):
+        try:
+            return await coro_factory()
+        except (BadRequest, Forbidden):
+            raise
+        except (TimedOut, NetworkError) as exc:
+            if idx + 1 >= attempts:
+                raise
+            delay = TELEGRAM_SEND_RETRY_DELAYS[idx]
+            logger.warning(
+                "Telegram %s during %s send (attempt %d/%d); retrying in %.2fs",
+                type(exc).__name__,
+                component,
+                idx + 1,
+                attempts,
+                delay,
+            )
+            await asyncio.sleep(delay)
+
+
 async def send_html_reply_safe(
     message: Any,
     text: str,
@@ -453,14 +480,17 @@ async def send_html_reply_safe(
     error_log: Any | None = None,
     component: str = "telegram",
 ) -> Any:
-    """Send Telegram HTML reply with preview disabled; cap <=4096 chars and fall back cleanly on entity error."""
+    """Send Telegram HTML reply with preview disabled; cap <=4096 chars, retry TimedOut, and fall back cleanly on entity error."""
     safe_text = _cap_telegram_text(text, is_html=(parse_mode == ParseMode.HTML))
     try:
-        return await message.reply_text(
-            text=safe_text,
-            parse_mode=parse_mode,
-            reply_markup=reply_markup,
-            disable_web_page_preview=True,
+        return await _send_with_transient_retry(
+            lambda: message.reply_text(
+                text=safe_text,
+                parse_mode=parse_mode,
+                reply_markup=reply_markup,
+                disable_web_page_preview=True,
+            ),
+            component=component,
         )
     except BadRequest as exc:
         if parse_mode == ParseMode.HTML and _is_html_entity_error(exc):
@@ -485,11 +515,14 @@ async def send_html_reply_safe(
                 except Exception:  # noqa: BLE001
                     logger.debug("Could not write TelegramHtmlEntityError to error_log")
             plain_text = _cap_telegram_text(strip_html_to_plain_text(safe_text), is_html=False)
-            return await message.reply_text(
-                text=plain_text,
-                parse_mode=None,
-                reply_markup=reply_markup,
-                disable_web_page_preview=True,
+            return await _send_with_transient_retry(
+                lambda: message.reply_text(
+                    text=plain_text,
+                    parse_mode=None,
+                    reply_markup=reply_markup,
+                    disable_web_page_preview=True,
+                ),
+                component=component,
             )
         raise
 
@@ -689,32 +722,41 @@ async def show_screen(
                 cached_fid = market_data.get_cached_photo_file_id(*photo_file_id_key)
                 if cached_fid:
                     try:
-                        return await update.effective_message.reply_photo(
-                            photo=cached_fid,
-                            caption=cap,
-                            parse_mode=parse_mode,
-                            reply_markup=kb_markup,
+                        return await _send_with_transient_retry(
+                            lambda: update.effective_message.reply_photo(
+                                photo=cached_fid,
+                                caption=cap,
+                                parse_mode=parse_mode,
+                                reply_markup=kb_markup,
+                            ),
+                            component="telegram",
                         )
                     except BadRequest:
                         pass
             buf = io.BytesIO(photo_bytes)
             buf.name = "chart.png"
             try:
-                sent_p = await update.effective_message.reply_photo(
-                    photo=buf,
-                    caption=cap,
-                    parse_mode=parse_mode,
-                    reply_markup=kb_markup,
+                sent_p = await _send_with_transient_retry(
+                    lambda: update.effective_message.reply_photo(
+                        photo=buf,
+                        caption=cap,
+                        parse_mode=parse_mode,
+                        reply_markup=kb_markup,
+                    ),
+                    component="telegram",
                 )
             except BadRequest:
                 plain_cap = strip_html_to_plain_text(cap)[:1024]
                 buf2 = io.BytesIO(photo_bytes)
                 buf2.name = "chart.png"
-                sent_p = await update.effective_message.reply_photo(
-                    photo=buf2,
-                    caption=plain_cap,
-                    parse_mode=None,
-                    reply_markup=kb_markup,
+                sent_p = await _send_with_transient_retry(
+                    lambda: update.effective_message.reply_photo(
+                        photo=buf2,
+                        caption=plain_cap,
+                        parse_mode=None,
+                        reply_markup=kb_markup,
+                    ),
+                    component="telegram",
                 )
             if (
                 photo_file_id_key is not None
@@ -740,9 +782,11 @@ async def show_screen(
     if not is_single_screen_enabled(context):
         kb = build_reply_keyboard(rows, one_time=one_time)
         t_send0 = time.monotonic()
-        sent_msg = await _send_reply_with_optional_photo(kb)
-        if (tm := get_current_tap()) is not None:
-            tm.send_ms += max(0.0, (time.monotonic() - t_send0) * 1000.0)
+        try:
+            sent_msg = await _send_reply_with_optional_photo(kb)
+        finally:
+            if (tm := get_current_tap()) is not None:
+                tm.send_ms += max(0.0, (time.monotonic() - t_send0) * 1000.0)
         session = await db.save_user_session(
             user_id,
             screen=screen,
@@ -764,7 +808,10 @@ async def show_screen(
     incoming_txt = (getattr(update.effective_message, "text", None) or "").strip()
     is_slash_cmd = incoming_txt.startswith("/")
 
+    t_lock0 = time.monotonic()
     async with _get_user_screen_lock(user_id):
+        if (tm := get_current_tap()) is not None:
+            tm.lock_wait_ms += max(0.0, (time.monotonic() - t_lock0) * 1000.0)
         # Optional edit-in-place path (only possible when ReplyKeyboard does not change;
         # Telegram editMessageText cannot attach or modify ReplyKeyboardMarkup).
         if prefer_edit and not photo_bytes and not is_slash_cmd and not one_time and bot is not None and hasattr(bot, "edit_message_text"):
@@ -834,9 +881,11 @@ async def show_screen(
         # Standard single-screen transition: send new screen FIRST, persist & atomically fetch previous ID, then delete old
         kb = build_reply_keyboard(rows, one_time=one_time)
         t_send0 = time.monotonic()
-        sent_msg = await _send_reply_with_optional_photo(kb)
-        if (tm := get_current_tap()) is not None:
-            tm.send_ms += max(0.0, (time.monotonic() - t_send0) * 1000.0)
+        try:
+            sent_msg = await _send_reply_with_optional_photo(kb)
+        finally:
+            if (tm := get_current_tap()) is not None:
+                tm.send_ms += max(0.0, (time.monotonic() - t_send0) * 1000.0)
         new_mid = _extract_sent_message_id(sent_msg)
         new_sent_at = now_dt if new_mid is not None else None
 
@@ -910,10 +959,13 @@ async def show_screen(
             )
         if del_coros:
             t_del0 = time.monotonic()
-            if len(del_coros) == 1:
-                await del_coros[0]
-            else:
-                await asyncio.gather(*del_coros, return_exceptions=True)
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*del_coros, return_exceptions=True),
+                    timeout=TELEGRAM_DELETE_TIMEOUT_SECONDS,
+                )
+            except (asyncio.TimeoutError, Exception):  # noqa: BLE001
+                logger.debug("Single-screen delete exceeded %.1fs cap for uid=%s (non-fatal)", TELEGRAM_DELETE_TIMEOUT_SECONDS, user_id)
             if (tm := get_current_tap()) is not None:
                 tm.delete_ms += max(0.0, (time.monotonic() - t_del0) * 1000.0)
 
@@ -950,7 +1002,10 @@ async def send_transient_screen(
     chat_id = _resolve_chat_id(update, user_id)
     now_dt = _ensure_utc(now_utc) or datetime.now(timezone.utc)
 
+    t_lock0 = time.monotonic()
     async with _get_user_screen_lock(user_id):
+        if (tm := get_current_tap()) is not None:
+            tm.lock_wait_ms += max(0.0, (time.monotonic() - t_lock0) * 1000.0)
         prev_session = await _load_raw_user_session(db, user_id, cache)
         prev_mid, prev_sent_at, extra_msgs, _, _ = _extract_screen_tracking(prev_session)
 
@@ -1027,7 +1082,10 @@ async def track_extra_screen_message(
     now_dt = _ensure_utc(now_utc) or datetime.now(timezone.utc)
     if db is None or not hasattr(db, "update_user_session_screen_message"):
         return
+    t_lock0 = time.monotonic()
     async with _get_user_screen_lock(user_id):
+        if (tm := get_current_tap()) is not None:
+            tm.lock_wait_ms += max(0.0, (time.monotonic() - t_lock0) * 1000.0)
         prev_session = await _load_raw_user_session(db, user_id, cache)
         _, _, extra_msgs, _, _ = _extract_screen_tracking(prev_session)
         new_extras: list[dict[str, Any]] = [

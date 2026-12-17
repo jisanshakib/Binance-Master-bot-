@@ -62,7 +62,7 @@ from bot.services.registry import (
     resolve_token_listing_states,
 )
 from bot.services.subscription import is_feature_free_in_flags, mark_locked_label
-from bot.ui import make_unique_button_labels, show_screen
+from bot.ui import make_unique_button_labels, send_transient_screen, show_screen
 
 logger = logging.getLogger(__name__)
 
@@ -347,6 +347,66 @@ def _venue_display(venue: str | None) -> str:
     return VENUE_DISPLAY_LABELS.get(v, v) if v else ""
 
 
+async def _get_cached_alert_settings(db: Any, cache: Any | None, uid: int, *, init_defaults: bool = False) -> dict[str, Any]:
+    if cache is not None and hasattr(cache, "get_user_alert_settings"):
+        hit, val = cache.get_user_alert_settings(uid)
+        if hit and val is not None:
+            return val
+    cfg = await db.get_user_alert_settings(uid)
+    if init_defaults and not cfg.get("initialized", False):
+        cfg = await db.upsert_user_alert_settings(
+            uid,
+            price_alert_enabled=True,
+            whale_alert_enabled=True,
+            spike_alert_enabled=True,
+            initialized=True,
+        )
+    if cache is not None and hasattr(cache, "set_user_alert_settings"):
+        cache.set_user_alert_settings(uid, cfg)
+    return cfg
+
+
+async def _list_cached_user_alerts(db: Any, cache: Any | None, kind: str, uid: int) -> list[dict[str, Any]]:
+    if cache is not None and hasattr(cache, "get_user_alerts"):
+        hit, val = cache.get_user_alerts(kind, uid)
+        if hit and val is not None:
+            return val
+    if kind == "price":
+        rows = await db.list_price_alerts(user_id=uid)
+    elif kind == "whale":
+        rows = await db.list_whale_alerts(user_id=uid)
+    else:
+        rows = await db.list_spike_alerts(user_id=uid)
+    if cache is not None and hasattr(cache, "set_user_alerts"):
+        cache.set_user_alerts(kind, uid, rows)
+    return rows
+
+
+async def _list_curated_cached(
+    db: Any, cache: Any | None, kind: str, *, registry_id: str | None = None, symbol: str | None = None, limit: int = 1
+) -> list[dict[str, Any]]:
+    if not hasattr(db, "list_curated_details"):
+        return []
+    if cache is not None and hasattr(cache, "get_curated_list"):
+        try:
+            c_refs = getattr(db, "_curated_caches", None)
+            if c_refs is None:
+                c_refs = weakref.WeakSet()
+                setattr(db, "_curated_caches", c_refs)
+            c_refs.add(cache)
+        except Exception:
+            pass
+        hit, val = cache.get_curated_list(kind, registry_id=registry_id, symbol=symbol)
+        if hit and val is not None:
+            return val
+    rows = await db.list_curated_details(
+        kind=kind, registry_id=registry_id, symbol=symbol, published_only=True, limit=limit
+    )
+    if cache is not None and hasattr(cache, "set_curated_list"):
+        cache.set_curated_list(kind, rows, registry_id=registry_id, symbol=symbol)
+    return rows
+
+
 # =====================================================================
 # SECTION MENUS: S2 (TOOLS), S11 (ALERTS), S19 (DETAILS)
 # =====================================================================
@@ -397,15 +457,8 @@ async def show_alerts_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         return
     uid = int(update.effective_user.id)
     db = context.bot_data["db"]
-    cfg = await db.get_user_alert_settings(uid)
-    if not cfg.get("initialized", False):
-        cfg = await db.upsert_user_alert_settings(
-            uid,
-            price_alert_enabled=True,
-            whale_alert_enabled=True,
-            spike_alert_enabled=True,
-            initialized=True,
-        )
+    cache = context.bot_data.get("cache")
+    cfg = await _get_cached_alert_settings(db, cache, uid, init_defaults=True)
 
     b_price = _maybe_lock(t(lang, "alerts_price"), "alerts_price", nonprem, flags)
     b_whale = _maybe_lock(t(lang, "alerts_whale"), "alerts_whale", nonprem, flags)
@@ -514,6 +567,8 @@ async def show_token_picker(
     md = _get_market(context)
     if md.is_alpha_list_cold():
         await _send_cold_chat_action(update, context, ChatAction.TYPING)
+    if getattr(md, "_registry_snapshot", None) is None and not getattr(md, "_registry_ready", False):
+        await send_transient_screen(update, context, t(lang, "cold_loading"))
     default_tokens, total_pages, _, _ = await md.get_hype_picker_defaults(
         feature, page=page, page_size=HYPE_PICKER_FIRST_SCREEN_COUNT
     )
@@ -627,6 +682,8 @@ async def handle_search_query(
     md = _get_market(context)
     if md.is_alpha_list_cold():
         await _send_cold_chat_action(update, context, ChatAction.TYPING)
+    if getattr(md, "_registry_snapshot", None) is None and not getattr(md, "_registry_ready", False):
+        await send_transient_screen(update, context, t(lang, "cold_loading"))
     outcome = await md.search_tokens_unified(q, feature=return_to, limit=10)
     if _abort_if_superseded():
         return
@@ -902,6 +959,8 @@ async def show_price_card(
     md = _get_market(context)
     if md.is_alpha_list_cold():
         await _send_cold_chat_action(update, context, ChatAction.TYPING)
+    if getattr(md, "_registry_snapshot", None) is None and not getattr(md, "_registry_ready", False):
+        await send_transient_screen(update, context, t(lang, "cold_loading"))
     tk, fetched_at, _ = await md.get_token_by_id(token_id)
     if _abort_if_superseded():
         return
@@ -977,6 +1036,9 @@ async def show_chart_view(
     sent_cold_action = False
     if md.is_alpha_list_cold():
         await _send_cold_chat_action(update, context, ChatAction.UPLOAD_PHOTO)
+        sent_cold_action = True
+    if getattr(md, "_registry_snapshot", None) is None and not getattr(md, "_registry_ready", False):
+        await send_transient_screen(update, context, t(lang, "cold_loading"))
         sent_cold_action = True
     tk, _, _ = await md.get_token_by_id(token_id)
     if _abort_if_superseded():
@@ -1132,6 +1194,9 @@ async def show_hourly_view(
     sent_cold_action = False
     if md.is_alpha_list_cold():
         await _send_cold_chat_action(update, context, ChatAction.UPLOAD_PHOTO)
+        sent_cold_action = True
+    if getattr(md, "_registry_snapshot", None) is None and not getattr(md, "_registry_ready", False):
+        await send_transient_screen(update, context, t(lang, "cold_loading"))
         sent_cold_action = True
     tk, _, _ = await md.get_token_by_id(token_id)
     if _abort_if_superseded():
@@ -1298,6 +1363,8 @@ async def show_info_card(
     md = _get_market(context)
     if md.is_alpha_list_cold():
         await _send_cold_chat_action(update, context, ChatAction.TYPING)
+    if getattr(md, "_registry_snapshot", None) is None and not getattr(md, "_registry_ready", False):
+        await send_transient_screen(update, context, t(lang, "cold_loading"))
     tk, _, _ = await md.get_token_by_id(token_id)
     if _abort_if_superseded():
         return
@@ -1351,6 +1418,8 @@ async def show_top_losers(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     md = _get_market(context)
     if md.is_alpha_list_cold():
         await _send_cold_chat_action(update, context, ChatAction.TYPING)
+    if getattr(md, "_registry_snapshot", None) is None and not getattr(md, "_registry_ready", False):
+        await send_transient_screen(update, context, t(lang, "cold_loading"))
     gainers, losers, fetched_at, _ = await md.get_top_gainers_losers(top_n=5)
     if _abort_if_superseded():
         return
@@ -1442,8 +1511,9 @@ async def show_price_alert_list(
         return
     uid = int(update.effective_user.id)
     db = context.bot_data["db"]
-    alerts = await db.list_price_alerts(user_id=uid)
-    cfg = await db.get_user_alert_settings(uid)
+    cache = context.bot_data.get("cache")
+    alerts = await _list_cached_user_alerts(db, cache, "price", uid)
+    cfg = await _get_cached_alert_settings(db, cache, uid)
 
     rows: list[list[str]] = []
     bmap: dict[str, dict[str, Any]] = {}
@@ -1711,8 +1781,9 @@ async def show_whale_list(
         return
     uid = int(update.effective_user.id)
     db = context.bot_data["db"]
-    alerts = await db.list_whale_alerts(user_id=uid)
-    cfg = await db.get_user_alert_settings(uid)
+    cache = context.bot_data.get("cache")
+    alerts = await _list_cached_user_alerts(db, cache, "whale", uid)
+    cfg = await _get_cached_alert_settings(db, cache, uid)
 
     rows: list[list[str]] = []
     bmap: dict[str, dict[str, Any]] = {}
@@ -1817,7 +1888,10 @@ async def handle_whale_amount_input(
     edit_id = st.get("edit_alert_id")
     if edit_id:
         db = context.bot_data["db"]
+        cache = context.bot_data.get("cache")
         await db.update_whale_alert(edit_id, min_amount_usdt=amt)
+        if cache is not None and hasattr(cache, "invalidate_user_alerts"):
+            cache.invalidate_user_alerts(int(update.effective_user.id))
         await show_whale_detail(update, context, str(edit_id))
         return
 
@@ -1997,8 +2071,9 @@ async def show_spike_list(
         return
     uid = int(update.effective_user.id)
     db = context.bot_data["db"]
-    alerts = await db.list_spike_alerts(user_id=uid)
-    cfg = await db.get_user_alert_settings(uid)
+    cache = context.bot_data.get("cache")
+    alerts = await _list_cached_user_alerts(db, cache, "spike", uid)
+    cfg = await _get_cached_alert_settings(db, cache, uid)
 
     rows: list[list[str]] = []
     bmap: dict[str, dict[str, Any]] = {}
@@ -2211,13 +2286,14 @@ async def show_my_alerts(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     lang, role, _, _ = await _get_lang_and_lock_flags(update, context)
     uid = int(update.effective_user.id)
     db = context.bot_data["db"]
+    cache = context.bot_data.get("cache")
     sub_svc = context.bot_data.get("subscription_service")
     md = _get_market(context)
 
-    cfg = await db.get_user_alert_settings(uid)
-    p_alerts = await db.list_price_alerts(user_id=uid)
-    w_alerts = await db.list_whale_alerts(user_id=uid)
-    s_alerts = await db.list_spike_alerts(user_id=uid)
+    cfg = await _get_cached_alert_settings(db, cache, uid)
+    p_alerts = await _list_cached_user_alerts(db, cache, "price", uid)
+    w_alerts = await _list_cached_user_alerts(db, cache, "whale", uid)
+    s_alerts = await _list_cached_user_alerts(db, cache, "spike", uid)
 
     if not p_alerts and not w_alerts and not s_alerts:
         b_back = t(lang, "common_back")
@@ -2313,7 +2389,9 @@ async def show_my_alerts(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 # =====================================================================
 # DETAILS: 7.10 AIRDROPS, 7.11 UPCOMING, 7.12 PROJECT, 7.13 BACKERS, 7.14 UNLOCKS
 # =====================================================================
-async def _collect_airdrop_entries(db: Any, md: MarketDataService) -> list[dict[str, Any]]:
+async def _collect_airdrop_entries(
+    db: Any, md: MarketDataService, *, cache: Any | None = None
+) -> list[dict[str, Any]]:
     """Combine curated airdrops (overrides) + Binance Alpha airdrop events + live onlineAirdrop marker."""
     by_key: dict[str, dict[str, Any]] = {}
 
@@ -2344,7 +2422,7 @@ async def _collect_airdrop_entries(db: Any, md: MarketDataService) -> list[dict[
 
     # 2. Admin-curated airdrops (override matching symbol+date or add new history)
     if hasattr(db, "list_curated_details"):
-        curated = await db.list_curated_details(kind="airdrop", published_only=True, limit=100)
+        curated = await _list_curated_cached(db, cache, "airdrop", limit=100)
         for c in curated:
             body = c.get("body_json") or {}
             sym = str(c["symbol"]).upper()
@@ -2380,7 +2458,8 @@ async def show_airdrops_list(
         return
     db = context.bot_data["db"]
     md = _get_market(context)
-    entries = await _collect_airdrop_entries(db, md)
+    cache = context.bot_data.get("cache")
+    entries = await _collect_airdrop_entries(db, md, cache=cache)
 
     if not entries:
         b_back = t(lang, "common_back")
@@ -2478,7 +2557,8 @@ async def show_airdrop_detail(
     lang, _, _, _ = await _get_lang_and_lock_flags(update, context)
     db = context.bot_data["db"]
     md = _get_market(context)
-    entries = await _collect_airdrop_entries(db, md)
+    cache = context.bot_data.get("cache")
+    entries = await _collect_airdrop_entries(db, md, cache=cache)
     entry = next((e for e in entries if e["id"] == entry_id), None)
     if entry is None:
         await show_airdrops_list(update, context, page=page)
@@ -2530,14 +2610,14 @@ async def show_airdrop_detail(
 
 
 async def _collect_upcoming_entries(
-    db: Any, md: MarketDataService, *, now_utc: datetime | None = None
+    db: Any, md: MarketDataService, *, now_utc: datetime | None = None, cache: Any | None = None
 ) -> list[dict[str, Any]]:
     now_dt = ensure_utc(now_utc) if now_utc else datetime.now(timezone.utc)
     dated: list[dict[str, Any]] = []
     undated: list[dict[str, Any]] = []
 
     if hasattr(db, "list_curated_details"):
-        curated = await db.list_curated_details(kind="upcoming", published_only=True, limit=100)
+        curated = await _list_curated_cached(db, cache, "upcoming", limit=100)
         for c in curated:
             st_dt = c.get("starts_at")
             if isinstance(st_dt, datetime) and ensure_utc(st_dt) <= now_dt:
@@ -2592,7 +2672,8 @@ async def show_upcoming_list(
         return
     db = context.bot_data["db"]
     md = _get_market(context)
-    entries = await _collect_upcoming_entries(db, md)
+    cache = context.bot_data.get("cache")
+    entries = await _collect_upcoming_entries(db, md, cache=cache)
 
     if not entries:
         b_back = t(lang, "common_back")
@@ -2653,7 +2734,8 @@ async def show_upcoming_detail(
     lang, _, _, _ = await _get_lang_and_lock_flags(update, context)
     db = context.bot_data["db"]
     md = _get_market(context)
-    entries = await _collect_upcoming_entries(db, md)
+    cache = context.bot_data.get("cache")
+    entries = await _collect_upcoming_entries(db, md, cache=cache)
     e = next((x for x in entries if x["id"] == entry_id), None)
     if e is None:
         await show_upcoming_list(update, context, page=page)
@@ -2752,14 +2834,15 @@ async def show_project_card(
 
     # Curated allocation breakdown ONLY when explicitly sourced (Section 7.12, keyed by registry_id -> symbol)
     if hasattr(db, "list_curated_details"):
+        cache = context.bot_data.get("cache")
         rid_p = str(tk.get("registry_id") or "")
         proj_notes = (
-            await db.list_curated_details(kind="project", registry_id=rid_p, published_only=True, limit=1)
+            await _list_curated_cached(db, cache, "project", registry_id=rid_p, limit=1)
             if rid_p
             else []
         )
         if not proj_notes:
-            proj_notes = await db.list_curated_details(kind="project", symbol=sym, published_only=True, limit=1)
+            proj_notes = await _list_curated_cached(db, cache, "project", symbol=sym, limit=1)
         if proj_notes:
             allocs = (proj_notes[0].get("body_json") or {}).get("allocations") or []
             if allocs:
@@ -2824,13 +2907,14 @@ async def show_backers_card(
     name = str(tk.get("name") or sym)
     eff_tid = str(tk.get("registry_id") or tk.get("token_id") or token_id)
     rid_b = str(tk.get("registry_id") or "")
+    cache = context.bot_data.get("cache")
     curated = (
-        await db.list_curated_details(kind="backers", registry_id=rid_b, published_only=True, limit=1)
+        await _list_curated_cached(db, cache, "backers", registry_id=rid_b, limit=1)
         if rid_b
         else []
     )
     if not curated:
-        curated = await db.list_curated_details(kind="backers", symbol=sym, published_only=True, limit=1)
+        curated = await _list_curated_cached(db, cache, "backers", symbol=sym, limit=1)
     listing_block = _listing_block(tk, lang, md=md)
 
     if not curated:
@@ -2927,13 +3011,14 @@ async def show_unlocks_card(
     sym = str(tk["symbol"]).upper()
     name = str(tk.get("name") or sym)
     rid_u = str(tk.get("registry_id") or "")
+    cache = context.bot_data.get("cache")
     curated = (
-        await db.list_curated_details(kind="unlocks", registry_id=rid_u, published_only=True, limit=1)
+        await _list_curated_cached(db, cache, "unlocks", registry_id=rid_u, limit=1)
         if rid_u
         else []
     )
     if not curated:
-        curated = await db.list_curated_details(kind="unlocks", symbol=sym, published_only=True, limit=1)
+        curated = await _list_curated_cached(db, cache, "unlocks", symbol=sym, limit=1)
     listing_block = _listing_block(tk, lang, md=md)
 
     next_unlock: dict[str, Any] | None = None
@@ -3111,6 +3196,9 @@ async def handle_tad_action(
                     "spot_base": tk.get("spot_base"),
                 })
                 await db.update_whale_alert(aid, tokens_json=tokens_list)
+                cache = context.bot_data.get("cache")
+                if cache is not None and hasattr(cache, "invalidate_user_alerts"):
+                    cache.invalidate_user_alerts(uid)
             sym_names = ", ".join(str(x.get("symbol") or "").upper() for x in tokens_list)
             await show_whale_detail(
                 update,
@@ -3172,17 +3260,24 @@ async def handle_tad_action(
         return
 
     # Alerts actions
+    cache = context.bot_data.get("cache")
     if act == "tad_toggle_master":
         kind = str(action_obj.get("kind") or "price")
-        cfg = await db.get_user_alert_settings(uid)
+        cfg = await _get_cached_alert_settings(db, cache, uid)
         if kind == "price":
             await db.upsert_user_alert_settings(uid, price_alert_enabled=not cfg["price_alert_enabled"], initialized=True)
+            if cache is not None and hasattr(cache, "invalidate_alert_settings"):
+                cache.invalidate_alert_settings(uid)
             await show_price_alert_list(update, context)
         elif kind == "whale":
             await db.upsert_user_alert_settings(uid, whale_alert_enabled=not cfg["whale_alert_enabled"], initialized=True)
+            if cache is not None and hasattr(cache, "invalidate_alert_settings"):
+                cache.invalidate_alert_settings(uid)
             await show_whale_list(update, context)
         elif kind == "spike":
             await db.upsert_user_alert_settings(uid, spike_alert_enabled=not cfg["spike_alert_enabled"], initialized=True)
+            if cache is not None and hasattr(cache, "invalidate_alert_settings"):
+                cache.invalidate_alert_settings(uid)
             await show_spike_list(update, context)
         return
     if act == "tad_price_alert_list":
@@ -3217,6 +3312,11 @@ async def handle_tad_action(
             last_checked_price=cur_p,
             **_token_identity_kwargs(tk),
         )
+        if cache is not None:
+            if hasattr(cache, "invalidate_alert_settings"):
+                cache.invalidate_alert_settings(uid)
+            if hasattr(cache, "invalidate_user_alerts"):
+                cache.invalidate_user_alerts(uid)
         summary = f"{sym} {direction} {format_token_price(target)}"
         await show_price_alert_list(update, context, prefix_note=t(lang, "price_alert_saved", summary=summary))
         return
@@ -3244,6 +3344,8 @@ async def handle_tad_action(
                     await db.update_price_alert(aid, enabled=True)
             else:
                 await db.update_price_alert(aid, enabled=False)
+            if cache is not None and hasattr(cache, "invalidate_user_alerts"):
+                cache.invalidate_user_alerts(uid)
         await show_price_alert_detail(update, context, aid)
         return
 
@@ -3307,6 +3409,11 @@ async def handle_tad_action(
             tokens_json=init_tokens,
             **ident,
         )
+        if cache is not None:
+            if hasattr(cache, "invalidate_alert_settings"):
+                cache.invalidate_alert_settings(uid)
+            if hasattr(cache, "invalidate_user_alerts"):
+                cache.invalidate_user_alerts(uid)
         await show_whale_list(update, context, prefix_note=t(lang, "whale_saved", summary=f"{sym} {format_compact_usd(amt)}+ ({side})"))
         return
     if act == "tad_whale_detail":
@@ -3326,6 +3433,8 @@ async def handle_tad_action(
         al = await db.get_whale_alert(aid)
         if al and int(al["user_id"]) == uid and new_side in ("buy", "sell", "both"):
             await db.update_whale_alert(aid, side=new_side)
+            if cache is not None and hasattr(cache, "invalidate_user_alerts"):
+                cache.invalidate_user_alerts(uid)
         await show_whale_detail(
             update,
             context,
@@ -3352,6 +3461,8 @@ async def handle_tad_action(
                     registry_id=str(lead.get("registry_id") or lead.get("token_id") or al.get("registry_id") or ""),
                     tokens_json=tokens_list,
                 )
+                if cache is not None and hasattr(cache, "invalidate_user_alerts"):
+                    cache.invalidate_user_alerts(uid)
         await show_whale_edit_tokens_menu(update, context, aid)
         return
     if act == "tad_whale_toggle":
@@ -3359,6 +3470,8 @@ async def handle_tad_action(
         al = await db.get_whale_alert(aid)
         if al and int(al["user_id"]) == uid:
             await db.update_whale_alert(aid, enabled=not al["enabled"])
+            if cache is not None and hasattr(cache, "invalidate_user_alerts"):
+                cache.invalidate_user_alerts(uid)
         await show_whale_detail(update, context, aid)
         return
 
@@ -3438,6 +3551,11 @@ async def handle_tad_action(
             direction=str(action_obj["direction"]),
             **_token_identity_kwargs(tk_s),
         )
+        if cache is not None:
+            if hasattr(cache, "invalidate_alert_settings"):
+                cache.invalidate_alert_settings(uid)
+            if hasattr(cache, "invalidate_user_alerts"):
+                cache.invalidate_user_alerts(uid)
         await show_spike_list(
             update,
             context,
@@ -3452,6 +3570,8 @@ async def handle_tad_action(
         al = await db.get_spike_alert(aid)
         if al and int(al["user_id"]) == uid:
             await db.update_spike_alert(aid, enabled=not al["enabled"])
+            if cache is not None and hasattr(cache, "invalidate_user_alerts"):
+                cache.invalidate_user_alerts(uid)
         await show_spike_detail(update, context, aid)
         return
 
@@ -3479,12 +3599,18 @@ async def handle_tad_action(
         aid = str(action_obj["alert_id"])
         if kind == "price":
             await db.delete_price_alert(aid, user_id=uid)
+            if cache is not None and hasattr(cache, "invalidate_user_alerts"):
+                cache.invalidate_user_alerts(uid)
             await show_price_alert_list(update, context, prefix_note=t(lang, "alert_deleted"))
         elif kind == "whale":
             await db.delete_whale_alert(aid, user_id=uid)
+            if cache is not None and hasattr(cache, "invalidate_user_alerts"):
+                cache.invalidate_user_alerts(uid)
             await show_whale_list(update, context, prefix_note=t(lang, "alert_deleted"))
         elif kind == "spike":
             await db.delete_spike_alert(aid, user_id=uid)
+            if cache is not None and hasattr(cache, "invalidate_user_alerts"):
+                cache.invalidate_user_alerts(uid)
             await show_spike_list(update, context, prefix_note=t(lang, "alert_deleted"))
         return
 
@@ -3567,13 +3693,22 @@ async def show_admin_source_health(update: Update, context: ContextTypes.DEFAULT
         await show_main_menu(update, context)
         return
     db = context.bot_data["db"]
+    cache = context.bot_data.get("cache")
     user = await get_cached_user(context, uid)
     lang = normalize_lang((user or {}).get("language") or "en")
     md = _get_market(context)
     snap = md.source_health_snapshot()
     ba = snap["binance_alpha"]
     engine = context.bot_data.get("alerts_engine")
-    al_stats = await db.get_alerts_overview_stats() if hasattr(db, "get_alerts_overview_stats") else {}
+    al_stats: dict[str, Any] = {}
+    if hasattr(db, "get_alerts_overview_stats"):
+        hit_as, val_as = cache.admin_stats.get("alerts_overview") if (cache is not None and hasattr(cache, "admin_stats")) else (False, None)
+        if hit_as and isinstance(val_as, dict):
+            al_stats = val_as
+        else:
+            al_stats = await db.get_alerts_overview_stats()
+            if cache is not None and hasattr(cache, "admin_stats"):
+                cache.admin_stats.set("alerts_overview", al_stats)
 
     def _fmt_ts(dt: datetime | None) -> str:
         return dt.strftime("%H:%M UTC") if isinstance(dt, datetime) else "never"
@@ -3594,7 +3729,7 @@ async def show_admin_source_health(update: Update, context: ContextTypes.DEFAULT
             [
                 "",
                 "<b>Universal Registry (World Catalogs, secret-free):</b>",
-                f"• Registry Total: <b>{ur.get('total_tokens', 0):,}</b> tokens · DEX cache: {ur.get('dex_cached_count', 0)} (hits={ur.get('dex_on_demand_hits', 0)})",
+                f"• Ready: <b>{'yes' if ur.get('ready') else 'warming'}</b> · Build: {ur.get('last_build_ms', 0)}ms · Total: <b>{ur.get('total_tokens', 0):,}</b> tokens · DEX cache: {ur.get('dex_cached_count', 0)} (hits={ur.get('dex_on_demand_hits', 0)})",
                 f"• Binance Spot Universe: <b>{ur.get('spot_symbol_count', 0):,}</b> bases (age={ur.get('spot_age_s') if ur.get('spot_age_s') is not None else 'n/a'}s)",
                 f"• CoinGecko Catalog: list=<b>{ur.get('cg_coin_list_count', 0):,}</b> (age={ur.get('cg_list_age_s') if ur.get('cg_list_age_s') is not None else 'n/a'}s) · markets={ur.get('cg_markets_count', 0)} (age={ur.get('cg_markets_age_s') if ur.get('cg_markets_age_s') is not None else 'n/a'}s)",
                 f"• Alpha Age: {ur.get('alpha_age_s') if ur.get('alpha_age_s') is not None else 'n/a'}s",
@@ -3677,17 +3812,36 @@ async def show_admin_source_health(update: Update, context: ContextTypes.DEFAULT
         ]
         latest_run = max(last_runs) if last_runs else None
         lag_txt = f"{max(0, int((now_utc - latest_run).total_seconds()))}s" if latest_run else "n/a"
+        http_cl = context.bot_data.get("http_client")
+        cms_rest_s = (
+            float(http_cl.cms_backoff_remaining())
+            if http_cl is not None and hasattr(http_cl, "cms_backoff_remaining")
+            else 0.0
+        )
+        cms_txt = f"resting ({int(cms_rest_s)}s)" if cms_rest_s > 0 else "ready"
         lines.append(
             f"• Alerts Checker: last_run={_fmt_ts(latest_run)} · lag={lag_txt} · "
             f"Whale Watched Tokens=<b>{engine.watched_whale_tokens_count}</b>"
         )
+        w_ok = _fmt_ts(getattr(engine, "last_whale_success_at", None))
+        w_err = getattr(engine, "last_whale_error", None)
+        w_fails = int(getattr(engine, "whale_consecutive_failures", 0) or 0)
+        lines.append(
+            f"• Whale Health: last_ok={w_ok} · fails={w_fails} · err={escape(str(w_err or 'none')[:100])}"
+        )
+        lines.append(f"• CMS Host Status: <b>{cms_txt}</b>")
 
     perf_snap = GLOBAL_PERF.summary_for_admin()
+    loop_snap = perf_snap.get("event_loop_lag") or {}
     lines.append("")
     lines.append("<b>Performance Telemetry (secret-free):</b>")
     lines.append(
         f"• Cache Hit Rate: <b>{perf_snap['cache_hit_rate_pct']}%</b> "
         f"(hits={perf_snap['cache_hits']}, misses={perf_snap['cache_misses']})"
+    )
+    lines.append(
+        f"• Event-Loop Lag: last={loop_snap.get('last_lag_ms', 0)}ms · p95={loop_snap.get('p95_lag_ms', 0)}ms · "
+        f"max={loop_snap.get('max_lag_ms', 0)}ms · warns={loop_snap.get('warn_count', 0)}"
     )
     up_1m = perf_snap.get("upstream_calls_1m") or {}
     up_txt = ", ".join(f"{escape(k)}={v}" for k, v in sorted(up_1m.items())) or "0"
@@ -3701,9 +3855,10 @@ async def show_admin_source_health(update: Update, context: ContextTypes.DEFAULT
             )
     jobs_perf = perf_snap.get("jobs") or {}
     if jobs_perf:
-        for jk, jv in sorted(jobs_perf.items())[:6]:
+        for jk, jv in sorted(jobs_perf.items())[:12]:
+            w_tag = f" wait={escape(str(jv['wait_reason']))}" if jv.get("wait_reason") else ""
             lines.append(
-                f"  · job {escape(str(jv.get('name') or jk))}: {jv['last_duration_ms']:.0f}ms ({escape(str(jv.get('outcome')))}), skips={jv['overlap_skips']}"
+                f"  · job {escape(str(jv.get('name') or jk))}: {jv['last_duration_ms']:.0f}ms ({escape(str(jv.get('outcome')))}), items={jv.get('last_items', 0)}, skips={jv['overlap_skips']}{w_tag}"
             )
 
     b_ref = t(lang, "common_refresh")
@@ -3845,7 +4000,7 @@ async def show_admin_curated_list(
 
 
 async def publish_curated_detail_checked(
-    db: Any, curated_id: str, *, actor_id: int, publish: bool
+    db: Any, curated_id: str, *, actor_id: int, publish: bool, cache: Any | None = None
 ) -> tuple[bool, str]:
     """Publish/unpublish curated entry; enforces https:// source_url before publishing (Section 7.13 & 21)."""
     row = await db.get_curated_detail(curated_id)
@@ -3856,6 +4011,11 @@ async def publish_curated_detail_checked(
         if not src.startswith("https://") or len(src) < 12 or " " in src:
             return False, "❌ Publishing refused: a valid https:// source URL is required."
     await db.update_curated_detail(curated_id, published=publish, updated_by=int(actor_id))
+    if cache is not None and hasattr(cache, "invalidate_curated"):
+        cache.invalidate_curated()
+    for c_ref in list(getattr(db, "_curated_caches", ()) or ()):
+        if hasattr(c_ref, "invalidate_curated"):
+            c_ref.invalidate_curated()
     if hasattr(db, "log_audit"):
         await db.log_audit(
             int(actor_id),
@@ -3941,6 +4101,9 @@ async def handle_admin_tad_action(
         ok, note = await publish_curated_detail_checked(
             db, str(action_obj["curated_id"]), actor_id=uid, publish=bool(action_obj["publish"])
         )
+        cache_c = context.bot_data.get("cache")
+        if cache_c is not None and hasattr(cache_c, "invalidate_curated"):
+            cache_c.invalidate_curated()
         await show_admin_curated_list(update, context, str(action_obj["kind"]), prefix_note=note)
         return True
     if act == "adm_curated_add_start":
@@ -4026,6 +4189,9 @@ async def handle_admin_curated_text_input(
     )
     if hasattr(db, "log_audit"):
         await db.log_audit(uid, "curated_detail_create", None, {"curated_id": created["id"], "kind": kind, "symbol": sym})
+    cache_c = context.bot_data.get("cache")
+    if cache_c is not None and hasattr(cache_c, "invalidate_curated"):
+        cache_c.invalidate_curated()
     await show_admin_curated_list(
         update,
         context,

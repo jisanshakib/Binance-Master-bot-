@@ -525,6 +525,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "evid_remaining_prompt": "\n📌 <b>{remaining}</b> Spot Tournament event(s) still missing an Event ID. Tap <b>Next</b> below to continue.",
         "evid_stale_notice": "⚠️ That Event ID screen expired or belonged to another event. Nothing was saved.",
         "generic_user_error": "Something went wrong while processing your request. Please try again in a moment.",
+        "cold_loading": "⏳ Preparing live token data, please wait a moment...",
         "err_logs_header": (
             "🧾 <b>Error Logs</b> (Filter: <b>{filter}</b>)\n\n"
             "<b>Last 24h:</b> 🚨 Critical: <b>{crit}</b> | ❌ Error: <b>{err}</b> | "
@@ -1492,6 +1493,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "evid_remaining_prompt": "\n📌 আরও <b>{remaining_bn}টি</b> স্পট টুর্নামেন্টে ইভেন্ট আইডি বাকি আছে। চালিয়ে যেতে নিচে <b>পরবর্তী</b> ট্যাপ করুন।",
         "evid_stale_notice": "⚠️ এই ইভেন্ট আইডি স্ক্রিনটি পুরানো বা অন্য ইভেন্টের ছিল। কিছু সেভ করা হয়নি।",
         "generic_user_error": "দুঃখিত, আপনার অনুরোধ প্রসেস করতে সাময়িক সমস্যা হয়েছে। একটু পরে আবার চেষ্টা করুন।",
+        "cold_loading": "⏳ লাইভ টোকেন ডেটা প্রস্তুত হচ্ছে, একটু অপেক্ষা করুন...",
         "err_logs_header": (
             "🧾 <b>এরর লগ</b> (ফিল্টার: <b>{filter}</b>)\n\n"
             "<b>গত ২৪ ঘণ্টা:</b> 🚨 Critical: <b>{crit}</b> | ❌ Error: <b>{err}</b> | "

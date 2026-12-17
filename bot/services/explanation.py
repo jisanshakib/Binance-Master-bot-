@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -504,9 +505,14 @@ class EventExplanationService:
                 await self.db.upsert_event_detail(event_id, lang, upd)
 
     async def process_pending_and_backfill(
-        self, *, limit: int = 5, now_utc: datetime | None = None
+        self,
+        *,
+        limit: int = 5,
+        now_utc: datetime | None = None,
+        budget_seconds: float = 12.0,
     ) -> dict[str, int]:
         """Backfill existing active published events and retry pending/stale guides politely."""
+        started_m = time.monotonic()
         stats = {"checked": 0, "generated": 0, "cached": 0, "pending": 0, "skipped_backoff": 0}
         if self.gemini is None or not getattr(self.gemini, "enabled", False):
             return stats
@@ -526,8 +532,13 @@ class EventExplanationService:
 
         rows = await self._load_active_events_with_details()
         processed = 0
-        for ev, det_en, det_bn in rows:
+        for idx, (ev, det_en, det_bn) in enumerate(rows):
+            if idx > 0 and idx % 20 == 0:
+                await asyncio.sleep(0)
             if processed >= max(1, int(limit)):
+                break
+            if budget_seconds > 0 and (time.monotonic() - started_m) >= budget_seconds:
+                stats["yielded_budget"] = 1
                 break
             ev_id = str(ev["id"])
             if not det_en:
@@ -576,6 +587,12 @@ class EventExplanationService:
                     )
                 ):
                     break
+        try:
+            from bot.perf import record_job_items
+
+            record_job_items(stats["checked"])
+        except Exception:
+            pass
         return stats
 
     async def count_pending_explanations(

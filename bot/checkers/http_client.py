@@ -39,6 +39,7 @@ MAX_REDIRECTS = 3
 DEFAULT_CACHE_TTL = 30.0
 DEFAULT_STALE_TTL = 120.0
 DEFAULT_NEGATIVE_TTL = 15.0
+_RETRY_SENTINEL = object()
 
 
 class FetchError(RuntimeError):
@@ -99,6 +100,8 @@ class OfficialBinanceClient:
     - Exponential backoff with jitter & Retry-After support on 429/403/202/5xx (no retry storms)
     """
 
+    _supports_cms_budget_kwargs: bool = True
+
     def __init__(
         self,
         timeout: float = 20.0,
@@ -126,6 +129,11 @@ class OfficialBinanceClient:
         # Disable automatic redirects so EVERY redirect target is host-allowlisted (SSRF guard)
         self._client = httpx.AsyncClient(
             timeout=timeout,
+            limits=httpx.Limits(
+                max_keepalive_connections=16,
+                max_connections=32,
+                keepalive_expiry=30.0,
+            ),
             follow_redirects=False,
             headers={
                 "User-Agent": HONEST_USER_AGENT,
@@ -196,13 +204,30 @@ class OfficialBinanceClient:
             headers.update(extra)
         return headers
 
+    @staticmethod
+    def _backoff_key_for_url(url: str) -> str:
+        """Share one host resting key across Binance CMS list/detail paths so 429/403 rests both."""
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        path = parsed.path or ""
+        if host == "www.binance.com" and "/bapi/composite/v1/public/cms/" in path:
+            return "www.binance.com:cms"
+        return f"{host}:{path}"
+
     def _is_backed_off(self, key: str) -> bool:
         return time.monotonic() < self._backoff_until.get(key, 0.0)
 
     def backoff_remaining(self, url: str) -> float:
+        key = self._backoff_key_for_url(url)
+        rem_shared = max(0.0, self._backoff_until.get(key, 0.0) - time.monotonic())
         parsed = urlparse(url)
-        key = f"{(parsed.hostname or '').lower()}:{parsed.path}"
-        return max(0.0, self._backoff_until.get(key, 0.0) - time.monotonic())
+        raw_key = f"{(parsed.hostname or '').lower()}:{parsed.path}"
+        rem_raw = max(0.0, self._backoff_until.get(raw_key, 0.0) - time.monotonic())
+        return max(rem_shared, rem_raw)
+
+    def cms_backoff_remaining(self) -> float:
+        """Return remaining backoff seconds for shared www.binance.com CMS endpoints."""
+        return max(0.0, self._backoff_until.get("www.binance.com:cms", 0.0) - time.monotonic())
 
     def negative_cache_remaining(
         self,
@@ -288,9 +313,11 @@ class OfficialBinanceClient:
         raise_on_error: bool = False,
         return_status: bool = False,
         max_bytes: int | None = None,
+        timeout: float | None = None,
+        allow_inline_retry: bool = True,
     ) -> bytes | tuple[int, bytes] | None:
         host = self._validate_url(url)
-        backoff_key = f"{host}:{urlparse(url).path}"
+        backoff_key = self._backoff_key_for_url(url)
         cache_key = self._cache_key(url, params, method=method, json_body=json_body)
         now = time.monotonic()
 
@@ -340,143 +367,167 @@ class OfficialBinanceClient:
                         "params": current_params,
                         "headers": req_headers,
                     }
+                    if timeout is not None:
+                        stream_kwargs["timeout"] = float(timeout)
                     if current_json is not None:
                         stream_kwargs["json"] = current_json
-                    async with self._client.stream(
-                        current_method, current_url, **stream_kwargs
-                    ) as resp:
-                        if resp.status_code in (301, 302, 303, 307, 308):
-                            loc = resp.headers.get("Location")
-                            if not loc:
-                                raise FetchError(f"Redirect without Location from {backoff_key}")
-                            next_url = urljoin(current_url, loc)
-                            self._validate_url(next_url)
-                            current_url = next_url
-                            current_params = None
-                            if resp.status_code in (301, 302, 303):
-                                current_method = "GET"
-                                current_json = None
-                            continue
+                    try:
+                        from bot.perf import record_job_upstream_call
 
-                        if resp.status_code == 304 and cached is not None:
-                            self._record_success(backoff_key)
-                            now_ok = time.monotonic()
-                            cached.expires_at = now_ok + self._cache_ttl
-                            cached.stale_until = now_ok + self._stale_ttl
-                            if cache_key in self._http_cache:
-                                self._http_cache.move_to_end(cache_key)
-                            logger.info(
-                                "http_fetch source=%s method=%s status=304 duration_ms=%d bytes=%d outcome=not_modified",
-                                backoff_key,
-                                method,
-                                int((now_ok - req_started) * 1000),
-                                len(cached.body),
-                            )
-                            return (200, cached.body) if return_status else cached.body
+                        record_job_upstream_call(backoff_key, 0.0)
+                    except Exception:
+                        pass
+                    async def _do_single_hop() -> bytes | tuple[int, bytes] | None:
+                        nonlocal current_url, current_params, current_method, current_json, retry_sleep, attempt
+                        async with self._client.stream(
+                            current_method, current_url, **stream_kwargs
+                        ) as resp:
+                            if resp.status_code in (301, 302, 303, 307, 308):
+                                loc = resp.headers.get("Location")
+                                if not loc:
+                                    raise FetchError(f"Redirect without Location from {backoff_key}")
+                                next_url = urljoin(current_url, loc)
+                                self._validate_url(next_url)
+                                current_url = next_url
+                                current_params = None
+                                if resp.status_code in (301, 302, 303):
+                                    current_method = "GET"
+                                    current_json = None
+                                return None
 
-                        # HTTP 202 (WAF challenge) or 403: NEVER retry or fight the block — back off immediately
-                        if resp.status_code == 202:
-                            self._record_backoff(backoff_key, 202)
-                            self._neg_cache_until[cache_key] = time.monotonic() + self._negative_ttl
-                            if return_status:
-                                return (202, b"")
-                            if raise_on_error:
-                                raise FetchError(
-                                    f"HTTP 202 challenge from {backoff_key}", status_code=202
+                            if resp.status_code == 304 and cached is not None:
+                                self._record_success(backoff_key)
+                                now_ok = time.monotonic()
+                                cached.expires_at = now_ok + self._cache_ttl
+                                cached.stale_until = now_ok + self._stale_ttl
+                                if cache_key in self._http_cache:
+                                    self._http_cache.move_to_end(cache_key)
+                                logger.info(
+                                    "http_fetch source=%s method=%s status=304 duration_ms=%d bytes=%d outcome=not_modified",
+                                    backoff_key,
+                                    method,
+                                    int((now_ok - req_started) * 1000),
+                                    len(cached.body),
                                 )
-                            return None
-
-                        if resp.status_code in (403, 418):
-                            retry_after = parse_retry_after(resp.headers.get("Retry-After"))
-                            self._record_backoff(
-                                backoff_key, resp.status_code, retry_after=retry_after
-                            )
-                            self._neg_cache_until[cache_key] = time.monotonic() + self._negative_ttl
-                            if not bypass_cache and cached and time.monotonic() < cached.stale_until:
                                 return (200, cached.body) if return_status else cached.body
-                            if raise_on_error:
+
+                            # HTTP 202 (WAF challenge) or 403: NEVER retry or fight the block — back off immediately
+                            if resp.status_code == 202:
+                                self._record_backoff(backoff_key, 202)
+                                self._neg_cache_until[cache_key] = time.monotonic() + self._negative_ttl
+                                if return_status:
+                                    return (202, b"")
+                                if raise_on_error:
+                                    raise FetchError(
+                                        f"HTTP 202 challenge from {backoff_key}", status_code=202
+                                    )
+                                return None
+
+                            if resp.status_code in (403, 418):
+                                retry_after = parse_retry_after(resp.headers.get("Retry-After"))
+                                self._record_backoff(
+                                    backoff_key, resp.status_code, retry_after=retry_after
+                                )
+                                self._neg_cache_until[cache_key] = time.monotonic() + self._negative_ttl
+                                if not bypass_cache and cached and time.monotonic() < cached.stale_until:
+                                    return (200, cached.body) if return_status else cached.body
+                                if raise_on_error:
+                                    raise FetchError(
+                                        f"HTTP {resp.status_code} from {backoff_key}",
+                                        status_code=resp.status_code,
+                                        retry_after=retry_after,
+                                    )
+                                return None
+
+                            # HTTP 429 or 5xx: respect Retry-After; at most 1 short polite retry OUTSIDE open stream
+                            if resp.status_code == 429 or 500 <= resp.status_code <= 599:
+                                retry_after = parse_retry_after(resp.headers.get("Retry-After"))
+                                can_inline_retry = (
+                                    allow_inline_retry
+                                    and attempt < self._max_retries
+                                    and (retry_after is None or retry_after <= MAX_INLINE_RETRY_AFTER)
+                                )
+                                if can_inline_retry:
+                                    attempt += 1
+                                    retry_sleep = (
+                                        retry_after
+                                        if retry_after is not None
+                                        else self._jitter(0.5, 1.2) * attempt
+                                    )
+                                    return _RETRY_SENTINEL
+
+                                self._record_backoff(
+                                    backoff_key, resp.status_code, retry_after=retry_after
+                                )
+                                self._neg_cache_until[cache_key] = time.monotonic() + self._negative_ttl
+                                if not bypass_cache and cached and time.monotonic() < cached.stale_until:
+                                    return (200, cached.body) if return_status else cached.body
+                                if raise_on_error:
+                                    raise FetchError(
+                                        f"HTTP {resp.status_code} from {backoff_key}",
+                                        status_code=resp.status_code,
+                                        retry_after=retry_after,
+                                    )
+                                return None
+
+                            resp.raise_for_status()
+
+                            eff_max_bytes = int(max_bytes) if (max_bytes is not None and max_bytes > 0) else self._max_bytes
+                            cl_header = resp.headers.get("Content-Length")
+                            if cl_header and cl_header.isdigit() and int(cl_header) > eff_max_bytes:
                                 raise FetchError(
-                                    f"HTTP {resp.status_code} from {backoff_key}",
-                                    status_code=resp.status_code,
-                                    retry_after=retry_after,
+                                    f"Response from {backoff_key} exceeds max size ({eff_max_bytes} bytes)"
                                 )
-                            return None
 
-                        # HTTP 429 or 5xx: respect Retry-After; at most 1 short polite retry OUTSIDE open stream
-                        if resp.status_code == 429 or 500 <= resp.status_code <= 599:
-                            retry_after = parse_retry_after(resp.headers.get("Retry-After"))
-                            can_inline_retry = (
-                                attempt < self._max_retries
-                                and (retry_after is None or retry_after <= MAX_INLINE_RETRY_AFTER)
-                            )
-                            if can_inline_retry:
-                                attempt += 1
-                                retry_sleep = (
-                                    retry_after
-                                    if retry_after is not None
-                                    else self._jitter(0.5, 1.2) * attempt
+                            chunks: list[bytes] = []
+                            total = 0
+                            async for chunk in resp.aiter_bytes():
+                                total += len(chunk)
+                                if total > eff_max_bytes:
+                                    raise FetchError(
+                                        f"Streaming response from {backoff_key} exceeded {eff_max_bytes} bytes"
+                                    )
+                                chunks.append(chunk)
+                            body = b"".join(chunks)
+
+                            if resp.status_code == 200:
+                                now_ok = time.monotonic()
+                                self._record_success(backoff_key)
+                                self._neg_cache_until.pop(cache_key, None)
+                                if not bypass_cache:
+                                    self._put_http_cache(
+                                        cache_key,
+                                        _HttpCacheEntry(
+                                            body=body,
+                                            etag=resp.headers.get("ETag"),
+                                            last_modified=resp.headers.get("Last-Modified"),
+                                            fetched_at=now_ok,
+                                            expires_at=now_ok + self._cache_ttl,
+                                            stale_until=now_ok + self._stale_ttl,
+                                        ),
+                                        now_ok,
+                                    )
+                                logger.debug(
+                                    "http_fetch source=%s method=%s status=200 duration_ms=%d bytes=%d outcome=ok",
+                                    backoff_key,
+                                    method,
+                                    int((now_ok - req_started) * 1000),
+                                    len(body),
                                 )
-                                break  # close stream first, then sleep outside `async with`
+                            return (resp.status_code, body) if return_status else body
 
-                            self._record_backoff(
-                                backoff_key, resp.status_code, retry_after=retry_after
-                            )
-                            self._neg_cache_until[cache_key] = time.monotonic() + self._negative_ttl
-                            if not bypass_cache and cached and time.monotonic() < cached.stale_until:
-                                return (200, cached.body) if return_status else cached.body
-                            if raise_on_error:
-                                raise FetchError(
-                                    f"HTTP {resp.status_code} from {backoff_key}",
-                                    status_code=resp.status_code,
-                                    retry_after=retry_after,
-                                )
-                            return None
-
-                        resp.raise_for_status()
-
-                        eff_max_bytes = int(max_bytes) if (max_bytes is not None and max_bytes > 0) else self._max_bytes
-                        cl_header = resp.headers.get("Content-Length")
-                        if cl_header and cl_header.isdigit() and int(cl_header) > eff_max_bytes:
-                            raise FetchError(
-                                f"Response from {backoff_key} exceeds max size ({eff_max_bytes} bytes)"
-                            )
-
-                        chunks: list[bytes] = []
-                        total = 0
-                        async for chunk in resp.aiter_bytes():
-                            total += len(chunk)
-                            if total > eff_max_bytes:
-                                raise FetchError(
-                                    f"Streaming response from {backoff_key} exceeded {eff_max_bytes} bytes"
-                                )
-                            chunks.append(chunk)
-                        body = b"".join(chunks)
-
-                        if resp.status_code == 200:
-                            now_ok = time.monotonic()
-                            self._record_success(backoff_key)
-                            self._neg_cache_until.pop(cache_key, None)
-                            if not bypass_cache:
-                                self._put_http_cache(
-                                    cache_key,
-                                    _HttpCacheEntry(
-                                        body=body,
-                                        etag=resp.headers.get("ETag"),
-                                        last_modified=resp.headers.get("Last-Modified"),
-                                        fetched_at=now_ok,
-                                        expires_at=now_ok + self._cache_ttl,
-                                        stale_until=now_ok + self._stale_ttl,
-                                    ),
-                                    now_ok,
-                                )
-                            logger.debug(
-                                "http_fetch source=%s method=%s status=200 duration_ms=%d bytes=%d outcome=ok",
-                                backoff_key,
-                                method,
-                                int((now_ok - req_started) * 1000),
-                                len(body),
-                            )
-                        return (resp.status_code, body) if return_status else body
+                    hop_coro = _do_single_hop()
+                    hop_res = (
+                        await asyncio.wait_for(hop_coro, timeout=float(timeout))
+                        if timeout is not None and float(timeout) > 0
+                        else await hop_coro
+                    )
+                    if hop_res is _RETRY_SENTINEL:
+                        break
+                    if hop_res is not None or retry_sleep is None:
+                        if current_url != url and hop_res is None:
+                            continue  # redirect updated current_url
+                        return hop_res  # type: ignore[return-value]
                 else:
                     raise FetchError(f"Too many redirects from {backoff_key}")
                 if retry_sleep is not None:
@@ -489,8 +540,8 @@ class OfficialBinanceClient:
                     raise
                 logger.warning("Fetch error on %s: %s", backoff_key, exc)
                 return None
-            except httpx.TimeoutException as exc:
-                if attempt < self._max_retries:
+            except (asyncio.TimeoutError, httpx.TimeoutException) as exc:
+                if allow_inline_retry and attempt < self._max_retries:
                     attempt += 1
                     await self._sleep(self._jitter(0.5, 1.2) * attempt)
                     continue
@@ -527,6 +578,8 @@ class OfficialBinanceClient:
         bypass_cache: bool = False,
         raise_on_error: bool = False,
         max_bytes: int | None = None,
+        timeout: float | None = None,
+        allow_inline_retry: bool = True,
     ) -> dict[str, Any] | None:
         raw = await self._request_bytes(
             url,
@@ -536,6 +589,8 @@ class OfficialBinanceClient:
             bypass_cache=bypass_cache,
             raise_on_error=raise_on_error,
             max_bytes=max_bytes,
+            timeout=timeout,
+            allow_inline_retry=allow_inline_retry,
         )
         if raw is None or not isinstance(raw, bytes):
             return None

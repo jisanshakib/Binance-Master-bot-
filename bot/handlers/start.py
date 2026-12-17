@@ -259,6 +259,11 @@ async def build_main_menu_layout(
     db: Any, lang: str, cache: Any | None = None
 ) -> tuple[list[list[str]], dict[str, dict[str, Any]]]:
     """Build ReplyKeyboard rows + exact label->action map for the Main Menu (§3)."""
+    if cache is not None and hasattr(cache, "get_menu_layout"):
+        m_hit, m_val = cache.get_menu_layout("main", "public", lang)
+        if m_hit and m_val is not None:
+            return m_val
+
     categories: list[dict[str, Any]] | None = None
     if cache is not None:
         hit, cached = cache.get_categories()
@@ -301,6 +306,8 @@ async def build_main_menu_layout(
     settings_lbl = t(lang, "btn_settings")
     rows.append([settings_lbl])
     bmap[settings_lbl] = {"action": "settings_open"}
+    if cache is not None and hasattr(cache, "set_menu_layout"):
+        cache.set_menu_layout("main", "public", lang, (rows, bmap))
     return rows, bmap
 
 

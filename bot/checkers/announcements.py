@@ -2917,25 +2917,50 @@ class AnnouncementChecker:
         *,
         bypass_cache: bool = False,
         raise_on_error: bool = False,
+        budget_deadline: float | None = None,
+        timeout: float | None = 5.0,
     ) -> list[dict[str, Any]]:
         articles: list[dict[str, Any]] = []
         seen_codes: set[str] = set()
         succeeded_any = False
         last_err: Exception | None = None
+        use_budget_kwargs = bool(getattr(self.http, "_supports_cms_budget_kwargs", False))
         for catalog_id, max_pages in CATALOG_PAGES:
+            if budget_deadline is not None and time.monotonic() >= budget_deadline:
+                logger.info(
+                    "CMS list scan reached budget before catalogId=%s; continuing with %d fetched articles",
+                    catalog_id,
+                    len(articles),
+                )
+                break
             for page_no in range(1, max_pages + 1):
+                if budget_deadline is not None and time.monotonic() >= budget_deadline:
+                    break
+                if hasattr(self.http, "backoff_remaining"):
+                    rem = float(self.http.backoff_remaining(CMS_LIST_URL) or 0.0)
+                    if rem > 0.0:
+                        logger.info(
+                            "CMS host resting for %.1fs; skipping remaining catalog pages",
+                            rem,
+                        )
+                        if succeeded_any or articles:
+                            return articles
+                        break
                 try:
-                    payload = await self.http.get_json(
-                        CMS_LIST_URL,
-                        params={
+                    get_kwargs: dict[str, Any] = {
+                        "params": {
                             "type": 1,
                             "catalogId": catalog_id,
                             "pageNo": page_no,
                             "pageSize": page_size,
                         },
-                        bypass_cache=bypass_cache,
-                        raise_on_error=raise_on_error,
-                    )
+                        "bypass_cache": bypass_cache,
+                        "raise_on_error": raise_on_error,
+                    }
+                    if use_budget_kwargs and timeout is not None:
+                        get_kwargs["timeout"] = float(timeout)
+                        get_kwargs["allow_inline_retry"] = False
+                    payload = await self.http.get_json(CMS_LIST_URL, **get_kwargs)
                 except Exception as exc:  # noqa: BLE001
                     last_err = exc
                     logger.warning(
@@ -2944,6 +2969,10 @@ class AnnouncementChecker:
                         page_no,
                         exc,
                     )
+                    if hasattr(self.http, "backoff_remaining") and float(
+                        self.http.backoff_remaining(CMS_LIST_URL) or 0.0
+                    ) > 0.0:
+                        break
                     break
                 if not payload or not isinstance(payload.get("data"), dict):
                     break
@@ -2982,13 +3011,17 @@ class AnnouncementChecker:
         *,
         bypass_cache: bool = False,
         raise_on_error: bool = False,
+        timeout: float | None = 5.0,
     ) -> dict[str, Any] | None:
-        payload = await self.http.get_json(
-            CMS_DETAIL_URL,
-            params={"articleCode": article_code},
-            bypass_cache=bypass_cache,
-            raise_on_error=raise_on_error,
-        )
+        get_kwargs: dict[str, Any] = {
+            "params": {"articleCode": article_code},
+            "bypass_cache": bypass_cache,
+            "raise_on_error": raise_on_error,
+        }
+        if getattr(self.http, "_supports_cms_budget_kwargs", False) and timeout is not None:
+            get_kwargs["timeout"] = float(timeout)
+            get_kwargs["allow_inline_retry"] = False
+        payload = await self.http.get_json(CMS_DETAIL_URL, **get_kwargs)
         if payload and isinstance(payload.get("data"), dict):
             return payload["data"]
         return None
@@ -3222,17 +3255,29 @@ class AnnouncementChecker:
         return candidates
 
     async def run_once(
-        self, *, now_utc: datetime | None = None, soft_budget_seconds: float = 45.0
+        self, *, now_utc: datetime | None = None, soft_budget_seconds: float = 35.0
     ) -> int:
         processed = 0
         t0 = time.monotonic()
+        budget_deadline = (t0 + soft_budget_seconds) if soft_budget_seconds > 0 else None
+        list_deadline = (t0 + soft_budget_seconds * 0.5) if soft_budget_seconds > 0 else None
         try:
-            articles = await self.fetch_recent_articles(raise_on_error=True)
+            articles = await self.fetch_recent_articles(
+                raise_on_error=True,
+                budget_deadline=list_deadline,
+                timeout=5.0,
+            )
+            try:
+                from bot.perf import record_job_items
+
+                record_job_items(len(articles))
+            except Exception:
+                pass
             parsed_batch: list[EventCandidate] = []
             for idx, art in enumerate(articles):
                 if idx > 0 and idx % 20 == 0:
                     await asyncio.sleep(0)
-                if soft_budget_seconds > 0 and (time.monotonic() - t0) >= soft_budget_seconds:
+                if budget_deadline is not None and time.monotonic() >= budget_deadline:
                     logger.info(
                         "Announcement cycle reached %.1fs soft budget at article %d/%d; resuming next cycle",
                         soft_budget_seconds,
@@ -3242,9 +3287,9 @@ class AnnouncementChecker:
                     break
                 if hasattr(self.http, "backoff_remaining"):
                     rem = float(self.http.backoff_remaining(CMS_DETAIL_URL) or 0.0)
-                    if rem > 5.0:
+                    if rem > 0.0:
                         logger.info(
-                            "CMS detail endpoint resting for %.1fs; yielding announcement article scan cleanly",
+                            "CMS host resting for %.1fs; yielding announcement article scan cleanly",
                             rem,
                         )
                         break

@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import statistics
+import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
@@ -22,6 +23,7 @@ from telegram.error import Forbidden, RetryAfter, TelegramError
 
 from bot.formatting import ensure_utc, escape
 from bot.i18n import normalize_lang
+from bot.perf import GLOBAL_PERF, record_job_deliveries, record_job_items
 from bot.services.market_data import (
     MarketDataService,
     format_compact_number,
@@ -44,6 +46,9 @@ WHALE_COOLDOWN_SECONDS = 300  # 5-minute per-user+token summary cooldown
 SPIKE_COOLDOWN_SECONDS = 3600  # 60-minute per-user+token cooldown
 WHALE_LIQUIDITY_SANITY_MULTIPLIER = Decimal("20")
 SPIKE_MIN_MEDIAN_DUST_USD = Decimal("50")
+WHALE_CYCLE_BUDGET_SECONDS = 20.0
+WHALE_PER_TOKEN_TIMEOUT_SECONDS = 3.5
+SPIKE_CYCLE_BUDGET_SECONDS = 25.0
 
 
 def _venue_label(venue: str | None) -> str:
@@ -326,6 +331,10 @@ class AlertsEngine:
 
         self.last_price_run_at: datetime | None = None
         self.last_whale_run_at: datetime | None = None
+        self.last_whale_success_at: datetime | None = None
+        self.last_whale_error: str | None = None
+        self.last_whale_stage: str = "idle"
+        self.whale_consecutive_failures: int = 0
         self.last_spike_run_at: datetime | None = None
         self.watched_whale_tokens_count: int = 0
         self._last_agg_id_by_token: dict[str, int] = {}
@@ -690,197 +699,282 @@ class AlertsEngine:
                             last_checked_price=cur_price,
                             dedup_key=dkey,
                         )
+                    if self.cache is not None and hasattr(self.cache, "invalidate_user_alerts"):
+                        self.cache.invalidate_user_alerts(uid)
                 return 1 if delivery == "sent" else 0
 
             results = await asyncio.gather(*(_send_one(x) for x in pending_triggers), return_exceptions=True)
             for r in results:
                 if isinstance(r, int):
                     fired += r
+        record_job_items(checked)
+        if fired > 0:
+            record_job_deliveries(fired)
 
         return {"checked": checked, "fired": fired}
 
-    # --- 2. Whale Alerts Check (bounded concurrent polling + batch seen dedup) ---
-    async def check_whale_alerts(self, *, now_utc: datetime | None = None) -> dict[str, int]:
+    # --- 2. Whale Alerts Check (bounded 20s cycle + per-batch incremental DB dedupe commits) ---
+    async def check_whale_alerts(
+        self,
+        *,
+        now_utc: datetime | None = None,
+        cycle_budget_seconds: float = WHALE_CYCLE_BUDGET_SECONDS,
+        per_token_timeout_seconds: float = WHALE_PER_TOKEN_TIMEOUT_SECONDS,
+    ) -> dict[str, Any]:
+        started_m = time.monotonic()
         now_dt = ensure_utc(now_utc) if now_utc else datetime.now(timezone.utc)
         self.last_whale_run_at = now_dt
-        if await self._is_alerts_killed():
-            self.watched_whale_tokens_count = 0
-            return {"tokens_polled": 0, "fired": 0, "skipped_killed": 1}
+        self.last_whale_stage = "check_kill"
+        GLOBAL_PERF.set_job_stage("alerts_whale", "check_kill")
+        try:
+            if await self._is_alerts_killed():
+                self.watched_whale_tokens_count = 0
+                self.last_whale_success_at = now_dt
+                self.last_whale_error = None
+                self.whale_consecutive_failures = 0
+                return {"tokens_polled": 0, "fired": 0, "skipped_killed": 1, "yielded_budget": 0, "outcome": "ok"}
 
-        all_alerts = await self.db.list_whale_alerts(enabled_only=True)
-        if not all_alerts:
-            self.watched_whale_tokens_count = 0
-            return {"tokens_polled": 0, "fired": 0}
+            self.last_whale_stage = "load_alerts"
+            GLOBAL_PERF.set_job_stage("alerts_whale", "load_alerts")
+            all_alerts = await self.db.list_whale_alerts(enabled_only=True)
+            if not all_alerts:
+                self.watched_whale_tokens_count = 0
+                self.last_whale_success_at = now_dt
+                self.last_whale_error = None
+                self.whale_consecutive_failures = 0
+                return {"tokens_polled": 0, "fired": 0, "yielded_budget": 0, "outcome": "ok"}
 
-        all_uids = {int(al["user_id"]) for al in all_alerts}
-        if hasattr(self.db, "get_user_alert_settings_map"):
-            user_settings = await self.db.get_user_alert_settings_map(all_uids)
-        else:
-            user_settings = {uid: await self.db.get_user_alert_settings(uid) for uid in all_uids}
+            all_uids = {int(al["user_id"]) for al in all_alerts}
+            if hasattr(self.db, "get_user_alert_settings_map"):
+                user_settings = await self.db.get_user_alert_settings_map(all_uids)
+            else:
+                user_settings = {uid: await self.db.get_user_alert_settings(uid) for uid in all_uids}
 
-        list_res = await self.market.get_alpha_token_list(now_utc=now_dt)
-        reg_snap = await self.market.ensure_registry(now_utc=now_dt)
-        tokens_by_id = {str(tk["token_id"]): tk for tk in (list_res.data or [])}
+            self.last_whale_stage = "resolve_tokens"
+            GLOBAL_PERF.set_job_stage("alerts_whale", "resolve_tokens")
+            list_res = await self.market.get_alpha_token_list(now_utc=now_dt)
+            reg_snap = await self.market.ensure_registry(now_utc=now_dt)
+            tokens_by_id = {
+                str(tk.get("token_id") or tk.get("tokenId") or ""): tk
+                for tk in (list_res.data or [])
+                if (tk.get("token_id") or tk.get("tokenId"))
+            }
 
-        # Expand multi-token watchlists (AUDIT-08) & route distinct tokens once
-        active_by_token: dict[str, tuple[dict[str, Any], list[dict[str, Any]]]] = {}
-        active_uids: set[int] = set()
-        for al in all_alerts:
-            uid = int(al["user_id"])
-            if not user_settings.get(uid, {}).get("whale_alert_enabled", False):
-                continue
-            watch_items = list(al.get("tokens_json") or [])
-            if not watch_items:
-                watch_items = [{
-                    "token_id": al.get("token_id"),
-                    "registry_id": al.get("registry_id") or al.get("token_id"),
-                    "symbol": al.get("symbol"),
-                }]
-            seen_for_al: set[str] = set()
-            for item in watch_items:
-                ident = str(item.get("registry_id") or item.get("token_id") or item.get("symbol") or "").strip()
-                if not ident:
+            # Expand multi-token watchlists (AUDIT-08) & route distinct tokens once
+            active_by_token: dict[str, tuple[dict[str, Any], list[dict[str, Any]]]] = {}
+            active_uids: set[int] = set()
+            for al in all_alerts:
+                uid = int(al["user_id"])
+                if not user_settings.get(uid, {}).get("whale_alert_enabled", False):
                     continue
-                tk = reg_snap.lookup(ident) or tokens_by_id.get(str(item.get("token_id") or ""))
-                if not tk or tk.get("offline") or tk.get("offsell"):
-                    continue
-                dedup_tid = str(tk.get("registry_id") or tk.get("token_id") or ident)
-                if dedup_tid in seen_for_al:
-                    continue
-                seen_for_al.add(dedup_tid)
-                if dedup_tid not in active_by_token:
-                    active_by_token[dedup_tid] = (tk, [al])
-                else:
-                    active_by_token[dedup_tid][1].append(al)
-                active_uids.add(uid)
+                watch_items = list(al.get("tokens_json") or [])
+                if not watch_items:
+                    watch_items = [{
+                        "token_id": al.get("token_id"),
+                        "registry_id": al.get("registry_id") or al.get("token_id"),
+                        "symbol": al.get("symbol"),
+                    }]
+                seen_for_al: set[str] = set()
+                for item in watch_items:
+                    ident = str(item.get("registry_id") or item.get("token_id") or item.get("symbol") or "").strip()
+                    if not ident:
+                        continue
+                    tk = reg_snap.lookup(ident) or tokens_by_id.get(str(item.get("token_id") or ""))
+                    if not tk or tk.get("offline") or tk.get("offsell"):
+                        continue
+                    dedup_tid = str(tk.get("registry_id") or tk.get("token_id") or ident)
+                    if dedup_tid in seen_for_al:
+                        continue
+                    seen_for_al.add(dedup_tid)
+                    if dedup_tid not in active_by_token:
+                        active_by_token[dedup_tid] = (tk, [al])
+                    else:
+                        active_by_token[dedup_tid][1].append(al)
+                    active_uids.add(uid)
 
-        self.watched_whale_tokens_count = len(active_by_token)
-        if not active_by_token:
-            return {"tokens_polled": 0, "fired": 0}
+            self.watched_whale_tokens_count = len(active_by_token)
+            if not active_by_token:
+                self.last_whale_success_at = now_dt
+                self.last_whale_error = None
+                self.whale_consecutive_failures = 0
+                return {"tokens_polled": 0, "fired": 0, "yielded_budget": 0, "outcome": "ok"}
 
-        poll_sem = asyncio.Semaphore(4)
+            self.last_whale_stage = "resolve_access"
+            GLOBAL_PERF.set_job_stage("alerts_whale", "resolve_access")
+            user_rows, access_map = await self._batch_access_map(active_uids, "alerts_whale", now_utc=now_dt)
+            eligible_token_items: list[tuple[str, dict[str, Any], list[dict[str, Any]]]] = []
+            for tid, (tk, t_alerts) in active_by_token.items():
+                allowed_alerts = [al for al in t_alerts if access_map.get(int(al["user_id"]), False)]
+                if allowed_alerts:
+                    eligible_token_items.append((tid, tk, allowed_alerts))
 
-        async def _poll_one(tid: str, tk: dict[str, Any]) -> tuple[str, dict[str, Any], list[dict[str, Any]], str]:
-            from_id = self._last_agg_id_by_token.get(tid)
-            async with poll_sem:
+            if not eligible_token_items:
+                self.last_whale_success_at = now_dt
+                self.last_whale_error = None
+                self.whale_consecutive_failures = 0
+                return {"tokens_polled": 0, "fired": 0, "yielded_budget": 0, "outcome": "ok"}
+
+            async def _poll_one(tid: str, tk: dict[str, Any]) -> tuple[str, dict[str, Any], list[dict[str, Any]], str]:
+                from_id = self._last_agg_id_by_token.get(tid)
+                rem_budget = float(cycle_budget_seconds) - (time.monotonic() - started_m)
+                eff_to = max(0.3, min(float(per_token_timeout_seconds), max(0.3, rem_budget)))
                 try:
                     trades, win_venue, _ = await asyncio.wait_for(
                         self.market.get_routed_trades(tk, from_id=from_id, limit=50, now_utc=now_dt),
-                        timeout=4.0,
+                        timeout=eff_to,
                     )
                 except asyncio.TimeoutError:
                     return tid, tk, [], "none"
-            return tid, tk, trades, win_venue
+                return tid, tk, trades, win_venue
 
-        poll_results = await asyncio.gather(*(_poll_one(tid, tk) for tid, (tk, _) in active_by_token.items()))
-        user_rows, access_map = await self._batch_access_map(active_uids, "alerts_whale", now_utc=now_dt)
+            polled = 0
+            fired = 0
+            yielded_budget = False
+            batch_size = 4
+            total_tokens = len(eligible_token_items)
 
-        polled = 0
-        fired = 0
-        for tid, tk, parsed_trades, win_venue in poll_results:
-            if not parsed_trades:
-                continue
-            polled += 1
-            liq = to_decimal(tk.get("liquidity"))
-            _, token_alerts = active_by_token[tid]
-            parsed_trades.sort(key=lambda t: (int(t.get("ts_ms") or 0), str(t.get("trade_key") or "")))
-
-            # Advance integer watermark where Alpha/Binance Spot provides aggId
-            legacy_ids: list[int] = []
-            for tr in parsed_trades:
-                lid = tr.get("legacy_agg_id")
-                if lid is not None:
-                    legacy_ids.append(int(lid))
-                    self._last_agg_id_by_token[tid] = max(self._last_agg_id_by_token.get(tid, 0), int(lid) + 1)
-
-            # Deduplicate consistently across Alpha/Spot integer aggIds and universal string trade_keys
-            legacy_tk_id = str(tk.get("token_id") or tid)
-            new_keys: set[str] = set()
-            if legacy_ids and hasattr(self.db, "mark_whale_trades_seen_batch"):
-                new_agg_set = await self.db.mark_whale_trades_seen_batch(legacy_tk_id, legacy_ids)
-                for tr in parsed_trades:
-                    lid = tr.get("legacy_agg_id")
-                    if lid is not None and int(lid) in new_agg_set:
-                        new_keys.add(str(tr["trade_key"]))
-            if hasattr(self.db, "mark_whale_trade_keys_seen_batch"):
-                string_only_keys = [str(tr["trade_key"]) for tr in parsed_trades if tr.get("legacy_agg_id") is None]
-                if string_only_keys:
-                    new_keys.update(await self.db.mark_whale_trade_keys_seen_batch(tid, string_only_keys))
-                elif not legacy_ids:
-                    new_keys.update(await self.db.mark_whale_trade_keys_seen_batch(tid, [str(tr["trade_key"]) for tr in parsed_trades]))
-            if not new_keys and hasattr(self.db, "mark_whale_trade_seen") and legacy_ids:
-                for tr in parsed_trades:
-                    if tr.get("legacy_agg_id") is not None and await self.db.mark_whale_trade_seen(legacy_tk_id, int(tr["legacy_agg_id"])):
-                        new_keys.add(str(tr["trade_key"]))
-
-            for tr in parsed_trades:
-                tkey = str(tr["trade_key"])
-                if tkey not in new_keys:
-                    continue
-
-                if liq is not None and liq > 0 and tr["value_usd"] > liq * WHALE_LIQUIDITY_SANITY_MULTIPLIER:
-                    self.market.unit_discrepancy_count += 1
-                    logger.warning(
-                        "Skipped anomalous whale trade on %s (val=%s vs liq=%s)",
-                        tk.get("symbol"),
-                        tr["value_usd"],
-                        liq,
+            for batch_start in range(0, total_tokens, batch_size):
+                if cycle_budget_seconds > 0 and (time.monotonic() - started_m) >= float(cycle_budget_seconds):
+                    yielded_budget = True
+                    logger.info(
+                        "Whale poll cycle reached %.1fs budget after %d/%d tokens; yielding cleanly (fired=%d)",
+                        cycle_budget_seconds,
+                        batch_start,
+                        total_tokens,
+                        fired,
                     )
-                    continue
+                    break
 
-                for al in token_alerts:
-                    min_amt = to_decimal(al.get("min_amount_usdt")) or Decimal("0")
-                    if tr["value_usd"] < min_amt:
-                        continue
-                    want_side = str(al.get("side") or "both").lower()
-                    if want_side != "both" and want_side != tr["side"]:
-                        continue
-                    uid = int(al["user_id"])
-                    if not access_map.get(uid, False):
-                        continue
+                chunk = eligible_token_items[batch_start : batch_start + batch_size]
+                self.last_whale_stage = f"poll_trades:{batch_start}/{total_tokens}"
+                GLOBAL_PERF.set_job_stage("alerts_whale", self.last_whale_stage)
+                poll_results = await asyncio.gather(*(_poll_one(tid, tk) for tid, tk, _ in chunk))
 
-                    last_f = al.get("last_fired_at")
-                    if isinstance(last_f, datetime) and (now_dt - ensure_utc(last_f)).total_seconds() < WHALE_COOLDOWN_SECONDS:
-                        new_pend = int(al.get("pending_count") or 0) + 1
-                        al["pending_count"] = new_pend
-                        await self.db.update_whale_alert(al["id"], pending_count=new_pend)
+                self.last_whale_stage = f"dedupe_deliver:{batch_start}/{total_tokens}"
+                GLOBAL_PERF.set_job_stage("alerts_whale", self.last_whale_stage)
+                for tid, tk, parsed_trades, win_venue in poll_results:
+                    if not parsed_trades:
                         continue
+                    polled += 1
+                    record_job_items(1)
+                    liq = to_decimal(tk.get("liquidity"))
+                    _, _, token_alerts = next(x for x in chunk if x[0] == tid)
+                    parsed_trades.sort(key=lambda t: (int(t.get("ts_ms") or 0), str(t.get("trade_key") or "")))
 
-                    extra_n = int(al.get("pending_count") or 0)
-                    u_lang = normalize_lang((user_rows.get(uid) or {}).get("language") or "en")
-                    msg_text = render_whale_alert_fired(
-                        symbol=str(tk.get("symbol") or al.get("symbol") or ""),
-                        side=tr["side"],
-                        amount_usd=tr["value_usd"],
-                        quantity=tr["quantity"],
-                        price=tr["price"],
-                        extra_count=extra_n,
-                        lang=u_lang,
-                        detected_at=now_dt,
-                        token=tk,
-                        snapshot=reg_snap,
-                        venue=win_venue,
-                    )
-                    dkey_id = tr["legacy_agg_id"] if tr.get("legacy_agg_id") is not None else tkey
-                    dkey = f"whale:{al['id']}:{dkey_id}"
-                    delivery = await self._deliver_protected_alert(
-                        user_id=uid,
-                        alert_type="whale",
-                        dedup_key=dkey,
-                        text=msg_text,
-                        payload_summary=f"whale {tk.get('symbol') or al.get('symbol')} {tr['side']} {tr['value_usd']} ({win_venue})",
-                    )
-                    if delivery == "sent":
-                        fired += 1
-                    if delivery in ("sent", "deduped", "blocked"):
-                        al["last_fired_at"] = now_dt
-                        al["pending_count"] = 0
-                        await self.db.update_whale_alert(al["id"], last_fired_at=now_dt, pending_count=0)
+                    legacy_ids: list[int] = []
+                    for tr in parsed_trades:
+                        lid = tr.get("legacy_agg_id")
+                        if lid is not None:
+                            legacy_ids.append(int(lid))
+                            self._last_agg_id_by_token[tid] = max(self._last_agg_id_by_token.get(tid, 0), int(lid) + 1)
 
-        return {"tokens_polled": polled, "fired": fired}
+                    legacy_tk_id = str(tk.get("token_id") or tid)
+                    new_keys: set[str] = set()
+                    if legacy_ids and hasattr(self.db, "mark_whale_trades_seen_batch"):
+                        new_agg_set = await self.db.mark_whale_trades_seen_batch(legacy_tk_id, legacy_ids)
+                        for tr in parsed_trades:
+                            lid = tr.get("legacy_agg_id")
+                            if lid is not None and int(lid) in new_agg_set:
+                                new_keys.add(str(tr["trade_key"]))
+                    if hasattr(self.db, "mark_whale_trade_keys_seen_batch"):
+                        string_only_keys = [str(tr["trade_key"]) for tr in parsed_trades if tr.get("legacy_agg_id") is None]
+                        if string_only_keys:
+                            new_keys.update(await self.db.mark_whale_trade_keys_seen_batch(tid, string_only_keys))
+                        elif not legacy_ids:
+                            new_keys.update(await self.db.mark_whale_trade_keys_seen_batch(tid, [str(tr["trade_key"]) for tr in parsed_trades]))
+                    if not new_keys and hasattr(self.db, "mark_whale_trade_seen") and legacy_ids:
+                        for tr in parsed_trades:
+                            if tr.get("legacy_agg_id") is not None and await self.db.mark_whale_trade_seen(legacy_tk_id, int(tr["legacy_agg_id"])):
+                                new_keys.add(str(tr["trade_key"]))
+
+                    for tr in parsed_trades:
+                        tkey = str(tr["trade_key"])
+                        if tkey not in new_keys:
+                            continue
+
+                        if liq is not None and liq > 0 and tr["value_usd"] > liq * WHALE_LIQUIDITY_SANITY_MULTIPLIER:
+                            self.market.unit_discrepancy_count += 1
+                            logger.warning(
+                                "Skipped anomalous whale trade on %s (val=%s vs liq=%s)",
+                                tk.get("symbol"),
+                                tr["value_usd"],
+                                liq,
+                            )
+                            continue
+
+                        for al in token_alerts:
+                            min_amt = to_decimal(al.get("min_amount_usdt")) or Decimal("0")
+                            if tr["value_usd"] < min_amt:
+                                continue
+                            want_side = str(al.get("side") or "both").lower()
+                            if want_side != "both" and want_side != tr["side"]:
+                                continue
+                            uid = int(al["user_id"])
+
+                            last_f = al.get("last_fired_at")
+                            if isinstance(last_f, datetime) and (now_dt - ensure_utc(last_f)).total_seconds() < WHALE_COOLDOWN_SECONDS:
+                                new_pend = int(al.get("pending_count") or 0) + 1
+                                al["pending_count"] = new_pend
+                                await self.db.update_whale_alert(al["id"], pending_count=new_pend)
+                                continue
+
+                            extra_n = int(al.get("pending_count") or 0)
+                            u_lang = normalize_lang((user_rows.get(uid) or {}).get("language") or "en")
+                            msg_text = render_whale_alert_fired(
+                                symbol=str(tk.get("symbol") or al.get("symbol") or ""),
+                                side=tr["side"],
+                                amount_usd=tr["value_usd"],
+                                quantity=tr["quantity"],
+                                price=tr["price"],
+                                extra_count=extra_n,
+                                lang=u_lang,
+                                detected_at=now_dt,
+                                token=tk,
+                                snapshot=reg_snap,
+                                venue=win_venue,
+                            )
+                            dkey_id = tr["legacy_agg_id"] if tr.get("legacy_agg_id") is not None else tkey
+                            dkey = f"whale:{al['id']}:{dkey_id}"
+                            delivery = await self._deliver_protected_alert(
+                                user_id=uid,
+                                alert_type="whale",
+                                dedup_key=dkey,
+                                text=msg_text,
+                                payload_summary=f"whale {tk.get('symbol') or al.get('symbol')} {tr['side']} {tr['value_usd']} ({win_venue})",
+                            )
+                            if delivery == "sent":
+                                fired += 1
+                                record_job_deliveries(1)
+                            if delivery in ("sent", "deduped", "blocked"):
+                                al["last_fired_at"] = now_dt
+                                al["pending_count"] = 0
+                                await self.db.update_whale_alert(al["id"], last_fired_at=now_dt, pending_count=0)
+                                if self.cache is not None and hasattr(self.cache, "invalidate_user_alerts"):
+                                    self.cache.invalidate_user_alerts(uid)
+
+            self.last_whale_success_at = now_dt
+            self.last_whale_error = None
+            self.whale_consecutive_failures = 0
+            self.last_whale_stage = "idle"
+            return {
+                "tokens_polled": polled,
+                "fired": fired,
+                "yielded_budget": 1 if yielded_budget else 0,
+                "outcome": "yielded_budget" if yielded_budget else "ok",
+            }
+        except Exception as exc:  # noqa: BLE001
+            self.whale_consecutive_failures += 1
+            self.last_whale_error = f"{type(exc).__name__}: {str(exc)[:180]} (stage={self.last_whale_stage})"
+            raise
 
     # --- 3. Spike Alerts Check (bounded concurrent kline fetch + batched DB) ---
-    async def check_spike_alerts(self, *, now_utc: datetime | None = None) -> dict[str, int]:
+    async def check_spike_alerts(
+        self,
+        *,
+        now_utc: datetime | None = None,
+        cycle_budget_seconds: float = 20.0,
+    ) -> dict[str, Any]:
+        started_m = time.monotonic()
         now_dt = ensure_utc(now_utc) if now_utc else datetime.now(timezone.utc)
         self.last_spike_run_at = now_dt
         if await self._is_alerts_killed():
@@ -987,7 +1081,11 @@ class AlertsEngine:
         user_rows, access_map = await self._batch_access_map(triggered_uids, "alerts_spike", now_utc=now_dt)
 
         fired = 0
+        yielded_budget = False
         for al, tk, win, metrics, src_v in triggered_alerts:
+            if cycle_budget_seconds > 0 and (time.monotonic() - started_m) >= cycle_budget_seconds:
+                yielded_budget = True
+                break
             uid = int(al["user_id"])
             if not access_map.get(uid, False):
                 continue
@@ -1020,8 +1118,18 @@ class AlertsEngine:
                 fired += 1
             if delivery in ("sent", "deduped", "blocked"):
                 await self.db.update_spike_alert(al["id"], last_fired_at=now_dt)
+                if self.cache is not None and hasattr(self.cache, "invalidate_user_alerts"):
+                    self.cache.invalidate_user_alerts(uid)
 
-        return {"checked": checked, "fired": fired}
+        record_job_items(checked)
+        if fired > 0:
+            record_job_deliveries(fired)
+        return {
+            "checked": checked,
+            "fired": fired,
+            "yielded_budget": 1 if yielded_budget else 0,
+            "outcome": "yielded_budget" if yielded_budget else "ok",
+        }
 
     # --- 4. Unlock 24h Reminders ---
     async def check_unlock_reminders(self, *, now_utc: datetime | None = None) -> dict[str, int]:

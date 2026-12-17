@@ -137,6 +137,16 @@ ALPHA_COLD_WAIT_TIMEOUT_SECONDS = 8.0
 SPOT_PRICE_TIMEOUT_SECONDS = 0.8
 PROJECT_ENRICH_TIMEOUT_SECONDS = 2.5
 
+LRU_QUOTE_CAP = 500
+LRU_SEARCH_CAP = 200
+LRU_CAPABILITY_CAP = 500
+UNIVERSAL_QUOTE_FRESH_TTL_SECONDS = 20
+UNIVERSAL_QUOTE_SWR_GRACE_SECONDS = 120
+UNIVERSAL_QUOTE_NEGATIVE_TTL_SECONDS = 10
+SEARCH_LRU_TTL_SECONDS = 60
+CAPABILITY_NEGATIVE_TTL_SECONDS = 60
+SMALL_REGISTRY_SYNC_THRESHOLD = 1000
+
 LRU_TICKER_CAP = 500
 LRU_KLINES_CAP = 300
 LRU_PNG_CAP = 200
@@ -543,7 +553,7 @@ class UpstreamResult:
 class UpstreamHttpClient:
     """Single shared HTTP client wrapper delegating Binance traffic through OfficialBinanceClient."""
 
-    USER_AGENT = "BinanceMasterEventBot/2.1.4 (+https://t.me/BinanceMasterEventbot)"
+    USER_AGENT = "BinanceMasterEventBot/2.1.5 (+https://t.me/BinanceMasterEventbot)"
 
     def __init__(self, http_client: Any | None = None, *, follow_redirects: bool = True) -> None:
         self._client = http_client
@@ -1531,13 +1541,16 @@ class MarketDataService:
         self._bn_desc_cache: OrderedDict[tuple[str, str], str] = OrderedDict()
         self._spot_price_cache: OrderedDict[str, tuple[datetime, Decimal | None]] = OrderedDict()
 
-        # Universal Token Registry & Multi-Venue State (v2.1.4)
+        # Universal Token Registry & Multi-Venue State (v2.1.4 + v2.1.5 SWR/off-loop build)
         self._registry_lock = asyncio.Lock()
         self._registry_snapshot: RegistrySnapshot | None = None
         self._registry_alpha_stamp: datetime | None = None
         self._registry_db_loaded: bool = False
+        self._registry_ready: bool = False
+        self.last_registry_build_ms: float = 0.0
         self._allow_bg_catalog_refresh: bool = False
         self._registry_refresh_task: asyncio.Task[Any] | None = None
+        self._registry_rebuild_task: asyncio.Task[Any] | None = None
         self._cg_coin_list_cache: tuple[datetime, list[dict[str, Any]]] | None = None
         self._cg_markets_cache: tuple[datetime, list[dict[str, Any]]] | None = None
         self._spot_universe_cache: tuple[datetime, set[str]] | None = None
@@ -1546,9 +1559,14 @@ class MarketDataService:
         self._dex_pool_cache: OrderedDict[tuple[str, str], tuple[datetime, dict[str, Any]]] = OrderedDict()
         self._venue_backoff_until: dict[str, float] = {}
         self._spot_24hr_cache: OrderedDict[str, tuple[datetime, dict[str, Any]]] = OrderedDict()
+        self._universal_quote_cache: OrderedDict[str, tuple[datetime, dict[str, Any]]] = OrderedDict()
+        self._universal_quote_locks: dict[str, asyncio.Lock] = {}
+        self._search_cache: OrderedDict[tuple[str, str, int], tuple[datetime, Any]] = OrderedDict()
+        self._capability_cache: OrderedDict[tuple[str, str], tuple[datetime, dict[str, Any]]] = OrderedDict()
 
-        # Bounded off-loop executor for pure-Python PNG chart rendering
+        # Bounded off-loop executors for PNG rendering and 20k-entry RegistrySnapshot builds
         self._png_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="bme_png")
+        self._build_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bme_reg")
 
         # Health telemetry
         self.binance_last_list_ok: datetime | None = None
@@ -1607,6 +1625,10 @@ class MarketDataService:
         self._bg_tasks.clear()
         try:
             self._png_executor.shutdown(wait=False, cancel_futures=True)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self._build_executor.shutdown(wait=False, cancel_futures=True)
         except Exception:  # noqa: BLE001
             pass
         await self._cg_http.close()
@@ -1765,7 +1787,7 @@ class MarketDataService:
         self._alpha_refresh_task = self._track_bg_task(_bg(), name="alpha_swr_refresh")
 
     async def warmup(self) -> dict[str, Any]:
-        """Startup / background prewarm: L2 DB -> L1 RAM immediately, then upstream refresh."""
+        """Startup / background prewarm: L2 DB -> off-loop L1 RAM build -> upstream refresh."""
         now_dt = datetime.now(timezone.utc)
         self._allow_bg_catalog_refresh = True
         if self._alpha_snapshot is None and self.db is not None and hasattr(self.db, "list_alpha_tokens"):
@@ -1778,12 +1800,14 @@ class MarketDataService:
             except Exception as exc:  # noqa: BLE001
                 logger.debug("Alpha L2 DB prewarm skipped: %s", type(exc).__name__)
         await self.load_registry_from_db()
+        # Build immediate off-loop snapshot from persisted L2 catalogs BEFORE network calls so taps are fast at t=0
+        await self._rebuild_registry_snapshot_async(now_utc=now_dt)
         res = await self.get_alpha_token_list(force_refresh=True)
         try:
-            snap = await self.ensure_registry(force_catalog_refresh=True)
+            snap = await self.ensure_registry(force_catalog_refresh=True, now_utc=now_dt)
         except Exception as exc:  # noqa: BLE001
             logger.debug("World registry warmup skipped: %s", type(exc).__name__)
-            snap = self._rebuild_registry_snapshot(now_utc=now_dt)
+            snap = await self._rebuild_registry_snapshot_async(now_utc=now_dt)
         if self._alpha_db_task is not None and not self._alpha_db_task.done():
             try:
                 await asyncio.wait_for(asyncio.shield(self._alpha_db_task), timeout=5.0)
@@ -1792,6 +1816,7 @@ class MarketDataService:
         return {
             "count": len(res.data or []),
             "registry_count": len(snap.entries) if snap else 0,
+            "build_ms": round(self.last_registry_build_ms, 1),
             "stale": res.stale,
         }
 
@@ -1893,6 +1918,7 @@ class MarketDataService:
 
     def _rebuild_registry_snapshot(self, *, now_utc: datetime | None = None) -> RegistrySnapshot:
         now_dt = ensure_utc(now_utc) if now_utc else datetime.now(timezone.utc)
+        t_b0 = time.monotonic()
         alpha_snap = self._alpha_snapshot
         alpha_rows = list(alpha_snap.rows) if alpha_snap is not None else []
         alpha_fetched_at = alpha_snap.fetched_at if alpha_snap is not None else None
@@ -1917,10 +1943,80 @@ class MarketDataService:
             dex_tokens=dict(self._dex_tokens_cache),
             now_utc=now_dt,
         )
+        self.last_registry_build_ms = max(0.0, (time.monotonic() - t_b0) * 1000.0)
         self._registry_snapshot = snap
         self._registry_alpha_stamp = alpha_fetched_at
+        self._registry_ready = True
         self._global_movers_cache = None
         return snap
+
+    async def _rebuild_registry_snapshot_async(self, *, now_utc: datetime | None = None) -> RegistrySnapshot:
+        """Build 20k-entry RegistrySnapshot off the asyncio event loop and swap atomically."""
+        now_dt = ensure_utc(now_utc) if now_utc else datetime.now(timezone.utc)
+        alpha_snap = self._alpha_snapshot
+        alpha_rows = list(alpha_snap.rows) if alpha_snap is not None else []
+        alpha_fetched_at = alpha_snap.fetched_at if alpha_snap is not None else None
+        cg_list = list(self._cg_coin_list_cache[1]) if self._cg_coin_list_cache is not None else []
+        cg_list_dt = self._cg_coin_list_cache[0] if self._cg_coin_list_cache is not None else None
+        cg_mkts = list(self._cg_markets_cache[1]) if self._cg_markets_cache is not None else []
+        cg_mkts_dt = self._cg_markets_cache[0] if self._cg_markets_cache is not None else None
+        spot_bases = set(self._spot_universe_cache[1]) if self._spot_universe_cache is not None else set()
+        spot_dt = self._spot_universe_cache[0] if self._spot_universe_cache is not None else None
+        venue_syms = dict(self._venue_symbols_cache[1]) if self._venue_symbols_cache is not None else {}
+        dex_tokens = dict(self._dex_tokens_cache)
+
+        total_est = len(cg_list) + len(alpha_rows)
+        t_b0 = time.monotonic()
+        if total_est > 200:
+            loop = asyncio.get_running_loop()
+            snap = await loop.run_in_executor(
+                self._build_executor,
+                lambda: RegistrySnapshot.build(
+                    alpha_rows=alpha_rows,
+                    alpha_fetched_at=alpha_fetched_at,
+                    cg_coin_list=cg_list,
+                    cg_list_fetched_at=cg_list_dt,
+                    cg_markets=cg_mkts,
+                    cg_markets_fetched_at=cg_mkts_dt,
+                    spot_bases=spot_bases,
+                    spot_fetched_at=spot_dt,
+                    venue_symbols=venue_syms,
+                    dex_tokens=dex_tokens,
+                    now_utc=now_dt,
+                ),
+            )
+        else:
+            snap = RegistrySnapshot.build(
+                alpha_rows=alpha_rows,
+                alpha_fetched_at=alpha_fetched_at,
+                cg_coin_list=cg_list,
+                cg_list_fetched_at=cg_list_dt,
+                cg_markets=cg_mkts,
+                cg_markets_fetched_at=cg_mkts_dt,
+                spot_bases=spot_bases,
+                spot_fetched_at=spot_dt,
+                venue_symbols=venue_syms,
+                dex_tokens=dex_tokens,
+                now_utc=now_dt,
+            )
+        self.last_registry_build_ms = max(0.0, (time.monotonic() - t_b0) * 1000.0)
+        self._registry_snapshot = snap
+        self._registry_alpha_stamp = alpha_fetched_at
+        self._registry_ready = True
+        self._global_movers_cache = None
+        return snap
+
+    def _schedule_registry_rebuild(self) -> None:
+        if self._registry_rebuild_task is not None and not self._registry_rebuild_task.done():
+            return
+
+        async def _bg() -> None:
+            try:
+                await self._rebuild_registry_snapshot_async()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Background registry rebuild skipped: %s", type(exc).__name__)
+
+        self._registry_rebuild_task = self._track_bg_task(_bg(), name="registry_offloop_rebuild")
 
     async def _save_snapshot_async(self, key: str, payload: Any, source: str, fetched_at: datetime) -> None:
         if self.db is not None and hasattr(self.db, "save_market_snapshot"):
@@ -2220,7 +2316,7 @@ class MarketDataService:
                 tasks.append(self._refresh_venue_symbols(now_dt))
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
-            return self._rebuild_registry_snapshot(now_utc=now_dt)
+            return await self._rebuild_registry_snapshot_async(now_utc=now_dt)
 
     async def ensure_registry(
         self, *, force_catalog_refresh: bool = False, now_utc: datetime | None = None
@@ -2232,8 +2328,20 @@ class MarketDataService:
             return await self.refresh_world_catalogs(now_utc=now_dt)
 
         alpha_stamp = self._alpha_snapshot.fetched_at if self._alpha_snapshot is not None else None
-        if self._registry_snapshot is None or self._registry_alpha_stamp != alpha_stamp:
-            self._rebuild_registry_snapshot(now_utc=now_dt)
+        if self._registry_snapshot is None:
+            await self._rebuild_registry_snapshot_async(now_utc=now_dt)
+        elif self._registry_alpha_stamp != alpha_stamp:
+            # NEVER block user taps rebuilding a 20k+ registry synchronously on the event loop!
+            total_est = (
+                len(self._cg_coin_list_cache[1]) if self._cg_coin_list_cache is not None else 0
+            ) + (len(self._alpha_snapshot.rows) if self._alpha_snapshot is not None else 0)
+            if total_est < SMALL_REGISTRY_SYNC_THRESHOLD and len(self._registry_snapshot.entries) < SMALL_REGISTRY_SYNC_THRESHOLD:
+                self._rebuild_registry_snapshot(now_utc=now_dt)
+            elif self._allow_bg_catalog_refresh:
+                self._schedule_registry_rebuild()
+            else:
+                # Off-loop async rebuild without holding event loop (or only once when needed)
+                await self._rebuild_registry_snapshot_async(now_utc=now_dt)
 
         # Schedule non-blocking refresh ONLY when explicitly enabled by warmup/runtime and a catalog is stale/missing
         if self._allow_bg_catalog_refresh:
@@ -2425,8 +2533,10 @@ class MarketDataService:
                     self._alpha_list_last_error = None
                     if (tm := get_current_tap()) is not None:
                         tm.parse_ms += max(0.0, (time.monotonic() - t_parse0) * 1000.0)
-                    # Persist L2 asynchronously so cold/refreshing taps never wait on DB write RTT
+                    # Persist L2 asynchronously and pre-sync registry off-loop so taps NEVER pay rebuild cost
                     self._schedule_alpha_db_upsert(norm_rows, now_dt)
+                    if self._allow_bg_catalog_refresh:
+                        self._schedule_registry_rebuild()
                     return CachedFetchResult(data=norm_rows, fetched_at=now_dt, stale=False)
                 err_cls = "bad_payload"
             else:
@@ -2504,11 +2614,11 @@ class MarketDataService:
         page: int = 0,
         page_size: int = HYPE_PICKER_FIRST_SCREEN_COUNT,
     ) -> tuple[list[dict[str, Any]], int, datetime, bool]:
-        """Return precomputed universal hype default tokens across ALL features (zero per-tap sort)."""
-        t0 = time.monotonic()
+        """Return precomputed universal hype default tokens across ALL features (O(1) slice, zero sync rebuild on tap)."""
         res = await self.get_alpha_token_list()
         reg_snap = await self.ensure_registry()
-        full_list = list(reg_snap.hype_universal_defaults)
+        t0 = time.monotonic()
+        full_list = reg_snap.hype_universal_defaults
         if not full_list:
             alpha_snap = self._alpha_snapshot
             majors_resolved: list[dict[str, Any]] = []
@@ -2516,11 +2626,19 @@ class MarketDataService:
                 m_row = self._resolve_major_for_class(alpha_snap, m_sym)
                 if m_row is not None:
                     majors_resolved.append(m_row)
-            full_list = majors_resolved
+            full_list = tuple(majors_resolved)
 
         total_pages = max(1, (len(full_list) + page_size - 1) // page_size)
         p = max(0, min(int(page), total_pages - 1))
-        chunk = full_list[p * page_size : (p + 1) * page_size]
+        chunk = list(full_list[p * page_size : (p + 1) * page_size])
+        # O(10) live Alpha price overlay if alpha_market_prewarm updated newer than registry build
+        alpha_snap = self._alpha_snapshot
+        if alpha_snap is not None and alpha_snap.by_token_id:
+            for idx_c, item_c in enumerate(chunk):
+                aid = str(item_c.get("token_id") or "")
+                live_r = alpha_snap.by_token_id.get(aid)
+                if live_r is not None and live_r.get("price") is not None:
+                    chunk[idx_c] = {**item_c, "price": live_r["price"], "percent_change_24h": live_r.get("percent_change_24h")}
         if (tm := get_current_tap()) is not None:
             tm.parse_ms += max(0.0, (time.monotonic() - t0) * 1000.0)
         return chunk, total_pages, res.fetched_at, res.stale
@@ -2532,21 +2650,43 @@ class MarketDataService:
         feature: str = "tools_price",
         limit: int = 10,
     ) -> PickerSearchOutcome:
-        """World-wide deterministic search + O(1) prefix & SymSpell typo suggestions (zero not_supported_here)."""
+        """World-wide deterministic search + O(1) prefix & SymSpell typo suggestions (LRU cached)."""
         res = await self.get_alpha_token_list()
         reg_snap = await self.ensure_registry()
         defaults_page, _, _, _ = await self.get_hype_picker_defaults(feature, page=0)
+        now_dt = datetime.now(timezone.utc)
+        norm_q = (raw_query or "").strip().lower()
+        reg_gen = reg_snap.built_at.isoformat() if isinstance(reg_snap.built_at, datetime) else ""
+        ck = (norm_q, reg_gen, int(limit))
+        c_hit = _lru_get(self._search_cache, ck)
+        if c_hit is not None and (now_dt - c_hit[0]).total_seconds() < SEARCH_LRU_TTL_SECONDS:
+            cached_out = c_hit[1]
+            GLOBAL_PERF.record_cache("memory_hit", age_s=int((now_dt - c_hit[0]).total_seconds()), namespace="search")
+            return PickerSearchOutcome(
+                kind=cached_out.kind,
+                matches=cached_out.matches,
+                suggestions=cached_out.suggestions,
+                defaults=tuple(defaults_page),
+                not_supported_symbol=None,
+                is_contract_query=cached_out.is_contract_query,
+                fetched_at=res.fetched_at,
+                stale=res.stale,
+            )
+
+        t0 = time.monotonic()
         outcome = reg_snap.search(
             raw_query,
             limit=limit,
             page_defaults=tuple(defaults_page),
             stale=res.stale,
         )
+        if (tm := get_current_tap()) is not None:
+            tm.parse_ms += max(0.0, (time.monotonic() - t0) * 1000.0)
         if outcome.kind == "no_match" and outcome.is_contract_query:
             _q, q_disp, _is_c = normalize_picker_query(raw_query, reg_snap.known_symbols_upper)
             dex_tok = await self.resolve_contract_on_demand(q_disp)
             if dex_tok is not None:
-                return PickerSearchOutcome(
+                res_out = PickerSearchOutcome(
                     kind="exact_list",
                     matches=(dex_tok,),
                     defaults=tuple(defaults_page),
@@ -2554,7 +2694,9 @@ class MarketDataService:
                     fetched_at=datetime.now(timezone.utc),
                     stale=res.stale,
                 )
-        return PickerSearchOutcome(
+                _lru_set(self._search_cache, ck, (now_dt, res_out), LRU_SEARCH_CAP)
+                return res_out
+        res_out = PickerSearchOutcome(
             kind=outcome.kind,
             matches=outcome.matches,
             suggestions=outcome.suggestions,
@@ -2564,6 +2706,8 @@ class MarketDataService:
             fetched_at=res.fetched_at,
             stale=res.stale,
         )
+        _lru_set(self._search_cache, ck, (now_dt, res_out), LRU_SEARCH_CAP)
+        return res_out
 
     # --- 2. Global Token Search Helper ---
     async def search_alpha_tokens(self, query: str, *, limit: int = 10) -> tuple[list[dict[str, Any]], datetime, bool]:
@@ -2772,57 +2916,167 @@ class MarketDataService:
         token: dict[str, Any],
         *,
         now_utc: datetime | None = None,
+        force_refresh: bool = False,
     ) -> dict[str, Any]:
-        """Resolve verified live price + 24h metrics for ANY token worldwide (anti-copycat protected)."""
+        """Resolve verified live price + 24h metrics for ANY token worldwide (L1 LRU + SWR + single-flight + 10s neg cache)."""
         now_dt = ensure_utc(now_utc) if now_utc else datetime.now(timezone.utc)
-        sym = str(token.get("symbol") or "").strip().upper()
-        is_copycat = bool(token.get("is_copycat"))
-        is_ambig = bool(token.get("is_ambiguous_symbol"))
-        ca = str(token.get("contract_address") or "").strip()
-        ch = str(token.get("chain_id") or token.get("chain_name") or "").strip()
+        q_key = str(
+            token.get("registry_id")
+            or token.get("token_id")
+            or f"{token.get('chain_id') or 'none'}:{token.get('contract_address') or token.get('symbol') or ''}"
+        ).strip()
+        if not force_refresh and q_key:
+            q_hit = _lru_get(self._universal_quote_cache, q_key)
+            if q_hit is not None:
+                cached_dt, cached_val = q_hit
+                age_s = max(0.0, (now_dt - cached_dt).total_seconds())
+                has_p = cached_val.get("price") is not None
+                ttl = UNIVERSAL_QUOTE_FRESH_TTL_SECONDS if has_p else UNIVERSAL_QUOTE_NEGATIVE_TTL_SECONDS
+                if age_s < ttl:
+                    GLOBAL_PERF.record_cache("memory_hit", age_s=int(age_s), namespace="quote")
+                    return dict(cached_val)
+                if has_p and age_s < UNIVERSAL_QUOTE_SWR_GRACE_SECONDS:
+                    GLOBAL_PERF.record_cache("stale_hit", age_s=int(age_s), namespace="quote")
+                    out_stale = dict(cached_val)
+                    out_stale["stale"] = True
+                    return out_stale
 
-        price = to_decimal(token.get("price"))
-        pct_24h = to_decimal(token.get("percent_change_24h"))
-        vol_24h = to_decimal(token.get("volume_24h"))
-        mcap = to_decimal(token.get("market_cap"))
-        fdv = to_decimal(token.get("fdv"))
-        liq = to_decimal(token.get("liquidity"))
-        hi_24h = to_decimal(token.get("price_high_24h"))
-        lo_24h = to_decimal(token.get("price_low_24h"))
-        src = str(token.get("source") or "coingecko")
-        fetched_at = now_dt
-        stale = False
+        lock = self._universal_quote_locks.setdefault(q_key or "_anon", asyncio.Lock())
+        if len(self._universal_quote_locks) > LRU_QUOTE_CAP:
+            unlocked = [k for k, lk in self._universal_quote_locks.items() if not lk.locked()]
+            for k in unlocked[: len(unlocked) // 2 + 1]:
+                self._universal_quote_locks.pop(k, None)
 
-        # 1. Alpha live ticker override when Alpha-listed
-        if token.get("alpha_id"):
-            alpha_t = await self.get_alpha_ticker(token)
-            if isinstance(alpha_t.data, dict):
-                t_p = to_decimal(alpha_t.data.get("lastPrice"))
-                if t_p is not None and t_p > 0:
-                    price = t_p
-                    src = "binance_alpha"
-                    fetched_at = alpha_t.fetched_at
-                    stale = alpha_t.stale
-                pct_24h = to_decimal(alpha_t.data.get("priceChangePercent")) or pct_24h
-                vol_24h = to_decimal(alpha_t.data.get("volume")) or vol_24h
-                hi_24h = to_decimal(alpha_t.data.get("highPrice")) or hi_24h
-                lo_24h = to_decimal(alpha_t.data.get("lowPrice")) or lo_24h
+        async with lock:
+            now_dt = ensure_utc(now_utc) if now_utc else datetime.now(timezone.utc)
+            if not force_refresh and q_key:
+                q_hit = _lru_get(self._universal_quote_cache, q_key)
+                if q_hit is not None:
+                    cached_dt, cached_val = q_hit
+                    age_s = max(0.0, (now_dt - cached_dt).total_seconds())
+                    has_p = cached_val.get("price") is not None
+                    ttl = UNIVERSAL_QUOTE_FRESH_TTL_SECONDS if has_p else UNIVERSAL_QUOTE_NEGATIVE_TTL_SECONDS
+                    if age_s < ttl:
+                        GLOBAL_PERF.record_cache("memory_hit", age_s=int(age_s), namespace="quote")
+                        return dict(cached_val)
 
-        # 2. Contract-exact DEX quote when copycat/ambiguous OR lacking CEX price
-        if (is_copycat or is_ambig) and ca:
-            if price is None and self.price_service is not None and hasattr(self.price_service, "_try_dex_contract_fallback"):
-                try:
-                    q_dex, _ = await self.price_service._try_dex_contract_fallback(
-                        sym, ca, ch, now_dt, deadline_mono=time.monotonic() + 1.5, per_source_timeout=1.2
-                    )
-                    if q_dex is not None and q_dex.price_usdt > 0:
-                        price = q_dex.price_usdt
-                        src = str(q_dex.source or "dexscreener")
-                        fetched_at = q_dex.fetched_at
-                        stale = bool(q_dex.is_stale)
-                except Exception:  # noqa: BLE001
-                    pass
-            return {
+            sym = str(token.get("symbol") or "").strip().upper()
+            is_copycat = bool(token.get("is_copycat"))
+            is_ambig = bool(token.get("is_ambiguous_symbol"))
+            ca = str(token.get("contract_address") or "").strip()
+            ch = str(token.get("chain_id") or token.get("chain_name") or "").strip()
+
+            price = to_decimal(token.get("price"))
+            pct_24h = to_decimal(token.get("percent_change_24h"))
+            vol_24h = to_decimal(token.get("volume_24h"))
+            mcap = to_decimal(token.get("market_cap"))
+            fdv = to_decimal(token.get("fdv"))
+            liq = to_decimal(token.get("liquidity"))
+            hi_24h = to_decimal(token.get("price_high_24h"))
+            lo_24h = to_decimal(token.get("price_low_24h"))
+            src = str(token.get("source") or "coingecko")
+            fetched_at = now_dt
+            stale = False
+
+            # 1. Alpha live ticker override when Alpha-listed
+            if token.get("alpha_id"):
+                alpha_t = await self.get_alpha_ticker(token)
+                if isinstance(alpha_t.data, dict):
+                    t_p = to_decimal(alpha_t.data.get("lastPrice"))
+                    if t_p is not None and t_p > 0:
+                        price = t_p
+                        src = "binance_alpha"
+                        fetched_at = alpha_t.fetched_at
+                        stale = alpha_t.stale
+                    pct_24h = to_decimal(alpha_t.data.get("priceChangePercent")) or pct_24h
+                    vol_24h = to_decimal(alpha_t.data.get("volume")) or vol_24h
+                    hi_24h = to_decimal(alpha_t.data.get("highPrice")) or hi_24h
+                    lo_24h = to_decimal(alpha_t.data.get("lowPrice")) or lo_24h
+
+            # 2. Contract-exact DEX quote when copycat/ambiguous OR lacking CEX price
+            if (is_copycat or is_ambig) and ca:
+                if price is None and self.price_service is not None and hasattr(self.price_service, "_try_dex_contract_fallback"):
+                    try:
+                        q_dex, _ = await self.price_service._try_dex_contract_fallback(
+                            sym, ca, ch, now_dt, deadline_mono=time.monotonic() + 1.5, per_source_timeout=1.2
+                        )
+                        if q_dex is not None and q_dex.price_usdt > 0:
+                            price = q_dex.price_usdt
+                            src = str(q_dex.source or "dexscreener")
+                            fetched_at = q_dex.fetched_at
+                            stale = bool(q_dex.is_stale)
+                    except Exception:  # noqa: BLE001
+                        pass
+                res_copy = {
+                    "price": price,
+                    "percent_change_24h": pct_24h,
+                    "volume_24h": vol_24h,
+                    "market_cap": mcap,
+                    "fdv": fdv,
+                    "liquidity": liq,
+                    "price_high_24h": hi_24h,
+                    "price_low_24h": lo_24h,
+                    "source": src if price is not None else None,
+                    "spot_price": None,
+                    "fetched_at": fetched_at,
+                    "stale": stale,
+                }
+                if q_key:
+                    _lru_set(self._universal_quote_cache, q_key, (now_dt, res_copy), LRU_QUOTE_CAP)
+                return dict(res_copy)
+
+            # 3. Binance Spot 24hr stats when Spot-listed and missing 24h stats/price
+            spot_price: Decimal | None = None
+            if token.get("spot_listed") is True and sym:
+                if price is None or vol_24h is None or pct_24h is None or hi_24h is None:
+                    s24 = await self._get_binance_spot_24hr(sym, now_utc=now_dt)
+                    if s24 is not None:
+                        if s24.get("price") is not None:
+                            spot_price = s24["price"]
+                            if price is None or not token.get("alpha_id"):
+                                price = s24["price"]
+                                src = "binance_spot"
+                        if pct_24h is None:
+                            pct_24h = s24.get("percent_change_24h")
+                        if vol_24h is None:
+                            vol_24h = s24.get("volume_24h")
+                        if hi_24h is None:
+                            hi_24h = s24.get("price_high_24h")
+                        if lo_24h is None:
+                            lo_24h = s24.get("price_low_24h")
+
+            # 4. Shared TokenPriceService fallback (Spot/OKX/Bybit/MEXC/Gate/DEX/CG)
+            if price is None or (token.get("spot_listed") is True and spot_price is None):
+                if self.price_service is not None and hasattr(self.price_service, "resolve_reward_quote"):
+                    try:
+                        rq = await asyncio.wait_for(
+                            self.price_service.resolve_reward_quote(
+                                sym,
+                                contract_address=ca or None,
+                                chain_id=ch or None,
+                                surface="tools_universal_quote",
+                                timeout_seconds=SPOT_PRICE_TIMEOUT_SECONDS,
+                                now_utc=now_dt,
+                                market_data=self,
+                            ),
+                            timeout=SPOT_PRICE_TIMEOUT_SECONDS + 0.15,
+                        )
+                        if rq is not None and rq.price_usdt > 0 and not rq.is_stale:
+                            if token.get("spot_listed") is True:
+                                spot_price = rq.price_usdt
+                            if price is None:
+                                price = rq.price_usdt
+                                src = str(rq.source or "price_service")
+                                fetched_at = rq.fetched_at
+                    except (asyncio.TimeoutError, Exception):  # noqa: BLE001
+                        pass
+                elif price is None:
+                    resolved_p = await self.get_spot_price_if_available(sym, token=token)
+                    if resolved_p is not None:
+                        price = resolved_p
+                        src = "binance_spot" if token.get("spot_listed") is True else "cex"
+
+            result_q = {
                 "price": price,
                 "percent_change_24h": pct_24h,
                 "volume_24h": vol_24h,
@@ -2832,78 +3086,13 @@ class MarketDataService:
                 "price_high_24h": hi_24h,
                 "price_low_24h": lo_24h,
                 "source": src if price is not None else None,
-                "spot_price": None,
+                "spot_price": spot_price,
                 "fetched_at": fetched_at,
                 "stale": stale,
             }
-
-        # 3. Binance Spot 24hr stats when Spot-listed and missing 24h stats/price
-        spot_price: Decimal | None = None
-        if token.get("spot_listed") is True and sym:
-            if price is None or vol_24h is None or pct_24h is None or hi_24h is None:
-                s24 = await self._get_binance_spot_24hr(sym, now_utc=now_dt)
-                if s24 is not None:
-                    if s24.get("price") is not None:
-                        spot_price = s24["price"]
-                        if price is None or not token.get("alpha_id"):
-                            price = s24["price"]
-                            src = "binance_spot"
-                    if pct_24h is None:
-                        pct_24h = s24.get("percent_change_24h")
-                    if vol_24h is None:
-                        vol_24h = s24.get("volume_24h")
-                    if hi_24h is None:
-                        hi_24h = s24.get("price_high_24h")
-                    if lo_24h is None:
-                        lo_24h = s24.get("price_low_24h")
-
-        # 4. Shared TokenPriceService fallback (Spot/OKX/Bybit/MEXC/Gate/DEX/CG)
-        if price is None or (token.get("spot_listed") is True and spot_price is None):
-            resolved_p = None
-            if self.price_service is not None and hasattr(self.price_service, "resolve_reward_quote"):
-                try:
-                    rq = await asyncio.wait_for(
-                        self.price_service.resolve_reward_quote(
-                            sym,
-                            contract_address=ca or None,
-                            chain_id=ch or None,
-                            surface="tools_universal_quote",
-                            timeout_seconds=SPOT_PRICE_TIMEOUT_SECONDS,
-                            now_utc=now_dt,
-                            market_data=self,
-                        ),
-                        timeout=SPOT_PRICE_TIMEOUT_SECONDS + 0.15,
-                    )
-                    if rq is not None and rq.price_usdt > 0 and not rq.is_stale:
-                        resolved_p = rq.price_usdt
-                        if token.get("spot_listed") is True:
-                            spot_price = rq.price_usdt
-                        if price is None:
-                            price = rq.price_usdt
-                            src = str(rq.source or "price_service")
-                            fetched_at = rq.fetched_at
-                except (asyncio.TimeoutError, Exception):  # noqa: BLE001
-                    pass
-            elif price is None:
-                resolved_p = await self.get_spot_price_if_available(sym, token=token)
-                if resolved_p is not None:
-                    price = resolved_p
-                    src = "binance_spot" if token.get("spot_listed") is True else "cex"
-
-        return {
-            "price": price,
-            "percent_change_24h": pct_24h,
-            "volume_24h": vol_24h,
-            "market_cap": mcap,
-            "fdv": fdv,
-            "liquidity": liq,
-            "price_high_24h": hi_24h,
-            "price_low_24h": lo_24h,
-            "source": src if price is not None else None,
-            "spot_price": spot_price,
-            "fetched_at": fetched_at,
-            "stale": stale,
-        }
+            if q_key:
+                _lru_set(self._universal_quote_cache, q_key, (now_dt, result_q), LRU_QUOTE_CAP)
+            return dict(result_q)
 
     # --- 5. Alpha Ticker, Klines & Agg-Trades ---
     @staticmethod
@@ -3243,8 +3432,24 @@ class MarketDataService:
             out.append("geckoterminal")
         return tuple(out)
 
-    def get_token_capabilities(self, token: dict[str, Any]) -> dict[str, bool]:
-        """Return conservative capability flags for feed creation / UI affordances."""
+    def get_token_capabilities(self, token: dict[str, Any], *, now_utc: datetime | None = None) -> dict[str, bool]:
+        """Return conservative capability flags with 60s negative cache on confirmed no-feed."""
+        now_dt = ensure_utc(now_utc) if now_utc else datetime.now(timezone.utc)
+        rid = str(token.get("registry_id") or token.get("token_id") or "").strip()
+        snap_gen = (
+            self._registry_snapshot.built_at.isoformat()
+            if self._registry_snapshot is not None and isinstance(self._registry_snapshot.built_at, datetime)
+            else "none"
+        )
+        ck = (rid, snap_gen) if rid else None
+        if ck is not None:
+            c_hit = _lru_get(self._capability_cache, ck)
+            if c_hit is not None:
+                age_s = (now_dt - c_hit[0]).total_seconds()
+                ttl = 300 if c_hit[1].get("has_trades") else CAPABILITY_NEGATIVE_TTL_SECONDS
+                if age_s < ttl:
+                    return dict(c_hit[1])
+
         c_venues = self._candidate_venues_for_token(token, "klines")
         t_venues = self._candidate_venues_for_token(token, "trades")
         has_p = bool(
@@ -3255,11 +3460,14 @@ class MarketDataService:
             or token.get("contract_address")
             or c_venues
         )
-        return {
+        caps = {
             "has_price": has_p,
             "has_klines": bool(c_venues),
             "has_trades": bool(t_venues),
         }
+        if ck is not None:
+            _lru_set(self._capability_cache, ck, (now_dt, caps), LRU_CAPABILITY_CAP)
+        return caps
 
     def _candle_dict(
         self,
@@ -4209,6 +4417,8 @@ class MarketDataService:
                 "unit_discrepancies": self.unit_discrepancy_count,
             },
             "universal_registry": {
+                "ready": self._registry_ready,
+                "last_build_ms": round(self.last_registry_build_ms, 1),
                 "total_tokens": len(reg.entries) if reg else 0,
                 "alpha_age_s": int((now_dt - self._alpha_snapshot.fetched_at).total_seconds()) if self._alpha_snapshot else None,
                 "spot_symbol_count": self.spot_symbol_count,
@@ -4220,6 +4430,17 @@ class MarketDataService:
                 "venue_counts": venue_counts,
                 "dex_cached_count": len(self._dex_tokens_cache),
                 "dex_on_demand_hits": self.dex_on_demand_hits,
+            },
+            "cache_sizes": {
+                "quotes": len(self._universal_quote_cache),
+                "tickers": len(self._ticker_cache),
+                "klines": len(self._klines_cache),
+                "charts": len(self._chart_png_cache),
+                "hourly": len(self._hourly_png_cache),
+                "file_ids": len(self._photo_file_id_cache),
+                "cg_details": len(self._cg_detail_cache),
+                "search": len(self._search_cache),
+                "capabilities": len(self._capability_cache),
             },
             "coingecko_slots": self.cg_pool.health_summary(),
             "optional_providers": {

@@ -12,15 +12,23 @@ from urllib.parse import parse_qs, unquote, urlparse
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-BOT_VERSION = "2.1.4"
+BOT_VERSION = "2.1.5"
 WEBAPP_BUILD_DATE = "2026-12-17"
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_LEADERBOARD_PROBE_SECONDS = 300
 MIN_LEADERBOARD_PROBE_SECONDS = 120
 EVENT_RETENTION_DAYS = 20
 
+# Explicit Telegram HTTPXRequest timeouts & pool sizing (v2.1.5): avoid PTB 5s timeout failures under load
+TELEGRAM_CONNECT_TIMEOUT = 8.0
+TELEGRAM_READ_TIMEOUT = 10.0
+TELEGRAM_WRITE_TIMEOUT = 10.0
+TELEGRAM_POOL_TIMEOUT = 5.0
+TELEGRAM_CONNECTION_POOL_SIZE = 32
+TELEGRAM_GET_UPDATES_READ_TIMEOUT = 20.0
+TELEGRAM_GET_UPDATES_POOL_SIZE = 8
+
 # Telegram bootstrap retry backoff schedule (seconds) & prolonged failure threshold.
-# Telegram HTTPXRequest uses PTB library defaults (connect/read/write/pool) unchanged.
 TELEGRAM_BOOTSTRAP_BACKOFF_STEPS: tuple[float, ...] = (5.0, 15.0, 30.0, 60.0, 120.0)
 TELEGRAM_BOOTSTRAP_BACKOFF_CAP_SECONDS = 120.0
 TELEGRAM_BOOTSTRAP_BACKOFF_JITTER_RATIO = 0.20

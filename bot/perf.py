@@ -6,6 +6,7 @@ never leaks metrics to users, never raises inside a handler on telemetry errors)
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import hashlib
 import logging
@@ -18,6 +19,90 @@ from typing import Any
 logger = logging.getLogger("bot.perf")
 
 SLOW_TAP_THRESHOLD_MS = 1000.0
+LOOP_LAG_INTERVAL_SECONDS = 0.25
+LOOP_LAG_WARN_MS = 200.0
+LOOP_LAG_ERROR_MS = 1000.0
+
+
+class EventLoopLagWatchdog:
+    """Lightweight periodic timer measuring asyncio event-loop scheduling lag."""
+
+    def __init__(
+        self,
+        *,
+        interval_seconds: float = LOOP_LAG_INTERVAL_SECONDS,
+        warn_ms: float = LOOP_LAG_WARN_MS,
+        error_ms: float = LOOP_LAG_ERROR_MS,
+    ) -> None:
+        self.interval_seconds = max(0.05, float(interval_seconds))
+        self.warn_ms = float(warn_ms)
+        self.error_ms = float(error_ms)
+        self._samples_ms: deque[float] = deque(maxlen=240)
+        self.last_lag_ms: float = 0.0
+        self.max_lag_ms: float = 0.0
+        self.warn_count: int = 0
+        self.error_count: int = 0
+        self._running: bool = False
+        self._handle: asyncio.TimerHandle | None = None
+        self._expected_mono: float = 0.0
+
+    def record_sample(self, lag_ms: float) -> None:
+        val = max(0.0, float(lag_ms))
+        self.last_lag_ms = val
+        if val > self.max_lag_ms:
+            self.max_lag_ms = val
+        self._samples_ms.append(val)
+        if val >= self.error_ms:
+            self.error_count += 1
+            logger.error("event_loop_lag lag_ms=%.1f max_ms=%.1f", val, self.max_lag_ms)
+        elif val >= self.warn_ms:
+            self.warn_count += 1
+            logger.warning("event_loop_lag lag_ms=%.1f max_ms=%.1f", val, self.max_lag_ms)
+
+    def _tick(self, loop: asyncio.AbstractEventLoop) -> None:
+        if not self._running or loop.is_closed():
+            return
+        now_m = loop.time()
+        lag_ms = max(0.0, (now_m - self._expected_mono) * 1000.0)
+        self.record_sample(lag_ms)
+        self._expected_mono = now_m + self.interval_seconds
+        try:
+            self._handle = loop.call_later(self.interval_seconds, self._tick, loop)
+        except RuntimeError:
+            self._running = False
+
+    def start(self, loop: asyncio.AbstractEventLoop | None = None) -> None:
+        if self._running:
+            return
+        eff_loop = loop or asyncio.get_running_loop()
+        self._running = True
+        self._expected_mono = eff_loop.time() + self.interval_seconds
+        self._handle = eff_loop.call_later(self.interval_seconds, self._tick, eff_loop)
+
+    def stop(self) -> None:
+        self._running = False
+        if self._handle is not None:
+            try:
+                self._handle.cancel()
+            except Exception:  # noqa: BLE001
+                pass
+            self._handle = None
+
+    def snapshot(self) -> dict[str, Any]:
+        vals = sorted(self._samples_ms)
+        p95 = vals[min(len(vals) - 1, max(0, int(math.ceil(0.95 * len(vals))) - 1))] if vals else 0.0
+        return {
+            "last_lag_ms": round(self.last_lag_ms, 1),
+            "p95_lag_ms": round(p95, 1),
+            "max_lag_ms": round(self.max_lag_ms, 1),
+            "warn_count": self.warn_count,
+            "error_count": self.error_count,
+            "samples": len(vals),
+            "running": self._running,
+        }
+
+
+GLOBAL_LAG_WATCHDOG = EventLoopLagWatchdog()
 
 
 @dataclass
@@ -39,14 +124,14 @@ class TapMetrics:
     render_ms: float = 0.0
     send_ms: float = 0.0
     delete_ms: float = 0.0
+    lock_wait_ms: float = 0.0
+    loop_lag_ms: float = 0.0
+    queue_wait_ms: float = 0.0
     singleflight_ms: float = 0.0
     resolve_ms: float = 0.0
     stale_check_ms: float = 0.0
     outcome: str = "ok"
     _stage_marks: dict[str, float] = field(default_factory=dict)
-
-    def mark(self, stage: str) -> None:
-        self._stage_marks[stage] = time.monotonic()
 
     def total_ms(self) -> float:
         return max(0.0, (time.monotonic() - self.started_mono) * 1000.0)
@@ -67,9 +152,12 @@ class JobStats:
     overlap_skips: int = 0
     running: bool = False
     current_stage: str = "idle"
+    last_wait_reason: str = ""
+    stage_timings: dict[str, float] = field(default_factory=dict)
 
 
 _CURRENT_TAP: contextvars.ContextVar[TapMetrics | None] = contextvars.ContextVar("bme_tap_metrics", default=None)
+_CURRENT_JOB_COUNTERS: contextvars.ContextVar[dict[str, int] | None] = contextvars.ContextVar("bme_job_counters", default=None)
 
 
 def hash_user_id(user_id: int | None) -> str:
@@ -80,6 +168,40 @@ def hash_user_id(user_id: int | None) -> str:
 
 def get_current_tap() -> TapMetrics | None:
     return _CURRENT_TAP.get()
+
+
+def bind_job_counters() -> tuple[contextvars.Token[dict[str, int] | None], dict[str, int]]:
+    jc: dict[str, int] = {"items": 0, "db_queries": 0, "upstream_calls": 0, "deliveries": 0}
+    tok = _CURRENT_JOB_COUNTERS.set(jc)
+    return tok, jc
+
+
+def reset_job_counters(tok: contextvars.Token[dict[str, int] | None] | None) -> None:
+    if tok is not None:
+        try:
+            _CURRENT_JOB_COUNTERS.reset(tok)
+        except ValueError:
+            pass
+
+
+def record_job_items(count: int = 1) -> None:
+    jc = _CURRENT_JOB_COUNTERS.get()
+    if jc is not None:
+        jc["items"] = jc.get("items", 0) + int(count)
+
+
+def record_job_deliveries(count: int = 1) -> None:
+    jc = _CURRENT_JOB_COUNTERS.get()
+    if jc is not None:
+        jc["deliveries"] = jc.get("deliveries", 0) + int(count)
+
+
+def record_job_upstream_call(source: str, duration_ms: float = 0.0) -> None:
+    GLOBAL_PERF.record_upstream(source, duration_ms)
+
+
+def is_in_background_job() -> bool:
+    return _CURRENT_JOB_COUNTERS.get() is not None
 
 
 class PerfTracker:
@@ -132,7 +254,7 @@ class PerfTracker:
         tok = _CURRENT_TAP.set(tm)
         return tm, tok
 
-    def record_cache(self, layer_outcome: str, *, age_s: int | None = None) -> None:
+    def record_cache(self, layer_outcome: str, *, age_s: int | None = None, namespace: str | None = None) -> None:
         tm = _CURRENT_TAP.get()
         if tm is not None:
             tm.cache_outcome = layer_outcome
@@ -140,8 +262,12 @@ class PerfTracker:
                 tm.cache_age_s = max(0, int(age_s))
         if layer_outcome in ("memory_hit", "db_hit", "stale_hit", "file_id_hit"):
             self._hit_counts[layer_outcome] += 1
+            if namespace:
+                self._hit_counts[f"ns:{namespace}"] += 1
         elif layer_outcome == "cold_miss":
             self._miss_counts["cold_miss"] += 1
+            if namespace:
+                self._miss_counts[f"ns:{namespace}"] += 1
 
     def record_db(self, *, pool_wait_ms: float = 0.0, db_ms: float = 0.0, queries: int = 1) -> None:
         tm = _CURRENT_TAP.get()
@@ -149,6 +275,9 @@ class PerfTracker:
             tm.db_queries += int(queries)
             tm.pool_wait_ms += max(0.0, float(pool_wait_ms))
             tm.db_ms += max(0.0, float(db_ms))
+        jc = _CURRENT_JOB_COUNTERS.get()
+        if jc is not None:
+            jc["db_queries"] = jc.get("db_queries", 0) + int(queries)
 
     def record_upstream(self, source: str, duration_ms: float) -> None:
         now_m = time.monotonic()
@@ -159,6 +288,9 @@ class PerfTracker:
             if str(source) not in tm.upstream_sources:
                 tm.upstream_sources.append(str(source))
             _ = duration_ms  # captured inside total_ms
+        jc = _CURRENT_JOB_COUNTERS.get()
+        if jc is not None:
+            jc["upstream_calls"] = jc.get("upstream_calls", 0) + 1
 
     def finish_tap(
         self, tm: TapMetrics, tok: contextvars.Token[TapMetrics | None] | None = None, *, outcome: str | None = None
@@ -171,6 +303,7 @@ class PerfTracker:
         if outcome is not None:
             tm.outcome = outcome
         tot_ms = tm.total_ms()
+        tm.loop_lag_ms = max(tm.loop_lag_ms, GLOBAL_LAG_WATCHDOG.last_lag_ms)
         try:
             self._samples_by_feature[tm.feature].append(tot_ms)
             self._last_ms_by_feature[tm.feature] = tot_ms
@@ -188,6 +321,9 @@ class PerfTracker:
                 "render_ms": round(tm.render_ms, 1),
                 "send_ms": round(tm.send_ms, 1),
                 "delete_ms": round(tm.delete_ms, 1),
+                "lock_wait_ms": round(tm.lock_wait_ms, 1),
+                "loop_lag_ms": round(tm.loop_lag_ms, 1),
+                "queue_wait_ms": round(tm.queue_wait_ms, 1),
                 "total_ms": round(tot_ms, 1),
                 "outcome": tm.outcome,
             }
@@ -195,7 +331,8 @@ class PerfTracker:
             msg = (
                 "perf tap feature=%s lang=%s uid=%s cache=%s age_s=%s "
                 "upstream_calls=%d db_queries=%d pool_wait_ms=%.1f db_ms=%.1f "
-                "parse_ms=%.1f render_ms=%.1f send_ms=%.1f total_ms=%.1f outcome=%s"
+                "parse_ms=%.1f render_ms=%.1f send_ms=%.1f delete_ms=%.1f "
+                "lock_wait_ms=%.1f queue_wait_ms=%.1f loop_lag_ms=%.1f total_ms=%.1f outcome=%s"
             )
             args = (
                 tm.feature,
@@ -210,6 +347,10 @@ class PerfTracker:
                 tm.parse_ms,
                 tm.render_ms,
                 tm.send_ms,
+                tm.delete_ms,
+                tm.lock_wait_ms,
+                tm.queue_wait_ms,
+                tm.loop_lag_ms,
                 tot_ms,
                 tm.outcome,
             )
@@ -248,6 +389,8 @@ class PerfTracker:
         db_queries: int = 0,
         deliveries: int = 0,
         outcome: str = "ok",
+        wait_reason: str = "",
+        stage_timings: dict[str, float] | None = None,
     ) -> None:
         dur_ms = max(0.0, (time.monotonic() - started_mono) * 1000.0)
         try:
@@ -262,11 +405,20 @@ class PerfTracker:
             js.last_db_queries = int(db_queries)
             js.last_deliveries = int(deliveries)
             js.last_outcome = str(outcome)
+            js.last_wait_reason = str(wait_reason or "")
+            js.stage_timings = dict(stage_timings or {})
             js.running = False
             js.current_stage = "idle"
-            log_fn = logger.warning if dur_ms > 20_000.0 else logger.info
+            log_fn = logger.warning if (dur_ms > 20_000.0 or outcome.startswith("err:")) else logger.info
+            extra_parts: list[str] = []
+            if js.last_wait_reason:
+                extra_parts.append(f"wait={js.last_wait_reason}")
+            if js.stage_timings:
+                st_str = ",".join(f"{k}:{v:.0f}ms" for k, v in sorted(js.stage_timings.items()))
+                extra_parts.append(f"stages={{{st_str}}}")
+            extra_txt = (" " + " ".join(extra_parts)) if extra_parts else ""
             log_fn(
-                "perf job id=%s name=%s duration_ms=%.1f items=%d upstream_calls=%d db_queries=%d deliveries=%d outcome=%s",
+                "perf job id=%s name=%s duration_ms=%.1f items=%d upstream_calls=%d db_queries=%d deliveries=%d outcome=%s%s",
                 job_id,
                 job_name,
                 dur_ms,
@@ -275,6 +427,7 @@ class PerfTracker:
                 db_queries,
                 deliveries,
                 outcome,
+                extra_txt,
             )
         except Exception:  # noqa: BLE001
             pass
@@ -317,8 +470,8 @@ class PerfTracker:
                 "count": len(vals),
             }
 
-        hits = sum(self._hit_counts.values())
-        misses = sum(self._miss_counts.values())
+        hits = sum(v for k, v in self._hit_counts.items() if not k.startswith("ns:"))
+        misses = sum(v for k, v in self._miss_counts.items() if not k.startswith("ns:"))
         hit_rate = round((hits / (hits + misses)) * 100.0, 1) if (hits + misses) > 0 else 100.0
 
         now_m = time.monotonic()
@@ -333,9 +486,11 @@ class PerfTracker:
             jobs_out[jid] = {
                 "name": js.job_name,
                 "last_duration_ms": round(js.last_duration_ms, 1),
+                "last_items": js.last_items,
                 "outcome": js.last_outcome,
                 "overlap_skips": js.overlap_skips,
                 "stage": js.current_stage,
+                "wait_reason": js.last_wait_reason,
             }
 
         return {
@@ -345,6 +500,7 @@ class PerfTracker:
             "cache_misses": misses,
             "upstream_calls_1m": upstream_per_min,
             "jobs": jobs_out,
+            "event_loop_lag": GLOBAL_LAG_WATCHDOG.snapshot(),
         }
 
 

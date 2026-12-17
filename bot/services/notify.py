@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -1583,6 +1584,8 @@ class NotificationService:
         start_at: datetime,
         end_at: datetime,
         now_dt: datetime,
+        *,
+        det_en: dict[str, Any] | None = None,
     ) -> None:
         """Fire Stage 2 Live (with catch-up), Phase 2 threshold-drop, and 1h claim-end alerts."""
         # 1. Stage 2: Claim Live (minute-precise + catch-up if bot was asleep while claim is open)
@@ -1592,7 +1595,8 @@ class NotificationService:
                 event, now_utc=now_dt, is_catchup=is_live_catchup
             )
 
-            det_en = await self.db.get_event_detail(str(event["id"]), "en")
+            if det_en is None:
+                det_en = await self.db.get_event_detail(str(event["id"]), "en")
             extra = (det_en or {}).get("extra_json") or {}
 
             # 2. Phase 1 -> Phase 2 threshold drop alert (only when phase2_start_at is parsed)
@@ -1611,11 +1615,31 @@ class NotificationService:
                 # Multi-day Alpha Points events still get a 24h warning; 24h claims skip duplicate 24h spam on launch
                 await self.notify_ending_soon(event, now_utc=now_dt)
 
-    async def process_lifecycle_notifications(self, now_utc: datetime | None = None) -> None:
+    async def process_lifecycle_notifications(
+        self,
+        now_utc: datetime | None = None,
+        *,
+        budget_seconds: float = 8.0,
+    ) -> dict[str, Any]:
+        started_m = time.monotonic()
         now_dt = now_utc or datetime.now(timezone.utc)
         if now_dt.tzinfo is None:
             now_dt = now_dt.replace(tzinfo=timezone.utc)
-        events = await self.db.list_published_non_ended_events()
+        detail_en_map: dict[str, dict[str, Any] | None] = {}
+        if hasattr(self.db, "list_published_non_ended_events_with_both_details"):
+            rows_with_det = await self.db.list_published_non_ended_events_with_both_details()
+            events = []
+            for ev, det_en, _ in rows_with_det:
+                events.append(ev)
+                detail_en_map[str(ev["id"])] = det_en
+        else:
+            events = await self.db.list_published_non_ended_events()
+        try:
+            from bot.perf import record_job_items
+
+            record_job_items(len(events))
+        except Exception:
+            pass
         # Batch-prefetch already-sent notification keys in 1 query to avoid N*60s DB chatter!
         sent_keys: set[tuple[str, str, str]] = set()
         if events and hasattr(self.db, "list_sent_notification_keys_for_events"):
@@ -1627,9 +1651,24 @@ class NotificationService:
                 logger.debug("Batch sent-key prefetch skipped: %s", type(pref_exc).__name__)
                 sent_keys = set()
 
-        for event in events:
+        yielded_budget = False
+        processed_count = 0
+        for idx, event in enumerate(events):
+            if idx > 0 and idx % 10 == 0:
+                await asyncio.sleep(0)
+            if budget_seconds > 0 and (time.monotonic() - started_m) >= budget_seconds:
+                yielded_budget = True
+                logger.info(
+                    "Lifecycle tick yielded cleanly at %.2fs budget (%d/%d events)",
+                    budget_seconds,
+                    idx,
+                    len(events),
+                )
+                break
+            processed_count += 1
             try:
                 ev_id = str(event["id"])
+                prefetched_en = detail_en_map.get(ev_id) if ev_id in detail_en_map else None
                 start_at = event["start_at"]
                 end_at = event["end_at"]
                 if start_at.tzinfo is None:
@@ -1648,12 +1687,12 @@ class NotificationService:
                     if self.cache is not None:
                         self.cache.invalidate_event(ev_id, event.get("subcategory_id"))
                     if updated.get("event_type") == "alpha_trading":
-                        det_en = await self.db.get_event_detail(ev_id, "en")
+                        det_en = prefetched_en if ev_id in detail_en_map else await self.db.get_event_detail(ev_id, "en")
                         await self._process_alpha_claim_deadline(
                             updated, (det_en or {}).get("extra_json") or {}, now_dt
                         )
                     elif updated.get("event_type") == "pre_tge":
-                        det_en = await self.db.get_event_detail(ev_id, "en") or {}
+                        det_en = (prefetched_en if ev_id in detail_en_map else await self.db.get_event_detail(ev_id, "en")) or {}
                         alloc_res = (det_en.get("extra_json") or {}).get("allocation_result")
                         if isinstance(alloc_res, dict) and (
                             alloc_res.get("total_committed_bnb") or alloc_res.get("oversubscription")
@@ -1672,7 +1711,7 @@ class NotificationService:
                     if etype == "pre_tge":
                         if (ev_id, "pre_tge_commit_started", "pre_tge_commit_started") not in sent_keys:
                             await self.notify_pre_tge_commit_started(event, now_utc=now_dt)
-                        det_p = await self.db.get_event_detail(ev_id, "en") or {}
+                        det_p = (prefetched_en if ev_id in detail_en_map else await self.db.get_event_detail(ev_id, "en")) or {}
                         alloc_res = (det_p.get("extra_json") or {}).get("allocation_result")
                         if isinstance(alloc_res, dict) and (
                             alloc_res.get("total_committed_bnb") or alloc_res.get("oversubscription")
@@ -1688,7 +1727,11 @@ class NotificationService:
                             await self.notify_ending_soon(event, now_utc=now_dt)
                     elif etype == "alpha_points":
                         await self._process_alpha_points_claim_alerts(
-                            event, start_at, end_at, now_dt
+                            event,
+                            start_at,
+                            end_at,
+                            now_dt,
+                            det_en=prefetched_en if ev_id in detail_en_map else None,
                         )
                     elif etype == "spot_tournament":
                         if (
@@ -1716,7 +1759,7 @@ class NotificationService:
                         ):
                             await self.notify_ending_soon(event, now_utc=now_dt)
                         if etype == "booster":
-                            det_b = await self.db.get_event_detail(ev_id, "en") or {}
+                            det_b = (prefetched_en if ev_id in detail_en_map else await self.db.get_event_detail(ev_id, "en")) or {}
                             c_dl = _parse_iso_or_utc_dt(
                                 (det_b.get("extra_json") or {}).get("claim_deadline_at")
                             )
@@ -1797,3 +1840,7 @@ class NotificationService:
                         )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Ended Booster claim alert query failed: %s", exc)
+        return {
+            "items": processed_count,
+            "outcome": "yielded_budget" if yielded_budget else "ok",
+        }
