@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import os
@@ -9,6 +10,7 @@ import re
 import time
 import traceback
 import uuid
+from collections import deque
 from datetime import datetime, timezone
 from typing import Any, Iterable
 
@@ -408,6 +410,58 @@ class ErrorLogService:
         self.max_rows = max_rows
         self._daily_seq: dict[str, int] = {}
         self._db_unsupported_components: set[str] = set()
+        self._bg_queue: deque[dict[str, Any]] = deque(maxlen=256)
+        self._flush_task: asyncio.Task[None] | None = None
+
+    def enqueue_background(
+        self,
+        *,
+        severity: str = "WARNING",
+        component: str = "main",
+        error_type: str = "Error",
+        message: str = "",
+        event_id: str | None = None,
+        event_name: str | None = None,
+        exc: BaseException | None = None,
+        bot_action: str = "logged asynchronously",
+        retry_count: int = 0,
+    ) -> None:
+        """Queue non-CRITICAL error log asynchronously without blocking hot tap/job paths."""
+        sev = str(severity or "WARNING").upper()
+        if sev not in VALID_SEVERITIES:
+            sev = "WARNING"
+        self._bg_queue.append(
+            {
+                "severity": sev,
+                "component": component,
+                "error_type": error_type,
+                "message": message,
+                "event_id": event_id,
+                "event_name": event_name,
+                "exc": exc,
+                "bot_action": bot_action,
+                "retry_count": retry_count,
+                "now_utc": datetime.now(timezone.utc),
+            }
+        )
+        try:
+            loop = asyncio.get_running_loop()
+            if self._flush_task is None or self._flush_task.done():
+                self._flush_task = loop.create_task(self.flush_background_queue())
+        except RuntimeError:
+            pass
+
+    async def flush_background_queue(self, *, max_items: int = 32) -> int:
+        """Drain bounded background error-log queue cleanly."""
+        flushed = 0
+        while self._bg_queue and flushed < max_items:
+            item = self._bg_queue.popleft()
+            try:
+                await self.log(**item)
+            except Exception:  # noqa: BLE001
+                pass
+            flushed += 1
+        return flushed
 
     def mark_db_unsupported_components(self, components: Iterable[str]) -> None:
         """Record components rejected by an older DB CHECK constraint so logs map safely to 'main'."""

@@ -529,19 +529,26 @@ async def resolve_user_role(
                             pass
         return _remember("owner")
 
-    # 2. Live DB check for appointed admins (or test-only DB owner when settings not injected)
+    # 2. Live/epoch-cached DB check for appointed admins (0 RTT on repeat taps, 0ms stale on mutation)
     if db is not None:
+        cache = bot_data.get("cache")
+        admin_epoch = int(getattr(db, "_admin_cache_epoch", 0) or 0)
+        if cache is not None and hasattr(cache, "get_admin_role"):
+            c_hit, c_role = cache.get_admin_role(uid, epoch=admin_epoch)
+            if c_hit and c_role in ("owner", "admin", "public"):
+                return _remember(c_role)
         try:
             adm = await db.get_admin(uid)
+            resolved_role = "public"
             if adm:
                 role = str(adm.get("role") or "").lower()
                 if role == "owner":
-                    # Only trust DB 'owner' if no conflicting env owner ID is configured
-                    if configured_owner is None:
-                        return _remember("owner")
-                    return _remember("admin")
-                if role == "admin":
-                    return _remember("admin")
+                    resolved_role = "owner" if configured_owner is None else "admin"
+                elif role == "admin":
+                    resolved_role = "admin"
+            if cache is not None and hasattr(cache, "set_admin_role"):
+                cache.set_admin_role(uid, resolved_role, epoch=admin_epoch)
+            return _remember(resolved_role)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Admin role DB lookup failed: %s", type(exc).__name__)
             if error_log is not None:
@@ -562,9 +569,11 @@ async def resolve_user_role(
 
 
 async def invalidate_role_session(db: Any, cache: Any | None, user_id: int) -> None:
-    """Clear a user's stored ReplyKeyboard session when their role changes (appoint/remove)."""
+    """Clear a user's stored ReplyKeyboard session & admin cache when their role changes."""
     if cache is not None:
         cache.invalidate_session(int(user_id))
+        if hasattr(cache, "invalidate_admins"):
+            cache.invalidate_admins()
     if db is not None and hasattr(db, "delete_user_session"):
         try:
             await db.delete_user_session(int(user_id))

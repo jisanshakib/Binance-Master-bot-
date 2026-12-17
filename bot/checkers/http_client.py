@@ -595,7 +595,10 @@ class OfficialBinanceClient:
         if raw is None or not isinstance(raw, bytes):
             return None
         try:
-            parsed = _json.loads(raw.decode("utf-8"))
+            if len(raw) >= 32_768:
+                parsed = await asyncio.to_thread(lambda: _json.loads(raw.decode("utf-8")))
+            else:
+                parsed = _json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, ValueError) as exc:
             evicted = self._http_cache.pop(self._cache_key(url, params), None)
             if evicted is not None:
@@ -641,7 +644,10 @@ class OfficialBinanceClient:
                 )
             return None
         try:
-            parsed = _json.loads(raw.decode("utf-8"))
+            if len(raw) >= 32_768:
+                parsed = await asyncio.to_thread(lambda: _json.loads(raw.decode("utf-8")))
+            else:
+                parsed = _json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, ValueError) as exc:
             evicted = self._http_cache.pop(
                 self._cache_key(url, None, method="POST", json_body=json_body), None

@@ -48,8 +48,9 @@ TTL_USER_ALERTS = 120.0      # Per-user alerts list (price/whale/spike); invalid
 TTL_CURATED_DETAILS = 120.0  # Curated details list/detail (30s negative empty state); invalidated on admin edit
 TTL_MENU_LAYOUTS = 300.0     # Role+lang menu keyboard layouts; invalidated on category/feature flip
 TTL_ADMIN_STATS = 10.0       # Brief admin overview counts cache (error logs & audit never cached)
+TTL_ADMIN_ROLES = 60.0       # Admin role cache (epoch-checked + immediately invalidated on admin change)
 
-# NOTE: Admin/Owner authorization is intentionally NOT cached here — always verified live from DB.
+# NOTE: Admin role cache keys include db._admin_cache_epoch and are evicted immediately on mutation.
 
 
 @dataclass
@@ -146,7 +147,9 @@ class BotCache:
         self.user_alerts = _NamespaceCache(TTL_USER_ALERTS, max_size=5000)
         self.curated_details = _NamespaceCache(TTL_CURATED_DETAILS, max_size=256)
         self.menu_layouts = _NamespaceCache(TTL_MENU_LAYOUTS, max_size=64)
+        self.rendered_screens = _NamespaceCache(60.0, max_size=512)
         self.admin_stats = _NamespaceCache(TTL_ADMIN_STATS, max_size=16)
+        self.admins = _NamespaceCache(TTL_ADMIN_ROLES, max_size=512)
 
     # ---- Category & Subcategory helpers ----
     def get_categories(self) -> tuple[bool, list[dict[str, Any]] | None]:
@@ -164,6 +167,7 @@ class BotCache:
     def invalidate_categories(self) -> None:
         self.categories.clear()
         self.subcategories.clear()
+        self.rendered_screens.clear()
 
     def invalidate_category_visibility(self) -> None:
         """Immediately evict categories + all public-facing lists/details/menus/calculator caches on toggle."""
@@ -173,6 +177,7 @@ class BotCache:
         self.event_details.clear()
         self.calc_home_lists.clear()
         self.menu_layouts.clear()
+        self.rendered_screens.clear()
         self.admin_stats.clear()
 
     # ---- Event list & rendered detail (strictly separate keys for BN and EN) ----
@@ -202,6 +207,7 @@ class BotCache:
         self.leaderboards.delete(ev_str)
         self.onchain.delete(ev_str)
         self.calc_home_lists.clear()
+        self.rendered_screens.clear()
         self.admin_stats.clear()
         if subcategory_id is not None:
             self.event_lists.delete((int(subcategory_id), "en"))
@@ -219,6 +225,19 @@ class BotCache:
 
     def invalidate_user(self, user_id: int) -> None:
         self.users.delete(int(user_id))
+        self.admins.delete(int(user_id))
+
+    def get_admin_role(self, user_id: int, *, epoch: int = 0) -> tuple[bool, str | None]:
+        hit, val = self.admins.get(int(user_id))
+        if hit and isinstance(val, tuple) and len(val) == 2 and int(val[1]) == int(epoch):
+            return True, str(val[0])
+        return False, None
+
+    def set_admin_role(self, user_id: int, role: str, *, epoch: int = 0) -> None:
+        self.admins.set(int(user_id), (str(role), int(epoch)))
+
+    def invalidate_admins(self) -> None:
+        self.admins.clear()
 
     # ---- Leaderboard & On-chain ----
     def get_leaderboard(self, event_id: str) -> tuple[bool, dict[str, Any] | None]:
@@ -277,6 +296,16 @@ class BotCache:
 
     def invalidate_curated(self) -> None:
         self.curated_details.clear()
+        self.rendered_screens.clear()
+
+    def get_rendered_screen(self, key: Any) -> tuple[bool, Any]:
+        return self.rendered_screens.get(key)
+
+    def set_rendered_screen(self, key: Any, payload: Any, *, ttl: float | None = None) -> None:
+        self.rendered_screens.set(key, payload, ttl=ttl)
+
+    def invalidate_rendered_screens(self) -> None:
+        self.rendered_screens.clear()
 
     def get_menu_layout(self, scope: str, role: str, lang: str) -> tuple[bool, Any]:
         return self.menu_layouts.get((str(scope), str(role), str(lang)))
@@ -286,6 +315,7 @@ class BotCache:
 
     def invalidate_menus(self) -> None:
         self.menu_layouts.clear()
+        self.rendered_screens.clear()
 
     def stats(self) -> dict[str, dict[str, int]]:
         return {
@@ -308,6 +338,8 @@ class BotCache:
                 ("user_alerts", self.user_alerts),
                 ("curated_details", self.curated_details),
                 ("menu_layouts", self.menu_layouts),
+                ("rendered_screens", self.rendered_screens),
+                ("admins", self.admins),
                 ("admin_stats", self.admin_stats),
             )
         }

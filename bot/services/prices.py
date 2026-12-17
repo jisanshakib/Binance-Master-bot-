@@ -1654,22 +1654,28 @@ class TokenPriceService:
             refs = reference_prices or self._reference_prices
 
             async def _wrap_legacy(fn: Any) -> tuple[dict[str, TokenPriceQuote], str | None]:
+                target_rem = dict(remaining)
+                if not target_rem:
+                    return {}, None
                 if deadline_mono is not None:
                     rem = deadline_mono - time.monotonic()
                     if rem <= 0.04:
                         return {}, None
                     try:
-                        return await asyncio.wait_for(fn(remaining, now), timeout=min(src_timeout or rem, rem))
+                        return await asyncio.wait_for(fn(target_rem, now), timeout=min(src_timeout or rem, rem))
                     except asyncio.TimeoutError:
                         return {}, f"{getattr(fn, '__name__', 'source')} timeout"
-                return await fn(remaining, now)
+                return await fn(target_rem, now)
 
             def _make_single_pair_fetcher(source: str, base_url: str | None, build_req: Any, parse_fn: Any) -> Any:
                 async def _run() -> tuple[dict[str, TokenPriceQuote], str | None]:
+                    target_rem = dict(remaining)
+                    if not target_rem:
+                        return {}, None
                     return await self._try_single_pair_exchange(
                         source,
                         base_url,
-                        remaining,
+                        target_rem,
                         now,
                         build_req=build_req,
                         parse_fn=parse_fn,
@@ -1680,83 +1686,163 @@ class TokenPriceService:
 
                 return _run
 
-            source_runners: list[Any] = [
-                lambda f=self._try_binance_gcp: _wrap_legacy(f),
-                lambda f=self._try_okx: _wrap_legacy(f),
-                lambda f=self._try_bybit: _wrap_legacy(f),
-                lambda f=self._try_kraken: _wrap_legacy(f),
-                lambda f=self._try_coinbase: _wrap_legacy(f),
-                lambda f=self._try_binance_futures: _wrap_legacy(f),
-                lambda f=self._try_coingecko: _wrap_legacy(f),
+            # Tiered waves:
+            # Wave 1: Primary Binance GCP spot
+            # Wave 2: Top 4 peer CEXs raced concurrently (okx, bybit, kraken, coinbase)
+            # Wave 3: Binance Futures + extended CEXs (raced in groups of 4; skip futures unless CEX failed)
+            # Wave 4: Quota-limited / catalog fallbacks (coingecko, alpha_list) ONLY if still unresolved
+            waves: list[list[tuple[str, Any]]] = [
+                [(SOURCE_BINANCE_GCP, lambda f=self._try_binance_gcp: _wrap_legacy(f))],
+                [
+                    (SOURCE_OKX, lambda f=self._try_okx: _wrap_legacy(f)),
+                    (SOURCE_BYBIT, lambda f=self._try_bybit: _wrap_legacy(f)),
+                    (SOURCE_KRAKEN, lambda f=self._try_kraken: _wrap_legacy(f)),
+                    (SOURCE_COINBASE, lambda f=self._try_coinbase: _wrap_legacy(f)),
+                ],
+                [(SOURCE_BINANCE_FUTURES, lambda f=self._try_binance_futures: _wrap_legacy(f))],
             ]
-
             if self.extended_sources_enabled:
-                source_runners.extend(
-                    [
-                        _make_single_pair_fetcher(
-                            SOURCE_MEXC,
-                            self.mexc_url,
-                            lambda u, t: (u, {"symbol": f"{t}USDT"}),
-                            lambda p, t: parse_mexc_ticker(p, expected_symbol=f"{t}USDT"),
-                        ),
-                        _make_single_pair_fetcher(
-                            SOURCE_GATEIO,
-                            self.gateio_url,
-                            lambda u, t: (u, {"currency_pair": f"{t}_USDT"}),
-                            lambda p, t: parse_gateio_ticker(p, expected_pair=f"{t}_USDT"),
-                        ),
-                        _make_single_pair_fetcher(
-                            SOURCE_KUCOIN,
-                            self.kucoin_url,
-                            lambda u, t: (u, {"symbol": f"{t}-USDT"}),
-                            lambda p, _t: parse_kucoin_ticker(p),
-                        ),
-                        _make_single_pair_fetcher(
-                            SOURCE_BITGET,
-                            self.bitget_url,
-                            lambda u, t: (u, {"symbol": f"{t}USDT"}),
-                            lambda p, t: parse_bitget_ticker(p, expected_symbol=f"{t}USDT"),
-                        ),
-                        _make_single_pair_fetcher(
-                            SOURCE_BINGX,
-                            self.bingx_url,
-                            lambda u, t: (u, {"symbol": f"{t}-USDT"}),
-                            lambda p, t: parse_bingx_ticker(p, expected_symbol=f"{t}_USDT"),
-                        ),
-                        _make_single_pair_fetcher(
-                            SOURCE_HTX,
-                            self.htx_url,
-                            lambda u, t: (u, {"symbol": f"{t.lower()}usdt"}),
-                            lambda p, t: parse_htx_ticker(p, expected_ch=f"market.{t.lower()}usdt.detail.merged"),
-                        ),
-                        _make_single_pair_fetcher(
-                            SOURCE_GEMINI,
-                            self.gemini_base_url,
-                            lambda u, t: (f"{u.rstrip('/')}/{t.lower()}usd", None),
-                            lambda p, _t: parse_gemini_ticker(p),
-                        ),
-                        lambda: self._try_alpha_list_source(remaining, now),
-                    ]
-                )
+                ext_cex = [
+                    (SOURCE_MEXC, _make_single_pair_fetcher(
+                        SOURCE_MEXC,
+                        self.mexc_url,
+                        lambda u, t: (u, {"symbol": f"{t}USDT"}),
+                        lambda p, t: parse_mexc_ticker(p, expected_symbol=f"{t}USDT"),
+                    )),
+                    (SOURCE_GATEIO, _make_single_pair_fetcher(
+                        SOURCE_GATEIO,
+                        self.gateio_url,
+                        lambda u, t: (u, {"currency_pair": f"{t}_USDT"}),
+                        lambda p, t: parse_gateio_ticker(p, expected_pair=f"{t}_USDT"),
+                    )),
+                    (SOURCE_KUCOIN, _make_single_pair_fetcher(
+                        SOURCE_KUCOIN,
+                        self.kucoin_url,
+                        lambda u, t: (u, {"symbol": f"{t}-USDT"}),
+                        lambda p, _t: parse_kucoin_ticker(p),
+                    )),
+                    (SOURCE_BITGET, _make_single_pair_fetcher(
+                        SOURCE_BITGET,
+                        self.bitget_url,
+                        lambda u, t: (u, {"symbol": f"{t}USDT"}),
+                        lambda p, t: parse_bitget_ticker(p, expected_symbol=f"{t}USDT"),
+                    )),
+                    (SOURCE_BINGX, _make_single_pair_fetcher(
+                        SOURCE_BINGX,
+                        self.bingx_url,
+                        lambda u, t: (u, {"symbol": f"{t}-USDT"}),
+                        lambda p, t: parse_bingx_ticker(p, expected_symbol=f"{t}_USDT"),
+                    )),
+                    (SOURCE_HTX, _make_single_pair_fetcher(
+                        SOURCE_HTX,
+                        self.htx_url,
+                        lambda u, t: (u, {"symbol": f"{t.lower()}usdt"}),
+                        lambda p, t: parse_htx_ticker(p, expected_ch=f"market.{t.lower()}usdt.detail.merged"),
+                    )),
+                    (SOURCE_GEMINI, _make_single_pair_fetcher(
+                        SOURCE_GEMINI,
+                        self.gemini_base_url,
+                        lambda u, t: (f"{u.rstrip('/')}/{t.lower()}usd", None),
+                        lambda p, _t: parse_gemini_ticker(p),
+                    )),
+                ]
+                for i in range(0, len(ext_cex), 4):
+                    waves.append(ext_cex[i : i + 4])
+                waves.append([
+                    (SOURCE_COINGECKO, lambda f=self._try_coingecko: _wrap_legacy(f)),
+                    (SOURCE_ALPHA_LIST, lambda: self._try_alpha_list_source(dict(remaining), now)),
+                ])
+            else:
+                waves.append([(SOURCE_COINGECKO, lambda f=self._try_coingecko: _wrap_legacy(f))])
 
-            for runner in source_runners:
+            for raw_wave in waves:
                 if not remaining:
                     break
                 if deadline_mono is not None and (deadline_mono - time.monotonic()) <= 0.04:
                     break
-                got, err = await runner()
-                if err:
-                    errors.append(err)
-                for tok, q in got.items():
-                    ref_p = refs.get(tok)
-                    if ref_p is not None and ref_p > 0 and abs(q.price_usdt - ref_p) / ref_p > CROSS_CHECK_MAX_DEVIATION_RATIO:
-                        self._quotes.pop(tok, None)
-                        self._record_source_error(q.source, "cross_check_outlier", "error_outlier")
-                        errors.append(f"{q.source} outlier rejected for {tok}")
-                        continue
-                    self._reference_prices[tok] = q.price_usdt
-                    results[tok] = q
-                remaining = {s: t for s, t in remaining.items() if t not in results}
+                # Skip resting/blocked sources immediately before launching any concurrent tasks
+                wave = [
+                    (src_name, fn)
+                    for src_name, fn in raw_wave
+                    if self.source_block_remaining(src_name, now_utc=now) <= 0.0
+                ]
+                if not wave:
+                    continue
+                if len(wave) == 1:
+                    got, err = await wave[0][1]()
+                    if err:
+                        errors.append(err)
+                    for tok, q in got.items():
+                        if tok in results:
+                            continue
+                        ref_p = refs.get(tok)
+                        if (
+                            ref_p is not None
+                            and ref_p > 0
+                            and abs(q.price_usdt - ref_p) / ref_p > CROSS_CHECK_MAX_DEVIATION_RATIO
+                        ):
+                            self._quotes.pop(tok, None)
+                            self._record_source_error(q.source, "cross_check_outlier", "error_outlier")
+                            errors.append(f"{q.source} outlier rejected for {tok}")
+                            continue
+                        self._reference_prices[tok] = q.price_usdt
+                        results[tok] = q
+                    remaining = {s: t for s, t in remaining.items() if t not in results}
+                    continue
+
+                task_prio: dict[asyncio.Task[tuple[dict[str, TokenPriceQuote], str | None]], int] = {}
+                pending: set[asyncio.Task[tuple[dict[str, TokenPriceQuote], str | None]]] = set()
+                for p_idx, (_, fn) in enumerate(wave):
+                    tsk = asyncio.create_task(fn())
+                    task_prio[tsk] = p_idx
+                    pending.add(tsk)
+                try:
+                    while pending and remaining:
+                        rem_s = (
+                            max(0.02, deadline_mono - time.monotonic())
+                            if deadline_mono is not None
+                            else None
+                        )
+                        if rem_s is not None and rem_s <= 0.02:
+                            break
+                        done, pending = await asyncio.wait(
+                            pending,
+                            timeout=rem_s,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if not done:
+                            break
+                        for task in sorted(done, key=lambda tk: task_prio.get(tk, 999)):
+                            try:
+                                got, err = await task
+                            except asyncio.CancelledError:
+                                continue
+                            except Exception as race_exc:  # noqa: BLE001
+                                errors.append(f"{type(race_exc).__name__}")
+                                continue
+                            if err:
+                                errors.append(err)
+                            for tok, q in got.items():
+                                if tok in results:
+                                    continue
+                                ref_p = refs.get(tok)
+                                if (
+                                    ref_p is not None
+                                    and ref_p > 0
+                                    and abs(q.price_usdt - ref_p) / ref_p > CROSS_CHECK_MAX_DEVIATION_RATIO
+                                ):
+                                    self._quotes.pop(tok, None)
+                                    self._record_source_error(q.source, "cross_check_outlier", "error_outlier")
+                                    errors.append(f"{q.source} outlier rejected for {tok}")
+                                    continue
+                                self._reference_prices[tok] = q.price_usdt
+                                results[tok] = q
+                            remaining = {s: t for s, t in remaining.items() if t not in results}
+                finally:
+                    if pending:
+                        for loser in pending:
+                            loser.cancel()
+                        await asyncio.gather(*pending, return_exceptions=True)
 
             if remaining and errors:
                 await self._log_incident_once(

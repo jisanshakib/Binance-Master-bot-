@@ -553,7 +553,7 @@ class UpstreamResult:
 class UpstreamHttpClient:
     """Single shared HTTP client wrapper delegating Binance traffic through OfficialBinanceClient."""
 
-    USER_AGENT = "BinanceMasterEventBot/2.1.5 (+https://t.me/BinanceMasterEventbot)"
+    USER_AGENT = "BinanceMasterEventBot/2.1.6 (+https://t.me/BinanceMasterEventbot)"
 
     def __init__(self, http_client: Any | None = None, *, follow_redirects: bool = True) -> None:
         self._client = http_client
@@ -1042,7 +1042,7 @@ class _SimpleCanvas:
             raw.append(0)  # filter type 0 (None)
             start = y * stride
             raw.extend(self.buf[start : start + stride])
-        comp = zlib.compress(bytes(raw), level=6)
+        comp = zlib.compress(bytes(raw), level=4)
 
         def _chunk(ctype: bytes, data: bytes) -> bytes:
             crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
@@ -1357,7 +1357,7 @@ def normalize_picker_query(raw: str, known_symbols_upper: set[str] | frozenset[s
 
 @dataclass(frozen=True)
 class PickerSearchOutcome:
-    kind: str  # exact_list | suggestions | no_match | not_supported_here
+    kind: str  # exact_list | suggestions | no_match
     matches: tuple[dict[str, Any], ...] = ()
     suggestions: tuple[dict[str, Any], ...] = ()
     defaults: tuple[dict[str, Any], ...] = ()

@@ -12,18 +12,41 @@ from typing import Any
 
 from bot.config import BOT_VERSION
 from bot.formatting import ensure_utc
+from bot.perf import GLOBAL_LAG_WATCHDOG, GLOBAL_PERF
 
 logger = logging.getLogger(__name__)
 
 APP_VERSION = BOT_VERSION
 SERVICE_NAME = "binance-events-bot"
 HEALTH_PATHS = frozenset({"/healthz", "/health", "/"})
-DEFAULT_HEALTH_CACHE_TTL = 30.0
-DB_REFRESH_TIMEOUT_SECONDS = 3.0
+DEFAULT_HEALTH_CACHE_TTL = 8.0
+DB_REFRESH_TIMEOUT_SECONDS = 1.0
+HEALTHZ_REQUEST_WAIT_CAP_SECONDS = 0.35
+CHECKER_STATE_REFRESH_INTERVAL_SECONDS = 15.0
 MAX_REQUEST_BYTES = 4096
 MAX_WEBAPP_HEADER_BYTES = 16_384
 MAX_CONCURRENT_CONNECTIONS = 32
 READ_TIMEOUT_SECONDS = 5.0
+
+TYPED_DB_STATUSES = frozenset({
+    "ok",
+    "unknown",
+    "degraded_timeout",
+    "degraded_pool_exhausted",
+    "degraded_auth",
+    "degraded_missing_table",
+    "degraded_network",
+    "degraded_error",
+})
+
+
+def _classify_db_exc(exc: BaseException) -> str:
+    try:
+        from bot.db import classify_db_error
+
+        return classify_db_error(exc)
+    except Exception:  # noqa: BLE001
+        return "degraded_error"
 
 
 def _iso_utc(dt: datetime | None) -> str | None:
@@ -44,7 +67,7 @@ def get_health_port() -> int:
 
 
 class HealthState:
-    """In-memory cached health snapshot (refreshes DB/checker state at most once per TTL)."""
+    """In-memory single-flight cached health snapshot (<500ms /healthz always)."""
 
     def __init__(
         self,
@@ -55,7 +78,7 @@ class HealthState:
         active_checkers: set[str] | frozenset[str] | None = None,
     ) -> None:
         self.db = db
-        self.cache_ttl_seconds = cache_ttl_seconds
+        self.cache_ttl_seconds = float(cache_ttl_seconds)
         self.version = version
         self._active_checkers: frozenset[str] | None = (
             frozenset(active_checkers) if active_checkers is not None else None
@@ -63,11 +86,15 @@ class HealthState:
         self._started_monotonic = time.monotonic()
         self.bot_polling: bool = False
         self._polling_probe: Any | None = None
-        self._db_status: str = "unknown"  # "ok" | "error" | "unknown"
+        self._db_status: str = "unknown"  # ok | unknown | degraded_*
+        self._last_probe_error: str | None = None
+        self._last_ok_monotonic: float = 0.0
         self._checkers: dict[str, dict[str, str | None]] = {}
         self._gemini: Any | None = None
         self._last_refresh_monotonic: float = 0.0
+        self._last_checkers_monotonic: float = 0.0
         self._refresh_lock = asyncio.Lock()
+        self._probe_task: asyncio.Task[None] | None = None
 
     def set_bot_polling(self, running: bool) -> None:
         self.bot_polling = bool(running)
@@ -85,54 +112,105 @@ class HealthState:
     def set_gemini(self, gemini: Any | None) -> None:
         self._gemini = gemini
 
-    def set_database_status(self, status: str) -> None:
-        if status in ("ok", "error", "unknown"):
-            self._db_status = status
+    def set_database_status(self, status: str, *, error_detail: str | None = None) -> None:
+        norm = "degraded_error" if status == "error" else str(status or "unknown")
+        if norm not in TYPED_DB_STATUSES:
+            norm = "degraded_error" if norm.startswith("degraded") else "unknown"
+        self._db_status = norm
+        if norm == "ok":
+            self._last_ok_monotonic = time.monotonic()
+            self._last_probe_error = None
+        elif error_detail is not None:
+            self._last_probe_error = str(error_detail)[:160]
 
-    async def refresh_if_stale(self, *, force: bool = False) -> None:
-        """Read checker_state from DB at most once per TTL (never calls Binance/RPC)."""
+    async def _execute_single_probe(self) -> None:
+        async with self._refresh_lock:
+            if self.db is None:
+                return
+            try:
+                if hasattr(self.db, "health_ping"):
+                    status, err_detail = await asyncio.wait_for(
+                        self.db.health_ping(timeout_seconds=DB_REFRESH_TIMEOUT_SECONDS),
+                        timeout=DB_REFRESH_TIMEOUT_SECONDS + 0.25,
+                    )
+                    self.set_database_status(status, error_detail=err_detail)
+                    now_m = time.monotonic()
+                    if status == "ok" and (
+                        self._last_checkers_monotonic <= 0
+                        or (now_m - self._last_checkers_monotonic) >= max(self.cache_ttl_seconds, CHECKER_STATE_REFRESH_INTERVAL_SECONDS)
+                    ):
+                        try:
+                            rows = await asyncio.wait_for(
+                                self.db.list_checker_states(),
+                                timeout=DB_REFRESH_TIMEOUT_SECONDS,
+                            )
+                            self._update_checkers_from_rows(rows)
+                            self._last_checkers_monotonic = time.monotonic()
+                        except Exception as chk_exc:  # noqa: BLE001
+                            logger.debug("Health checker_state refresh note: %s", type(chk_exc).__name__)
+                else:
+                    rows = await asyncio.wait_for(
+                        self.db.list_checker_states(),
+                        timeout=DB_REFRESH_TIMEOUT_SECONDS,
+                    )
+                    self.set_database_status("ok")
+                    self._update_checkers_from_rows(rows)
+                    self._last_checkers_monotonic = time.monotonic()
+            except Exception as exc:  # noqa: BLE001
+                typed = _classify_db_exc(exc)
+                self.set_database_status(typed, error_detail=f"{type(exc).__name__}: {str(exc)[:100]}")
+                logger.warning("Health state DB probe degraded (%s): %s", typed, type(exc).__name__)
+            finally:
+                self._last_refresh_monotonic = time.monotonic()
+
+    def _update_checkers_from_rows(self, rows: list[dict[str, Any]]) -> None:
+        parsed: dict[str, dict[str, str | None]] = {}
+        for row in rows:
+            name = str(row.get("checker_name") or "").strip()
+            if not name:
+                continue
+            has_err = bool(row.get("last_error"))
+            last_run = row.get("last_run_at")
+            last_ok = row.get("last_success_at")
+            parsed[name] = {
+                "last_success_utc": _iso_utc(last_ok),
+                "last_error_utc": _iso_utc(last_run) if has_err else None,
+            }
+        self._checkers = parsed
+
+    async def refresh_if_stale(
+        self,
+        *,
+        force: bool = False,
+        max_wait_seconds: float | None = None,
+    ) -> None:
+        """Single-flight cached cheap DB probe (never blocks callers past max_wait_seconds)."""
         now = time.monotonic()
         if not force and self._last_refresh_monotonic > 0:
             if (now - self._last_refresh_monotonic) < self.cache_ttl_seconds:
                 return
-
         if self.db is None:
             return
 
-        async with self._refresh_lock:
-            now = time.monotonic()
-            if not force and self._last_refresh_monotonic > 0:
-                if (now - self._last_refresh_monotonic) < self.cache_ttl_seconds:
-                    return
-            try:
-                rows = await asyncio.wait_for(
-                    self.db.list_checker_states(),
-                    timeout=DB_REFRESH_TIMEOUT_SECONDS,
-                )
-                self._db_status = "ok"
-                parsed: dict[str, dict[str, str | None]] = {}
-                for row in rows:
-                    name = str(row.get("checker_name") or "").strip()
-                    if not name:
-                        continue
-                    has_err = bool(row.get("last_error"))
-                    last_run = row.get("last_run_at")
-                    last_ok = row.get("last_success_at")
-                    parsed[name] = {
-                        "last_success_utc": _iso_utc(last_ok),
-                        "last_error_utc": _iso_utc(last_run) if has_err else None,
-                    }
-                self._checkers = parsed
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Health state DB refresh failed: %s", type(exc).__name__)
-                self._db_status = "error"
-            finally:
-                self._last_refresh_monotonic = time.monotonic()
+        task = self._probe_task
+        if task is None or task.done():
+            task = asyncio.create_task(self._execute_single_probe(), name="bme-health-probe")
+            self._probe_task = task
+
+        wait_cap = max_wait_seconds if max_wait_seconds is not None else (DB_REFRESH_TIMEOUT_SECONDS + 0.5)
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=max(0.05, float(wait_cap)))
+        except asyncio.TimeoutError:
+            # Never stall /healthz beyond wait_cap — return last-known cached state immediately.
+            return
+        except Exception:  # noqa: BLE001
+            return
 
     def build_payload(self) -> dict[str, Any]:
         """Build public secret-free JSON health payload."""
+        now_m = time.monotonic()
         now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        uptime = int(max(0, time.monotonic() - self._started_monotonic))
+        uptime = int(max(0, now_m - self._started_monotonic))
 
         live_polling = self.bot_polling
         if self._polling_probe is not None:
@@ -146,9 +224,10 @@ class HealthState:
             for name, info in self._checkers.items()
             if self._active_checkers is None or name in self._active_checkers
         )
+        db_degraded = self._db_status != "ok" and self._db_status != "unknown"
         is_degraded = (
             (not live_polling)
-            or (self._db_status == "error")
+            or db_degraded
             or any_checker_error
         )
 
@@ -167,6 +246,17 @@ class HealthState:
                 "last_error_utc": _iso_utc(g_sum.get("last_error_at")),
             }
 
+        pool_info: dict[str, Any] = {}
+        if self.db is not None and hasattr(self.db, "pool_metrics"):
+            try:
+                pool_info = self.db.pool_metrics()
+            except Exception:  # noqa: BLE001
+                pool_info = {}
+
+        probe_age = round(now_m - self._last_refresh_monotonic, 1) if self._last_refresh_monotonic > 0 else None
+        last_ok_age = round(now_m - self._last_ok_monotonic, 1) if self._last_ok_monotonic > 0 else None
+        lag_snap = GLOBAL_LAG_WATCHDOG.snapshot()
+
         return {
             "status": "degraded" if is_degraded else "ok",
             "service": SERVICE_NAME,
@@ -174,8 +264,16 @@ class HealthState:
             "time_utc": now_utc,
             "bot_polling": live_polling,
             "database": self._db_status,
+            "database_detail": {
+                "status": self._db_status,
+                "probe_age_seconds": probe_age,
+                "last_ok_age_seconds": last_ok_age,
+                "last_probe_error": self._last_probe_error,
+                **pool_info,
+            },
             "checkers": dict(self._checkers),
             "gemini": gemini_payload,
+            "loop_lag_p95_ms": lag_snap.get("p95_lag_ms", 0.0),
             "version": self.version,
         }
 
@@ -198,10 +296,27 @@ class HealthServer:
         self._server: asyncio.AbstractServer | None = None
         self.bound_port: int | None = None
         self._conn_sem = asyncio.Semaphore(MAX_CONCURRENT_CONNECTIONS)
+        self._probe_loop_task: asyncio.Task[None] | None = None
+        self._stop_probe_event: asyncio.Event | None = None
 
     @property
     def is_running(self) -> bool:
         return self._server is not None and self._server.is_serving()
+
+    async def _background_probe_loop(self) -> None:
+        stop_ev = self._stop_probe_event
+        while stop_ev is not None and not stop_ev.is_set():
+            interval = max(5.0, min(15.0, float(getattr(self.state, "cache_ttl_seconds", DEFAULT_HEALTH_CACHE_TTL) or DEFAULT_HEALTH_CACHE_TTL)))
+            try:
+                await asyncio.wait_for(stop_ev.wait(), timeout=interval)
+                break
+            except asyncio.TimeoutError:
+                pass
+            if self.state.db is not None:
+                try:
+                    await self.state.refresh_if_stale()
+                except Exception:  # noqa: BLE001
+                    pass
 
     async def start(self) -> int:
         """Bind and start serving; returns the actual bound port."""
@@ -213,6 +328,11 @@ class HealthServer:
         )
         sockets = self._server.sockets or []
         self.bound_port = sockets[0].getsockname()[1] if sockets else self.port
+        self._stop_probe_event = asyncio.Event()
+        self._probe_loop_task = asyncio.create_task(
+            self._background_probe_loop(),
+            name="bme-health-bg-loop",
+        )
         logger.info(
             "Health HTTP server listening on %s:%d (paths: /healthz, /health, /)",
             self.host,
@@ -221,6 +341,21 @@ class HealthServer:
         return self.bound_port
 
     async def stop(self) -> None:
+        if self._stop_probe_event is not None:
+            self._stop_probe_event.set()
+        if self._probe_loop_task is not None:
+            self._probe_loop_task.cancel()
+            try:
+                await self._probe_loop_task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+            self._probe_loop_task = None
+        if getattr(self.state, "_probe_task", None) is not None and not self.state._probe_task.done():
+            self.state._probe_task.cancel()
+            try:
+                await self.state._probe_task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
         if self._server is not None:
             self._server.close()
             try:
@@ -351,7 +486,7 @@ class HealthServer:
                     )
                     return
 
-                await self.state.refresh_if_stale()
+                await self.state.refresh_if_stale(max_wait_seconds=HEALTHZ_REQUEST_WAIT_CAP_SECONDS)
                 body = json.dumps(self.state.build_payload(), separators=(",", ":")).encode("utf-8")
                 await self._write_response(
                     writer, 200, "OK", body, head=(method == "HEAD")

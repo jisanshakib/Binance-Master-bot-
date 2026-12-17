@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections import OrderedDict
 import gzip
 import hashlib
 import hmac
@@ -238,6 +240,8 @@ class WebAppRouter:
         self._logo_cache: tuple[int, bytes, str] | None = None
         # Short-lived server cache for safe non-sensitive public APIs only: key -> (epoch, ts, raw_bytes, gz_bytes, etag)
         self._safe_api_cache: dict[str, tuple[int, float, bytes, bytes, str]] = {}
+        # Bounded HMAC-validated initData cache (<=120s, never exceeds auth_date expiry, max 2048 entries)
+        self._auth_cache: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
 
     def invalidate_api_cache(self) -> None:
         """Immediately clear short-lived safe API caches (called on every toggle/settings/plan mutation)."""
@@ -323,10 +327,20 @@ class WebAppRouter:
         uid = int(user_id)
         if uid == self.owner_telegram_id:
             return "owner"
+        cache = getattr(self.subs, "cache", None)
+        admin_epoch = int(getattr(self.db, "_admin_cache_epoch", 0) or 0)
+        if cache is not None and hasattr(cache, "get_admin_role"):
+            hit, c_role = cache.get_admin_role(uid, epoch=admin_epoch)
+            if hit and c_role in ("owner", "admin", "public"):
+                return str(c_role)
         if hasattr(self.db, "get_admin"):
             adm = await self.db.get_admin(uid)
+            role = "public"
             if isinstance(adm, dict) and adm.get("role") in ("owner", "admin"):
-                return str(adm["role"])
+                role = str(adm["role"])
+            if cache is not None and hasattr(cache, "set_admin_role"):
+                cache.set_admin_role(uid, role, epoch=admin_epoch)
+            return role
         return "public"
 
     async def _authenticate(
@@ -335,7 +349,30 @@ class WebAppRouter:
         init_data = headers.get("x-telegram-init-data") or ""
         if not init_data and isinstance(payload, dict):
             init_data = str(payload.get("init_data") or payload.get("initData") or "")
-        tg_auth = validate_telegram_init_data(init_data, self.bot_token)
+        tg_auth: dict[str, Any] | None = None
+        tok_key = ""
+        if init_data:
+            tok_key = hashlib.sha256(init_data.encode("utf-8", errors="ignore")).hexdigest()
+            cached = self._auth_cache.get(tok_key)
+            now_wall = time.time()
+            if cached is not None:
+                exp_wall, cached_auth = cached
+                if now_wall < exp_wall:
+                    self._auth_cache.move_to_end(tok_key)
+                    tg_auth = cached_auth
+                else:
+                    self._auth_cache.pop(tok_key, None)
+        if tg_auth is None:
+            tg_auth = validate_telegram_init_data(init_data, self.bot_token)
+            if tok_key:
+                auth_date = int(tg_auth.get("auth_date") or 0)
+                exp_wall = min(
+                    time.time() + 120.0,
+                    float(auth_date + DEFAULT_INIT_DATA_MAX_AGE_SECONDS) if auth_date > 0 else (time.time() + 60.0),
+                )
+                if len(self._auth_cache) >= 2048:
+                    self._auth_cache.popitem(last=False)
+                self._auth_cache[tok_key] = (exp_wall, tg_auth)
         uid = tg_auth["user_id"]
         role = await self._resolve_role(uid)
         return tg_auth, role
@@ -388,31 +425,43 @@ class WebAppRouter:
 
     async def _build_user_bootstrap(self, tg_auth: dict[str, Any], role: str) -> dict[str, Any]:
         uid = tg_auth["user_id"]
-        u_row = await self.db.get_user(uid) if hasattr(self.db, "get_user") else None
-        if hasattr(self.db, "upsert_user") and (
-            u_row is None
-            or (tg_auth.get("first_name") and not u_row.get("first_name"))
-            or (tg_auth.get("last_name") and not u_row.get("last_name"))
-            or (tg_auth.get("username") and not u_row.get("username"))
-        ):
-            try:
-                u_row = await self.db.upsert_user(
-                    uid,
-                    tg_auth.get("username"),
-                    first_name=tg_auth.get("first_name"),
-                    last_name=tg_auth.get("last_name"),
-                )
-            except TypeError:
-                u_row = await self.db.upsert_user(uid, tg_auth.get("username"))
-        lang = normalize_lang(
-            (u_row or {}).get("language")
-            or ("bn" if (tg_auth.get("language_code") or "").startswith("bn") else "en")
-        )
-        sub = await self.subs.get_subscription(uid, bypass_cache=True)
-        cfg = await self.subs.get_settings()
-        flags = await self.subs.get_feature_flags()
-        controlled_features_public = (
-            [
+        cache = getattr(self.subs, "cache", None)
+
+        async def _load_user_row() -> Any:
+            u_row = None
+            if cache is not None and hasattr(cache, "get_user"):
+                hit, cu = cache.get_user(uid)
+                if hit and cu is not None:
+                    u_row = cu
+            if u_row is None and hasattr(self.db, "get_user"):
+                u_row = await self.db.get_user(uid)
+                if u_row is not None and cache is not None and hasattr(cache, "set_user"):
+                    cache.set_user(uid, u_row)
+            if hasattr(self.db, "upsert_user") and (
+                u_row is None
+                or (tg_auth.get("first_name") and not u_row.get("first_name"))
+                or (tg_auth.get("last_name") and not u_row.get("last_name"))
+                or (tg_auth.get("username") and not u_row.get("username"))
+            ):
+                try:
+                    u_row = await self.db.upsert_user(
+                        uid,
+                        tg_auth.get("username"),
+                        first_name=tg_auth.get("first_name"),
+                        last_name=tg_auth.get("last_name"),
+                    )
+                except TypeError:
+                    u_row = await self.db.upsert_user(uid, tg_auth.get("username"))
+                if u_row is not None and cache is not None and hasattr(cache, "set_user"):
+                    cache.set_user(uid, u_row)
+            elif u_row is not None and hasattr(self.db, "touch_user_last_seen_async"):
+                self.db.touch_user_last_seen_async(uid)
+            return u_row
+
+        async def _load_controlled() -> list[dict[str, Any]]:
+            if not hasattr(self.subs, "get_controlled_features_status"):
+                return []
+            return [
                 {
                     "key": item["key"],
                     "name_en": item["name_en"],
@@ -424,18 +473,29 @@ class WebAppRouter:
                 }
                 for item in await self.subs.get_controlled_features_status()
             ]
-            if hasattr(self.subs, "get_controlled_features_status")
-            else []
+
+        async def _load_checkout() -> list[dict[str, Any]]:
+            if not hasattr(self.subs, "get_checkout_premium_features"):
+                return []
+            return await self.subs.get_checkout_premium_features()
+
+        async def _load_app() -> dict[str, Any] | None:
+            if not hasattr(self.db, "get_latest_channel_admin_application_for_user"):
+                return None
+            return await self.db.get_latest_channel_admin_application_for_user(uid)
+
+        u_row, sub, cfg, flags, controlled_features_public, checkout_features, app_row = await asyncio.gather(
+            _load_user_row(),
+            self.subs.get_subscription(uid, bypass_cache=False),
+            self.subs.get_settings(),
+            self.subs.get_feature_flags(),
+            _load_controlled(),
+            _load_checkout(),
+            _load_app(),
         )
-        checkout_features = (
-            await self.subs.get_checkout_premium_features()
-            if hasattr(self.subs, "get_checkout_premium_features")
-            else []
-        )
-        app_row = (
-            await self.db.get_latest_channel_admin_application_for_user(uid)
-            if hasattr(self.db, "get_latest_channel_admin_application_for_user")
-            else None
+        lang = normalize_lang(
+            (u_row or {}).get("language")
+            or ("bn" if (tg_auth.get("language_code") or "").startswith("bn") else "en")
         )
         if app_row and app_row.get("released_at") is not None:
             app_row = None
@@ -913,6 +973,7 @@ class WebAppRouter:
                             for p in payments
                         ],
                     },
+                    req_headers=headers,
                 )
 
             if clean_path == "/api/webapp/admin/users" and m == "GET":
@@ -986,6 +1047,7 @@ class WebAppRouter:
                             "offset": off,
                             "users": users_out,
                         },
+                        req_headers=headers,
                     )
 
                 rows = await self.db.list_subscriptions(limit=500)

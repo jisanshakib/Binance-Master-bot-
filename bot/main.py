@@ -284,6 +284,8 @@ def build_application(
         return items, db_q, up_c, deliv, outcome
 
     async def _bounded(coro_fn: Any, *, job_id: str = "checker", job_name: str = "Background Checker") -> Any:
+        from bot.db import use_db_lane
+
         t_sem0 = time.monotonic()
         token_jc, jc = bind_job_counters()
         outcome = "ok"
@@ -299,7 +301,8 @@ def build_application(
                     wait_reason = "semaphore"
                     stage_timings["sem_wait"] = round(sem_wait_ms, 1)
                 t0 = GLOBAL_PERF.start_job(job_id, job_name)
-                res = await coro_fn()
+                async with use_db_lane("checkers"):
+                    res = await coro_fn()
                 return res
         except Exception as exc:
             outcome = f"err:{type(exc).__name__}"
@@ -325,6 +328,8 @@ def build_application(
             reset_job_counters(token_jc)
 
     async def _bounded_gemini(coro_fn: Any, *, job_id: str = "gemini", job_name: str = "Gemini Backfill") -> Any:
+        from bot.db import use_db_lane
+
         t_sem0 = time.monotonic()
         token_jc, jc = bind_job_counters()
         outcome = "ok"
@@ -333,13 +338,19 @@ def build_application(
         wait_reason: str | None = None
         stage_timings: dict[str, float] = {}
         try:
+            if hasattr(db, "has_interactive_pressure") and db.has_interactive_pressure():
+                t0 = GLOBAL_PERF.start_job(job_id, job_name)
+                wait_reason = "interactive_pressure"
+                res = {"outcome": "yielded_pressure", "items": 0}
+                return res
             async with gemini_sem:
                 sem_wait_ms = max(0.0, (time.monotonic() - t_sem0) * 1000.0)
                 if sem_wait_ms > 50.0:
                     wait_reason = "semaphore"
                     stage_timings["sem_wait"] = round(sem_wait_ms, 1)
                 t0 = GLOBAL_PERF.start_job(job_id, job_name)
-                res = await coro_fn()
+                async with use_db_lane("backfills"):
+                    res = await coro_fn()
                 return res
         except Exception as exc:
             outcome = f"err:{type(exc).__name__}"
@@ -450,10 +461,19 @@ def build_application(
                 "yes" if bool(settings.gemini_api_key) else "no",
                 settings.gemini_model,
             )
+            t_boot0 = time.monotonic()
             logger.info("Connecting to Supabase PostgreSQL via %s", settings.safe_db_target())
             await db.open()
+            t_open_ms = (time.monotonic() - t_boot0) * 1000.0
+            t_v0 = time.monotonic()
             await db.verify_connection_and_schema()
             await db.ensure_owner(settings.owner_telegram_id)
+            t_ver_ms = (time.monotonic() - t_v0) * 1000.0
+            logger.info(
+                "startup_profile db_open_ms=%.1f db_verify_ms=%.1f",
+                t_open_ms,
+                t_ver_ms,
+            )
             try:
                 active_penalties = await db.list_active_rate_penalties()
                 if active_penalties:
@@ -464,7 +484,9 @@ def build_application(
             health_state.set_db(db)
             health_state.set_database_status("ok")
         except Exception as exc:  # noqa: BLE001
-            health_state.set_database_status("error")
+            from bot.db import classify_db_error
+
+            health_state.set_database_status(classify_db_error(exc), error_detail=f"{type(exc).__name__}: {str(exc)[:100]}")
             logger.critical(
                 "Database startup failed (%s): %s",
                 settings.safe_db_target(),
@@ -643,14 +665,35 @@ def build_application(
         app.bot_data["leaderboard_scheduler"] = leaderboard_scheduler
 
         async def log_heartbeat() -> None:
-            last_check = await db.get_last_check_time()
+            last_check: datetime | None = None
+            try:
+                last_check = await db.get_last_check_time()
+            except Exception:  # noqa: BLE001
+                last_check = None
             lag = GLOBAL_LAG_WATCHDOG.stats()
             logger.info(
-                "heartbeat ok, last check at %s | loop_lag_max=%.1fms stalls=%d | cache=%s",
+                "heartbeat ok, last check at %s | loop_lag_p95=%.1fms max=%.1fms stalls=%d | pool=%s | cache=%s",
                 format_utc_dhaka(last_check) if last_check else "none yet",
-                lag["loop_lag_max_ms"],
-                lag["stall_count_gt_200ms"],
+                lag.get("p95_lag_ms", 0.0),
+                lag.get("loop_lag_max_ms", 0.0),
+                lag.get("stall_count_gt_200ms", 0),
+                db.pool_metrics() if hasattr(db, "pool_metrics") else {},
                 cache.stats(),
+            )
+
+        async def log_self_stats() -> None:
+            snap = GLOBAL_PERF.self_stats_snapshot(
+                db_pool_metrics=db.pool_metrics() if hasattr(db, "pool_metrics") else None,
+                cache_sizes=cache.stats() if hasattr(cache, "stats") else None,
+            )
+            logger.info(
+                "self_stats uptime=%ds rss=%.1fMB tasks=%d loop_lag_p95=%.1fms pool=%s surface_caches=%s",
+                snap["uptime_s"],
+                snap["rss_mb"],
+                snap["tasks"],
+                snap["loop_lag_p95_ms"],
+                snap["pool"],
+                snap["surface_caches"],
             )
 
         # Schedule background polling jobs with staggered next_run_time offsets so jobs
@@ -991,6 +1034,34 @@ def build_application(
             max_instances=1,
             coalesce=True,
         )
+        scheduler.add_job(
+            log_self_stats,
+            "interval",
+            seconds=600,
+            next_run_time=boot_dt + timedelta(seconds=600),
+            jitter=20,
+            id="self_stats_10m",
+            name="10-Min Worker Self-Stats",
+            max_instances=1,
+            coalesce=True,
+        )
+
+        async def _flush_write_behind() -> dict[str, Any]:
+            n_ls = await db.flush_last_seen_updates() if hasattr(db, "flush_last_seen_updates") else 0
+            n_el = await error_log.flush_background_queue() if hasattr(error_log, "flush_background_queue") else 0
+            return {"items": int(n_ls) + int(n_el)}
+
+        scheduler.add_job(
+            _run_perf_job("write_behind_flush", "Write-Behind Queue Flush", _flush_write_behind),
+            "interval",
+            seconds=60,
+            next_run_time=boot_dt + timedelta(seconds=55),
+            jitter=5,
+            id="write_behind_flush",
+            name="Write-Behind Queue Flush",
+            max_instances=1,
+            coalesce=True,
+        )
         scheduler.start()
         leaderboard_scheduler.start()
         GLOBAL_LAG_WATCHDOG.start()
@@ -1141,7 +1212,23 @@ def build_application(
             await health_server.stop()
         except Exception as exc:  # noqa: BLE001
             logger.warning("Error stopping health server: %s", type(exc).__name__)
+        try:
+            from bot.ui import drain_background_deletes
+
+            await drain_background_deletes(app, timeout_seconds=1.5)
+        except Exception:  # noqa: BLE001
+            pass
+        if hasattr(db, "flush_last_seen_updates"):
+            try:
+                await db.flush_last_seen_updates()
+            except Exception:  # noqa: BLE001
+                pass
         error_log = app.bot_data.get("error_log")
+        if error_log is not None and hasattr(error_log, "flush_background_queue"):
+            try:
+                await error_log.flush_background_queue(max_items=64)
+            except Exception:  # noqa: BLE001
+                pass
         if error_log is not None:
             try:
                 await error_log.log(

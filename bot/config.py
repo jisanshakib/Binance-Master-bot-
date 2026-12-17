@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-BOT_VERSION = "2.1.5"
+BOT_VERSION = "2.1.6"
 WEBAPP_BUILD_DATE = "2026-12-17"
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_LEADERBOARD_PROBE_SECONDS = 300

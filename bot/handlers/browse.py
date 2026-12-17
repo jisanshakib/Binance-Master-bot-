@@ -176,9 +176,15 @@ async def show_subcategory(
     if not is_refresh and cache is not None:
         hit, val = cache.get_event_list(subcat_id, lang)
         if hit and val is not None:
+            from bot.perf import GLOBAL_PERF
+
+            GLOBAL_PERF.record_surface_cache("event_list", hit=True)
             cached_bundle = val
 
     if cached_bundle is None:
+        from bot.perf import GLOBAL_PERF
+
+        GLOBAL_PERF.record_surface_cache("event_list", hit=False)
         sub = await db.get_subcategory(subcat_id)
         if not sub:
             await show_main_menu(update, context, lang=lang)

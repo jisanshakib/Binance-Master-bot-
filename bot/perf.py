@@ -11,6 +11,8 @@ import contextvars
 import hashlib
 import logging
 import math
+import os
+import sys
 import time
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
@@ -18,10 +20,66 @@ from typing import Any
 
 logger = logging.getLogger("bot.perf")
 
-SLOW_TAP_THRESHOLD_MS = 1000.0
+SLOW_TAP_THRESHOLD_MS = 800.0
+FAST_TAP_LOG_SAMPLE_EVERY = 25
 LOOP_LAG_INTERVAL_SECONDS = 0.25
-LOOP_LAG_WARN_MS = 200.0
-LOOP_LAG_ERROR_MS = 1000.0
+LOOP_LAG_WARN_MS = 50.0
+LOOP_LAG_ERROR_MS = 200.0
+
+
+def get_process_rss_mb() -> float:
+    """Return current process resident set size (MB) with zero external dependencies."""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes
+
+            class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("cb", wintypes.DWORD),
+                    ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=False)
+            k32.GetCurrentProcess.argtypes = []
+            k32.GetCurrentProcess.restype = wintypes.HANDLE
+            psapi = ctypes.WinDLL("psapi", use_last_error=False)
+            psapi.GetProcessMemoryInfo.argtypes = [
+                wintypes.HANDLE,
+                ctypes.POINTER(_PROCESS_MEMORY_COUNTERS),
+                wintypes.DWORD,
+            ]
+            psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+            counters = _PROCESS_MEMORY_COUNTERS()
+            counters.cb = ctypes.sizeof(_PROCESS_MEMORY_COUNTERS)
+            handle = k32.GetCurrentProcess()
+            if psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
+                return round(counters.WorkingSetSize / (1024.0 * 1024.0), 1)
+            return 0.0
+        proc_status = "/proc/self/status"
+        if os.path.exists(proc_status):
+            with open(proc_status, "r", encoding="utf-8") as fh:
+                for line in fh:
+                    if line.startswith("VmRSS:"):
+                        parts = line.split()
+                        if len(parts) >= 2:
+                            return round(float(parts[1]) / 1024.0, 1)
+        import resource
+
+        ru_max = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+        # Linux reports KB, macOS reports bytes
+        divisor = (1024.0 * 1024.0) if sys.platform == "darwin" else 1024.0
+        return round(ru_max / divisor, 1)
+    except Exception:  # noqa: BLE001
+        return 0.0
 
 
 class EventLoopLagWatchdog:
@@ -95,17 +153,23 @@ class EventLoopLagWatchdog:
             "last_lag_ms": round(self.last_lag_ms, 1),
             "p95_lag_ms": round(p95, 1),
             "max_lag_ms": round(self.max_lag_ms, 1),
+            "loop_lag_max_ms": round(self.max_lag_ms, 1),
+            "stall_count_gt_200ms": int(self.error_count),
             "warn_count": self.warn_count,
             "error_count": self.error_count,
             "samples": len(vals),
             "running": self._running,
         }
 
+    def stats(self) -> dict[str, Any]:
+        """Backward/heartbeat alias returning current loop lag statistics."""
+        return self.snapshot()
+
 
 GLOBAL_LAG_WATCHDOG = EventLoopLagWatchdog()
 
 
-@dataclass
+@dataclass(slots=True)
 class TapMetrics:
     feature: str
     lang: str = "en"
@@ -130,6 +194,9 @@ class TapMetrics:
     singleflight_ms: float = 0.0
     resolve_ms: float = 0.0
     stale_check_ms: float = 0.0
+    rate_limit_ms: float = 0.0
+    upstream_ms: float = 0.0
+    prep_ms: float = 0.0
     outcome: str = "ok"
     _stage_marks: dict[str, float] = field(default_factory=dict)
 
@@ -137,7 +204,7 @@ class TapMetrics:
         return max(0.0, (time.monotonic() - self.started_mono) * 1000.0)
 
 
-@dataclass
+@dataclass(slots=True)
 class JobStats:
     job_id: str
     job_name: str
@@ -215,12 +282,17 @@ class PerfTracker:
         self._last_ms_by_feature: dict[str, float] = {}
         self._hit_counts: dict[str, int] = defaultdict(int)
         self._miss_counts: dict[str, int] = defaultdict(int)
+        self._surface_hits: dict[str, int] = defaultdict(int)
+        self._surface_misses: dict[str, int] = defaultdict(int)
+        self._pool_wait_samples_ms: deque[float] = deque(maxlen=500)
+        self._fast_tap_counter: int = 0
         self._upstream_times_by_source: dict[str, deque[float]] = defaultdict(
             lambda: deque(maxlen=500)
         )
         self._jobs: dict[str, JobStats] = {}
         self.recent_tap_records: deque[dict[str, Any]] = deque(maxlen=100)
         self._user_latest_gen: dict[int, int] = {}
+        self._started_mono: float = time.monotonic()
 
     def next_user_gen(self, user_id: int | None) -> int:
         if user_id is None:
@@ -269,11 +341,34 @@ class PerfTracker:
             if namespace:
                 self._miss_counts[f"ns:{namespace}"] += 1
 
+    def record_surface_cache(self, surface: str, *, hit: bool) -> None:
+        key = str(surface or "unknown").strip() or "unknown"
+        if hit:
+            self._surface_hits[key] += 1
+        else:
+            self._surface_misses[key] += 1
+
+    def surface_cache_stats(self) -> dict[str, dict[str, Any]]:
+        surfaces = sorted(set(self._surface_hits) | set(self._surface_misses))
+        out: dict[str, dict[str, Any]] = {}
+        for s in surfaces:
+            h = self._surface_hits.get(s, 0)
+            m = self._surface_misses.get(s, 0)
+            tot = h + m
+            out[s] = {
+                "hits": h,
+                "misses": m,
+                "hit_rate_pct": round((h / tot) * 100.0, 1) if tot > 0 else 100.0,
+            }
+        return out
+
     def record_db(self, *, pool_wait_ms: float = 0.0, db_ms: float = 0.0, queries: int = 1) -> None:
+        pw = max(0.0, float(pool_wait_ms))
+        self._pool_wait_samples_ms.append(pw)
         tm = _CURRENT_TAP.get()
         if tm is not None:
             tm.db_queries += int(queries)
-            tm.pool_wait_ms += max(0.0, float(pool_wait_ms))
+            tm.pool_wait_ms += pw
             tm.db_ms += max(0.0, float(db_ms))
         jc = _CURRENT_JOB_COUNTERS.get()
         if jc is not None:
@@ -285,9 +380,9 @@ class PerfTracker:
         tm = _CURRENT_TAP.get()
         if tm is not None:
             tm.upstream_calls += 1
+            tm.upstream_ms += max(0.0, float(duration_ms))
             if str(source) not in tm.upstream_sources:
                 tm.upstream_sources.append(str(source))
-            _ = duration_ms  # captured inside total_ms
         jc = _CURRENT_JOB_COUNTERS.get()
         if jc is not None:
             jc["upstream_calls"] = jc.get("upstream_calls", 0) + 1
@@ -304,6 +399,25 @@ class PerfTracker:
             tm.outcome = outcome
         tot_ms = tm.total_ms()
         tm.loop_lag_ms = max(tm.loop_lag_ms, GLOBAL_LAG_WATCHDOG.last_lag_ms)
+        accounted = (
+            tm.queue_wait_ms
+            + tm.rate_limit_ms
+            + tm.lock_wait_ms
+            + tm.resolve_ms
+            + tm.prep_ms
+            + tm.pool_wait_ms
+            + tm.db_ms
+            + tm.singleflight_ms
+            + tm.upstream_ms
+            + tm.parse_ms
+            + tm.render_ms
+            + tm.send_ms
+            + tm.delete_ms
+        )
+        # Subtract double-counted db inside resolve/upstream only if accounted exceeds tot_ms
+        eff_accounted = min(tot_ms, accounted)
+        other_ms = max(0.0, tot_ms - eff_accounted)
+        accounted_pct = round((eff_accounted / tot_ms) * 100.0, 1) if tot_ms > 0.0 else 100.0
         try:
             self._samples_by_feature[tm.feature].append(tot_ms)
             self._last_ms_by_feature[tm.feature] = tot_ms
@@ -314,9 +428,13 @@ class PerfTracker:
                 "cache": tm.cache_outcome,
                 "age_s": tm.cache_age_s,
                 "upstream_calls": tm.upstream_calls,
+                "upstream_ms": round(tm.upstream_ms, 1),
                 "db_queries": tm.db_queries,
                 "pool_wait_ms": round(tm.pool_wait_ms, 1),
                 "db_ms": round(tm.db_ms, 1),
+                "rate_limit_ms": round(tm.rate_limit_ms, 1),
+                "resolve_ms": round(tm.resolve_ms, 1),
+                "prep_ms": round(tm.prep_ms, 1),
                 "parse_ms": round(tm.parse_ms, 1),
                 "render_ms": round(tm.render_ms, 1),
                 "send_ms": round(tm.send_ms, 1),
@@ -324,40 +442,43 @@ class PerfTracker:
                 "lock_wait_ms": round(tm.lock_wait_ms, 1),
                 "loop_lag_ms": round(tm.loop_lag_ms, 1),
                 "queue_wait_ms": round(tm.queue_wait_ms, 1),
+                "other_ms": round(other_ms, 1),
+                "accounted_pct": accounted_pct,
                 "total_ms": round(tot_ms, 1),
                 "outcome": tm.outcome,
             }
             self.recent_tap_records.append(rec)
-            msg = (
-                "perf tap feature=%s lang=%s uid=%s cache=%s age_s=%s "
-                "upstream_calls=%d db_queries=%d pool_wait_ms=%.1f db_ms=%.1f "
-                "parse_ms=%.1f render_ms=%.1f send_ms=%.1f delete_ms=%.1f "
-                "lock_wait_ms=%.1f queue_wait_ms=%.1f loop_lag_ms=%.1f total_ms=%.1f outcome=%s"
-            )
-            args = (
-                tm.feature,
-                tm.lang,
-                tm.user_hash,
-                tm.cache_outcome,
-                tm.cache_age_s if tm.cache_age_s is not None else "-",
-                tm.upstream_calls,
-                tm.db_queries,
-                tm.pool_wait_ms,
-                tm.db_ms,
-                tm.parse_ms,
-                tm.render_ms,
-                tm.send_ms,
-                tm.delete_ms,
-                tm.lock_wait_ms,
-                tm.queue_wait_ms,
-                tm.loop_lag_ms,
-                tot_ms,
-                tm.outcome,
-            )
-            if tot_ms > SLOW_TAP_THRESHOLD_MS:
-                logger.warning(msg, *args)
-            else:
-                logger.info(msg, *args)
+            is_slow = tot_ms > SLOW_TAP_THRESHOLD_MS
+            self._fast_tap_counter += 1
+            should_log = is_slow or logger.isEnabledFor(logging.DEBUG) or (self._fast_tap_counter % FAST_TAP_LOG_SAMPLE_EVERY == 0)
+            if should_log:
+                log_fn = logger.warning if is_slow else logger.info
+                log_fn(
+                    "perf tap feature=%s lang=%s uid=%s cache=%s age_s=%s "
+                    "upstream_calls=%d upstream_ms=%.1f db_queries=%d pool_wait_ms=%.1f db_ms=%.1f "
+                    "prep_ms=%.1f parse_ms=%.1f render_ms=%.1f send_ms=%.1f delete_ms=%.1f "
+                    "other_ms=%.1f accounted_pct=%.1f loop_lag_ms=%.1f total_ms=%.1f outcome=%s",
+                    tm.feature,
+                    tm.lang,
+                    tm.user_hash,
+                    tm.cache_outcome,
+                    tm.cache_age_s if tm.cache_age_s is not None else "-",
+                    tm.upstream_calls,
+                    tm.upstream_ms,
+                    tm.db_queries,
+                    tm.pool_wait_ms,
+                    tm.db_ms,
+                    tm.prep_ms,
+                    tm.parse_ms,
+                    tm.render_ms,
+                    tm.send_ms,
+                    tm.delete_ms,
+                    other_ms,
+                    accounted_pct,
+                    tm.loop_lag_ms,
+                    tot_ms,
+                    tm.outcome,
+                )
             return rec
         except Exception:  # noqa: BLE001
             return {"feature": tm.feature, "total_ms": round(tot_ms, 1), "outcome": tm.outcome}
@@ -493,14 +614,44 @@ class PerfTracker:
                 "wait_reason": js.last_wait_reason,
             }
 
+        pw_vals = sorted(self._pool_wait_samples_ms)
+        pw_p95 = pw_vals[min(len(pw_vals) - 1, max(0, int(math.ceil(0.95 * len(pw_vals))) - 1))] if pw_vals else 0.0
+
         return {
             "features": features_stats,
             "cache_hit_rate_pct": hit_rate,
             "cache_hits": hits,
             "cache_misses": misses,
+            "surface_caches": self.surface_cache_stats(),
+            "pool_wait_p95_ms": round(pw_p95, 1),
             "upstream_calls_1m": upstream_per_min,
             "jobs": jobs_out,
             "event_loop_lag": GLOBAL_LAG_WATCHDOG.snapshot(),
+            "rss_mb": get_process_rss_mb(),
+            "uptime_seconds": int(max(0, time.monotonic() - self._started_mono)),
+        }
+
+    def self_stats_snapshot(
+        self,
+        *,
+        db_pool_metrics: dict[str, Any] | None = None,
+        cache_sizes: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Compact 10-minute operational self-stats snapshot (§8)."""
+        try:
+            task_count = len(asyncio.all_tasks())
+        except RuntimeError:
+            task_count = 0
+        lag = GLOBAL_LAG_WATCHDOG.snapshot()
+        return {
+            "uptime_s": int(max(0, time.monotonic() - self._started_mono)),
+            "rss_mb": get_process_rss_mb(),
+            "tasks": task_count,
+            "pool": db_pool_metrics or {},
+            "cache_sizes": cache_sizes or {},
+            "surface_caches": self.surface_cache_stats(),
+            "loop_lag_p95_ms": lag.get("p95_lag_ms", 0.0),
+            "loop_lag_max_ms": lag.get("max_lag_ms", 0.0),
         }
 
 

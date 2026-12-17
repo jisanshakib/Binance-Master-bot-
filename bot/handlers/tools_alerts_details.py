@@ -414,6 +414,17 @@ async def show_tools_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     lang, _, nonprem, flags = await _get_lang_and_lock_flags(update, context)
     if await _check_section_kill_switch(update, context, "tools", lang):
         return
+    cache = context.bot_data.get("cache")
+    flags_sig = tuple(sorted((k, bool(v)) for k, v in flags.items())) if nonprem else ()
+    rk = ("tools_menu", lang, bool(nonprem), flags_sig)
+    if cache is not None and hasattr(cache, "get_rendered_screen"):
+        hit, payload = cache.get_rendered_screen(rk)
+        if hit and isinstance(payload, tuple) and len(payload) == 3:
+            GLOBAL_PERF.record_surface_cache("tools_menu", hit=True)
+            title, rows, bmap = payload
+            await show_screen(update, context, screen="tad_tools_menu", text=title, rows=rows, button_map=bmap, lang=lang)
+            return
+        GLOBAL_PERF.record_surface_cache("tools_menu", hit=False)
 
     b_price = _maybe_lock(t(lang, "tools_price"), "tools_price", nonprem, flags)
     b_chart = _maybe_lock(t(lang, "tools_chart"), "tools_chart", nonprem, flags)
@@ -440,11 +451,14 @@ async def show_tools_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         b_back: {"action": "main_menu"},
         b_home: {"action": "main_menu"},
     }
+    title = t(lang, "tools_menu_title")
+    if cache is not None and hasattr(cache, "set_rendered_screen"):
+        cache.set_rendered_screen(rk, (title, rows, bmap))
     await show_screen(
         update,
         context,
         screen="tad_tools_menu",
-        text=t(lang, "tools_menu_title"),
+        text=title,
         rows=rows,
         button_map=bmap,
         lang=lang,
@@ -504,6 +518,17 @@ async def show_details_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     lang, _, nonprem, flags = await _get_lang_and_lock_flags(update, context)
     if await _check_section_kill_switch(update, context, "details", lang):
         return
+    cache = context.bot_data.get("cache")
+    flags_sig = tuple(sorted((k, bool(v)) for k, v in flags.items())) if nonprem else ()
+    rk = ("details_menu", lang, bool(nonprem), flags_sig)
+    if cache is not None and hasattr(cache, "get_rendered_screen"):
+        hit, payload = cache.get_rendered_screen(rk)
+        if hit and isinstance(payload, tuple) and len(payload) == 3:
+            GLOBAL_PERF.record_surface_cache("details_menu", hit=True)
+            title, rows, bmap = payload
+            await show_screen(update, context, screen="tad_details_menu", text=title, rows=rows, button_map=bmap, lang=lang)
+            return
+        GLOBAL_PERF.record_surface_cache("details_menu", hit=False)
 
     b_air = _maybe_lock(t(lang, "details_airdrops"), "details_airdrops", nonprem, flags)
     b_upc = _maybe_lock(t(lang, "details_upcoming"), "details_upcoming", nonprem, flags)
@@ -528,11 +553,14 @@ async def show_details_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         b_back: {"action": "main_menu"},
         b_home: {"action": "main_menu"},
     }
+    title = t(lang, "details_menu_title")
+    if cache is not None and hasattr(cache, "set_rendered_screen"):
+        cache.set_rendered_screen(rk, (title, rows, bmap))
     await show_screen(
         update,
         context,
         screen="tad_details_menu",
-        text=t(lang, "details_menu_title"),
+        text=title,
         rows=rows,
         button_map=bmap,
         lang=lang,
@@ -565,9 +593,25 @@ async def show_token_picker(
         return
 
     md = _get_market(context)
+    cache = context.bot_data.get("cache")
+    reg_snap = getattr(md, "_registry_snapshot", None)
+    alpha_snap = getattr(md, "_alpha_snapshot", None)
+    pk = None
+    if page == 0 and getattr(md, "_registry_ready", False) and reg_snap is not None and cache is not None and hasattr(cache, "get_rendered_screen"):
+        pk = ("picker_p1", feature, lang, HYPE_PICKER_FIRST_SCREEN_COUNT, id(reg_snap), id(alpha_snap))
+        hit_p, p_val = cache.get_rendered_screen(pk)
+        if hit_p and isinstance(p_val, tuple) and len(p_val) == 3:
+            GLOBAL_PERF.record_surface_cache("picker_p1", hit=True)
+            txt_c, rows_c, bmap_c = p_val
+            await show_screen(
+                update, context, screen="tad_token_pick", text=txt_c, rows=rows_c, button_map=bmap_c, lang=lang, state_json={"feature": feature, "page": page}
+            )
+            return
+        GLOBAL_PERF.record_surface_cache("picker_p1", hit=False)
+
     if md.is_alpha_list_cold():
         await _send_cold_chat_action(update, context, ChatAction.TYPING)
-    if getattr(md, "_registry_snapshot", None) is None and not getattr(md, "_registry_ready", False):
+    if reg_snap is None and not getattr(md, "_registry_ready", False):
         await send_transient_screen(update, context, t(lang, "cold_loading"))
     default_tokens, total_pages, _, _ = await md.get_hype_picker_defaults(
         feature, page=page, page_size=HYPE_PICKER_FIRST_SCREEN_COUNT
@@ -611,12 +655,15 @@ async def show_token_picker(
     bmap[search_lbl] = {"action": "tad_search_start", "return_to": feature}
     bmap[back_lbl] = {"action": _feature_back_action(feature)}
     bmap[home_lbl] = {"action": "main_menu"}
+    prompt_txt = t(lang, "token_pick_prompt")
+    if pk is not None and cache is not None and hasattr(cache, "set_rendered_screen"):
+        cache.set_rendered_screen(pk, (prompt_txt, rows, bmap), ttl=30.0)
 
     await show_screen(
         update,
         context,
         screen="tad_token_pick",
-        text=t(lang, "token_pick_prompt"),
+        text=prompt_txt,
         rows=rows,
         button_map=bmap,
         lang=lang,
@@ -3701,7 +3748,17 @@ async def show_admin_source_health(update: Update, context: ContextTypes.DEFAULT
     ba = snap["binance_alpha"]
     engine = context.bot_data.get("alerts_engine")
     al_stats: dict[str, Any] = {}
-    if hasattr(db, "get_alerts_overview_stats"):
+    cstates: list[dict[str, Any]] = []
+    if hasattr(db, "get_admin_source_health_bundle"):
+        try:
+            bundle = await db.get_admin_source_health_bundle()
+            cstates = bundle.get("checkers") or []
+            al_stats = bundle.get("alerts_stats") or {}
+            if cache is not None and hasattr(cache, "admin_stats"):
+                cache.admin_stats.set("alerts_overview", al_stats)
+        except Exception as b_exc:  # noqa: BLE001
+            logger.debug("Admin source health bundle fallback: %s", type(b_exc).__name__)
+    if not al_stats and hasattr(db, "get_alerts_overview_stats"):
         hit_as, val_as = cache.admin_stats.get("alerts_overview") if (cache is not None and hasattr(cache, "admin_stats")) else (False, None)
         if hit_as and isinstance(val_as, dict):
             al_stats = val_as
@@ -3739,9 +3796,10 @@ async def show_admin_source_health(update: Update, context: ContextTypes.DEFAULT
         if v_cnts:
             v_str = ", ".join(f"{escape(str(k))}={int(v)}" for k, v in sorted(v_cnts.items()))
             lines.append(f"• CEX Symbol Feeds: {v_str}")
-    if hasattr(db, "list_checker_states"):
+    if cstates or hasattr(db, "list_checker_states"):
         try:
-            cstates = await db.list_checker_states()
+            if not cstates and hasattr(db, "list_checker_states"):
+                cstates = await db.list_checker_states()
             ann = next((c for c in cstates if c.get("checker_name") == "announcements"), None)
             if ann:
                 ann_status = "err" if ann.get("consecutive_failures") else "ok"
@@ -3839,6 +3897,13 @@ async def show_admin_source_health(update: Update, context: ContextTypes.DEFAULT
         f"• Cache Hit Rate: <b>{perf_snap['cache_hit_rate_pct']}%</b> "
         f"(hits={perf_snap['cache_hits']}, misses={perf_snap['cache_misses']})"
     )
+    surf_stats = perf_snap.get("surface_caches") or {}
+    if surf_stats:
+        s_txt = ", ".join(
+            f"{escape(sk)}={sv['hits']}h/{sv['misses']}m"
+            for sk, sv in sorted(surf_stats.items())[:8]
+        )
+        lines.append(f"• Per-Surface Caches: {s_txt}")
     lines.append(
         f"• Event-Loop Lag: last={loop_snap.get('last_lag_ms', 0)}ms · p95={loop_snap.get('p95_lag_ms', 0)}ms · "
         f"max={loop_snap.get('max_lag_ms', 0)}ms · warns={loop_snap.get('warn_count', 0)}"

@@ -14,9 +14,12 @@ Session Pooler (5432) and Direct (5432) connections:
 
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import logging
 import re
 import time
+import weakref
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -27,14 +30,62 @@ from uuid import UUID
 
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
-from psycopg_pool import AsyncConnectionPool
+from psycopg_pool import AsyncConnectionPool, PoolTimeout
 
 from bot.config import EVENT_RETENTION_DAYS
 from bot.formatting import ensure_utc
-from bot.perf import GLOBAL_PERF, get_current_tap, is_in_background_job
+from bot.perf import GLOBAL_LAG_WATCHDOG, GLOBAL_PERF, get_current_tap, is_in_background_job
 
 INTERACTIVE_STATEMENT_TIMEOUT_MS = 8_000
 JOB_STATEMENT_TIMEOUT_MS = 12_000
+CHECKOUT_HOLD_WARN_SECONDS = 5.0
+IDLE_CHECK_SKIP_SECONDS = 120.0
+
+VALID_DB_LANES = ("health_probe", "interactive", "notifications", "checkers", "backfills")
+_DB_LANE: contextvars.ContextVar[str] = contextvars.ContextVar("bme_db_lane", default="auto")
+
+
+@asynccontextmanager
+async def use_db_lane(lane: str) -> AsyncIterator[None]:
+    """Bind priority DB checkout lane inside an async call tree."""
+    norm = lane if lane in VALID_DB_LANES else "interactive"
+    tok = _DB_LANE.set(norm)
+    try:
+        yield
+    finally:
+        try:
+            _DB_LANE.reset(tok)
+        except ValueError:
+            pass
+
+
+def classify_db_error(exc: BaseException) -> str:
+    """Classify DB failure into specific degraded_* cause (never bare 'error')."""
+    if isinstance(exc, PoolTimeout):
+        return "degraded_pool_exhausted"
+    cls_name = type(exc).__name__.lower()
+    msg = str(exc).lower()
+    if "pooltimeout" in cls_name or "pool exhausted" in msg or "couldn't get a connection" in msg:
+        return "degraded_pool_exhausted"
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)) or "querycanceled" in cls_name or "statement timeout" in msg or "timed out" in msg:
+        return "degraded_timeout"
+    if "password authentication" in msg or "authentication failed" in msg or "invalidauthorization" in cls_name or "permission denied" in msg:
+        return "degraded_auth"
+    if "undefinedtable" in cls_name or ("relation" in msg and "does not exist" in msg):
+        return "degraded_missing_table"
+    if (
+        isinstance(exc, (ConnectionError, OSError))
+        or "operationalerror" in cls_name
+        or "interfaceerror" in cls_name
+        or "connection" in msg
+        or "network" in msg
+        or "ssl" in msg
+        or "eof" in msg
+        or "unreachable" in msg
+        or "name resolution" in msg
+    ):
+        return "degraded_network"
+    return "degraded_error"
 
 logger = logging.getLogger(__name__)
 
@@ -195,7 +246,9 @@ class _MeasuredConn:
 
 
 class Database:
-    """Single-process small async connection pool compatible with Supabase Transaction Pooler."""
+    """Single-process priority-laned async connection pool compatible with Supabase Pooler & Direct."""
+
+    _conn_last_used: weakref.WeakKeyDictionary[Any, float] = weakref.WeakKeyDictionary()
 
     def __init__(
         self,
@@ -206,13 +259,48 @@ class Database:
     ) -> None:
         self._database_url = database_url
         self._min_size = min_size
-        self._max_size = max_size
+        self._max_size = max(1, int(max_size))
         self._statement_timeout_ms = int(statement_timeout_ms)
         self._pool: AsyncConnectionPool | None = None
         self.missing_columns: list[str] = []
         self.missing_tables: list[str] = []
         self.missing_error_log_components: list[str] = []
         self.schema_warnings: list[str] = []
+        # Priority gates: reserve >=2 slots for interactive taps + health probes when pool max >= 4
+        bg_cap = max(1, self._max_size - 2) if self._max_size >= 4 else max(1, self._max_size - 1)
+        self._bg_sem = asyncio.Semaphore(bg_cap)
+        self._backfill_sem = asyncio.Semaphore(1)
+        self._waiters_by_lane: dict[str, int] = {k: 0 for k in VALID_DB_LANES}
+        self._active_checkouts: dict[int, tuple[float, str]] = {}
+        self._next_checkout_id: int = 0
+        self._active_interactive: int = 0
+        self._admin_cache_epoch: int = 0
+        self._pending_last_seen: dict[int, datetime] = {}
+        self._last_seen_flushed_at: dict[int, float] = {}
+        self._last_snapshot_hashes: dict[str, str] = {}
+
+    @staticmethod
+    async def check_connection_if_stale(conn: Any) -> None:
+        """Skip pre-checkout SELECT ping on recently used pooled sockets (saves 1 RTT/tap)."""
+        now_m = time.monotonic()
+        try:
+            last_used = Database._conn_last_used.get(conn)
+        except TypeError:
+            last_used = None
+        if last_used is not None and (now_m - last_used) < IDLE_CHECK_SKIP_SECONDS and not getattr(conn, "closed", False) and not getattr(conn, "broken", False):
+            return
+        await AsyncConnectionPool.check_connection(conn)
+        try:
+            Database._conn_last_used[conn] = time.monotonic()
+        except TypeError:
+            pass
+
+    @classmethod
+    def _stamp_conn_used(cls, conn: Any) -> None:
+        try:
+            cls._conn_last_used[conn] = time.monotonic()
+        except TypeError:
+            pass
 
     def _has_column(self, table: str, column: str) -> bool:
         return f"{table}.{column}" not in self.missing_columns
@@ -270,16 +358,16 @@ class Database:
         }
 
     def build_pool_kwargs(self) -> dict[str, Any]:
-        """Return AsyncConnectionPool kwargs with checkout health check and pooler recycling."""
+        """Return AsyncConnectionPool kwargs with age-gated check & Supavisor-safe recycling."""
         return {
             "min_size": self._min_size,
             "max_size": self._max_size,
             "kwargs": self.build_connection_kwargs(),
-            "check": AsyncConnectionPool.check_connection,
-            "timeout": 30.0,
-            "max_idle": 300.0,
-            "max_lifetime": 1800.0,
-            "reconnect_timeout": 30.0,
+            "check": Database.check_connection_if_stale,
+            "timeout": 10.0,
+            "max_idle": 180.0,
+            "max_lifetime": 900.0,
+            "reconnect_timeout": 15.0,
             "open": False,
         }
 
@@ -325,25 +413,128 @@ class Database:
             raise RuntimeError("Database pool is not open")
         return self._pool
 
-    @asynccontextmanager
-    async def _tx(self, *, timeout_ms: int | None = None) -> AsyncIterator[Any]:
-        """Check out one connection and execute inside one explicit transaction.
+    def _resolve_lane(self) -> str:
+        explicit = _DB_LANE.get()
+        if explicit != "auto" and explicit in VALID_DB_LANES:
+            return explicit
+        if get_current_tap() is not None:
+            return "interactive"
+        if is_in_background_job():
+            return "checkers"
+        return "interactive"
 
-        Uses transaction-scoped `SET LOCAL statement_timeout` (8s interactive on user taps,
-        12s bounded in jobs, capped by `self._statement_timeout_ms`) so zero session-level
-        state leaks across pooled backends and no stuck query can pin a pool connection.
-        """
+    def has_interactive_pressure(self) -> bool:
+        """True when user taps are waiting/running or asyncio event loop lag is elevated."""
+        if self._waiters_by_lane.get("interactive", 0) > 0 or self._active_interactive > 0:
+            return True
+        snap = GLOBAL_LAG_WATCHDOG.snapshot()
+        return float(snap.get("p95_lag_ms", 0.0) or 0.0) >= 50.0
+
+    def longest_checkout_age_seconds(self) -> float:
+        if not self._active_checkouts:
+            return 0.0
+        now_m = time.monotonic()
+        return round(max((now_m - ts for ts, _ in self._active_checkouts.values()), default=0.0), 3)
+
+    def pool_metrics(self) -> dict[str, Any]:
+        stats: dict[str, Any] = {}
+        if self._pool is not None:
+            try:
+                stats = self._pool.get_stats()
+            except Exception:  # noqa: BLE001
+                stats = {}
+        cur_size = int(stats.get("pool_size", 0) or 0)
+        avail = int(stats.get("pool_available", 0) or 0)
+        in_use = max(len(self._active_checkouts), max(0, cur_size - avail))
+        return {
+            "pool_size": cur_size,
+            "max_size": self._max_size,
+            "min_size": self._min_size,
+            "in_use": in_use,
+            "idle": avail,
+            "waiters": sum(self._waiters_by_lane.values()),
+            "waiters_by_lane": dict(self._waiters_by_lane),
+            "longest_checkout_age_seconds": self.longest_checkout_age_seconds(),
+        }
+
+    @asynccontextmanager
+    async def _checkout_connection(self, *, lane: str, timeout: float | None = None) -> AsyncIterator[Any]:
+        """Priority-laned pool checkout with hold-age tracking & leak-proof release."""
+        sem_ctx = None
+        bf_ctx = None
+        self._waiters_by_lane[lane] = self._waiters_by_lane.get(lane, 0) + 1
+        if lane == "interactive":
+            self._active_interactive += 1
+        t_wait0 = time.monotonic()
+        conn_cm = None
+        conn = None
+        cid = 0
+        try:
+            if lane == "backfills":
+                # Yield politely if interactive taps are waiting/running
+                for _ in range(4):
+                    if not (self._waiters_by_lane.get("interactive", 0) > 0 or self._active_interactive > 0):
+                        break
+                    await asyncio.sleep(0.05)
+                await self._backfill_sem.acquire()
+                bf_ctx = self._backfill_sem
+            if lane in ("checkers", "backfills"):
+                await self._bg_sem.acquire()
+                sem_ctx = self._bg_sem
+
+            conn_cm = self.pool.connection(timeout=float(timeout)) if timeout is not None else self.pool.connection()
+            conn = await conn_cm.__aenter__()
+            self._waiters_by_lane[lane] = max(0, self._waiters_by_lane.get(lane, 1) - 1)
+            self._next_checkout_id += 1
+            cid = self._next_checkout_id
+            hold_started = time.monotonic()
+            self._active_checkouts[cid] = (hold_started, lane)
+            try:
+                yield conn, max(0.0, (hold_started - t_wait0) * 1000.0)
+            finally:
+                hold_s = max(0.0, time.monotonic() - hold_started)
+                self._active_checkouts.pop(cid, None)
+                self._stamp_conn_used(conn)
+                if hold_s > CHECKOUT_HOLD_WARN_SECONDS:
+                    logger.warning(
+                        "DB connection held %.2fs (>%.1fs) by lane=%s",
+                        hold_s,
+                        CHECKOUT_HOLD_WARN_SECONDS,
+                        lane,
+                    )
+        except BaseException:
+            # Ensure waiter count decrements if acquire failed before entering checkout
+            if cid == 0:
+                self._waiters_by_lane[lane] = max(0, self._waiters_by_lane.get(lane, 1) - 1)
+            if conn_cm is not None and conn is not None:
+                import sys
+
+                await conn_cm.__aexit__(*sys.exc_info())
+                conn = None
+            raise
+        finally:
+            if conn_cm is not None and conn is not None:
+                await conn_cm.__aexit__(None, None, None)
+            if sem_ctx is not None:
+                sem_ctx.release()
+            if bf_ctx is not None:
+                bf_ctx.release()
+            if lane == "interactive":
+                self._active_interactive = max(0, self._active_interactive - 1)
+
+    @asynccontextmanager
+    async def _tx(self, *, timeout_ms: int | None = None, lane: str | None = None) -> AsyncIterator[Any]:
+        """Check out one priority-laned connection and execute inside one explicit transaction."""
+        eff_lane = lane if (lane in VALID_DB_LANES) else self._resolve_lane()
         eff_timeout = self._statement_timeout_ms
         if timeout_ms is not None:
-            eff_timeout = min(eff_timeout, max(1000, int(timeout_ms)))
-        elif get_current_tap() is not None:
+            eff_timeout = min(eff_timeout, max(500, int(timeout_ms)))
+        elif eff_lane == "interactive" and get_current_tap() is not None:
             eff_timeout = min(eff_timeout, INTERACTIVE_STATEMENT_TIMEOUT_MS)
-        elif is_in_background_job():
+        elif eff_lane in ("checkers", "backfills") or is_in_background_job():
             eff_timeout = min(eff_timeout, JOB_STATEMENT_TIMEOUT_MS)
 
-        t_wait_start = time.monotonic()
-        async with self.pool.connection() as conn:
-            wait_ms = max(0.0, (time.monotonic() - t_wait_start) * 1000.0)
+        async with self._checkout_connection(lane=eff_lane) as (conn, wait_ms):
             mconn = _MeasuredConn(conn)
             try:
                 async with conn.transaction():
@@ -358,6 +549,29 @@ class Database:
                     queries=max(1, mconn.queries),
                 )
 
+    async def health_ping(self, *, timeout_seconds: float = 1.0) -> tuple[str, str | None]:
+        """Fast isolated SELECT 1 probe for /healthz (never queues behind slow background jobs)."""
+        if self._pool is None:
+            return "degraded_network", "RuntimeError: DB pool not open"
+        cap = max(0.2, float(timeout_seconds))
+        stmt_ms = max(250, min(2000, int(cap * 1000)))
+        try:
+            async def _run() -> None:
+                async with self._checkout_connection(lane="health_probe", timeout=min(0.6, cap)) as (conn, _wait):
+                    async with conn.transaction():
+                        await conn.execute(f"SET LOCAL statement_timeout = {stmt_ms}")
+                        cur = await conn.execute("SELECT 1 AS ok")
+                        row = await cur.fetchone()
+                        if not row or row.get("ok") != 1:
+                            raise RuntimeError("SELECT 1 unexpected result")
+
+            await asyncio.wait_for(_run(), timeout=cap)
+            return "ok", None
+        except Exception as exc:  # noqa: BLE001
+            typed = classify_db_error(exc)
+            detail = f"{type(exc).__name__}: {str(exc)[:120]}"
+            return typed, detail
+
     async def verify_connection_and_schema(self) -> None:
         """Verify DB reachability and confirm schema tables exist (schema.sql runs in SQL Editor)."""
         async with self._tx() as conn:
@@ -365,14 +579,13 @@ class Database:
             row = await cur.fetchone()
             if not row or row.get("ok") != 1:
                 raise RuntimeError("Database connectivity check returned unexpected result.")
-            missing: list[str] = []
-            for table in REQUIRED_TABLES:
-                tcur = await conn.execute(
-                    "SELECT to_regclass(%s) AS reg", (f"public.{table}",)
-                )
-                trow = await tcur.fetchone()
-                if not trow or trow.get("reg") is None:
-                    missing.append(table)
+            tcur = await conn.execute(
+                "SELECT t, to_regclass('public.' || t) AS reg FROM unnest(%s::text[]) AS t",
+                (list(REQUIRED_TABLES),),
+            )
+            reg_rows = await tcur.fetchall()
+            reg_map = {str(r["t"]): r.get("reg") for r in reg_rows}
+            missing = [tbl for tbl in REQUIRED_TABLES if reg_map.get(tbl) is None]
             if missing:
                 raise RuntimeError(
                     f"Database schema incomplete — missing table(s): {', '.join(missing)}. "
@@ -687,6 +900,7 @@ class Database:
                 """,
                 (owner_id, owner_id),
             )
+        self._admin_cache_epoch += 1
 
     async def get_admin(self, user_id: int) -> dict[str, Any] | None:
         async with self._tx() as conn:
@@ -732,6 +946,7 @@ class Database:
                 (target_user_id, clean_username, actor_id),
             )
             row = await cur.fetchone()
+            self._admin_cache_epoch += 1
             return dict(row)
 
     async def remove_admin(self, actor_id: int, target_user_id: int) -> bool:
@@ -754,7 +969,10 @@ class Database:
                 "DELETE FROM admins WHERE user_id = %s AND role != 'owner'",
                 (target_user_id,),
             )
-            return cur.rowcount > 0
+            deleted = cur.rowcount > 0
+            if deleted:
+                self._admin_cache_epoch += 1
+            return deleted
 
     # ------------------------------------------------------------------
     # Categories & Sub-categories (§3)
@@ -1612,26 +1830,32 @@ class Database:
                 },
             )
             event = dict(await cur.fetchone())
-            for lang, det in (("en", detail_en), ("bn", detail_bn)):
-                await conn.execute(
-                    """
-                    INSERT INTO event_details (
-                        event_id, language, title, short_title,
-                        how_to_join, reward_text, rank_table_json, extra_json
-                    )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                    """,
-                    (
-                        event["id"],
-                        lang,
-                        det["title"],
-                        det["short_title"],
-                        det["how_to_join"],
-                        det.get("reward_text", ""),
-                        Jsonb(det.get("rank_table_json") or []),
-                        Jsonb(det.get("extra_json") or {}),
-                    ),
+            langs = ["en", "bn"]
+            dets = [detail_en, detail_bn]
+            await conn.execute(
+                """
+                INSERT INTO event_details (
+                    event_id, language, title, short_title,
+                    how_to_join, reward_text, rank_table_json, extra_json
                 )
+                SELECT %s::uuid, u.language, u.title, u.short_title,
+                       u.how_to_join, u.reward_text, u.rank_table_json, u.extra_json
+                FROM unnest(
+                    %s::text[], %s::text[], %s::text[], %s::text[],
+                    %s::text[], %s::jsonb[], %s::jsonb[]
+                ) AS u(language, title, short_title, how_to_join, reward_text, rank_table_json, extra_json)
+                """,
+                (
+                    event["id"],
+                    langs,
+                    [d["title"] for d in dets],
+                    [d["short_title"] for d in dets],
+                    [d["how_to_join"] for d in dets],
+                    [d.get("reward_text", "") for d in dets],
+                    [Jsonb(d.get("rank_table_json") or []) for d in dets],
+                    [Jsonb(d.get("extra_json") or {}) for d in dets],
+                ),
+            )
             return event
 
     ALLOWED_EVENT_UPDATE_COLUMNS = frozenset(
@@ -3012,28 +3236,29 @@ class Database:
                 removed_ids = [str(r["id"]) for r in to_delete]
                 try:
                     await conn.execute("SAVEPOINT sp_seen_markers")
-                    for row in to_delete:
-                        norm_url = (row.get("official_url") or "").strip().rstrip("/") or None
-                        await conn.execute(
-                            """
-                            INSERT INTO ended_first_seen_markers (
-                                source, source_event_id, official_url, seen_end_at, first_seen_at, last_seen_at
-                            )
-                            VALUES (%s, %s, %s, %s, %s, %s)
-                            ON CONFLICT (source, source_event_id) DO UPDATE
-                            SET official_url = COALESCE(EXCLUDED.official_url, ended_first_seen_markers.official_url),
-                                seen_end_at = EXCLUDED.seen_end_at,
-                                last_seen_at = EXCLUDED.last_seen_at
-                            """,
-                            (
-                                str(row["source"]),
-                                str(row["source_event_id"]),
-                                norm_url,
-                                row["end_at"],
-                                now_dt,
-                                now_dt,
-                            ),
+                    await conn.execute(
+                        """
+                        INSERT INTO ended_first_seen_markers (
+                            source, source_event_id, official_url, seen_end_at, first_seen_at, last_seen_at
                         )
+                        SELECT u.source, u.source_event_id, u.official_url, u.seen_end_at, %s, %s
+                        FROM unnest(
+                            %s::text[], %s::text[], %s::text[], %s::timestamptz[]
+                        ) AS u(source, source_event_id, official_url, seen_end_at)
+                        ON CONFLICT (source, source_event_id) DO UPDATE
+                        SET official_url = COALESCE(EXCLUDED.official_url, ended_first_seen_markers.official_url),
+                            seen_end_at = EXCLUDED.seen_end_at,
+                            last_seen_at = EXCLUDED.last_seen_at
+                        """,
+                        (
+                            now_dt,
+                            now_dt,
+                            [str(r["source"]) for r in to_delete],
+                            [str(r["source_event_id"]) for r in to_delete],
+                            [(r.get("official_url") or "").strip().rstrip("/") or None for r in to_delete],
+                            [r["end_at"] for r in to_delete],
+                        ),
+                    )
                     await conn.execute("RELEASE SAVEPOINT sp_seen_markers")
                 except Exception as sm_exc:
                     await conn.execute("ROLLBACK TO SAVEPOINT sp_seen_markers")
@@ -3105,30 +3330,31 @@ class Database:
             # 1. Record tombstones BEFORE deleting events (inside savepoint for unmigrated DB safety)
             try:
                 await conn.execute("SAVEPOINT sp_tombstones")
-                for row in expired_rows:
-                    norm_url = (row.get("official_url") or "").strip().rstrip("/") or None
-                    await conn.execute(
-                        """
-                        INSERT INTO event_retention_tombstones (
-                            source, source_event_id, official_url, event_type, ended_at, deleted_at
-                        )
-                        VALUES (%s, %s, %s, %s, %s, %s)
-                        ON CONFLICT (source, source_event_id) DO UPDATE
-                        SET official_url = COALESCE(EXCLUDED.official_url, event_retention_tombstones.official_url),
-                            event_type = COALESCE(EXCLUDED.event_type, event_retention_tombstones.event_type),
-                            ended_at = COALESCE(EXCLUDED.ended_at, event_retention_tombstones.ended_at),
-                            deleted_at = EXCLUDED.deleted_at
-                        """,
-                        (
-                            str(row["source"]),
-                            str(row["source_event_id"]),
-                            norm_url,
-                            row.get("event_type"),
-                            row.get("end_at"),
-                            now_dt,
-                        ),
+                await conn.execute(
+                    """
+                    INSERT INTO event_retention_tombstones (
+                        source, source_event_id, official_url, event_type, ended_at, deleted_at
                     )
-                    tombstones_recorded += 1
+                    SELECT u.source, u.source_event_id, u.official_url, u.event_type, u.ended_at, %s
+                    FROM unnest(
+                        %s::text[], %s::text[], %s::text[], %s::text[], %s::timestamptz[]
+                    ) AS u(source, source_event_id, official_url, event_type, ended_at)
+                    ON CONFLICT (source, source_event_id) DO UPDATE
+                    SET official_url = COALESCE(EXCLUDED.official_url, event_retention_tombstones.official_url),
+                        event_type = COALESCE(EXCLUDED.event_type, event_retention_tombstones.event_type),
+                        ended_at = COALESCE(EXCLUDED.ended_at, event_retention_tombstones.ended_at),
+                        deleted_at = EXCLUDED.deleted_at
+                    """,
+                    (
+                        now_dt,
+                        [str(r["source"]) for r in expired_rows],
+                        [str(r["source_event_id"]) for r in expired_rows],
+                        [(r.get("official_url") or "").strip().rstrip("/") or None for r in expired_rows],
+                        [r.get("event_type") for r in expired_rows],
+                        [r.get("end_at") for r in expired_rows],
+                    ),
+                )
+                tombstones_recorded = len(expired_rows)
                 await conn.execute("RELEASE SAVEPOINT sp_tombstones")
             except Exception as tb_exc:
                 await conn.execute("ROLLBACK TO SAVEPOINT sp_tombstones")
@@ -4718,26 +4944,156 @@ class Database:
     ) -> None:
         if "market_snapshot_cache" in self.missing_tables:
             return
+        import hashlib
+        import json as _json
+
         ts = fetched_at or datetime.now(timezone.utc)
+        key_s = str(snapshot_key)
+        # Serialize off event loop for large payloads & skip identical snapshots (0 DB writes)
+        if int(item_count or 0) > 500:
+            raw_txt = await asyncio.to_thread(
+                lambda: _json.dumps(payload_json, separators=(",", ":"), sort_keys=True, default=str)
+            )
+        else:
+            raw_txt = _json.dumps(payload_json, separators=(",", ":"), sort_keys=True, default=str)
+        digest = hashlib.sha256(raw_txt.encode("utf-8")).hexdigest()
+        if self._last_snapshot_hashes.get(key_s) == digest:
+            return
+
         try:
             async with self._tx() as conn:
                 await conn.execute(
                     """
                     INSERT INTO market_snapshot_cache (snapshot_key, payload_json, item_count, fetched_at, updated_at)
-                    VALUES (%s, %s, %s, %s, now())
+                    VALUES (%s, %s::jsonb, %s, %s, now())
                     ON CONFLICT (snapshot_key) DO UPDATE SET
                         payload_json = EXCLUDED.payload_json,
                         item_count = EXCLUDED.item_count,
                         fetched_at = EXCLUDED.fetched_at,
                         updated_at = now()
                     """,
-                    (str(snapshot_key), Jsonb(payload_json), int(item_count), ts),
+                    (key_s, raw_txt, int(item_count), ts),
                 )
+            if len(self._last_snapshot_hashes) >= 64:
+                self._last_snapshot_hashes.clear()
+            self._last_snapshot_hashes[key_s] = digest
         except Exception as exc:  # noqa: BLE001
             if self._is_undefined_table_error(exc):
                 self._record_missing_table("market_snapshot_cache")
                 return
             raise
+
+    def touch_user_last_seen_async(self, user_id: int, *, debounce_seconds: float = 60.0) -> None:
+        """Bounded write-behind last_seen_at debouncer (never blocks interactive taps)."""
+        uid = int(user_id)
+        now_m = time.monotonic()
+        last_m = self._last_seen_flushed_at.get(uid)
+        if last_m is not None and (now_m - last_m) < debounce_seconds:
+            return
+        if len(self._pending_last_seen) >= 5000 and uid not in self._pending_last_seen:
+            # Drop oldest entry deterministically if saturated
+            oldest = next(iter(self._pending_last_seen))
+            self._pending_last_seen.pop(oldest, None)
+        self._pending_last_seen[uid] = datetime.now(timezone.utc)
+        if len(self._last_seen_flushed_at) >= 10_000:
+            self._last_seen_flushed_at.clear()
+        self._last_seen_flushed_at[uid] = now_m
+
+    async def flush_last_seen_updates(self, *, max_batch: int = 500) -> int:
+        """Flush buffered last_seen_at timestamps in one bulk UNNEST query (background lane)."""
+        if not self._pending_last_seen:
+            return 0
+        items = list(self._pending_last_seen.items())[:max_batch]
+        for uid, _ in items:
+            self._pending_last_seen.pop(uid, None)
+        uids = [int(u) for u, _ in items]
+        tss = [dt for _, dt in items]
+        try:
+            async with self._tx(lane="backfills") as conn:
+                await conn.execute(
+                    """
+                    UPDATE users AS u
+                    SET last_seen_at = GREATEST(u.last_seen_at, v.ts)
+                    FROM unnest(%s::bigint[], %s::timestamptz[]) AS v(id, ts)
+                    WHERE u.id = v.id
+                    """,
+                    (uids, tss),
+                )
+            return len(items)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Deferred last_seen_at flush skipped: %s", type(exc).__name__)
+            return 0
+
+    async def get_admin_source_health_bundle(self, *, now_utc: datetime | None = None) -> dict[str, Any]:
+        """Single-checkout combined read for Admin Source Health (replaces 4-5 sequential round trips)."""
+        now_dt = now_utc or datetime.now(timezone.utc)
+        since_24h = now_dt - timedelta(hours=24)
+        async with self._tx() as conn:
+            cs_cur = await conn.execute("SELECT * FROM checker_state ORDER BY checker_name")
+            checkers = [dict(r) for r in await cs_cur.fetchall()]
+
+            err_cur = await conn.execute(
+                """
+                SELECT
+                    COUNT(*) FILTER (WHERE severity = 'CRITICAL' AND last_seen_at >= %s)::int AS critical_24h,
+                    COUNT(*) FILTER (WHERE severity = 'ERROR' AND last_seen_at >= %s)::int AS error_24h,
+                    COUNT(*) FILTER (WHERE severity = 'WARNING' AND last_seen_at >= %s)::int AS warning_24h,
+                    COUNT(*) FILTER (WHERE severity = 'INFO' AND last_seen_at >= %s)::int AS info_24h,
+                    MAX(last_seen_at) FILTER (WHERE severity = 'CRITICAL') AS last_critical_at,
+                    COUNT(*)::int AS total_rows
+                FROM error_logs
+                """,
+                (since_24h, since_24h, since_24h, since_24h),
+            )
+            err_summary = dict(await err_cur.fetchone() or {})
+            err_summary["checkers"] = checkers
+
+            u_cur = await conn.execute(
+                """
+                SELECT
+                    COUNT(*) FILTER (WHERE price_alert_enabled = true)::int AS price_users,
+                    COUNT(*) FILTER (WHERE whale_alert_enabled = true)::int AS whale_users,
+                    COUNT(*) FILTER (WHERE spike_alert_enabled = true)::int AS spike_users
+                FROM user_alert_settings
+                """
+            )
+            u_row = dict(await u_cur.fetchone() or {})
+            d_cur = await conn.execute(
+                """
+                SELECT
+                    COUNT(*) FILTER (WHERE delivery_status = 'sent' AND sent_at >= %s)::int AS sent_24h,
+                    COUNT(*) FILTER (WHERE delivery_status IN ('failed', 'blocked') AND sent_at >= %s)::int AS failed_24h
+                FROM alert_deliveries
+                """,
+                (since_24h, since_24h),
+            )
+            d_row = dict(await d_cur.fetchone() or {})
+
+            cg_keys: list[dict[str, Any]] = []
+            if "provider_key_health" not in self.missing_tables:
+                try:
+                    pk_cur = await conn.execute(
+                        "SELECT * FROM provider_key_health WHERE provider = 'coingecko' ORDER BY key_slot ASC"
+                    )
+                    cg_keys = [dict(r) for r in await pk_cur.fetchall()]
+                except Exception as pk_exc:  # noqa: BLE001
+                    if self._is_undefined_table_error(pk_exc):
+                        self._record_missing_table("provider_key_health")
+                    else:
+                        raise
+
+            return {
+                "checkers": checkers,
+                "error_summary": err_summary,
+                "alerts_stats": {
+                    "price_users": int(u_row.get("price_users") or 0),
+                    "whale_users": int(u_row.get("whale_users") or 0),
+                    "spike_users": int(u_row.get("spike_users") or 0),
+                    "sent_24h": int(d_row.get("sent_24h") or 0),
+                    "failed_24h": int(d_row.get("failed_24h") or 0),
+                },
+                "cg_keys": cg_keys,
+            }
 
     async def load_market_snapshot(self, snapshot_key: str) -> dict[str, Any] | None:
         if "market_snapshot_cache" in self.missing_tables:

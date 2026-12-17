@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from datetime import datetime, timezone
 from html import escape as _html_escape
 from typing import Any
@@ -812,9 +813,24 @@ async def show_main_menu(
 
     rows, bmap = await build_main_menu_layout(db, norm, cache=cache)
     has_visible_cats = any(v.get("action") == "cat" for v in bmap.values())
-    body = t(norm, "main_menu_title") if has_visible_cats else t(norm, "main_menu_all_hidden")
-    if prefix_note:
-        body = f"{prefix_note}\n\n{body}"
+    if not prefix_note and cache is not None and hasattr(cache, "get_rendered_screen"):
+        rk = ("main_menu", norm, has_visible_cats, len(bmap))
+        hit_r, r_val = cache.get_rendered_screen(rk)
+        if hit_r and isinstance(r_val, str):
+            from bot.perf import GLOBAL_PERF
+
+            GLOBAL_PERF.record_surface_cache("main_menu", hit=True)
+            body = r_val
+        else:
+            from bot.perf import GLOBAL_PERF
+
+            GLOBAL_PERF.record_surface_cache("main_menu", hit=False)
+            body = t(norm, "main_menu_title") if has_visible_cats else t(norm, "main_menu_all_hidden")
+            cache.set_rendered_screen(rk, body)
+    else:
+        body = t(norm, "main_menu_title") if has_visible_cats else t(norm, "main_menu_all_hidden")
+        if prefix_note:
+            body = f"{prefix_note}\n\n{body}"
     await show_screen(
         update,
         context,
@@ -930,6 +946,7 @@ async def dispatch_text_message(
 
     tm, tok = GLOBAL_PERF.start_tap("dispatch_text", user_id=user_id)
     try:
+        t_prep0 = time.monotonic()
         user = await get_cached_user(context, user_id)
         if user is None:
             user = await db.upsert_user(
@@ -945,6 +962,7 @@ async def dispatch_text_message(
             tm.lang = normalize_lang(user["language"])
 
         session = await load_user_session(db, user_id, cache=cache)
+        tm.prep_ms += max(0.0, (time.monotonic() - t_prep0) * 1000.0)
 
         # 1. Exact button label match on THAT user's CURRENT screen ONLY
         if session is not None:

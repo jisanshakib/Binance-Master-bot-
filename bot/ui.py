@@ -879,7 +879,10 @@ async def show_screen(
                 cached_prev_session = c_val
 
         # Standard single-screen transition: send new screen FIRST, persist & atomically fetch previous ID, then delete old
+        t_ren0 = time.monotonic()
         kb = build_reply_keyboard(rows, one_time=one_time)
+        if (tm := get_current_tap()) is not None:
+            tm.render_ms += max(0.0, (time.monotonic() - t_ren0) * 1000.0)
         t_send0 = time.monotonic()
         try:
             sent_msg = await _send_reply_with_optional_photo(kb)
@@ -958,16 +961,34 @@ async def show_screen(
                 )
             )
         if del_coros:
-            t_del0 = time.monotonic()
+            loop = asyncio.get_running_loop()
+
+            async def _bg_cleanup() -> None:
+                cur_task = asyncio.current_task()
+                timer = loop.call_later(TELEGRAM_DELETE_TIMEOUT_SECONDS, lambda: cur_task.cancel() if cur_task and not cur_task.done() else None)
+                try:
+                    await asyncio.gather(*del_coros, return_exceptions=True)
+                except asyncio.CancelledError:
+                    logger.debug(
+                        "Single-screen delete exceeded %.1fs cap for uid=%s (non-fatal)",
+                        TELEGRAM_DELETE_TIMEOUT_SECONDS,
+                        user_id,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+                finally:
+                    timer.cancel()
+
             try:
-                await asyncio.wait_for(
-                    asyncio.gather(*del_coros, return_exceptions=True),
-                    timeout=TELEGRAM_DELETE_TIMEOUT_SECONDS,
-                )
-            except (asyncio.TimeoutError, Exception):  # noqa: BLE001
-                logger.debug("Single-screen delete exceeded %.1fs cap for uid=%s (non-fatal)", TELEGRAM_DELETE_TIMEOUT_SECONDS, user_id)
-            if (tm := get_current_tap()) is not None:
-                tm.delete_ms += max(0.0, (time.monotonic() - t_del0) * 1000.0)
+                task = loop.create_task(_bg_cleanup(), name=f"bme-del-{user_id}")
+                bd_map = getattr(context, "bot_data", None)
+                if isinstance(bd_map, dict):
+                    bg_set = bd_map.setdefault("_bg_delete_tasks", set())
+                    if isinstance(bg_set, set):
+                        bg_set.add(task)
+                        task.add_done_callback(bg_set.discard)
+            except RuntimeError:
+                await _bg_cleanup()
 
         return sent_msg
 
@@ -1058,6 +1079,25 @@ async def send_transient_screen(
                 logger.debug("Could not persist transient screen msg id (uid=%s): %s", user_id, type(exc).__name__)
 
         return sent_msg
+
+
+async def drain_background_deletes(context: Any, *, timeout_seconds: float = 2.0) -> None:
+    """Await any pending non-blocking screen-cleanup delete tasks cleanly (shutdown/test helper)."""
+    bd_map = getattr(context, "bot_data", None)
+    if not isinstance(bd_map, dict):
+        return
+    bg_set = bd_map.get("_bg_delete_tasks")
+    if not isinstance(bg_set, set) or not bg_set:
+        return
+    tasks = [t for t in list(bg_set) if not t.done()]
+    if not tasks:
+        return
+    try:
+        await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=max(0.05, float(timeout_seconds)))
+    except (asyncio.TimeoutError, Exception):  # noqa: BLE001
+        for t in tasks:
+            if not t.done():
+                t.cancel()
 
 
 async def track_extra_screen_message(
