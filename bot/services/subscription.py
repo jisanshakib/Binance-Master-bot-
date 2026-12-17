@@ -537,7 +537,21 @@ CONTROLLED_FEATURES: tuple[dict[str, Any], ...] = (
         "legacy_key": None,
         "kind": "browse",
     },
+    {
+        "key": "bme_advisor",
+        "name_en": "BME Advisor",
+        "name_bn": "BME Advisor",
+        "benefits_en": "• Personal event analyst, profit simulator, charts & instant bot actions",
+        "benefits_bn": "• ব্যক্তিগত ইভেন্ট বিশ্লেষক, লাভের সিমুলেটর, চার্ট ও বট অ্যাকশন সহায়ক",
+        "category_key": "bme_advisor",
+        "subcategory_key": None,
+        "event_type": None,
+        "legacy_key": None,
+        "kind": "advisor",
+    },
 )
+
+DEFAULT_FREE_FEATURE_KEYS: frozenset[str] = frozenset({"bme_advisor"})
 
 CONTROLLED_FEATURE_KEYS: tuple[str, ...] = tuple(f["key"] for f in CONTROLLED_FEATURES)
 CONTROLLED_FEATURE_MAP: dict[str, dict[str, Any]] = {f["key"]: f for f in CONTROLLED_FEATURES}
@@ -1063,7 +1077,7 @@ class SubscriptionService:
             if now - ts < self._cache_ttl:
                 return dict(data)
         raw = await self.db.get_all_feature_flags() if hasattr(self.db, "get_all_feature_flags") else {}
-        merged = {k: bool(raw.get(k, False)) for k in ALL_FEATURE_KEYS}
+        merged = {k: bool(raw.get(k, k in DEFAULT_FREE_FEATURE_KEYS)) for k in ALL_FEATURE_KEYS}
         self._flags_cache = (now, merged)
         return dict(merged)
 

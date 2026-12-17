@@ -1596,6 +1596,58 @@
     .pv-success-tick { stroke-dashoffset: 0 !important; animation: none !important; }
     #pv-overlay, #bme-splash, .sheet-backdrop, .sheet-box, .faq-a-wrap, .faq-chev { transition: none !important; }
   }
+
+  /* BME Advisor Locked Chat UI (v2.2.0) */
+  .adv-shell { display: flex; flex-direction: column; min-height: calc(100vh - 88px); padding-bottom: calc(98px + var(--adv-kb-inset, 0px)); }
+  .adv-topbar { display: flex; align-items: center; justify-content: space-between; padding: 10px 4px 12px; border-bottom: 1px solid #212933; margin-bottom: 12px; }
+  .adv-brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .adv-avatar-wrap { position: relative; width: 32px; height: 32px; border-radius: 50%; background: #F0B90B; color: #0B0E14; font-weight: 800; font-size: 11px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+  .adv-online-dot { position: absolute; right: -1px; bottom: -1px; width: 9px; height: 9px; border-radius: 50%; background: #16C784; border: 2px solid #0B0E14; }
+  .adv-title-line { font-size: 15px; font-weight: 800; color: #FFFFFF; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .adv-head-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+  .adv-chip { padding: 3px 10px; border-radius: 999px; border: 1px solid #2B3440; background: #12161C; color: #C2CAD4; font-size: 12px; font-weight: 700; }
+  .adv-menu-btn { width: 28px; height: 28px; border-radius: 50%; border: 1px solid #2B3440; background: #12161C; color: #C2CAD4; font-size: 15px; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
+  .adv-rec-card { background: #12161C; border: 1px solid #212933; border-radius: 14px; padding: 12px; margin-bottom: 12px; }
+  .adv-rec-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+  .adv-rec-title-row { display: flex; align-items: center; gap: 9px; }
+  .adv-star-box { width: 24px; height: 24px; border-radius: 7px; background: rgba(240,185,11,0.12); border: 1px solid rgba(240,185,11,0.45); color: #F0B90B; display: flex; align-items: center; justify-content: center; font-weight: 800; flex-shrink: 0; }
+  .adv-rec-title { font-size: 14px; font-weight: 800; color: #FFFFFF; }
+  .adv-rec-sub { font-size: 11.5px; color: #8B95A5; margin-top: 1px; }
+  .adv-trend-pill { padding: 2px 8px; border-radius: 999px; border: 1px solid rgba(240,185,11,0.55); background: rgba(240,185,11,0.08); color: #F0B90B; font-size: 10px; font-weight: 800; letter-spacing: 0.04em; }
+  .adv-rec-list { display: flex; flex-direction: column; gap: 7px; }
+  .adv-rec-row { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 10px; background: #0E1217; border: 1px solid #212933; border-left: 3px solid #F0B90B; border-radius: 10px; padding: 9px 11px; color: #EAECEF; font-size: 13px; text-align: left; cursor: pointer; }
+  .adv-rec-num { color: #F0B90B; font-weight: 800; margin-right: 6px; }
+  .adv-feed { display: flex; flex-direction: column; gap: 10px; flex: 1; }
+  .adv-msg-user { align-self: flex-end; max-width: 82%; background: #F0B90B; color: #0B0E14; font-weight: 700; font-size: 13.5px; padding: 8px 14px; border-radius: 999px; word-break: break-word; }
+  .adv-msg-bot-row { display: flex; align-items: flex-start; gap: 8px; }
+  .adv-bot-mini { width: 26px; height: 26px; border-radius: 50%; border: 1.5px solid #F0B90B; color: #F0B90B; font-size: 9px; font-weight: 800; display: flex; align-items: center; justify-content: center; flex-shrink: 0; margin-top: 2px; }
+  .adv-card { flex: 1; background: #12161C; border: 1px solid #212933; border-radius: 14px; padding: 12px; min-width: 0; }
+  .adv-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .adv-card-title { font-size: 14px; font-weight: 800; color: #FFFFFF; }
+  .adv-live-tag { font-size: 10.5px; font-weight: 800; color: #16C784; letter-spacing: 0.04em; }
+  .adv-card-sub { font-size: 12px; color: #8B95A5; margin-top: 2px; margin-bottom: 8px; }
+  .adv-kv { display: flex; justify-content: space-between; gap: 10px; padding: 5px 0; border-top: 1px solid #1C222B; font-size: 12.5px; }
+  .adv-kv-k { color: #8B95A5; }
+  .adv-kv-v { color: #FFFFFF; font-weight: 700; text-align: right; }
+  .adv-card-body { font-size: 13px; color: #D7DCE2; line-height: 1.45; margin-top: 6px; white-space: pre-wrap; }
+  .adv-card-foot { font-size: 11px; color: #7C8798; margin-top: 8px; }
+  .adv-clarify-list { display: flex; flex-direction: column; gap: 7px; margin-top: 8px; }
+  .adv-clarify-btn { width: 100%; border-radius: 10px; padding: 10px 12px; font-size: 13px; font-weight: 700; cursor: pointer; text-align: center; background: #0E1217; color: #EAECEF; border: 1px solid #2B3440; }
+  .adv-clarify-btn.primary { border-color: #F0B90B; color: #F0B90B; background: rgba(240,185,11,0.06); }
+  .adv-confirm-row { display: grid; grid-template-columns: 1.4fr 1fr; gap: 8px; margin-top: 10px; }
+  .adv-chart-img { width: 100%; border-radius: 10px; border: 1px solid #212933; margin-top: 8px; cursor: zoom-in; background: #0B0E14; }
+  .adv-chart-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; }
+  .adv-composer { position: fixed; left: 0; right: 0; bottom: calc(58px + env(safe-area-inset-bottom, 0px) + var(--adv-kb-inset, 0px)); z-index: 90; background: #0B0E14; border-top: 1px solid #212933; padding: 8px 12px; }
+  .adv-quick-row { display: flex; align-items: center; gap: 6px; overflow-x: auto; margin-bottom: 7px; scrollbar-width: none; }
+  .adv-quick-chip { padding: 4px 10px; border-radius: 999px; border: 1px solid #2B3440; background: #12161C; color: #C2CAD4; font-size: 11.5px; white-space: nowrap; cursor: pointer; }
+  .adv-input-row { display: flex; align-items: center; gap: 8px; }
+  .adv-input-wrap { flex: 1; background: #12161C; border: 1px solid #2B3440; border-radius: 20px; padding: 7px 14px; display: flex; flex-direction: column; }
+  .adv-input-wrap input { background: transparent; border: none; outline: none; color: #FFFFFF; font-size: 13.5px; width: 100%; }
+  .adv-input-hint { font-size: 10.5px; color: #7C8798; margin-top: 2px; }
+  .adv-send-btn { width: 38px; height: 38px; border-radius: 50%; background: #F0B90B; color: #0B0E14; border: none; cursor: pointer; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+  .adv-zoom-modal { position: fixed; inset: 0; z-index: 9800; background: rgba(0,0,0,0.92); display: none; flex-direction: column; align-items: center; justify-content: center; padding: 16px; }
+  .adv-zoom-modal.open { display: flex; }
+  .adv-zoom-modal img { max-width: 100%; max-height: 78vh; border-radius: 10px; }
 </style>
 </head>
 <body>
@@ -1914,7 +1966,51 @@
       </span>
     </button>
 
-    <div class="build-marker" id="admin-build-marker">BME WebApp v2.1.7 · Build 2026-12-17</div>
+    <div class="build-marker" id="admin-build-marker">BME WebApp v2.2.0 · Build 2026-12-17</div>
+  </section>
+
+  <!-- =================================================================== -->
+  <!-- BME ADVISOR PAGE (v2.2.0 Locked UI, Strictly Premium on WebApp)      -->
+  <!-- =================================================================== -->
+  <section id="page-advisor" class="page">
+    <div id="adv-locked-view" class="card hidden" style="margin-top:14px">
+      <div class="set-card-title">🔒 BME Advisor</div>
+      <div id="adv-locked-msg" style="font-size:13.5px;color:var(--text-soft);margin:8px 0 14px">WebApp BME Advisor is available for Premium members only.</div>
+      <button class="btn btn-yellow" type="button" onclick="switchTab('plans')" data-i18n="tab_plans">Plans</button>
+    </div>
+
+    <div id="adv-chat-view" class="adv-shell hidden">
+      <div class="adv-topbar">
+        <div class="adv-brand">
+          <div class="adv-avatar-wrap">BME<span class="adv-online-dot"></span></div>
+          <div class="adv-title-line">BME Advisor · Online</div>
+        </div>
+        <div class="adv-head-right">
+          <span class="adv-chip" id="adv-quota-chip">—/—</span>
+          <button class="adv-menu-btn" type="button" onclick="openAdvisorQuickSheet()" aria-label="Advisor options">···</button>
+        </div>
+      </div>
+
+      <div id="adv-rec-card" class="adv-rec-card"></div>
+      <div id="adv-feed" class="adv-feed"></div>
+    </div>
+
+    <div id="adv-composer" class="adv-composer hidden">
+      <div class="adv-quick-row">
+        <button class="adv-quick-chip" type="button" onclick="sendAdvisorQuick('price')" id="adv-q-price">Quick: দাম</button>
+        <button class="adv-quick-chip" type="button" onclick="sendAdvisorQuick('alert')">Alert</button>
+        <button class="adv-quick-chip" type="button" onclick="sendAdvisorQuick('tournament')">Tournament</button>
+      </div>
+      <div class="adv-input-row">
+        <div class="adv-input-wrap">
+          <input id="adv-text-input" type="text" maxlength="1000" placeholder="আপনার প্রশ্ন লিখুন..." onkeydown="if(event.key==='Enter'){event.preventDefault();sendAdvisorMessage();}" />
+          <div class="adv-input-hint" id="adv-input-hint">Enter চাপলে পাঠাবে · আজ বাকি —টা</div>
+        </div>
+        <button class="adv-send-btn" type="button" onclick="sendAdvisorMessage()" aria-label="Send">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/></svg>
+        </button>
+      </div>
+    </div>
   </section>
 
   <!-- =================================================================== -->
@@ -2083,6 +2179,31 @@
       <button class="btn btn-outline-yellow" type="button" onclick="createCustomPlan()" data-i18n="btn_create_plan">+ Create plan</button>
     </div>
 
+    <!-- Admin BME Advisor Settings Card (v2.2.0) -->
+    <div class="card" id="adm-advisor-card">
+      <div class="set-card-title" style="margin-bottom:4px">🤖 BME Advisor Controls</div>
+      <div class="set-caption" id="adm-adv-stats-line" style="margin:0 0 10px">Loading Advisor stats...</div>
+      <label class="check-row" style="margin-bottom:10px">
+        <input id="tog-adv-enabled" type="checkbox" checked />
+        <span>Enable BME Advisor (Bot &amp; WebApp)</span>
+      </label>
+      <div class="row-2">
+        <div class="field">
+          <label for="adm-adv-free-lim">Free Daily Limit (0–1000)</label>
+          <input id="adm-adv-free-lim" class="input-box" type="number" min="0" max="1000" placeholder="3" />
+        </div>
+        <div class="field">
+          <label for="adm-adv-prem-lim">Premium Daily Limit (0–1000)</label>
+          <input id="adm-adv-prem-lim" class="input-box" type="number" min="0" max="1000" placeholder="50" />
+        </div>
+      </div>
+      <div id="adm-adv-msg" class="alert hidden"></div>
+      <div class="action-2col" style="margin-top:8px">
+        <button class="btn btn-outline-yellow" type="button" onclick="saveAdminAdvisorSettings()">Save Advisor</button>
+        <button class="btn btn-ghost" type="button" onclick="resetAdminAdvisorTrending()">Reset Trending</button>
+      </div>
+    </div>
+
     <div id="adm-settings-msg" class="alert hidden"></div>
     <button class="btn btn-yellow" type="button" onclick="saveAdminSettings()" data-i18n="btn_save_changes">Save changes</button>
   </section>
@@ -2131,6 +2252,15 @@
 
 <!-- Toast Feedback Bar -->
 <div id="bme-toast" class="toast-bar" role="status" aria-live="polite"></div>
+
+<!-- Chart Zoom Fullscreen Modal (v2.2.0) -->
+<div id="adv-zoom-modal" class="adv-zoom-modal" onclick="if(event.target===this) closeChartZoom()">
+  <img id="adv-zoom-img" src="" alt="Token Chart" />
+  <div style="display:flex;gap:10px;margin-top:14px">
+    <button class="btn btn-yellow" type="button" onclick="saveZoomChartPng()">Save PNG</button>
+    <button class="btn btn-ghost" type="button" onclick="closeChartZoom()">Close</button>
+  </div>
+</div>
 
 <!-- Feature Free/Premium Toggle Confirmation Sheet -->
 <div id="feature-toggle-sheet" class="sheet-backdrop" onclick="if(event.target===this) closeFeatureToggleSheet()">
@@ -2304,6 +2434,7 @@ const I18N = {
     btn_cancel: "Cancel",
     btn_confirm: "Confirm",
     tab_plans: "Plans",
+    tab_advisor: "Advisor",
     tab_support: "Support",
     tab_profile: "Profile",
     tab_admin: "Dashboard",
@@ -2398,6 +2529,7 @@ const I18N = {
     btn_cancel: "বাতিল",
     btn_confirm: "নিশ্চিত করুন",
     tab_plans: "প্ল্যান",
+    tab_advisor: "Advisor",
     tab_support: "সাপোর্ট",
     tab_profile: "প্রোফাইল",
     tab_admin: "ড্যাশবোর্ড",
@@ -2557,14 +2689,19 @@ const STATE = {
   pendingFeatureToggle: null,
   pvState: "",
   pvDetailText: "",
-  version: "2.1.7",
+  version: "2.2.0",
   buildDate: "2026-12-17",
+  advisorSessionId: (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : ("adv_" + Math.random().toString(36).slice(2, 14)),
+  advisorMessages: [],
+  advisorBundle: null,
+  advisorZoomMeta: null,
 };
 
 function tr(k) { return (I18N[STATE.lang] && I18N[STATE.lang][k]) || I18N.en[k] || k; }
 
 const NAV_ICONS = {
   plans: `<svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="6" rx="2"/><rect x="4" y="14" width="16" height="6" rx="2"/></svg>`,
+  advisor: `<svg viewBox="0 0 24 24"><path d="M12 2a7 7 0 0 0-7 7v4l-2 3v1h18v-1l-2-3V9a7 7 0 0 0-7-7z"/><circle cx="9.5" cy="10" r="1"/><circle cx="14.5" cy="10" r="1"/></svg>`,
   support: `<svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>`,
   profile: `<svg viewBox="0 0 24 24"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>`,
   admin: `<svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>`,
@@ -2589,7 +2726,7 @@ function renderBottomNav() {
   if (isPay) return;
 
   const isAdmin = STATE.role === "owner" || STATE.role === "admin";
-  const tabs = isAdmin ? ["admin", "users", "channels", "settings"] : ["plans", "support", "profile"];
+  const tabs = isAdmin ? ["admin", "users", "channels", "advisor", "settings"] : ["plans", "advisor", "support", "profile"];
   document.getElementById("bottom-nav-inner").innerHTML = tabs.map(id => `
     <button class="nav-item ${STATE.activeTab === id ? "active" : ""}" data-tab="${id}" type="button" onclick="switchTab('${id}')">
       ${NAV_ICONS[id]}
@@ -2618,6 +2755,9 @@ function switchTab(tab) {
     refreshCheckoutFeatures();
   }
   if (tab === "profile") renderProfile();
+  const advComp = document.getElementById("adv-composer");
+  if (advComp) advComp.classList.toggle("hidden", tab !== "advisor" || !STATE.advisorBundle);
+  if (tab === "advisor") openAdvisorTab();
   if (tab !== "users") STATE.adminUsersFromDashboard = false;
   const backBtn = document.getElementById("btn-users-back-dash");
   if (backBtn) backBtn.classList.toggle("hidden", !(tab === "users" && STATE.adminUsersFromDashboard));
@@ -2625,6 +2765,7 @@ function switchTab(tab) {
     const tasks = [loadAdminOverview()];
     if (tab === "users") tasks.push(loadAdminUsers(false));
     if (tab === "channels" || tab === "admin") tasks.push(loadAdminApps());
+    if (tab === "settings") tasks.push(loadAdminAdvisor());
     Promise.all(tasks).catch(() => {});
   }
 }
@@ -4503,13 +4644,291 @@ async function loadAdminApps() {
     if (document.visibilityState === "visible" && STATE.authenticated && (STATE.activeTab === "plans" || STATE.activeTab === "pay")) {
       refreshCheckoutFeatures();
     }
+    if (document.visibilityState === "hidden" && STATE.authenticated) {
+      closeAdvisorSessionBeacon();
+    }
   });
+  window.addEventListener("pagehide", closeAdvisorSessionBeacon);
+  window.addEventListener("beforeunload", closeAdvisorSessionBeacon);
+  if (window.visualViewport) {
+    const syncKb = () => {
+      const vv = window.visualViewport;
+      const kb = Math.max(0, Math.round(window.innerHeight - (vv.height + vv.offsetTop)));
+      document.documentElement.style.setProperty("--adv-kb-inset", kb + "px");
+      const feed = document.getElementById("adv-feed");
+      if (feed && STATE.activeTab === "advisor") window.scrollTo(0, document.body.scrollHeight);
+    };
+    window.visualViewport.addEventListener("resize", syncKb);
+    window.visualViewport.addEventListener("scroll", syncKb);
+  }
   setInterval(() => {
     if (document.visibilityState === "visible" && STATE.authenticated && (STATE.activeTab === "plans" || STATE.activeTab === "pay")) {
       refreshCheckoutFeatures();
     }
   }, 15000);
 })();
+
+/* ===================================================================== */
+/* BME ADVISOR WEBAPP LOGIC (v2.2.0)                                     */
+/* ===================================================================== */
+async function openAdvisorTab() {
+  const lockedEl = document.getElementById("adv-locked-view");
+  const chatEl = document.getElementById("adv-chat-view");
+  const compEl = document.getElementById("adv-composer");
+  const res = await api("/api/webapp/advisor/session", "POST", { session_id: STATE.advisorSessionId });
+  if (!res || !res.data || !res.data.ok) {
+    lockedEl.classList.remove("hidden");
+    chatEl.classList.add("hidden");
+    compEl.classList.add("hidden");
+    return;
+  }
+  STATE.advisorBundle = res.data;
+  lockedEl.classList.add("hidden");
+  chatEl.classList.remove("hidden");
+  compEl.classList.remove("hidden");
+  renderAdvisorHeaderAndRec();
+  renderAdvisorFeed();
+}
+
+function renderAdvisorHeaderAndRec() {
+  const b = STATE.advisorBundle;
+  if (!b) return;
+  const q = b.quota || {};
+  const bn = STATE.lang === "bn";
+  const rem = Number(q.remaining ?? 0);
+  const lim = Number(q.daily_limit ?? 0);
+  const chip = document.getElementById("adv-quota-chip");
+  if (chip) chip.textContent = `${rem}/${lim}`;
+  const hint = document.getElementById("adv-input-hint");
+  if (hint) hint.textContent = bn ? `Enter চাপলে পাঠাবে · আজ বাকি ${rem}টা` : `Enter to send · ${rem} left today`;
+  const qPrice = document.getElementById("adv-q-price");
+  if (qPrice) qPrice.textContent = bn ? "Quick: দাম" : "Quick: Price";
+
+  const rec = b.recommended || {};
+  const items = Array.isArray(rec.items) ? rec.items : [];
+  const recBox = document.getElementById("adv-rec-card");
+  if (!recBox) return;
+  const trendPill = rec.show_trending_badge ? `<span class="adv-trend-pill">${esc(rec.badge || "TRENDING")}</span>` : "";
+  recBox.innerHTML = `
+    <div class="adv-rec-head">
+      <div class="adv-rec-title-row">
+        <div class="adv-star-box">*</div>
+        <div>
+          <div class="adv-rec-title">${esc(rec.title || "")}</div>
+          <div class="adv-rec-sub">${esc(rec.subtitle || "")}</div>
+        </div>
+      </div>
+      ${trendPill}
+    </div>
+    <div class="adv-rec-list">
+      ${items.map((it, i) => `
+        <button class="adv-rec-row" type="button" onclick="sendAdvisorRecommended(${i})">
+          <span><span class="adv-rec-num">${esc(it.index)}</span>${esc(it.label)}</span>
+          <span style="color:#8B95A5">›</span>
+        </button>`).join("")}
+    </div>`;
+}
+
+function sendAdvisorRecommended(idx) {
+  const items = (STATE.advisorBundle && STATE.advisorBundle.recommended && STATE.advisorBundle.recommended.items) || [];
+  const it = items[idx];
+  if (it && it.prompt) sendAdvisorMessage(it.prompt);
+}
+
+function sendAdvisorQuick(kind) {
+  const bn = STATE.lang === "bn";
+  if (kind === "price") sendAdvisorMessage(bn ? "BNB দাম কত?" : "What is BNB price?");
+  else if (kind === "alert") sendAdvisorMessage(bn ? "BNB alert লাগবে" : "Need BNB alert");
+  else if (kind === "tournament") sendAdvisorMessage(bn ? "এখন কোন Spot Tournament চলছে?" : "Which Spot Tournament is running now?");
+}
+
+async function sendAdvisorMessage(overrideText) {
+  const inp = document.getElementById("adv-text-input");
+  const txt = String(overrideText != null ? overrideText : (inp ? inp.value : "")).trim();
+  if (!txt) return;
+  if (overrideText == null && inp) inp.value = "";
+  STATE.advisorMessages.push({ role: "user", text: txt });
+  renderAdvisorFeed();
+  const { data } = await api("/api/webapp/advisor/message", "POST", { text: txt, session_id: STATE.advisorSessionId });
+  if (data) handleAdvisorTurnPayload(data);
+}
+
+async function resolveAdvisorClarify(token, choiceIdx) {
+  const { data } = await api("/api/webapp/advisor/clarify", "POST", { token, choice_index: choiceIdx });
+  if (data) handleAdvisorTurnPayload(data);
+}
+
+async function resolveAdvisorConfirm(token, confirmed) {
+  const { data } = await api("/api/webapp/advisor/confirm", "POST", { token, confirmed: Boolean(confirmed) });
+  if (data) handleAdvisorTurnPayload(data);
+}
+
+function handleAdvisorTurnPayload(data) {
+  if (STATE.advisorBundle && STATE.advisorBundle.quota && data.remaining != null) {
+    STATE.advisorBundle.quota.remaining = data.remaining;
+    if (data.daily_limit != null) STATE.advisorBundle.quota.daily_limit = data.daily_limit;
+    renderAdvisorHeaderAndRec();
+  }
+  STATE.advisorMessages.push({ role: "assistant", payload: data });
+  renderAdvisorFeed();
+}
+
+function renderAdvisorFeed() {
+  const feed = document.getElementById("adv-feed");
+  if (!feed) return;
+  feed.innerHTML = STATE.advisorMessages.map((m, mIdx) => {
+    if (m.role === "user") {
+      return `<div class="adv-msg-user">${esc(m.text)}</div>`;
+    }
+    const d = m.payload || {};
+    const rowsHtml = Array.isArray(d.rows) && d.rows.length
+      ? d.rows.map(r => `<div class="adv-kv"><span class="adv-kv-k">${esc(r.label)}</span><span class="adv-kv-v">${esc(r.value)}</span></div>`).join("")
+      : "";
+    let optsHtml = "";
+    if (d.kind === "clarify" && Array.isArray(d.options)) {
+      optsHtml = `<div class="adv-clarify-list">${d.options.map(o => `
+        <button class="adv-clarify-btn ${o.primary ? "primary" : ""}" type="button" onclick="resolveAdvisorClarify('${esc(o.token)}', ${Number(o.choice_index || 0)})">${esc(o.label)}</button>
+      `).join("")}</div>`;
+    }
+    let confHtml = "";
+    if (d.kind === "confirm" && d.confirm_action) {
+      const ca = d.confirm_action;
+      confHtml = `<div class="adv-confirm-row">
+        <button class="btn btn-yellow" type="button" onclick="resolveAdvisorConfirm('${esc(ca.token)}', true)">${esc(ca.confirm_label)}</button>
+        <button class="btn btn-ghost" type="button" onclick="resolveAdvisorConfirm('${esc(ca.token)}', false)">${esc(ca.cancel_label)}</button>
+      </div>`;
+    }
+    let chartHtml = "";
+    if (d.chart && d.chart.chart_url) {
+      const imgId = `adv-chart-img-${mIdx}`;
+      setTimeout(() => loadAuthenticatedChartBlob(imgId, d.chart.chart_url), 10);
+      chartHtml = `
+        <img id="${imgId}" class="adv-chart-img" alt="Chart" onclick="openChartZoom('${imgId}', '${esc(d.chart.download_url || "")}', '${esc(d.chart.save_filename || "chart.png")}')" />
+        <div class="adv-chart-actions">
+          <button class="btn btn-outline-yellow" style="padding:7px 12px;font-size:12px" type="button" onclick="downloadChartPng('${esc(d.chart.download_url || "")}', '${esc(d.chart.save_filename || "chart.png")}')">Save PNG</button>
+          <span style="font-size:11px;color:#7C8798">${STATE.lang === "bn" ? "ট্যাপ করে বড় করুন বা Save দিন" : "Tap to zoom or Save"}</span>
+        </div>`;
+    }
+    return `
+      <div class="adv-msg-bot-row">
+        <div class="adv-bot-mini">BME</div>
+        <div class="adv-card">
+          ${d.title ? `<div class="adv-card-head"><span class="adv-card-title">${esc(d.title)}</span>${d.badge ? `<span class="adv-live-tag">${esc(d.badge)}</span>` : ""}</div>` : ""}
+          ${d.subtitle ? `<div class="adv-card-sub">${esc(d.subtitle)}</div>` : ""}
+          ${rowsHtml}
+          ${chartHtml}
+          ${d.body_text && d.kind !== "chart" ? `<div class="adv-card-body">${esc(d.body_text)}</div>` : ""}
+          ${optsHtml}
+          ${confHtml}
+          ${d.footnote ? `<div class="adv-card-foot">${esc(d.footnote)}</div>` : ""}
+        </div>
+      </div>`;
+  }).join("");
+  window.scrollTo(0, document.body.scrollHeight);
+}
+
+async function loadAuthenticatedChartBlob(imgId, relUrl) {
+  const el = document.getElementById(imgId);
+  if (!el || el.dataset.loaded) return;
+  el.dataset.loaded = "1";
+  try {
+    const resp = await fetch(relUrl, { headers: { "X-Telegram-Init-Data": STATE.initData || "" } });
+    if (!resp.ok) return;
+    const blob = await resp.blob();
+    el.src = URL.createObjectURL(blob);
+  } catch (_) {}
+}
+
+function downloadChartPng(relDownloadUrl, filename) {
+  const fullUrl = window.location.origin + relDownloadUrl + (relDownloadUrl.includes("?") ? "&" : "?") + "init_data=" + encodeURIComponent(STATE.initData || "");
+  const tg = window.Telegram && window.Telegram.WebApp;
+  if (tg && typeof tg.downloadFile === "function") {
+    tg.downloadFile({ url: fullUrl, file_name: filename || "bme-chart.png" });
+    return;
+  }
+  const a = document.createElement("a");
+  a.href = fullUrl;
+  a.download = filename || "bme-chart.png";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  showToast(STATE.lang === "bn" ? "ডাউনলোড না হলে ছবির ওপর চেপে Save image দিন।" : "If download does not start, long-press image and Save.");
+}
+
+function openChartZoom(imgId, dlUrl, fname) {
+  const srcEl = document.getElementById(imgId);
+  const modal = document.getElementById("adv-zoom-modal");
+  const zImg = document.getElementById("adv-zoom-img");
+  if (!srcEl || !srcEl.src || !modal || !zImg) return;
+  zImg.src = srcEl.src;
+  STATE.advisorZoomMeta = { dlUrl, fname };
+  modal.classList.add("open");
+}
+function closeChartZoom() {
+  const modal = document.getElementById("adv-zoom-modal");
+  if (modal) modal.classList.remove("open");
+}
+function saveZoomChartPng() {
+  if (STATE.advisorZoomMeta) downloadChartPng(STATE.advisorZoomMeta.dlUrl, STATE.advisorZoomMeta.fname);
+}
+
+function openAdvisorQuickSheet() {
+  STATE.advisorMessages = [];
+  renderAdvisorFeed();
+  showToast(STATE.lang === "bn" ? "নতুন Advisor সেশন শুরু হয়েছে" : "Started fresh Advisor session view");
+}
+
+function closeAdvisorSessionBeacon() {
+  if (!STATE.initData || !STATE.advisorSessionId) return;
+  const body = JSON.stringify({ init_data: STATE.initData, session_id: STATE.advisorSessionId });
+  try {
+    if (navigator.sendBeacon) {
+      navigator.sendBeacon("/api/webapp/advisor/close", new Blob([body], { type: "application/json" }));
+      return;
+    }
+  } catch (_) {}
+  try {
+    fetch("/api/webapp/advisor/close", { method: "POST", headers: { "Content-Type": "application/json" }, body, keepalive: true });
+  } catch (_) {}
+}
+
+async function loadAdminAdvisor() {
+  const { data } = await api("/api/webapp/admin/advisor", "GET");
+  if (!data || !data.ok) return;
+  const s = data.settings || {};
+  const st = data.stats || {};
+  const g = data.gemini || {};
+  const tog = document.getElementById("tog-adv-enabled");
+  const fIn = document.getElementById("adm-adv-free-lim");
+  const pIn = document.getElementById("adm-adv-prem-lim");
+  const lbl = document.getElementById("adm-adv-stats-line");
+  if (tog) tog.checked = s.advisor_enabled !== false;
+  if (fIn) fIn.value = s.free_daily_limit != null ? s.free_daily_limit : 3;
+  if (pIn) pIn.value = s.premium_daily_limit != null ? s.premium_daily_limit : 50;
+  if (lbl) lbl.textContent = `Today: ${st.total_questions || 0} Qs · Keys: ${g.keys_configured || 0} · Rotations: ${g.rotations_today || 0}`;
+}
+
+async function saveAdminAdvisorSettings() {
+  const enabled = Boolean(document.getElementById("tog-adv-enabled")?.checked);
+  const freeLim = Number(document.getElementById("adm-adv-free-lim")?.value ?? 3);
+  const premLim = Number(document.getElementById("adm-adv-prem-lim")?.value ?? 50);
+  const { data } = await api("/api/webapp/admin/advisor/settings", "POST", {
+    advisor_enabled: enabled,
+    free_daily_limit: freeLim,
+    premium_daily_limit: premLim,
+  });
+  const msgEl = document.getElementById("adm-adv-msg");
+  if (msgEl) {
+    msgEl.className = "alert " + (data && data.ok ? "alert-ok" : "alert-err");
+    msgEl.textContent = data && data.ok ? "Advisor settings saved." : ((data && data.error) || "Save failed");
+    msgEl.classList.remove("hidden");
+  }
+}
+
+async function resetAdminAdvisorTrending() {
+  const { data } = await api("/api/webapp/admin/advisor/trending", "POST", { action: "reset" });
+  showToast(data && data.ok ? "Trending counts reset" : "Reset failed");
+}
 </script>
 </body>
 </html>

@@ -91,6 +91,7 @@ class HealthState:
         self._last_ok_monotonic: float = 0.0
         self._checkers: dict[str, dict[str, str | None]] = {}
         self._gemini: Any | None = None
+        self._advisor: Any | None = None
         self._last_refresh_monotonic: float = 0.0
         self._last_checkers_monotonic: float = 0.0
         self._refresh_lock = asyncio.Lock()
@@ -108,6 +109,9 @@ class HealthState:
 
     def set_db(self, db: Any | None) -> None:
         self.db = db
+
+    def set_advisor(self, advisor: Any | None) -> None:
+        self._advisor = advisor
 
     def set_gemini(self, gemini: Any | None) -> None:
         self._gemini = gemini
@@ -241,6 +245,7 @@ class HealthState:
             g_sum = self._gemini.status_summary()
             gemini_payload = {
                 "configured": bool(g_sum.get("configured")),
+                "keys_configured": int(g_sum.get("keys_configured", 0)),
                 "model": g_sum.get("model"),
                 "last_success_utc": _iso_utc(g_sum.get("last_success_at")),
                 "last_error_utc": _iso_utc(g_sum.get("last_error_at")),
@@ -256,6 +261,19 @@ class HealthState:
         probe_age = round(now_m - self._last_refresh_monotonic, 1) if self._last_refresh_monotonic > 0 else None
         last_ok_age = round(now_m - self._last_ok_monotonic, 1) if self._last_ok_monotonic > 0 else None
         lag_snap = GLOBAL_LAG_WATCHDOG.snapshot()
+
+        adv_payload: dict[str, Any] = {
+            "advisor_gemini_keys_configured": int(gemini_payload.get("keys_configured", 0)) if isinstance(gemini_payload, dict) else 0,
+            "advisor_rotations_today": 0,
+            "advisor_last_success_at": None,
+        }
+        if self._advisor is not None and hasattr(self._advisor, "health_snapshot"):
+            try:
+                adv_payload = self._advisor.health_snapshot()
+                if not adv_payload.get("advisor_gemini_keys_configured") and gemini_payload.get("keys_configured"):
+                    adv_payload["advisor_gemini_keys_configured"] = int(gemini_payload["keys_configured"])
+            except Exception:  # noqa: BLE001
+                pass
 
         return {
             "status": "degraded" if is_degraded else "ok",
@@ -273,6 +291,7 @@ class HealthState:
             },
             "checkers": dict(self._checkers),
             "gemini": gemini_payload,
+            **adv_payload,
             "loop_lag_p95_ms": lag_snap.get("p95_lag_ms", 0.0),
             "version": self.version,
         }

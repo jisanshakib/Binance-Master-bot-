@@ -285,6 +285,12 @@ def _invalidate_event_cache(
     cache = context.bot_data.get("cache")
     if cache is not None:
         cache.invalidate_event(str(event_id), subcategory_id)
+    try:
+        from bot.services.advisor_analytics import invalidate_advisor_snapshot_cache
+
+        invalidate_advisor_snapshot_cache()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _get_redactor(context: ContextTypes.DEFAULT_TYPE) -> ErrorSecretRedactor:
@@ -360,6 +366,7 @@ async def show_admin_menu(
         feat_ctrl_lbl = t(lang, "btn_admin_feature_control")
         src_health_lbl = t(lang, "btn_admin_source_health")
         curated_lbl = t(lang, "btn_admin_curated_details")
+        advisor_lbl = "🤖 BME Advisor"
         stats_lbl = t(lang, "btn_admin_stats")
         lang_lbl = t(lang, "btn_panel_lang")
 
@@ -369,6 +376,7 @@ async def show_admin_menu(
             [add_lbl, err_lbl],
             [cat_vis_lbl, feat_ctrl_lbl],
             [src_health_lbl, curated_lbl],
+            [advisor_lbl],
         ]
         bmap: dict[str, dict[str, Any]] = {
             evid_lbl: {"action": "adm_evid_list", "page": 0},
@@ -380,6 +388,7 @@ async def show_admin_menu(
             feat_ctrl_lbl: {"action": "adm_feat_list"},
             src_health_lbl: {"action": "adm_source_health"},
             curated_lbl: {"action": "adm_curated_menu"},
+            advisor_lbl: {"action": "adm_advisor_home"},
             stats_lbl: {"action": "adm_stats"},
             lang_lbl: {"action": "adm_lang"},
         }
@@ -773,6 +782,20 @@ async def _dispatch_admin_action(
         await show_admin_menu(update, context, prefix_note=t(lang, "wiz_cancelled"))
     elif act == "wiz_done_quests":
         await _wiz_finish_booster_quests(update, context, session)
+    elif act == "adm_advisor_home":
+        await _show_admin_advisor_panel(update, context)
+    elif act == "adm_advisor_toggle":
+        await _admin_advisor_toggle_enabled(update, context)
+    elif act == "adm_advisor_limit_ask":
+        await _admin_advisor_limit_ask(update, context, str(action_obj.get("tier") or "free"))
+    elif act == "adm_advisor_reset_trending":
+        await _admin_advisor_reset_trending(update, context)
+    elif act == "adm_advisor_pins":
+        await _admin_advisor_pins_screen(update, context)
+    elif act == "adm_advisor_pin_toggle":
+        await _admin_advisor_pin_toggle(
+            update, context, str(action_obj.get("qt") or ""), str(action_obj.get("mode") or "pin")
+        )
     else:
         await show_admin_menu(update, context)
 
@@ -802,6 +825,8 @@ async def handle_admin_text_input(
             from bot.handlers import tools_alerts_details as tad_handlers
 
             await tad_handlers.handle_admin_curated_text_input(update, context, session)
+        elif screen == "adm_advisor_limit_input":
+            await _admin_advisor_limit_receive(update, context, session)
         elif screen == "wiz_title_bn":
             await _wiz_receive_title_bn(update, context, session)
         elif screen == "wiz_title_en":
@@ -946,6 +971,12 @@ async def _admin_toggle_category_visibility(
             cache.invalidate_category_visibility()
         else:
             cache.invalidate_categories()
+    try:
+        from bot.services.advisor_analytics import invalidate_advisor_snapshot_cache
+
+        invalidate_advisor_snapshot_cache()
+    except Exception:  # noqa: BLE001
+        pass
 
     changed_at = datetime.now(timezone.utc)
     await db.log_audit(
@@ -6066,6 +6097,224 @@ async def _apply_admin_feature_toggle(
             failed=to_bn_digits(res["failed"]) if lang == "bn" else str(res["failed"]),
         )
     await _show_admin_feature_control(update, context, prefix_note=note)
+
+
+# ------------------------------------------------------------------
+# BME Advisor Admin Controls (v2.2.0)
+# ------------------------------------------------------------------
+async def _show_admin_advisor_panel(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    prefix_note: str | None = None,
+) -> None:
+    from bot.services.advisor_engine import dhaka_today
+
+    db = context.bot_data["db"]
+    cache = context.bot_data.get("cache")
+    user_id = int(update.effective_user.id)
+    lang = await _get_admin_lang(db, user_id, cache=cache)
+    cfg = await db.get_advisor_settings()
+    stats = await db.get_advisor_stats_for_date(dhaka_today())
+    gem = context.bot_data.get("gemini")
+    gem_sum = gem.status_summary() if gem is not None and hasattr(gem, "status_summary") else {}
+
+    en_flag = bool(cfg.get("advisor_enabled", True))
+    free_lim = int(cfg.get("free_daily_limit", 3))
+    prem_lim = int(cfg.get("premium_daily_limit", 50))
+    keys_cfg = int(gem_sum.get("keys_configured", 0))
+    rot_today = int(gem_sum.get("rotations_today", 0))
+    slot_lines: list[str] = []
+    for sl in (gem_sum.get("slots") or [])[:5]:
+        slot_lines.append(f"  • Slot {sl.get('slot')}: {sl.get('status')}")
+
+    parts: list[str] = []
+    if prefix_note:
+        parts.append(escape(prefix_note))
+        parts.append("")
+    parts.append("🤖 <b>BME Advisor Admin</b>")
+    parts.append(f"• Status: <b>{'ON ✅' if en_flag else 'OFF ⏸️'}</b>")
+    parts.append(f"• Free daily limit: <b>{free_lim}/day</b>")
+    parts.append(f"• Premium daily limit: <b>{prem_lim}/day</b>")
+    parts.append(f"• Today questions: <b>{stats.get('total_questions', 0)}</b> (Watches: {stats.get('active_watches', 0)})")
+    parts.append(f"• Gemini keys configured: <b>{keys_cfg}</b> · Rotations today: <b>{rot_today}</b>")
+    if slot_lines:
+        parts.extend(slot_lines)
+
+    tgl_lbl = "⏸️ Disable Advisor" if en_flag else "▶️ Enable Advisor"
+    free_lbl = f"🎚 Free Limit ({free_lim})"
+    prem_lbl = f"💎 Premium Limit ({prem_lim})"
+    pins_lbl = "📌 Pin / Hide Trending"
+    reset_lbl = "🧹 Reset Trending"
+    chat_lbl = "💬 Open Advisor Chat"
+    back_lbl = t(lang, "common_back")
+
+    rows = [
+        [tgl_lbl],
+        [free_lbl, prem_lbl],
+        [pins_lbl, reset_lbl],
+        [chat_lbl],
+        [back_lbl],
+    ]
+    bmap = {
+        tgl_lbl: {"action": "adm_advisor_toggle"},
+        free_lbl: {"action": "adm_advisor_limit_ask", "tier": "free"},
+        prem_lbl: {"action": "adm_advisor_limit_ask", "tier": "premium"},
+        pins_lbl: {"action": "adm_advisor_pins"},
+        reset_lbl: {"action": "adm_advisor_reset_trending"},
+        chat_lbl: {"action": "adv_home"},
+        back_lbl: {"action": "adm_menu"},
+    }
+    await show_screen(
+        update,
+        context,
+        screen="adm_advisor_home",
+        text="\n".join(parts),
+        rows=rows,
+        button_map=bmap,
+        lang=lang,
+    )
+
+
+async def _admin_advisor_toggle_enabled(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    db = context.bot_data["db"]
+    user_id = int(update.effective_user.id)
+    role = await resolve_user_role(context, user_id, update=update)
+    cur = await db.get_advisor_settings()
+    old_v = bool(cur.get("advisor_enabled", True))
+    new_v = not old_v
+    await db.update_advisor_settings(advisor_enabled=new_v, updated_by=user_id)
+    await db.log_audit(user_id, "advisor_toggle_enabled", None, {"old": old_v, "new": new_v})
+    await db.log_advisor_action(
+        user_id,
+        role,
+        "admin_toggle_advisor",
+        parameters={"advisor_enabled": new_v},
+        before_value=str(old_v),
+        after_value=str(new_v),
+        surface="bot",
+    )
+    await _show_admin_advisor_panel(update, context, prefix_note=f"Advisor enabled -> {new_v}")
+
+
+async def _admin_advisor_limit_ask(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, tier: str
+) -> None:
+    db = context.bot_data["db"]
+    lang = await _get_admin_lang(db, int(update.effective_user.id), cache=context.bot_data.get("cache"))
+    t_norm = "free" if tier != "premium" else "premium"
+    back_lbl = t(lang, "common_back")
+    txt = f"Enter new <b>{t_norm.upper()}</b> daily Advisor limit (0 - 1000):"
+    await show_screen(
+        update,
+        context,
+        screen="adm_advisor_limit_input",
+        text=txt,
+        rows=[[back_lbl]],
+        button_map={back_lbl: {"action": "adm_advisor_home"}},
+        lang=lang,
+        state_json={"tier": t_norm},
+        ttl_seconds=600,
+    )
+
+
+async def _admin_advisor_limit_receive(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, session: dict[str, Any]
+) -> None:
+    db = context.bot_data["db"]
+    user_id = int(update.effective_user.id)
+    role = await resolve_user_role(context, user_id, update=update)
+    tier = str((session.get("state_json") or {}).get("tier") or "free")
+    raw = (update.effective_message.text or "").strip()
+    try:
+        val = int(raw)
+    except ValueError:
+        await _show_admin_advisor_panel(update, context, prefix_note="Invalid integer (must be 0-1000).")
+        return
+    if val < 0 or val > 1000:
+        await _show_admin_advisor_panel(update, context, prefix_note="Limit must be between 0 and 1000.")
+        return
+    cur = await db.get_advisor_settings()
+    if tier == "premium":
+        old_v = int(cur.get("premium_daily_limit", 50))
+        await db.update_advisor_settings(premium_daily_limit=val, updated_by=user_id)
+    else:
+        old_v = int(cur.get("free_daily_limit", 3))
+        await db.update_advisor_settings(free_daily_limit=val, updated_by=user_id)
+    await db.log_audit(user_id, "advisor_limit_change", None, {"tier": tier, "old": old_v, "new": val})
+    await db.log_advisor_action(
+        user_id,
+        role,
+        "admin_set_limit",
+        target=tier,
+        parameters={tier: val},
+        before_value=str(old_v),
+        after_value=str(val),
+        surface="bot",
+    )
+    await _show_admin_advisor_panel(update, context, prefix_note=f"Updated {tier} limit: {old_v} -> {val}")
+
+
+async def _admin_advisor_reset_trending(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    db = context.bot_data["db"]
+    user_id = int(update.effective_user.id)
+    role = await resolve_user_role(context, user_id, update=update)
+    await db.reset_advisor_trending_counts(also_clear_pins=False)
+    await db.log_audit(user_id, "advisor_reset_trending", None, {})
+    await db.log_advisor_action(user_id, role, "admin_reset_trending", surface="bot")
+    await _show_admin_advisor_panel(update, context, prefix_note="Trending counters reset.")
+
+
+async def _admin_advisor_pins_screen(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    from bot.services.advisor_engine import _RECOMMENDED_CATALOG
+
+    db = context.bot_data["db"]
+    lang = await _get_admin_lang(db, int(update.effective_user.id), cache=context.bot_data.get("cache"))
+    pins = {str(r["question_type"]): r for r in await db.get_advisor_recommended_pins()}
+    rows: list[list[str]] = []
+    bmap: dict[str, dict[str, Any]] = {}
+    for qt, meta in list(_RECOMMENDED_CATALOG.items())[:6]:
+        row = pins.get(qt) or {}
+        is_pin = bool(row.get("pinned"))
+        is_hid = bool(row.get("hidden"))
+        p_lbl = f"{'📌 Unpin' if is_pin else '📍 Pin'}: {qt}"
+        h_lbl = f"{'👁 Show' if is_hid else '🚫 Hide'}: {qt}"
+        rows.append([p_lbl, h_lbl])
+        bmap[p_lbl] = {"action": "adm_advisor_pin_toggle", "qt": qt, "mode": "pin"}
+        bmap[h_lbl] = {"action": "adm_advisor_pin_toggle", "qt": qt, "mode": "hide"}
+    back_lbl = t(lang, "common_back")
+    rows.append([back_lbl])
+    bmap[back_lbl] = {"action": "adm_advisor_home"}
+    await show_screen(
+        update,
+        context,
+        screen="adm_advisor_pins",
+        text="📌 <b>Recommended Questions — Pin / Hide</b>",
+        rows=rows,
+        button_map=bmap,
+        lang=lang,
+    )
+
+
+async def _admin_advisor_pin_toggle(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, qt: str, mode: str
+) -> None:
+    db = context.bot_data["db"]
+    user_id = int(update.effective_user.id)
+    pins = {str(r["question_type"]): r for r in await db.get_advisor_recommended_pins()}
+    cur = pins.get(qt) or {}
+    if mode == "pin":
+        await db.set_advisor_recommended_pin(qt, pinned=not bool(cur.get("pinned")), updated_by=user_id)
+    else:
+        await db.set_advisor_recommended_pin(qt, hidden=not bool(cur.get("hidden")), updated_by=user_id)
+    await db.log_audit(user_id, "advisor_pin_toggle", None, {"question_type": qt, "mode": mode})
+    await _admin_advisor_pins_screen(update, context)
 
 
 def register_admin_handlers(app: Application) -> None:

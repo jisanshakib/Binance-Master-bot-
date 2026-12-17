@@ -22,9 +22,10 @@ import logging
 import re
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
 
 import httpx
 from pydantic import BaseModel, Field, ValidationError
@@ -931,20 +932,209 @@ def verify_draft_against_source(
 
 
 DEFAULT_MODEL_UNAVAILABLE_COOLDOWN_SECONDS = 3600.0
+GEMINI_RATE_LIMIT_COOLDOWN_SECONDS = 900.0
+GEMINI_DAILY_FALLBACK_COOLDOWN_SECONDS = 3600.0
+PACIFIC_TZ = ZoneInfo("America/Los_Angeles")
+
+
+def _seconds_until_pacific_midnight(now_utc: datetime | None = None) -> float:
+    now_pt = (now_utc or datetime.now(timezone.utc)).astimezone(PACIFIC_TZ)
+    next_mid = (now_pt + timedelta(days=1)).replace(hour=0, minute=1, second=0, microsecond=0)
+    return max(60.0, (next_mid - now_pt).total_seconds())
+
+
+@dataclass
+class GeminiSlotState:
+    """In-memory health/cooldown state for one Gemini API key slot (1..5). Never stores raw key in repr."""
+
+    slot: int
+    configured: bool
+    _key: str = field(default="", repr=False)
+    status: str = "healthy"  # healthy | cooling | dead | unconfigured
+    cooldown_until: float = 0.0
+    cooldown_reason: str = ""
+    consecutive_failures: int = 0
+    last_error_class: str | None = None
+    last_success_at: datetime | None = None
+    last_error_at: datetime | None = None
+    calls_today: int = 0
+    quota_day: str = field(default_factory=lambda: datetime.now(PACIFIC_TZ).strftime("%Y-%m-%d"))
+
+    def ensure_day(self) -> None:
+        today = datetime.now(PACIFIC_TZ).strftime("%Y-%m-%d")
+        if today != self.quota_day:
+            self.quota_day = today
+            self.calls_today = 0
+
+    def is_available(self, now_m: float) -> bool:
+        if not self.configured or not self._key or self.status == "dead":
+            return False
+        if self.status == "cooling" and now_m < self.cooldown_until:
+            return False
+        if self.status == "cooling" and now_m >= self.cooldown_until:
+            self.status = "healthy"
+            self.cooldown_reason = ""
+        return True
+
+    def public_summary(self, now_m: float | None = None) -> dict[str, Any]:
+        nm = time.monotonic() if now_m is None else now_m
+        self.ensure_day()
+        eff_status = self.status
+        rem_s = 0
+        if self.status == "cooling":
+            if nm < self.cooldown_until:
+                rem_s = int(max(1, self.cooldown_until - nm))
+            else:
+                eff_status = "healthy"
+        return {
+            "slot": self.slot,
+            "configured": self.configured,
+            "status": eff_status if self.configured else "unconfigured",
+            "cooldown_seconds_remaining": rem_s,
+            "last_error_class": self.last_error_class,
+            "last_success_at": self.last_success_at,
+            "last_error_at": self.last_error_at,
+            "calls_today": self.calls_today,
+        }
+
+
+class GeminiKeyPool:
+    """Automatic 1..5 key rotation pool across separate Google Cloud accounts/projects.
+
+    IMPORTANT QUOTA TRUTH (Section 9.3): Gemini API rate and daily quotas apply PER GOOGLE CLOUD
+    PROJECT, not per API key string. Multiple keys created inside one project share one quota and
+    rotating between them gains zero extra capacity; only keys from separate accounts/projects add
+    capacity. Rotation works safely with 1 key, 5 same-project keys, or 5 separate-project keys.
+    """
+
+    def __init__(self, key_slots: dict[int, str] | list[str] | tuple[str, ...] | None = None) -> None:
+        self._slots: dict[int, GeminiSlotState] = {}
+        self.last_healthy_slot: int | None = None
+        self.rotations_today: int = 0
+        self.rotations_day: str = datetime.now(PACIFIC_TZ).strftime("%Y-%m-%d")
+        if isinstance(key_slots, dict):
+            for s in sorted(key_slots):
+                cleaned = str(key_slots[s] or "").strip()
+                if cleaned:
+                    self._slots[int(s)] = GeminiSlotState(slot=int(s), configured=True, _key=cleaned)
+        elif key_slots:
+            for idx, val in enumerate(key_slots, start=1):
+                cleaned = str(val or "").strip()
+                if cleaned:
+                    self._slots[idx] = GeminiSlotState(slot=idx, configured=True, _key=cleaned)
+        if self._slots:
+            self.last_healthy_slot = min(self._slots)
+
+    def raw_keys(self) -> list[str]:
+        return [st._key for st in self._slots.values() if st._key]
+
+    @property
+    def configured_count(self) -> int:
+        return len(self._slots)
+
+    def candidate_slots(self, now_m: float | None = None) -> list[GeminiSlotState]:
+        nm = time.monotonic() if now_m is None else now_m
+        ordered_ids = sorted(self._slots)
+        if not ordered_ids:
+            return []
+        if self.last_healthy_slot in self._slots:
+            pos = ordered_ids.index(self.last_healthy_slot)
+            ordered_ids = ordered_ids[pos:] + ordered_ids[:pos]
+        return [self._slots[sid] for sid in ordered_ids if self._slots[sid].is_available(nm)]
+
+    def first_active_key(self) -> str:
+        cands = self.candidate_slots()
+        if cands:
+            return cands[0]._key
+        for sid in sorted(self._slots):
+            if self._slots[sid]._key:
+                return self._slots[sid]._key
+        return ""
+
+    def record_success(self, slot_num: int) -> None:
+        st = self._slots.get(slot_num)
+        if st is None:
+            return
+        st.ensure_day()
+        st.consecutive_failures = 0
+        st.status = "healthy"
+        st.cooldown_until = 0.0
+        st.cooldown_reason = ""
+        st.last_error_class = None
+        st.last_success_at = datetime.now(timezone.utc)
+        self.last_healthy_slot = slot_num
+
+    def record_rotation(self) -> None:
+        today = datetime.now(PACIFIC_TZ).strftime("%Y-%m-%d")
+        if today != self.rotations_day:
+            self.rotations_day = today
+            self.rotations_today = 0
+        self.rotations_today += 1
+
+    def record_rate_limit(self, slot_num: int, google_message: str | None = None, retry_after_s: float = 0.0) -> None:
+        st = self._slots.get(slot_num)
+        if st is None:
+            return
+        msg_l = (google_message or "").lower()
+        if any(tok in msg_l for tok in ("per day", "daily", "rpd", "day limit")):
+            cd = _seconds_until_pacific_midnight()
+            reason = "daily_quota"
+        elif "quota" in msg_l and "minute" not in msg_l and "rpm" not in msg_l:
+            cd = GEMINI_DAILY_FALLBACK_COOLDOWN_SECONDS
+            reason = "quota_60m"
+        else:
+            cd = GEMINI_RATE_LIMIT_COOLDOWN_SECONDS
+            reason = "rate_limit_15m"
+        cd = max(float(cd), min(86400.0, float(retry_after_s or 0.0)))
+        st.status = "cooling"
+        st.cooldown_until = time.monotonic() + cd
+        st.cooldown_reason = reason
+        st.consecutive_failures += 1
+        st.last_error_class = "quota_rate_limit"
+        st.last_error_at = datetime.now(timezone.utc)
+
+    def record_dead(self, slot_num: int, err_class: str = "auth_invalid") -> None:
+        st = self._slots.get(slot_num)
+        if st is None:
+            return
+        st.status = "dead"
+        st.cooldown_until = 0.0
+        st.cooldown_reason = err_class
+        st.consecutive_failures += 1
+        st.last_error_class = err_class
+        st.last_error_at = datetime.now(timezone.utc)
+
+    def record_transient_failure(self, slot_num: int, err_class: str) -> None:
+        st = self._slots.get(slot_num)
+        if st is None:
+            return
+        st.consecutive_failures += 1
+        st.last_error_class = err_class
+        st.last_error_at = datetime.now(timezone.utc)
+
+    def slot_statuses(self) -> list[dict[str, Any]]:
+        nm = time.monotonic()
+        return [
+            self._slots[s].public_summary(nm)
+            if s in self._slots
+            else GeminiSlotState(slot=s, configured=False).public_summary(nm)
+            for s in range(1, 6)
+        ]
 
 
 class GeminiAdvisor:
-    """Optional guarded Gemini API helper (OFF unless GEMINI_API_KEY is configured)."""
+    """Optional guarded Gemini API helper with 1..5 key rotation (OFF unless keys configured)."""
 
     def __init__(
         self,
         api_key: str = "",
         *,
+        api_keys: dict[int, str] | list[str] | tuple[str, ...] | None = None,
         model: str = DEFAULT_GEMINI_MODEL,
         redactor: ErrorSecretRedactor | None = None,
         db: Any | None = None,
         error_log: Any | None = None,
-        timeout: float = 15.0,
+        timeout: float = 20.0,
         max_retries: int = 1,
         cache_ttl: float = 1800.0,
         max_cache_entries: int = 256,
@@ -952,11 +1142,22 @@ class GeminiAdvisor:
         model_unavailable_cooldown_seconds: float = DEFAULT_MODEL_UNAVAILABLE_COOLDOWN_SECONDS,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
-        self._api_key = (api_key or "").strip()
+        slots_input: dict[int, str] | list[str] | tuple[str, ...] = {}
+        if api_keys:
+            slots_input = api_keys
+        elif (api_key or "").strip():
+            slots_input = {1: (api_key or "").strip()}
+        self.key_pool = GeminiKeyPool(slots_input)
+        self._api_key = self.key_pool.first_active_key()
         self._model = (model or DEFAULT_GEMINI_MODEL).strip()
-        self._redactor = redactor or ErrorSecretRedactor(
-            [self._api_key] if self._api_key else ()
-        )
+        all_secrets = self.key_pool.raw_keys()
+        if redactor is not None:
+            for rk in all_secrets:
+                if hasattr(redactor, "add_secrets"):
+                    redactor.add_secrets([rk])
+            self._redactor = redactor
+        else:
+            self._redactor = ErrorSecretRedactor(all_secrets)
         self._db = db
         self.error_log = error_log
         self._timeout = timeout
@@ -990,6 +1191,9 @@ class GeminiAdvisor:
         self._last_failure_by_feature: dict[str, GeminiFailure] = {}
         self.last_success_at: datetime | None = None
         self.last_error_at: datetime | None = None
+        self.last_usage_tokens: dict[str, int] = {"input_tokens": 0, "output_tokens": 0}
+        self._advisor_concurrency_sem: asyncio.Semaphore | None = None
+        self._advisor_concurrency_loop: Any | None = None
 
     @property
     def calls_today(self) -> int:
@@ -1011,11 +1215,25 @@ class GeminiAdvisor:
 
     @property
     def enabled(self) -> bool:
-        return bool(self._api_key)
+        return bool(self.key_pool.configured_count > 0 or self._api_key)
+
+    @property
+    def keys_configured(self) -> int:
+        return max(self.key_pool.configured_count, 1 if self._api_key else 0)
 
     @property
     def model(self) -> str:
         return self._model
+
+    def slot_statuses(self) -> list[dict[str, Any]]:
+        return self.key_pool.slot_statuses()
+
+    def get_advisor_concurrency_sem(self, limit: int = 4) -> asyncio.Semaphore:
+        cur_loop = asyncio.get_running_loop()
+        if self._advisor_concurrency_sem is None or self._advisor_concurrency_loop is not cur_loop:
+            self._advisor_concurrency_sem = asyncio.Semaphore(max(1, int(limit)))
+            self._advisor_concurrency_loop = cur_loop
+        return self._advisor_concurrency_sem
 
     def get_last_failure(self, feature: str | None = None) -> GeminiFailure | None:
         if feature and feature in self._last_failure_by_feature:
@@ -1023,9 +1241,12 @@ class GeminiAdvisor:
         return self.last_failure
 
     def status_summary(self) -> dict[str, Any]:
-        """Secret-free status snapshot for /healthz, Error Logs header, and .txt exports."""
+        """Secret-free status snapshot for /healthz, Error Logs header, Admin Panel, and .txt exports."""
         return {
             "configured": self.enabled,
+            "keys_configured": self.keys_configured,
+            "rotations_today": self.key_pool.rotations_today,
+            "slots": self.key_pool.slot_statuses(),
             "model": self._model,
             "last_success_at": self.last_success_at,
             "last_error_at": self.last_error_at,
@@ -1220,25 +1441,58 @@ class GeminiAdvisor:
             )
             return None
 
-        if self.calls_today >= self._daily_quota_limit:
+        eff_daily_cap = self._daily_quota_limit * max(1, self.key_pool.configured_count)
+        if self.calls_today >= eff_daily_cap:
             await self._record_failure(
                 feature=feature,
                 category="quota_rate_limit",
                 error_type="GeminiDailyQuotaCap",
                 severity="WARNING",
                 http_status=429,
-                google_message=f"Local daily Gemini call cap ({self._daily_quota_limit}) reached",
+                google_message=f"Local daily Gemini call cap ({eff_daily_cap}) reached",
+                event_id=event_id,
+            )
+            return None
+
+        if self.key_pool.configured_count == 1 and now >= self._rate_limit_backoff_until:
+            for st in self.key_pool._slots.values():
+                if st.status == "cooling":
+                    st.cooldown_until = 0.0
+                    st.status = "healthy"
+
+        cands = self.key_pool.candidate_slots(now)
+        if not cands:
+            prev_f = self.last_failure
+            if prev_f is not None and prev_f.category == "auth_invalid":
+                await self._record_failure(
+                    feature=feature,
+                    category="auth_invalid",
+                    error_type=prev_f.error_type or "GeminiAuthError",
+                    severity="CRITICAL",
+                    http_status=prev_f.http_status or 403,
+                    google_status=prev_f.google_status,
+                    google_message=prev_f.google_message or "Gemini API key invalid or unauthorized",
+                    event_id=event_id,
+                )
+                return None
+            g_stat_prev, _ = self._last_rate_limit_info
+            await self._record_failure(
+                feature=feature,
+                category="quota_rate_limit",
+                error_type="GeminiAllKeysExhausted",
+                severity="WARNING",
+                http_status=429,
+                google_status=g_stat_prev,
+                google_message=f"All {self.keys_configured} Gemini key slot(s) cooling down or dead",
                 event_id=event_id,
             )
             return None
 
         gen_config: dict[str, Any] = {
             "temperature": 0.1,
-            "maxOutputTokens": max(800, int(max_output_tokens)),
+            "maxOutputTokens": max(700, int(max_output_tokens)),
             "responseMimeType": "application/json",
         }
-        # Disable internal thinking budget on Gemini 2.5 reasoning models so structured JSON
-        # output is never truncated by hidden thought tokens.
         if "2.5" in self._model:
             gen_config["thinkingConfig"] = {"thinkingBudget": 0}
 
@@ -1247,223 +1501,311 @@ class GeminiAdvisor:
             "contents": [{"role": "user", "parts": [{"text": safe_prompt}]}],
             "generationConfig": gen_config,
         }
-        headers = {
-            "Content-Type": "application/json",
-            "x-goog-api-key": self._api_key,
-        }
-
         url = self._endpoint_url()
         started = time.monotonic()
         retries_used = 0
+        last_err_category = "quota_rate_limit"
+        last_err_type = "GeminiAllKeysExhausted"
+        last_err_sev = "WARNING"
+        last_http_status: int | None = 429
+        last_g_stat: str | None = None
+        last_g_msg: str | None = None
 
-        for attempt in range(self._max_retries + 1):
-            try:
-                self._calls_today += 1
-                resp = await self._client.post(url, json=payload, headers=headers)
-                if resp.status_code == 503 and attempt < self._max_retries:
-                    retries_used += 1
-                    await asyncio.sleep(0.5)
-                    continue
+        for slot_idx, slot_state in enumerate(cands):
+            if slot_idx > 0:
+                self.key_pool.record_rotation()
+            headers = {
+                "Content-Type": "application/json",
+                "x-goog-api-key": slot_state._key,
+            }
+            for attempt in range(self._max_retries + 1):
+                try:
+                    slot_state.ensure_day()
+                    slot_state.calls_today += 1
+                    self._calls_today += 1
+                    resp = await self._client.post(url, json=payload, headers=headers)
+                    if resp.status_code == 503 and attempt < self._max_retries:
+                        retries_used += 1
+                        await asyncio.sleep(0.5)
+                        continue
 
-                dur_ms = int((time.monotonic() - started) * 1000)
-                if resp.status_code != 200:
-                    g_stat, g_msg = _extract_google_error_info(resp)
-                    safe_g_msg = self._redactor.redact(g_msg)[:300] if g_msg else None
-                    category, err_type, sev = _classify_http_failure(
-                        resp.status_code, g_stat, safe_g_msg
-                    )
-                    if category == "model_not_found":
-                        self._model_unavailable_until = (
-                            time.monotonic() + self._model_unavailable_cooldown_seconds
+                    dur_ms = int((time.monotonic() - started) * 1000)
+                    if resp.status_code != 200:
+                        g_stat, g_msg = _extract_google_error_info(resp)
+                        safe_g_msg = self._redactor.redact(g_msg)[:300] if g_msg else None
+                        category, err_type, sev = _classify_http_failure(
+                            resp.status_code, g_stat, safe_g_msg
                         )
-                        self._last_model_unavailable_info = (g_stat, safe_g_msg)
-                    elif category == "quota_rate_limit":
-                        step = GEMINI_429_BACKOFF_STEPS[
-                            min(self._rate_limit_streak, len(GEMINI_429_BACKOFF_STEPS) - 1)
-                        ]
-                        self._rate_limit_streak += 1
-                        retry_hdr = resp.headers.get("Retry-After")
-                        retry_s = 0.0
-                        if retry_hdr:
-                            try:
-                                retry_s = max(0.0, min(3600.0, float(retry_hdr.strip())))
-                            except ValueError:
-                                retry_s = 0.0
-                        wait_s = max(float(step), retry_s)
-                        self._rate_limit_backoff_until = time.monotonic() + wait_s
-                        self._last_rate_limit_info = (g_stat, safe_g_msg)
-                    await self._record_failure(
-                        feature=feature,
-                        category=category,
-                        error_type=err_type,
-                        severity=sev,
-                        http_status=resp.status_code,
-                        google_status=g_stat,
-                        google_message=g_msg,
-                        duration_ms=dur_ms,
-                        retry_count=retries_used,
-                        event_id=event_id,
-                    )
-                    return None
+                        last_err_category, last_err_type, last_err_sev = category, err_type, sev
+                        last_http_status, last_g_stat, last_g_msg = resp.status_code, g_stat, safe_g_msg
 
-                try:
-                    data = resp.json()
-                except ValueError as exc:
-                    await self._record_failure(
-                        feature=feature,
-                        category="schema_validation",
-                        error_type="GeminiInvalidEnvelopeJSON",
-                        severity="WARNING",
-                        http_status=200,
-                        google_message=f"HTTP 200 response was not valid JSON: {exc}",
-                        duration_ms=dur_ms,
-                        retry_count=retries_used,
-                        exc=exc,
-                        event_id=event_id,
-                    )
-                    return None
+                        if category == "model_not_found":
+                            self._model_unavailable_until = (
+                                time.monotonic() + self._model_unavailable_cooldown_seconds
+                            )
+                            self._last_model_unavailable_info = (g_stat, safe_g_msg)
+                            await self._record_failure(
+                                feature=feature,
+                                category=category,
+                                error_type=err_type,
+                                severity=sev,
+                                http_status=resp.status_code,
+                                google_status=g_stat,
+                                google_message=f"slot={slot_state.slot} | {safe_g_msg or ''}",
+                                duration_ms=dur_ms,
+                                retry_count=retries_used,
+                                event_id=event_id,
+                            )
+                            return None
 
-                candidates = data.get("candidates") or []
-                if not candidates:
-                    block_reason = (data.get("promptFeedback") or {}).get("blockReason")
-                    await self._record_failure(
-                        feature=feature,
-                        category="schema_validation",
-                        error_type="GeminiEmptyCandidates",
-                        severity="WARNING",
-                        http_status=200,
-                        google_status=str(block_reason) if block_reason else None,
-                        google_message="Gemini returned no candidates",
-                        duration_ms=dur_ms,
-                        retry_count=retries_used,
-                        event_id=event_id,
-                    )
-                    return None
+                        if category == "auth_invalid" or (
+                            resp.status_code == 400
+                            and ("api key" in (safe_g_msg or "").lower() or "api_key" in (safe_g_msg or "").lower())
+                        ):
+                            self.key_pool.record_dead(slot_state.slot, "auth_invalid")
+                            last_err_category, last_err_type, last_err_sev = "auth_invalid", err_type, "CRITICAL"
+                            last_http_status, last_g_stat = resp.status_code, g_stat
+                            last_g_msg = safe_g_msg or "invalid key"
+                            if len(cands) > 1 and slot_idx < len(cands) - 1:
+                                # Log dead slot immediately when rotating to remaining slots
+                                await self._record_failure(
+                                    feature=feature,
+                                    category="auth_invalid",
+                                    error_type=f"{err_type}Slot{slot_state.slot}",
+                                    severity="CRITICAL",
+                                    http_status=resp.status_code,
+                                    google_status=g_stat,
+                                    google_message=f"slot={slot_state.slot} dead ({last_g_msg})",
+                                    duration_ms=dur_ms,
+                                    retry_count=retries_used,
+                                    event_id=event_id,
+                                )
+                                retries_used += 1
+                                break
+                            break
 
-                cand0 = candidates[0]
-                finish_reason = cand0.get("finishReason")
-                parts = (cand0.get("content") or {}).get("parts") or []
-                # Join all non-thought text parts so multi-part JSON responses are never truncated
-                text_parts = [
-                    str(p["text"])
-                    for p in parts
-                    if isinstance(p, dict) and not p.get("thought") and p.get("text")
-                ]
-                raw_text = "".join(text_parts).strip()
-                if not raw_text and parts and isinstance(parts[0], dict):
-                    raw_text = str(parts[0].get("text") or "").strip()
+                        if category == "quota_rate_limit":
+                            retry_hdr = resp.headers.get("Retry-After")
+                            retry_s = 0.0
+                            if retry_hdr:
+                                try:
+                                    retry_s = max(0.0, min(86400.0, float(retry_hdr.strip())))
+                                except ValueError:
+                                    retry_s = 0.0
+                            self.key_pool.record_rate_limit(slot_state.slot, safe_g_msg, retry_after_s=retry_s)
+                            self._last_rate_limit_info = (g_stat, safe_g_msg)
+                            if len(cands) == 1 and self.key_pool.configured_count == 1:
+                                step = GEMINI_429_BACKOFF_STEPS[
+                                    min(self._rate_limit_streak, len(GEMINI_429_BACKOFF_STEPS) - 1)
+                                ]
+                                self._rate_limit_streak += 1
+                                self._rate_limit_backoff_until = time.monotonic() + max(float(step), retry_s)
+                            else:
+                                retries_used += 1
+                            break
 
-                if not raw_text:
-                    await self._record_failure(
-                        feature=feature,
-                        category="schema_validation",
-                        error_type="GeminiEmptyOutput",
-                        severity="WARNING",
-                        http_status=200,
-                        google_status=str(finish_reason) if finish_reason else None,
-                        google_message=f"Empty text part (finishReason={finish_reason})",
-                        duration_ms=dur_ms,
-                        retry_count=retries_used,
-                        event_id=event_id,
-                    )
-                    return None
+                        if resp.status_code >= 500:
+                            if attempt < self._max_retries:
+                                retries_used += 1
+                                await asyncio.sleep(0.5)
+                                continue
+                            self.key_pool.record_transient_failure(slot_state.slot, category)
+                            retries_used += 1
+                            break
 
-                # Strip accidental markdown code fences if a model wraps JSON
-                if raw_text.startswith("```"):
-                    raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.DOTALL).strip()
+                        await self._record_failure(
+                            feature=feature,
+                            category=category,
+                            error_type=err_type,
+                            severity=sev,
+                            http_status=resp.status_code,
+                            google_status=g_stat,
+                            google_message=f"slot={slot_state.slot} | {safe_g_msg or ''}",
+                            duration_ms=dur_ms,
+                            retry_count=retries_used,
+                            event_id=event_id,
+                        )
+                        return None
 
-                try:
-                    parsed = json.loads(raw_text)
-                except ValueError as exc:
-                    await self._record_failure(
-                        feature=feature,
-                        category="schema_validation",
-                        error_type="GeminiInvalidOutputJSON",
-                        severity="WARNING",
-                        http_status=200,
-                        google_status=str(finish_reason) if finish_reason else None,
-                        google_message=f"Model output JSON parse error (finishReason={finish_reason}): {exc}",
-                        duration_ms=dur_ms,
-                        retry_count=retries_used,
-                        exc=exc,
-                        event_id=event_id,
-                    )
-                    return None
+                    try:
+                        data = resp.json()
+                    except ValueError as exc:
+                        await self._record_failure(
+                            feature=feature,
+                            category="schema_validation",
+                            error_type="GeminiInvalidEnvelopeJSON",
+                            severity="WARNING",
+                            http_status=200,
+                            google_message=f"slot={slot_state.slot} | HTTP 200 invalid JSON: {exc}",
+                            duration_ms=dur_ms,
+                            retry_count=retries_used,
+                            exc=exc,
+                            event_id=event_id,
+                        )
+                        return None
 
-                if not isinstance(parsed, dict):
-                    await self._record_failure(
-                        feature=feature,
-                        category="schema_validation",
-                        error_type="GeminiNonObjectJSON",
-                        severity="WARNING",
-                        http_status=200,
-                        google_message="Model returned JSON non-object instead of dict",
-                        duration_ms=dur_ms,
-                        retry_count=retries_used,
-                        event_id=event_id,
-                    )
-                    return None
+                    usage_meta = data.get("usageMetadata") or {}
+                    self.last_usage_tokens = {
+                        "input_tokens": int(usage_meta.get("promptTokenCount") or 0),
+                        "output_tokens": int(usage_meta.get("candidatesTokenCount") or 0),
+                    }
 
-                if store_in_cache:
-                    if len(self._cache) >= self._max_cache_entries:
-                        expired_k = [k for k, (exp, _) in self._cache.items() if now >= exp]
-                        for k in expired_k:
-                            self._cache.pop(k, None)
-                        while len(self._cache) >= self._max_cache_entries:
-                            self._cache.pop(next(iter(self._cache)), None)
-                    self._cache[cache_key] = (now + self._cache_ttl, parsed)
-                self._rate_limit_streak = 0
-                self._rate_limit_backoff_until = 0.0
-                self.last_success_at = datetime.now(timezone.utc)
-                return dict(parsed)
+                    candidates = data.get("candidates") or []
+                    if not candidates:
+                        block_reason = (data.get("promptFeedback") or {}).get("blockReason")
+                        await self._record_failure(
+                            feature=feature,
+                            category="schema_validation",
+                            error_type="GeminiEmptyCandidates",
+                            severity="WARNING",
+                            http_status=200,
+                            google_status=str(block_reason) if block_reason else None,
+                            google_message=f"slot={slot_state.slot} | Gemini returned no candidates",
+                            duration_ms=dur_ms,
+                            retry_count=retries_used,
+                            event_id=event_id,
+                        )
+                        return None
 
-            except httpx.TimeoutException as exc:
-                if attempt < self._max_retries:
+                    cand0 = candidates[0]
+                    finish_reason = cand0.get("finishReason")
+                    parts = (cand0.get("content") or {}).get("parts") or []
+                    text_parts = [
+                        str(p["text"])
+                        for p in parts
+                        if isinstance(p, dict) and not p.get("thought") and p.get("text")
+                    ]
+                    raw_text = "".join(text_parts).strip()
+                    if not raw_text and parts and isinstance(parts[0], dict):
+                        raw_text = str(parts[0].get("text") or "").strip()
+
+                    if not raw_text:
+                        await self._record_failure(
+                            feature=feature,
+                            category="schema_validation",
+                            error_type="GeminiEmptyOutput",
+                            severity="WARNING",
+                            http_status=200,
+                            google_status=str(finish_reason) if finish_reason else None,
+                            google_message=f"slot={slot_state.slot} | Empty text part (finishReason={finish_reason})",
+                            duration_ms=dur_ms,
+                            retry_count=retries_used,
+                            event_id=event_id,
+                        )
+                        return None
+
+                    if raw_text.startswith("```"):
+                        raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.DOTALL).strip()
+
+                    try:
+                        parsed = json.loads(raw_text)
+                    except ValueError as exc:
+                        await self._record_failure(
+                            feature=feature,
+                            category="schema_validation",
+                            error_type="GeminiInvalidOutputJSON",
+                            severity="WARNING",
+                            http_status=200,
+                            google_status=str(finish_reason) if finish_reason else None,
+                            google_message=f"slot={slot_state.slot} | Output JSON parse error: {exc}",
+                            duration_ms=dur_ms,
+                            retry_count=retries_used,
+                            exc=exc,
+                            event_id=event_id,
+                        )
+                        return None
+
+                    if not isinstance(parsed, dict):
+                        await self._record_failure(
+                            feature=feature,
+                            category="schema_validation",
+                            error_type="GeminiNonObjectJSON",
+                            severity="WARNING",
+                            http_status=200,
+                            google_message=f"slot={slot_state.slot} | Returned JSON non-object",
+                            duration_ms=dur_ms,
+                            retry_count=retries_used,
+                            event_id=event_id,
+                        )
+                        return None
+
+                    if store_in_cache:
+                        if len(self._cache) >= self._max_cache_entries:
+                            expired_k = [k for k, (exp, _) in self._cache.items() if now >= exp]
+                            for k in expired_k:
+                                self._cache.pop(k, None)
+                            while len(self._cache) >= self._max_cache_entries:
+                                self._cache.pop(next(iter(self._cache)), None)
+                        self._cache[cache_key] = (now + self._cache_ttl, parsed)
+                    self.key_pool.record_success(slot_state.slot)
+                    self._rate_limit_streak = 0
+                    self._rate_limit_backoff_until = 0.0
+                    self.last_success_at = datetime.now(timezone.utc)
+                    return dict(parsed)
+
+                except httpx.TimeoutException as exc:
+                    last_err_category = "timeout_network"
+                    last_err_type = type(exc).__name__
+                    last_g_msg = f"slot={slot_state.slot} | Request timed out: {exc}"
+                    if attempt < self._max_retries:
+                        retries_used += 1
+                        await asyncio.sleep(0.5)
+                        continue
+                    self.key_pool.record_transient_failure(slot_state.slot, "timeout_network")
                     retries_used += 1
-                    await asyncio.sleep(0.5)
-                    continue
-                dur_ms = int((time.monotonic() - started) * 1000)
-                await self._record_failure(
-                    feature=feature,
-                    category="timeout_network",
-                    error_type=type(exc).__name__,
-                    severity="WARNING",
-                    google_message=f"Request timed out after {dur_ms}ms: {exc}",
-                    duration_ms=dur_ms,
-                    retry_count=retries_used,
-                    exc=exc,
-                    event_id=event_id,
-                )
-                return None
-            except httpx.HTTPError as exc:
-                dur_ms = int((time.monotonic() - started) * 1000)
-                await self._record_failure(
-                    feature=feature,
-                    category="timeout_network",
-                    error_type=type(exc).__name__,
-                    severity="WARNING",
-                    google_message=str(exc),
-                    duration_ms=dur_ms,
-                    retry_count=retries_used,
-                    exc=exc,
-                    event_id=event_id,
-                )
-                return None
-            except Exception as exc:  # noqa: BLE001
-                dur_ms = int((time.monotonic() - started) * 1000)
-                await self._record_failure(
-                    feature=feature,
-                    category="timeout_network",
-                    error_type=type(exc).__name__,
-                    severity="ERROR",
-                    google_message=str(exc),
-                    duration_ms=dur_ms,
-                    retry_count=retries_used,
-                    exc=exc,
-                    event_id=event_id,
-                )
-                return None
+                    break
+                except httpx.HTTPError as exc:
+                    last_err_category = "timeout_network"
+                    last_err_type = type(exc).__name__
+                    last_g_msg = f"slot={slot_state.slot} | {exc}"
+                    self.key_pool.record_transient_failure(slot_state.slot, "timeout_network")
+                    retries_used += 1
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    last_err_category = "timeout_network"
+                    last_err_type = type(exc).__name__
+                    last_err_sev = "ERROR"
+                    last_g_msg = f"slot={slot_state.slot} | {exc}"
+                    self.key_pool.record_transient_failure(slot_state.slot, "timeout_network")
+                    retries_used += 1
+                    break
+
+        dur_ms = int((time.monotonic() - started) * 1000)
+        all_dead = all(st.status == "dead" for st in self.key_pool._slots.values()) if self.key_pool._slots else False
+        await self._record_failure(
+            feature=feature,
+            category=last_err_category,
+            error_type=last_err_type,
+            severity="CRITICAL" if all_dead else last_err_sev,
+            http_status=last_http_status,
+            google_status=last_g_stat,
+            google_message=last_g_msg or "All Gemini key slots failed",
+            duration_ms=dur_ms,
+            retry_count=retries_used,
+            event_id=event_id,
+        )
         return None
+
+    async def generate_advisor_json(
+        self,
+        *,
+        feature: str = "advisor_answer",
+        system_instruction: str,
+        user_prompt: str,
+        max_output_tokens: int = 850,
+        bypass_cache: bool = True,
+    ) -> dict[str, Any] | None:
+        """Execute one concurrency-bounded Advisor Gemini JSON call using the shared 5-key pool."""
+        sem = self.get_advisor_concurrency_sem(4)
+        async with sem:
+            return await self._call_json(
+                feature,
+                system_instruction,
+                user_prompt,
+                max_output_tokens=max_output_tokens,
+                bypass_cache=bypass_cache,
+                store_in_cache=False,
+            )
 
     async def classify_ambiguous_announcement(
         self, title: str, body: str

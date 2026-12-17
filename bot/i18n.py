@@ -27,6 +27,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "btn_official_link": "📢 Official Page",
         "btn_how_to_join_guide": "📘 How to Join & Earn",
         "btn_reward_calculator": "🧮 Reward Calculator",
+        "btn_bme_advisor": "🤖 BME Advisor",
         "btn_alpha_volume_calc": "⚖️ Effective Volume Calculator",
         "alpha_calc_vol_prompt": (
             "⚖️ <b>Effective Volume Calculator</b> — {event_label}\n\n"
@@ -995,6 +996,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "btn_official_link": "📢 অফিসিয়াল পেজ",
         "btn_how_to_join_guide": "📘 কীভাবে অংশ নেবেন ও আয় করবেন",
         "btn_reward_calculator": "🧮 রিওয়ার্ড ক্যালকুলেটর",
+        "btn_bme_advisor": "🤖 BME Advisor",
         "btn_alpha_volume_calc": "⚖️ ইফেক্টিভ ভলিউম ক্যালকুলেটর",
         "alpha_calc_vol_prompt": (
             "⚖️ <b>ইফেক্টিভ ভলিউম ক্যালকুলেটর</b> — {event_label}\n\n"

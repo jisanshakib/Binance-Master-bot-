@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-BOT_VERSION = "2.1.7"
+BOT_VERSION = "2.2.0"
 WEBAPP_BUILD_DATE = "2026-12-17"
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_LEADERBOARD_PROBE_SECONDS = 300
@@ -82,6 +82,11 @@ class Settings(BaseModel):
     eth_rpc_url: str = Field(default="")
     bsc_rpc_url: str = Field(default="")
     gemini_api_key: str = Field(default="")
+    gemini_api_key_1: str = Field(default="")
+    gemini_api_key_2: str = Field(default="")
+    gemini_api_key_3: str = Field(default="")
+    gemini_api_key_4: str = Field(default="")
+    gemini_api_key_5: str = Field(default="")
     gemini_model: str = Field(default=DEFAULT_GEMINI_MODEL)
     coingecko_api_key: str = Field(default="")
     coingecko_api_key_1: str = Field(default="")
@@ -272,11 +277,38 @@ class Settings(BaseModel):
             slots[3] = k3
         return slots
 
+    def gemini_api_key_slots(self) -> dict[int, str]:
+        """Return configured Gemini Flash-Lite key slots {1..5} without exposing keys in logs.
+
+        Precedence per Section 9.2: GEMINI_API_KEY_1 overrides legacy GEMINI_API_KEY in slot 1;
+        if GEMINI_API_KEY_1 is unset, GEMINI_API_KEY acts as slot 1 so existing deploys stay unbroken.
+        Quota note (Section 9.3): Gemini limits apply per Google Cloud PROJECT, not per key string.
+        """
+        slots: dict[int, str] = {}
+        k1 = (self.gemini_api_key_1 or self.gemini_api_key or "").strip()
+        if k1:
+            slots[1] = k1
+        for idx, val in (
+            (2, self.gemini_api_key_2),
+            (3, self.gemini_api_key_3),
+            (4, self.gemini_api_key_4),
+            (5, self.gemini_api_key_5),
+        ):
+            cleaned = (val or "").strip()
+            if cleaned:
+                slots[idx] = cleaned
+        return slots
+
     def secrets_for_redaction(self) -> list[str]:
         """Return raw secret strings that must never appear in logs or exports."""
         items: list[str] = [self.bot_token, self.database_url]
         for secret_val in (
             self.gemini_api_key,
+            self.gemini_api_key_1,
+            self.gemini_api_key_2,
+            self.gemini_api_key_3,
+            self.gemini_api_key_4,
+            self.gemini_api_key_5,
             self.coingecko_api_key,
             self.coingecko_api_key_1,
             self.coingecko_api_key_2,
@@ -461,6 +493,11 @@ def load_settings(env_file: str | None = ".env") -> Settings:
         eth_rpc_url=os.getenv("ETH_RPC_URL", "").strip(),
         bsc_rpc_url=os.getenv("BSC_RPC_URL", "").strip(),
         gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
+        gemini_api_key_1=os.getenv("GEMINI_API_KEY_1", "").strip(),
+        gemini_api_key_2=os.getenv("GEMINI_API_KEY_2", "").strip(),
+        gemini_api_key_3=os.getenv("GEMINI_API_KEY_3", "").strip(),
+        gemini_api_key_4=os.getenv("GEMINI_API_KEY_4", "").strip(),
+        gemini_api_key_5=os.getenv("GEMINI_API_KEY_5", "").strip(),
         gemini_model=os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL,
         coingecko_api_key=os.getenv("COINGECKO_API_KEY", "").strip(),
         coingecko_api_key_1=os.getenv("COINGECKO_API_KEY_1", "").strip(),

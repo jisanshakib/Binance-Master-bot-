@@ -46,6 +46,7 @@ logger = logging.getLogger(__name__)
 
 # Public user screens that accept explicit numeric/text input (Calculators + Tools/Alerts)
 USER_TEXT_INPUT_SCREENS = frozenset({"spot_calc_input", "alpha_calc_vol"})
+ADVISOR_INPUT_SCREENS = frozenset({"advisor_home", "advisor_clarify", "advisor_confirm"})
 TAD_INPUT_SCREENS = frozenset(
     {
         "tad_search_input",
@@ -64,6 +65,7 @@ ADMIN_TEXT_INPUT_SCREENS = frozenset(
         "adm_after1000_input",
         "adm_evid_input",
         "adm_curated_add_input",
+        "adm_advisor_limit_input",
         "wiz_title_bn",
         "wiz_title_en",
         "wiz_start_at",
@@ -303,6 +305,10 @@ async def build_main_menu_layout(
     calc_lbl = t(lang, "btn_reward_calculator")
     rows.append([calc_lbl])
     bmap[calc_lbl] = {"action": "calc_home", "page": 0}
+
+    adv_lbl = t(lang, "btn_bme_advisor")
+    rows.append([adv_lbl])
+    bmap[adv_lbl] = {"action": "adv_home"}
 
     settings_lbl = t(lang, "btn_settings")
     rows.append([settings_lbl])
@@ -1047,6 +1053,15 @@ async def dispatch_text_message(
                         await browse_handlers.handle_spot_calculator_input(update, context, session)
                 return
 
+            # 2c. Explicit text input ONLY when user is inside BME Advisor screens
+            if session.get("screen") in ADVISOR_INPUT_SCREENS:
+                tm.feature = str(session.get("screen"))
+                from bot.handlers import advisor as advisor_handlers
+
+                with GLOBAL_PERF.measure_tap_span("resolve_ms"):
+                    await advisor_handlers.handle_advisor_text_input(update, context, session)
+                return
+
         # 3. No match -> free text or stale button from an old screen (NO typed search!)
         # Log at INFO level only — never flood error_logs with normal free-text messages
         tm.feature = "stale_or_unmapped"
@@ -1120,6 +1135,13 @@ async def _execute_mapped_action(
             await show_main_menu(update, context)
             return
         await admin_handlers.handle_admin_action(update, context, session, action_obj)
+        return
+
+    # BME Advisor actions (public when feature is free, premium/admin/owner otherwise)
+    if act.startswith("adv_"):
+        from bot.handlers import advisor as advisor_handlers
+
+        await advisor_handlers.handle_advisor_action(update, context, session, action_obj)
         return
 
     # Strict role separation: owner/admin NEVER enter public user menu/categories

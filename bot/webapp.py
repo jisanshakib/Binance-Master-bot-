@@ -9,6 +9,7 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -229,6 +230,9 @@ class WebAppRouter:
         subscription_service: SubscriptionService,
         payment_verifier: PaymentVerifyService,
         static_dir: Path | None = None,
+        advisor_engine: Any | None = None,
+        market_data: Any | None = None,
+        gemini: Any | None = None,
     ) -> None:
         self.db = db
         self.bot_token = bot_token
@@ -236,6 +240,9 @@ class WebAppRouter:
         self.subs = subscription_service
         self.verifier = payment_verifier
         self.static_dir = static_dir or STATIC_DIR
+        self.advisor_engine = advisor_engine
+        self.market_data = market_data
+        self.gemini = gemini
         self._html_cache: tuple[int, str, bytes, bytes, str] | None = None
         self._logo_cache: tuple[int, bytes, str] | None = None
         # Short-lived server cache for safe non-sensitive public APIs only: key -> (epoch, ts, raw_bytes, gz_bytes, etag)
@@ -246,6 +253,20 @@ class WebAppRouter:
     def invalidate_api_cache(self) -> None:
         """Immediately clear short-lived safe API caches (called on every toggle/settings/plan mutation)."""
         self._safe_api_cache.clear()
+
+    def _get_or_build_advisor_engine(self) -> Any:
+        if self.advisor_engine is not None:
+            return self.advisor_engine
+        from bot.services.advisor_engine import AdvisorEngine
+
+        self.advisor_engine = AdvisorEngine(
+            db=self.db,
+            gemini=self.gemini,
+            market_data=self.market_data,
+            subscription_service=self.subs,
+            owner_telegram_id=self.owner_telegram_id,
+        )
+        return self.advisor_engine
 
     def _get_cached_html(self) -> tuple[bytes, bytes, str] | None:
         """Load, version-bust asset URLs, gzip-compress, and ETag-tag index.html in RAM."""
@@ -644,6 +665,9 @@ class WebAppRouter:
                 return _json_response(400, "Bad Request", {"ok": False, "error": "invalid_json"})
 
         # Authenticate EVERY /api/me & /api/webapp/* endpoint via Telegram initData HMAC-SHA256
+        qs_map = dict(parse_qsl(query, keep_blank_values=True))
+        if not payload and qs_map.get("init_data"):
+            payload = {"init_data": qs_map.get("init_data")}
         raw_init_for_diag = headers.get("x-telegram-init-data") or str(
             payload.get("init_data") or payload.get("initData") or ""
         )
@@ -874,6 +898,104 @@ class WebAppRouter:
                 )
             except (ValueError, TypeError) as exc:
                 return _json_response(400, "Bad Request", {"ok": False, "error": str(exc)})
+
+        # BME Advisor WebApp endpoints (STRICTLY Premium-only on WebApp)
+        if clean_path == "/api/webapp/advisor/session" and m in ("GET", "POST"):
+            eng = self._get_or_build_advisor_engine()
+            is_prem = await eng.is_premium_user(uid, role)
+            if not is_prem:
+                return _json_response(403, "Forbidden", {"ok": False, "error": "premium_required"})
+            sess_id = str(payload.get("session_id") or qs_map.get("session_id") or "").strip() or None
+            bundle = await eng.get_session_bundle(uid, surface="webapp", session_id=sess_id)
+            return _json_response(200, "OK", {"ok": True, **bundle}, req_headers=headers)
+
+        if clean_path == "/api/webapp/advisor/message" and m == "POST":
+            eng = self._get_or_build_advisor_engine()
+            is_prem = await eng.is_premium_user(uid, role)
+            if not is_prem:
+                return _json_response(403, "Forbidden", {"ok": False, "error": "premium_required"})
+            sess_id = str(payload.get("session_id") or "").strip() or None
+            if payload.get("non_text"):
+                resp = await eng.handle_non_text_input(uid, surface="webapp")
+            else:
+                resp = await eng.process_message(
+                    user_id=uid,
+                    text=str(payload.get("text") or ""),
+                    surface="webapp",
+                    session_id=sess_id,
+                )
+            out = resp.to_webapp_dict()
+            if out.get("chart") and out["chart"].get("token_id"):
+                tid = str(out["chart"]["token_id"])
+                iv = str(out["chart"].get("interval") or "1h")
+                out["chart"]["chart_url"] = f"/api/webapp/advisor/chart?token_id={tid}&interval={iv}&download=0"
+                out["chart"]["download_url"] = f"/api/webapp/advisor/chart?token_id={tid}&interval={iv}&download=1"
+            return _json_response(200, "OK", out, req_headers=headers)
+
+        if clean_path == "/api/webapp/advisor/clarify" and m == "POST":
+            eng = self._get_or_build_advisor_engine()
+            if not await eng.is_premium_user(uid, role):
+                return _json_response(403, "Forbidden", {"ok": False, "error": "premium_required"})
+            resp = await eng.resolve_clarification(
+                user_id=uid,
+                token=str(payload.get("token") or ""),
+                choice_index=int(payload.get("choice_index") or 0),
+                surface="webapp",
+            )
+            out = resp.to_webapp_dict()
+            if out.get("chart") and out["chart"].get("token_id"):
+                tid = str(out["chart"]["token_id"])
+                iv = str(out["chart"].get("interval") or "1h")
+                out["chart"]["chart_url"] = f"/api/webapp/advisor/chart?token_id={tid}&interval={iv}&download=0"
+                out["chart"]["download_url"] = f"/api/webapp/advisor/chart?token_id={tid}&interval={iv}&download=1"
+            return _json_response(200, "OK", out, req_headers=headers)
+
+        if clean_path == "/api/webapp/advisor/confirm" and m == "POST":
+            eng = self._get_or_build_advisor_engine()
+            if not await eng.is_premium_user(uid, role):
+                return _json_response(403, "Forbidden", {"ok": False, "error": "premium_required"})
+            resp = await eng.resolve_confirmation(
+                user_id=uid,
+                token=str(payload.get("token") or ""),
+                confirmed=bool(payload.get("confirmed", False)),
+                surface="webapp",
+            )
+            return _json_response(200, "OK", resp.to_webapp_dict(), req_headers=headers)
+
+        if clean_path == "/api/webapp/advisor/close" and m == "POST":
+            eng = self._get_or_build_advisor_engine()
+            sess_id = str(payload.get("session_id") or "").strip() or None
+            deleted = await eng.close_session(uid, session_id=sess_id)
+            return _json_response(200, "OK", {"ok": True, "deleted": int(deleted)})
+
+        if clean_path == "/api/webapp/advisor/chart" and m in ("GET", "HEAD"):
+            eng = self._get_or_build_advisor_engine()
+            if not await eng.is_premium_user(uid, role):
+                return _json_response(403, "Forbidden", {"ok": False, "error": "premium_required"})
+            md = self.market_data or getattr(eng, "market_data", None)
+            if md is None:
+                return _json_response(503, "Service Unavailable", {"ok": False, "error": "market_data_unavailable"})
+            token_id = str(qs_map.get("token_id") or "").strip()
+            iv = str(qs_map.get("interval") or "1h").lower()
+            if iv not in ("15m", "1h", "4h", "1d"):
+                iv = "1h"
+            tk, _, _ = await md.get_token_by_id(token_id)
+            if tk is None and token_id:
+                sr = await md.search_tokens_unified(token_id, feature="tools_chart", limit=1)
+                tk = sr.matches[0] if sr.matches else None
+            if tk is None:
+                return _json_response(404, "Not Found", {"ok": False, "error": "token_not_found"})
+            png_bytes, _, _, _ = await md.get_chart_png(tk, iv)
+            if not png_bytes:
+                return _json_response(404, "Not Found", {"ok": False, "error": "chart_unavailable"})
+            sym = re.sub(r"[^a-zA-Z0-9_-]", "", str(tk.get("symbol") or "token")).lower()
+            disp = "attachment" if str(qs_map.get("download") or "") == "1" else "inline"
+            hdrs = {
+                "Cache-Control": "no-store",
+                "Content-Disposition": f'{disp}; filename="bme-chart-{sym}-{iv}.png"',
+                "X-Content-Type-Options": "nosniff",
+            }
+            return (200, "OK", "image/png", b"" if m == "HEAD" else bytes(png_bytes), hdrs)
 
         # 3. Admin & Owner endpoints (STRICT server-side role verification)
         if clean_path.startswith("/api/webapp/admin"):
@@ -1436,5 +1558,83 @@ class WebAppRouter:
                     return _json_response(403, "Forbidden", {"ok": False, "error": str(exc)})
                 except ValueError as exc:
                     return _json_response(400, "Bad Request", {"ok": False, "error": str(exc)})
+
+            if clean_path == "/api/webapp/admin/advisor" and m == "GET":
+                from bot.services.advisor_engine import dhaka_today
+
+                eng = self._get_or_build_advisor_engine()
+                cfg = await self.db.get_advisor_settings()
+                stats = await self.db.get_advisor_stats_for_date(dhaka_today())
+                pins = await self.db.get_advisor_recommended_pins()
+                gem = self.gemini or getattr(eng, "gemini", None)
+                gem_sum = gem.status_summary() if gem is not None and hasattr(gem, "status_summary") else {}
+                return _json_response(
+                    200,
+                    "OK",
+                    {
+                        "ok": True,
+                        "settings": {
+                            "advisor_enabled": bool(cfg.get("advisor_enabled", True)),
+                            "daily_brief_hour_dhaka": int(cfg.get("daily_brief_hour_dhaka", 9)),
+                            "free_daily_limit": int(cfg.get("free_daily_limit", 3)),
+                            "premium_daily_limit": int(cfg.get("premium_daily_limit", 50)),
+                        },
+                        "stats": stats,
+                        "pins": pins,
+                        "gemini": gem_sum,
+                    },
+                    req_headers=headers,
+                )
+
+            if clean_path == "/api/webapp/admin/advisor/settings" and m == "POST":
+                try:
+                    cur = await self.db.get_advisor_settings()
+                    kw: dict[str, Any] = {"updated_by": uid}
+                    if "advisor_enabled" in payload:
+                        kw["advisor_enabled"] = bool(payload["advisor_enabled"])
+                    if "free_daily_limit" in payload:
+                        v_f = int(payload["free_daily_limit"])
+                        if v_f < 0 or v_f > 1000:
+                            return _json_response(400, "Bad Request", {"ok": False, "error": "limit_out_of_range"})
+                        kw["free_daily_limit"] = v_f
+                    if "premium_daily_limit" in payload:
+                        v_p = int(payload["premium_daily_limit"])
+                        if v_p < 0 or v_p > 1000:
+                            return _json_response(400, "Bad Request", {"ok": False, "error": "limit_out_of_range"})
+                        kw["premium_daily_limit"] = v_p
+                    updated = await self.db.update_advisor_settings(**kw)
+                    await self.db.log_audit(uid, "webapp_advisor_settings", None, {"before": cur, "after": updated})
+                    await self.db.log_advisor_action(
+                        uid,
+                        role,
+                        "webapp_advisor_settings",
+                        parameters=kw,
+                        before_value=json.dumps(cur, default=str)[:400],
+                        after_value=json.dumps(updated, default=str)[:400],
+                        surface="webapp",
+                    )
+                    self.invalidate_api_cache()
+                    return _json_response(200, "OK", {"ok": True, "settings": updated}, req_headers=headers)
+                except (ValueError, TypeError) as exc:
+                    return _json_response(400, "Bad Request", {"ok": False, "error": str(exc)})
+
+            if clean_path == "/api/webapp/admin/advisor/trending" and m == "POST":
+                from bot.db import _UNSET
+
+                act = str(payload.get("action") or "").strip().lower()
+                qt = str(payload.get("question_type") or "").strip()
+                if act == "reset":
+                    await self.db.reset_advisor_trending_counts(also_clear_pins=bool(payload.get("clear_pins", False)))
+                elif qt and act in ("pin", "unpin", "hide", "unhide"):
+                    await self.db.set_advisor_recommended_pin(
+                        qt,
+                        pinned=(True if act == "pin" else (False if act == "unpin" else _UNSET)),
+                        hidden=(True if act == "hide" else (False if act == "unhide" else _UNSET)),
+                        updated_by=uid,
+                    )
+                else:
+                    return _json_response(400, "Bad Request", {"ok": False, "error": "invalid_trending_action"})
+                await self.db.log_audit(uid, "webapp_advisor_trending", None, {"action": act, "question_type": qt})
+                return _json_response(200, "OK", {"ok": True, "pins": await self.db.get_advisor_recommended_pins()})
 
         return _json_response(404, "Not Found", {"ok": False, "error": "not_found"})

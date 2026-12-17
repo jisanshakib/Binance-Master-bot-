@@ -48,6 +48,7 @@ from bot.config import (
 from bot.db import Database
 from bot.formatting import format_utc_dhaka
 from bot.handlers.admin import register_admin_handlers
+from bot.handlers.advisor import register_advisor_handlers
 from bot.handlers.browse import register_browse_handlers
 from bot.handlers.settings import register_settings_handlers
 from bot.handlers.start import register_fallback_handler, register_start_handlers
@@ -64,6 +65,7 @@ from bot.perf import (
     reset_job_counters,
 )
 from bot.security import RateLimiter
+from bot.services.advisor_engine import AdvisorEngine
 from bot.services.error_log import ErrorLogService
 from bot.services.events import EventService
 from bot.services.explanation import EventExplanationService
@@ -591,6 +593,7 @@ def build_application(
             )
         gemini = GeminiAdvisor(
             api_key=settings.gemini_api_key,
+            api_keys=settings.gemini_api_key_slots(),
             model=settings.gemini_model,
             redactor=error_log.redactor,
             db=db,
@@ -713,6 +716,23 @@ def build_application(
             subscription_service=subscription_service,
             cache=cache,
         )
+        advisor_engine = AdvisorEngine(
+            db=db,
+            gemini=gemini,
+            market_data=market_data,
+            price_service=price_service,
+            subscription_service=subscription_service,
+            event_service=event_service,
+            notifier=notifier,
+            cache=cache,
+            error_log=error_log,
+            owner_telegram_id=settings.owner_telegram_id,
+        )
+        health_state.set_advisor(advisor_engine)
+        if health_server.webapp_router is not None:
+            health_server.webapp_router.advisor_engine = advisor_engine
+            health_server.webapp_router.market_data = market_data
+            health_server.webapp_router.gemini = gemini
 
         app.bot_data["settings"] = settings
         app.bot_data["db"] = db
@@ -723,6 +743,7 @@ def build_application(
         app.bot_data["price_service"] = price_service
         app.bot_data["market_data"] = market_data
         app.bot_data["alerts_engine"] = alerts_engine
+        app.bot_data["advisor_engine"] = advisor_engine
         app.bot_data["explanation_service"] = explanation_service
         app.bot_data["translation_service"] = translation_service
         app.bot_data["notifier"] = notifier
@@ -1206,6 +1227,65 @@ def build_application(
             max_instances=1,
             coalesce=True,
         )
+        async def _run_advisor_watch_and_claim_cycle(eng: AdvisorEngine) -> dict[str, int]:
+            w = await eng.process_watch_triggers()
+            c = await eng.process_claim_reminders()
+            return {"sent": int(w.get("sent", 0)) + int(c.get("sent", 0))}
+
+        scheduler.add_job(
+            _run_perf_job(
+                "advisor_watches_and_reminders",
+                "Advisor Watch & Claim Reminders",
+                lambda: _run_advisor_watch_and_claim_cycle(advisor_engine),
+                priority=PRIORITY_P3,
+                lane="backfills",
+                budget_seconds=25.0,
+            ),
+            "interval",
+            seconds=900,
+            next_run_time=boot_dt + timedelta(seconds=180),
+            jitter=25,
+            id="advisor_watches_and_reminders",
+            name="Advisor Watch & Claim Reminders",
+            max_instances=1,
+            coalesce=True,
+        )
+        scheduler.add_job(
+            _run_perf_job(
+                "advisor_daily_briefs",
+                "Advisor Daily Briefs",
+                advisor_engine.process_daily_briefs,
+                priority=PRIORITY_P4,
+                lane="backfills",
+                budget_seconds=30.0,
+            ),
+            "interval",
+            seconds=900,
+            next_run_time=boot_dt + timedelta(seconds=210),
+            jitter=25,
+            id="advisor_daily_briefs",
+            name="Advisor Daily Briefs",
+            max_instances=1,
+            coalesce=True,
+        )
+        scheduler.add_job(
+            _run_perf_job(
+                "advisor_session_prune",
+                "Advisor Expired Session Prune",
+                lambda: db.prune_expired_advisor_data(),
+                priority=PRIORITY_P4,
+                lane="backfills",
+                budget_seconds=15.0,
+            ),
+            "interval",
+            seconds=1800,
+            next_run_time=boot_dt + timedelta(seconds=240),
+            jitter=30,
+            id="advisor_session_prune",
+            name="Advisor Expired Session Prune",
+            max_instances=1,
+            coalesce=True,
+        )
         scheduler.start()
         leaderboard_scheduler.start()
         GLOBAL_LAG_WATCHDOG.start()
@@ -1446,6 +1526,7 @@ def build_application(
     register_browse_handlers(app)
     register_settings_handlers(app)
     register_admin_handlers(app)
+    register_advisor_handlers(app)
     register_fallback_handler(app)
     app.add_error_handler(handle_global_error)
     return app

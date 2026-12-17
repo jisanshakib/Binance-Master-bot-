@@ -678,6 +678,12 @@ class EventService:
     ) -> None:
         if self.cache is not None:
             self.cache.invalidate_event(str(event_id), subcategory_id)
+        try:
+            from bot.services.advisor_analytics import invalidate_advisor_snapshot_cache
+
+            invalidate_advisor_snapshot_cache()
+        except Exception:  # noqa: BLE001
+            pass
 
     def _prepare_bn_detail(self, candidate: EventCandidate) -> tuple[dict[str, Any], bool]:
         """Never machine-translate facts (§12): if BN missing, copy EN & mark translation_pending.
