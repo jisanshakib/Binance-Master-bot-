@@ -9,8 +9,10 @@ Absolute division of labor (Section 10):
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+import logging
 import re
 import time
 from dataclasses import dataclass, field
@@ -45,6 +47,33 @@ from bot.services.market_data import (
     resolve_token_listing_states,
 )
 from bot.services.prices import is_stablecoin_token
+
+logger = logging.getLogger(__name__)
+
+
+def _safe_dict(val: Any) -> dict[str, Any]:
+    if isinstance(val, dict):
+        return dict(val)
+    if isinstance(val, str):
+        try:
+            parsed = json.loads(val)
+            return dict(parsed) if isinstance(parsed, dict) else {}
+        except ValueError:
+            return {}
+    return {}
+
+
+def _safe_list(val: Any) -> list[Any]:
+    if isinstance(val, list):
+        return list(val)
+    if isinstance(val, str):
+        try:
+            parsed = json.loads(val)
+            return list(parsed) if isinstance(parsed, list) else []
+        except ValueError:
+            return []
+    return []
+
 
 # ---------------------------------------------------------------------------
 # Single-source tunable weights, risk thresholds & cost assumptions (Section 10.5 / 11.4 / 12.2)
@@ -494,163 +523,205 @@ async def build_advisor_snapshot(
     by_id: dict[str, AdvisorEventFact] = {}
     reg_snap = getattr(market_data, "_registry_snapshot", None) if market_data is not None else None
 
-    for ev, den, dbn in visible_events:
-        ev_id = str(ev["id"])
-        et = str(ev.get("event_type") or "spot_tournament")
-        extra = dict(den.get("extra_json") or {})
-        start_dt = _safe_utc(ev.get("start_at"))
-        end_dt = _safe_utc(ev.get("end_at"))
-        hl = max(0.0, (end_dt - now_dt).total_seconds() / 3600.0) if isinstance(end_dt, datetime) else None
-        prize_tok = str(ev.get("prize_token") or extra.get("token") or "").strip().upper()
-        prize_amt = _to_dec(ev.get("prize_pool_amount"))
+    # Parallel bounded token price resolution (2.5s budget so slow upstream never stalls Advisor taps)
+    unique_tokens: list[str] = []
+    for ev_raw, den_raw, _dbn_raw in visible_events:
+        den_obj = _safe_dict(den_raw)
+        ex_obj = _safe_dict(den_obj.get("extra_json"))
+        pt = str(ev_raw.get("prize_token") or ex_obj.get("token") or "").strip().upper()
+        if pt and pt not in unique_tokens:
+            unique_tokens.append(pt)
 
-        tok_usd, tok_unavail = await _lookup_token_usd_price(prize_tok, market_data, price_service) if prize_tok else (None, True)
-        pool_usd = (prize_amt * tok_usd) if (prize_amt is not None and tok_usd is not None) else None
-
-        # Spot leaderboard & calculator extraction
-        lb_snaps: list[dict[str, Any]] = []
-        if hasattr(db, "list_leaderboard_snapshots"):
+    token_prices: dict[str, tuple[Decimal | None, bool]] = {}
+    if unique_tokens:
+        async def _bounded_lookup(sym: str) -> tuple[str, tuple[Decimal | None, bool]]:
             try:
-                lb_snaps = await db.list_leaderboard_snapshots(ev_id, limit=5)
+                res = await asyncio.wait_for(_lookup_token_usd_price(sym, market_data, price_service), timeout=2.5)
+                return sym, res
             except Exception:  # noqa: BLE001
-                lb_snaps = []
-        latest_lb = lb_snaps[0] if lb_snaps else (await db.get_latest_leaderboard(ev_id) if hasattr(db, "get_latest_leaderboard") else None)
+                return sym, (None, True)
 
-        per_1k_tok: Decimal | None = None
-        per_1k_usd: Decimal | None = None
-        per_person_tok: Decimal | None = None
-        per_person_usd: Decimal | None = None
-        cap_tok: Decimal | None = None
-        cap_usd: Decimal | None = None
-        ranked_lb: int | None = None
-        verified_el: int | None = None
-        min_entry = parse_min_volume_usd(den) if et == "spot_tournament" else _to_dec(extra.get("min_deposit"))
+        resolved_pairs = await asyncio.gather(*(_bounded_lookup(t) for t in unique_tokens))
+        for sym, pair in resolved_pairs:
+            token_prices[sym] = pair
 
-        if et == "spot_tournament":
-            spot_ctx, _ = extract_spot_calculator_context(ev, den, latest_lb)
-            if spot_ctx is not None:
-                per_1k_tok = spot_ctx.rate_per_1000
-                cap_tok = spot_ctx.cap_per_user
-                min_entry = spot_ctx.min_volume_usd
-                ranked_lb = 1000 + int(spot_ctx.after_1000_count or 0)
-            elif latest_lb and latest_lb.get("total_participants"):
-                ranked_lb = int(latest_lb["total_participants"])
-            if per_1k_tok is None:
-                after_stats = get_cached_after_1000_stats(latest_lb, den, ev)
-                if after_stats and after_stats.get("reward_per_1000"):
-                    per_1k_tok = _to_dec(after_stats["reward_per_1000"])
-            if cap_tok is None:
-                _, _, cap_tok = extract_proportional_tier(den, ev)
-            if per_1k_tok is not None and tok_usd is not None:
-                per_1k_usd = per_1k_tok * tok_usd
-            if cap_tok is not None and tok_usd is not None:
-                cap_usd = cap_tok * tok_usd
-        else:
-            per_win = _to_dec(extra.get("per_winner_amount") or extra.get("allocation_per_claim"))
-            if per_win is not None:
-                per_person_tok = per_win
-                if tok_usd is not None:
-                    per_person_usd = per_person_tok * tok_usd
-                cap_tok = per_win
-                cap_usd = per_person_usd
-            if latest_lb and latest_lb.get("total_participants"):
-                ranked_lb = int(latest_lb["total_participants"])
-            if extra.get("verified_eligible_count") is not None:
+    for ev, den_raw, dbn_raw in visible_events:
+        try:
+            den = _safe_dict(den_raw)
+            dbn = _safe_dict(dbn_raw)
+            if isinstance(den.get("extra_json"), str):
+                den["extra_json"] = _safe_dict(den.get("extra_json"))
+            if isinstance(den.get("rank_table_json"), str):
+                den["rank_table_json"] = _safe_list(den.get("rank_table_json"))
+            if isinstance(dbn.get("extra_json"), str):
+                dbn["extra_json"] = _safe_dict(dbn.get("extra_json"))
+            if isinstance(dbn.get("rank_table_json"), str):
+                dbn["rank_table_json"] = _safe_list(dbn.get("rank_table_json"))
+            ev_id = str(ev["id"])
+            et = str(ev.get("event_type") or "spot_tournament")
+            extra = _safe_dict(den.get("extra_json"))
+            start_dt = _safe_utc(ev.get("start_at"))
+            end_dt = _safe_utc(ev.get("end_at"))
+            hl = max(0.0, (end_dt - now_dt).total_seconds() / 3600.0) if isinstance(end_dt, datetime) else None
+            prize_tok = str(ev.get("prize_token") or extra.get("token") or "").strip().upper()
+            prize_amt = _to_dec(ev.get("prize_pool_amount"))
+
+            tok_usd, tok_unavail = token_prices.get(prize_tok, (None, True)) if prize_tok else (None, True)
+            pool_usd = (prize_amt * tok_usd) if (prize_amt is not None and tok_usd is not None) else None
+
+            # Spot leaderboard & calculator extraction
+            lb_snaps: list[dict[str, Any]] = []
+            if hasattr(db, "list_leaderboard_snapshots"):
                 try:
-                    verified_el = int(extra["verified_eligible_count"])
-                except (TypeError, ValueError):
-                    verified_el = None
+                    lb_snaps = await db.list_leaderboard_snapshots(ev_id, limit=5)
+                except Exception:  # noqa: BLE001
+                    lb_snaps = []
+            latest_lb = lb_snaps[0] if lb_snaps else (await db.get_latest_leaderboard(ev_id) if hasattr(db, "get_latest_leaderboard") else None)
+            if isinstance(latest_lb, dict) and isinstance(latest_lb.get("top_10_json"), str):
+                latest_lb = {**latest_lb, "top_10_json": _safe_list(latest_lb.get("top_10_json"))}
 
-        # Listing status for prize token (mark + full text always)
-        tk_entry = reg_snap.lookup(prize_tok) if (reg_snap is not None and prize_tok) else None
-        a_state, s_state = resolve_token_listing_states(tk_entry, snapshot=reg_snap)
-        list_en = format_listing_lines(a_state, s_state, "en") if prize_tok else []
-        list_bn = format_listing_lines(a_state, s_state, "bn") if prize_tok else []
+            per_1k_tok: Decimal | None = None
+            per_1k_usd: Decimal | None = None
+            per_person_tok: Decimal | None = None
+            per_person_usd: Decimal | None = None
+            cap_tok: Decimal | None = None
+            cap_usd: Decimal | None = None
+            ranked_lb: int | None = None
+            verified_el: int | None = None
+            min_entry = parse_min_volume_usd(den) if et == "spot_tournament" else _to_dec(extra.get("min_deposit"))
 
-        mult_dec, mult_note = _active_alpha_multiplier(extra, start_dt, now_dt) if et == "alpha_trading" else (None, "")
-        ap_req = None
-        ap_cost = None
-        if extra.get("threshold") is not None or extra.get("alpha_threshold") is not None:
-            m_ap = _NUM_RE.search(str(extra.get("threshold") or extra.get("alpha_threshold")))
-            if m_ap:
-                ap_req = int(float(m_ap.group(1).replace(",", "")))
-        if extra.get("cost_points") is not None:
-            m_c = _NUM_RE.search(str(extra.get("cost_points")))
-            if m_c:
-                ap_cost = int(float(m_c.group(1).replace(",", "")))
-
-        claim_dl = _safe_utc(extra.get("claim_deadline_utc") or extra.get("claim_deadline"))
-        raw_pairs = extra.get("pairs") or []
-        pairs = [str(p).strip() for p in raw_pairs if str(p).strip()] if isinstance(raw_pairs, list) else []
-
-        is_eq = bool(
-            extra.get("is_equal_share")
-            or extra.get("equal_share_scope") in ("all", "partial")
-            or et in ("alpha_trading", "alpha_points")
-        )
-        sec_en, sec_bn = _SECTOR_LABELS.get(et, ("Binance Event", "Binance Event"))
-        if end_dt:
-            secs = int((end_dt - now_dt).total_seconds())
-            if secs <= 0:
-                t_left_en, t_left_bn = "Ended", "শেষ হয়েছে"
+            if et == "spot_tournament":
+                spot_ctx, _ = extract_spot_calculator_context(ev, den, latest_lb)
+                if spot_ctx is not None:
+                    per_1k_tok = spot_ctx.rate_per_1000
+                    cap_tok = spot_ctx.cap_per_user
+                    min_entry = spot_ctx.min_volume_usd
+                    ranked_lb = 1000 + int(spot_ctx.after_1000_count or 0)
+                elif latest_lb and latest_lb.get("total_participants"):
+                    ranked_lb = int(latest_lb["total_participants"])
+                if per_1k_tok is None:
+                    after_stats = get_cached_after_1000_stats(latest_lb, den, ev)
+                    if after_stats and after_stats.get("reward_per_1000"):
+                        per_1k_tok = _to_dec(after_stats["reward_per_1000"])
+                if cap_tok is None:
+                    _, _, cap_tok = extract_proportional_tier(den, ev)
+                if per_1k_tok is not None and tok_usd is not None:
+                    per_1k_usd = per_1k_tok * tok_usd
+                if cap_tok is not None and tok_usd is not None:
+                    cap_usd = cap_tok * tok_usd
             else:
-                t_left_en = format_countdown_duration(secs, "en")
-                t_left_bn = format_countdown_duration(secs, "bn")
-        else:
-            t_left_en, t_left_bn = "Not published", "প্রকাশ করা হয়নি"
+                per_win = _to_dec(extra.get("per_winner_amount") or extra.get("allocation_per_claim"))
+                if per_win is not None:
+                    per_person_tok = per_win
+                    if tok_usd is not None:
+                        per_person_usd = per_person_tok * tok_usd
+                    cap_tok = per_win
+                    cap_usd = per_person_usd
+                if latest_lb and latest_lb.get("total_participants"):
+                    ranked_lb = int(latest_lb["total_participants"])
+                if extra.get("verified_eligible_count") is not None:
+                    try:
+                        verified_el = int(extra["verified_eligible_count"])
+                    except (TypeError, ValueError):
+                        verified_el = None
 
-        fact = AdvisorEventFact(
-            event_id=ev_id,
-            source=str(ev.get("source") or ""),
-            source_event_id=str(ev.get("source_event_id") or ""),
-            event_type=et,
-            sector_label_en=sec_en,
-            sector_label_bn=sec_bn,
-            status=str(ev.get("status") or "running"),
-            title_en=str(den.get("title") or ev.get("source_event_id") or "Event"),
-            title_bn=str(dbn.get("title") or den.get("title") or "Event"),
-            short_title_en=str(den.get("short_title") or den.get("title") or "Event"),
-            short_title_bn=str(dbn.get("short_title") or den.get("short_title") or den.get("title") or "Event"),
-            start_at=start_dt,
-            end_at=end_dt,
-            hours_left=hl,
-            time_left_en=t_left_en,
-            time_left_bn=t_left_bn,
-            prize_pool_text=str(ev.get("prize_pool_text") or ""),
-            prize_pool_amount=prize_amt,
-            prize_token=prize_tok,
-            prize_pool_usd=pool_usd,
-            token_price_usd=tok_usd,
-            token_price_unavailable=tok_unavail,
-            listing_lines_en=list_en,
-            listing_lines_bn=list_bn,
-            per_1000_token=per_1k_tok,
-            per_1000_usdt=per_1k_usd,
-            per_person_token=per_person_tok,
-            per_person_usdt=per_person_usd,
-            cap_token=cap_tok,
-            cap_usdt=cap_usd,
-            min_entry_usd=min_entry,
-            alpha_points_required=ap_req,
-            alpha_points_cost=ap_cost,
-            ranked_count_lower_bound=ranked_lb,
-            verified_eligible_count=verified_el,
-            is_equal_share=is_eq,
-            multiplier_active=mult_dec,
-            multiplier_note=mult_note,
-            claim_deadline=claim_dl,
-            pairs=pairs,
-            official_url=str(ev.get("official_url") or ""),
-            data_captured_at=_safe_utc(ev.get("updated_at") or ev.get("created_at")),
-            raw_event=ev,
-            detail_en=den,
-            detail_bn=dbn,
-            lb_snapshots=lb_snaps,
-        )
-        fact.risk_en, fact.risk_bn, fact.risk_reason_en, fact.risk_reason_bn = score_event_risk(fact, now_dt)
-        fact.profitability_score, fact.why_en, fact.why_bn = _compute_profitability_and_why(fact)
-        facts.append(fact)
-        by_id[ev_id] = fact
+            # Listing status for prize token (mark + full text always)
+            tk_entry = reg_snap.lookup(prize_tok) if (reg_snap is not None and prize_tok) else None
+            a_state, s_state = resolve_token_listing_states(tk_entry, snapshot=reg_snap)
+            list_en = format_listing_lines(a_state, s_state, "en") if prize_tok else []
+            list_bn = format_listing_lines(a_state, s_state, "bn") if prize_tok else []
+
+            mult_dec, mult_note = _active_alpha_multiplier(extra, start_dt, now_dt) if et == "alpha_trading" else (None, "")
+            ap_req = None
+            ap_cost = None
+            if extra.get("threshold") is not None or extra.get("alpha_threshold") is not None:
+                m_ap = _NUM_RE.search(str(extra.get("threshold") or extra.get("alpha_threshold")))
+                if m_ap:
+                    ap_req = int(float(m_ap.group(1).replace(",", "")))
+            if extra.get("cost_points") is not None:
+                m_c = _NUM_RE.search(str(extra.get("cost_points")))
+                if m_c:
+                    ap_cost = int(float(m_c.group(1).replace(",", "")))
+
+            claim_dl = _safe_utc(extra.get("claim_deadline_utc") or extra.get("claim_deadline"))
+            raw_pairs = extra.get("pairs") or []
+            pairs = [str(p).strip() for p in raw_pairs if str(p).strip()] if isinstance(raw_pairs, list) else []
+
+            is_eq = bool(
+                extra.get("is_equal_share")
+                or extra.get("equal_share_scope") in ("all", "partial")
+                or et in ("alpha_trading", "alpha_points")
+            )
+            sec_en, sec_bn = _SECTOR_LABELS.get(et, ("Binance Event", "Binance Event"))
+            if end_dt:
+                secs = int((end_dt - now_dt).total_seconds())
+                if secs <= 0:
+                    t_left_en, t_left_bn = "Ended", "শেষ হয়েছে"
+                else:
+                    t_left_en = format_countdown_duration(secs, "en")
+                    t_left_bn = format_countdown_duration(secs, "bn")
+            else:
+                t_left_en, t_left_bn = "Not published", "প্রকাশ করা হয়নি"
+
+            fact = AdvisorEventFact(
+                event_id=ev_id,
+                source=str(ev.get("source") or ""),
+                source_event_id=str(ev.get("source_event_id") or ""),
+                event_type=et,
+                sector_label_en=sec_en,
+                sector_label_bn=sec_bn,
+                status=str(ev.get("status") or "running"),
+                title_en=str(den.get("title") or ev.get("source_event_id") or "Event"),
+                title_bn=str(dbn.get("title") or den.get("title") or "Event"),
+                short_title_en=str(den.get("short_title") or den.get("title") or "Event"),
+                short_title_bn=str(dbn.get("short_title") or den.get("short_title") or den.get("title") or "Event"),
+                start_at=start_dt,
+                end_at=end_dt,
+                hours_left=hl,
+                time_left_en=t_left_en,
+                time_left_bn=t_left_bn,
+                prize_pool_text=str(ev.get("prize_pool_text") or ""),
+                prize_pool_amount=prize_amt,
+                prize_token=prize_tok,
+                prize_pool_usd=pool_usd,
+                token_price_usd=tok_usd,
+                token_price_unavailable=tok_unavail,
+                listing_lines_en=list_en,
+                listing_lines_bn=list_bn,
+                per_1000_token=per_1k_tok,
+                per_1000_usdt=per_1k_usd,
+                per_person_token=per_person_tok,
+                per_person_usdt=per_person_usd,
+                cap_token=cap_tok,
+                cap_usdt=cap_usd,
+                min_entry_usd=min_entry,
+                alpha_points_required=ap_req,
+                alpha_points_cost=ap_cost,
+                ranked_count_lower_bound=ranked_lb,
+                verified_eligible_count=verified_el,
+                is_equal_share=is_eq,
+                multiplier_active=mult_dec,
+                multiplier_note=mult_note,
+                claim_deadline=claim_dl,
+                pairs=pairs,
+                official_url=str(ev.get("official_url") or ""),
+                data_captured_at=_safe_utc(ev.get("updated_at") or ev.get("created_at")),
+                raw_event=ev,
+                detail_en=den,
+                detail_bn=dbn,
+                lb_snapshots=lb_snaps,
+            )
+            fact.risk_en, fact.risk_bn, fact.risk_reason_en, fact.risk_reason_bn = score_event_risk(fact, now_dt)
+            fact.profitability_score, fact.why_en, fact.why_bn = _compute_profitability_and_why(fact)
+            facts.append(fact)
+            by_id[ev_id] = fact
+        except Exception as row_exc:  # noqa: BLE001
+            logger.warning(
+                "Skipped malformed event row in Advisor snapshot (event_id=%s): %s: %s",
+                ev.get("id") if isinstance(ev, dict) else "?",
+                type(row_exc).__name__,
+                row_exc,
+            )
 
     facts.sort(key=lambda f: (-f.profitability_score, f.hours_left if f.hours_left is not None else 99999.0))
     snap = AdvisorSnapshot(

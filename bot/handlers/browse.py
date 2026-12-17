@@ -111,10 +111,17 @@ async def show_category(
         uid = int(update.effective_user.id)
         role = await resolve_user_role(context, uid, update=update)
         if role not in ("owner", "admin"):
-            for sub in subcats:
-                sub_feat = SUBCATEGORY_KEY_TO_FEATURE.get(str(sub.get("key") or ""), str(cat.get("key") or ""))
-                if not await sub_svc.has_feature_access(uid, sub_feat, role=role):
-                    locked_sub_ids.add(int(sub["id"]))
+            from bot.services.subscription import is_feature_free_in_flags
+
+            cfg = await sub_svc.get_settings() if hasattr(sub_svc, "get_settings") else {}
+            if not cfg.get("free_for_everyone"):
+                is_prem = await sub_svc.is_user_premium(uid)
+                if not is_prem:
+                    flags = await sub_svc.get_feature_flags()
+                    for sub in subcats:
+                        sub_feat = SUBCATEGORY_KEY_TO_FEATURE.get(str(sub.get("key") or ""), str(cat.get("key") or ""))
+                        if not is_feature_free_in_flags(flags, sub_feat):
+                            locked_sub_ids.add(int(sub["id"]))
 
     cat_name = cat["name_bn"] if lang == "bn" else cat["name_en"]
 
@@ -187,7 +194,21 @@ async def show_subcategory(
 
         GLOBAL_PERF.record_surface_cache("event_list", hit=False)
         GLOBAL_PERF.record_cache("cold_miss", namespace="event_list")
-        sub = await db.get_subcategory(subcat_id)
+        sub: dict[str, Any] | None = None
+        if not is_refresh:
+            cats_cached = await get_cached_categories(context)
+            for c_item in cats_cached:
+                c_subs = await _get_cached_subcategories(context, int(c_item["id"]))
+                match_sc = next((s for s in c_subs if int(s["id"]) == int(subcat_id)), None)
+                if match_sc is not None:
+                    sub = {
+                        **match_sc,
+                        "category_id": int(c_item["id"]),
+                        "category_is_visible": bool(c_item.get("is_visible", True)),
+                    }
+                    break
+        if sub is None:
+            sub = await db.get_subcategory(subcat_id)
         if not sub:
             await show_main_menu(update, context, lang=lang)
             return

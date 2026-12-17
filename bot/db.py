@@ -113,6 +113,20 @@ REQUIRED_TABLES: tuple[str, ...] = (
     "user_sessions",
 )
 
+ADVISOR_TABLES: tuple[str, ...] = (
+    "advisor_profiles",
+    "advisor_daily_usage",
+    "advisor_context",
+    "advisor_session_messages",
+    "advisor_pending_actions",
+    "advisor_watches",
+    "advisor_my_events",
+    "advisor_action_log",
+    "advisor_settings",
+    "advisor_trending_counts",
+    "advisor_recommended_pins",
+)
+
 REQUIRED_COLUMNS_BY_TABLE: dict[str, tuple[str, ...]] = {
     "users": (
         "id", "username", "language", "notifications_on",
@@ -707,6 +721,19 @@ class Database:
                         logger.warning(warn_msg)
             except Exception as check_exc:  # noqa: BLE001
                 logger.debug("Optional constraint verification skipped: %s", check_exc)
+
+            try:
+                adv_cur = await conn.execute(
+                    "SELECT t, to_regclass('public.' || t) AS reg FROM unnest(%s::text[]) AS t",
+                    (list(ADVISOR_TABLES),),
+                )
+                adv_rows = await adv_cur.fetchall()
+                adv_map = {str(r["t"]): r.get("reg") for r in adv_rows}
+                for tbl in ADVISOR_TABLES:
+                    if adv_map.get(tbl) is None:
+                        self._record_missing_table(tbl)
+            except Exception as adv_chk_exc:  # noqa: BLE001
+                logger.debug("Optional Advisor schema verification skipped: %s", adv_chk_exc)
 
     async def apply_schema(self, schema_path: Path | None = None) -> None:
         """Execute db/schema.sql idempotently (intended for local dev/setup, not pooler startup)."""
@@ -1825,8 +1852,12 @@ class Database:
                         "short_title": en_short or "",
                         "how_to_join": en_how or "",
                         "reward_text": en_rew or "",
-                        "rank_table_json": en_rank or [],
-                        "extra_json": en_extra or {},
+                        "rank_table_json": (
+                            json.loads(en_rank) if isinstance(en_rank, str) else (en_rank or [])
+                        ),
+                        "extra_json": (
+                            json.loads(en_extra) if isinstance(en_extra, str) else (en_extra or {})
+                        ),
                     }
                     if en_lang is not None
                     else None
@@ -1839,8 +1870,12 @@ class Database:
                         "short_title": bn_short or "",
                         "how_to_join": bn_how or "",
                         "reward_text": bn_rew or "",
-                        "rank_table_json": bn_rank or [],
-                        "extra_json": bn_extra or {},
+                        "rank_table_json": (
+                            json.loads(bn_rank) if isinstance(bn_rank, str) else (bn_rank or [])
+                        ),
+                        "extra_json": (
+                            json.loads(bn_extra) if isinstance(bn_extra, str) else (bn_extra or {})
+                        ),
                     }
                     if bn_lang is not None
                     else None
@@ -5898,48 +5933,71 @@ class Database:
         rs_val = prev.get("risk_style") if risk_style is _UNSET else risk_style
         bm_val = bool(prev.get("beginner_mode", False)) if beginner_mode is _UNSET else bool(beginner_mode)
         db_val = bool(prev.get("daily_brief_opt_in", False)) if daily_brief_opt_in is _UNSET else bool(daily_brief_opt_in)
-        async with self._tx(owner="advisor_profile_set") as conn:
-            cur = await conn.execute(
-                """
-                INSERT INTO advisor_profiles (
-                    user_id, budget_usdt, alpha_points, alpha_points_stated_at,
-                    preferred_category, risk_style, beginner_mode, daily_brief_opt_in,
-                    created_at, updated_at
+        if "advisor_profiles" in self.missing_tables:
+            return {
+                "user_id": int(user_id),
+                "budget_usdt": b_val,
+                "alpha_points": ap_val,
+                "alpha_points_stated_at": ap_at,
+                "preferred_category": pc_val,
+                "risk_style": rs_val,
+                "beginner_mode": bm_val,
+                "daily_brief_opt_in": db_val,
+            }
+        try:
+            async with self._tx(owner="advisor_profile_set") as conn:
+                cur = await conn.execute(
+                    """
+                    INSERT INTO advisor_profiles (
+                        user_id, budget_usdt, alpha_points, alpha_points_stated_at,
+                        preferred_category, risk_style, beginner_mode, daily_brief_opt_in,
+                        created_at, updated_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, now(), now())
+                    ON CONFLICT (user_id) DO UPDATE SET
+                        budget_usdt = EXCLUDED.budget_usdt,
+                        alpha_points = EXCLUDED.alpha_points,
+                        alpha_points_stated_at = EXCLUDED.alpha_points_stated_at,
+                        preferred_category = EXCLUDED.preferred_category,
+                        risk_style = EXCLUDED.risk_style,
+                        beginner_mode = EXCLUDED.beginner_mode,
+                        daily_brief_opt_in = EXCLUDED.daily_brief_opt_in,
+                        updated_at = now()
+                    RETURNING *
+                    """,
+                    (int(user_id), b_val, ap_val, ap_at, pc_val, rs_val, bm_val, db_val),
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, now(), now())
-                ON CONFLICT (user_id) DO UPDATE SET
-                    budget_usdt = EXCLUDED.budget_usdt,
-                    alpha_points = EXCLUDED.alpha_points,
-                    alpha_points_stated_at = EXCLUDED.alpha_points_stated_at,
-                    preferred_category = EXCLUDED.preferred_category,
-                    risk_style = EXCLUDED.risk_style,
-                    beginner_mode = EXCLUDED.beginner_mode,
-                    daily_brief_opt_in = EXCLUDED.daily_brief_opt_in,
-                    updated_at = now()
-                RETURNING *
-                """,
-                (int(user_id), b_val, ap_val, ap_at, pc_val, rs_val, bm_val, db_val),
-            )
-            return dict(await cur.fetchone())
+                return dict(await cur.fetchone())
+        except Exception as exc:  # noqa: BLE001
+            if self._is_undefined_table_error(exc):
+                self._record_missing_table("advisor_profiles")
+                return {"user_id": int(user_id), "beginner_mode": bm_val, "daily_brief_opt_in": db_val}
+            raise
 
     async def delete_advisor_profile_figures(self, user_id: int) -> bool:
         if "advisor_profiles" in self.missing_tables:
             return False
-        async with self._tx(owner="advisor_profile_clear") as conn:
-            await conn.execute(
-                """
-                UPDATE advisor_profiles
-                SET budget_usdt = NULL,
-                    alpha_points = NULL,
-                    alpha_points_stated_at = NULL,
-                    preferred_category = NULL,
-                    risk_style = NULL,
-                    updated_at = now()
-                WHERE user_id = %s
-                """,
-                (int(user_id),),
-            )
-        return True
+        try:
+            async with self._tx(owner="advisor_profile_clear") as conn:
+                await conn.execute(
+                    """
+                    UPDATE advisor_profiles
+                    SET budget_usdt = NULL,
+                        alpha_points = NULL,
+                        alpha_points_stated_at = NULL,
+                        preferred_category = NULL,
+                        risk_style = NULL,
+                        updated_at = now()
+                    WHERE user_id = %s
+                    """,
+                    (int(user_id),),
+                )
+            return True
+        except Exception as exc:  # noqa: BLE001
+            if self._is_undefined_table_error(exc):
+                self._record_missing_table("advisor_profiles")
+                return False
+            raise
 
     async def get_advisor_daily_usage(self, user_id: int, usage_date_dhaka: Any) -> int:
         if "advisor_daily_usage" in self.missing_tables:
@@ -5969,33 +6027,39 @@ class Database:
         """Atomically increment daily question count ONLY when current count < limit."""
         if limit <= 0 or "advisor_daily_usage" in self.missing_tables:
             cur_used = await self.get_advisor_daily_usage(user_id, usage_date_dhaka)
-            return False, cur_used
-        async with self._tx(owner="advisor_usage_inc") as conn:
-            cur = await conn.execute(
-                """
-                INSERT INTO advisor_daily_usage (
-                    user_id, usage_date_dhaka, question_count, premium_at_count, limit_applied, updated_at
+            return (True if limit > 0 else False), cur_used
+        try:
+            async with self._tx(owner="advisor_usage_inc") as conn:
+                cur = await conn.execute(
+                    """
+                    INSERT INTO advisor_daily_usage (
+                        user_id, usage_date_dhaka, question_count, premium_at_count, limit_applied, updated_at
+                    )
+                    VALUES (%s, %s, 1, %s, %s, now())
+                    ON CONFLICT (user_id, usage_date_dhaka) DO UPDATE SET
+                        question_count = advisor_daily_usage.question_count + 1,
+                        premium_at_count = EXCLUDED.premium_at_count,
+                        limit_applied = EXCLUDED.limit_applied,
+                        updated_at = now()
+                    WHERE advisor_daily_usage.question_count < %s
+                    RETURNING question_count
+                    """,
+                    (int(user_id), usage_date_dhaka, bool(premium_at_count), int(limit), int(limit)),
                 )
-                VALUES (%s, %s, 1, %s, %s, now())
-                ON CONFLICT (user_id, usage_date_dhaka) DO UPDATE SET
-                    question_count = advisor_daily_usage.question_count + 1,
-                    premium_at_count = EXCLUDED.premium_at_count,
-                    limit_applied = EXCLUDED.limit_applied,
-                    updated_at = now()
-                WHERE advisor_daily_usage.question_count < %s
-                RETURNING question_count
-                """,
-                (int(user_id), usage_date_dhaka, bool(premium_at_count), int(limit), int(limit)),
-            )
-            row = await cur.fetchone()
-            if row:
-                return True, int(row["question_count"])
-            cur2 = await conn.execute(
-                "SELECT question_count FROM advisor_daily_usage WHERE user_id = %s AND usage_date_dhaka = %s",
-                (int(user_id), usage_date_dhaka),
-            )
-            r2 = await cur2.fetchone()
-            return False, (int(r2["question_count"]) if r2 else int(limit))
+                row = await cur.fetchone()
+                if row:
+                    return True, int(row["question_count"])
+                cur2 = await conn.execute(
+                    "SELECT question_count FROM advisor_daily_usage WHERE user_id = %s AND usage_date_dhaka = %s",
+                    (int(user_id), usage_date_dhaka),
+                )
+                r2 = await cur2.fetchone()
+                return False, (int(r2["question_count"]) if r2 else int(limit))
+        except Exception as exc:  # noqa: BLE001
+            if self._is_undefined_table_error(exc):
+                self._record_missing_table("advisor_daily_usage")
+                return True, 0
+            raise
 
     async def get_advisor_stats_for_date(self, usage_date_dhaka: Any) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -6061,7 +6125,15 @@ class Database:
                     (int(user_id), now_dt),
                 )
                 row = await cur.fetchone()
-                return dict(row["context_json"]) if row and isinstance(row.get("context_json"), dict) else None
+                if not row:
+                    return None
+                cj = row.get("context_json")
+                if isinstance(cj, str):
+                    try:
+                        cj = json.loads(cj)
+                    except ValueError:
+                        return None
+                return dict(cj) if isinstance(cj, dict) else None
         except Exception as exc:  # noqa: BLE001
             if self._is_undefined_table_error(exc):
                 self._record_missing_table("advisor_context")
@@ -6071,24 +6143,36 @@ class Database:
     async def upsert_advisor_context(self, user_id: int, context_json: dict[str, Any], *, expires_at: datetime) -> None:
         if "advisor_context" in self.missing_tables:
             return
-        async with self._tx(owner="advisor_ctx_set") as conn:
-            await conn.execute(
-                """
-                INSERT INTO advisor_context (user_id, context_json, expires_at, updated_at)
-                VALUES (%s, %s::jsonb, %s, now())
-                ON CONFLICT (user_id) DO UPDATE SET
-                    context_json = EXCLUDED.context_json,
-                    expires_at = EXCLUDED.expires_at,
-                    updated_at = now()
-                """,
-                (int(user_id), json.dumps(context_json, default=str), expires_at),
-            )
+        try:
+            async with self._tx(owner="advisor_ctx_set") as conn:
+                await conn.execute(
+                    """
+                    INSERT INTO advisor_context (user_id, context_json, expires_at, updated_at)
+                    VALUES (%s, %s::jsonb, %s, now())
+                    ON CONFLICT (user_id) DO UPDATE SET
+                        context_json = EXCLUDED.context_json,
+                        expires_at = EXCLUDED.expires_at,
+                        updated_at = now()
+                    """,
+                    (int(user_id), json.dumps(context_json, default=str), expires_at),
+                )
+        except Exception as exc:  # noqa: BLE001
+            if self._is_undefined_table_error(exc):
+                self._record_missing_table("advisor_context")
+                return
+            raise
 
     async def delete_advisor_context(self, user_id: int) -> None:
         if "advisor_context" in self.missing_tables:
             return
-        async with self._tx(owner="advisor_ctx_del") as conn:
-            await conn.execute("DELETE FROM advisor_context WHERE user_id = %s", (int(user_id),))
+        try:
+            async with self._tx(owner="advisor_ctx_del") as conn:
+                await conn.execute("DELETE FROM advisor_context WHERE user_id = %s", (int(user_id),))
+        except Exception as exc:  # noqa: BLE001
+            if self._is_undefined_table_error(exc):
+                self._record_missing_table("advisor_context")
+                return
+            raise
 
     async def append_advisor_session_message(
         self,
@@ -6103,21 +6187,26 @@ class Database:
         if "advisor_session_messages" in self.missing_tables:
             return
         exp = session_expires_at or (datetime.now(timezone.utc) + timedelta(minutes=20))
-        async with self._tx(owner="advisor_sess_add") as conn:
-            await conn.execute(
-                """
-                INSERT INTO advisor_session_messages (user_id, session_id, role, text, answer_payload, session_expires_at)
-                VALUES (%s, %s, %s, %s, %s::jsonb, %s)
-                """,
-                (
-                    int(user_id),
-                    str(session_id),
-                    str(role),
-                    str(text)[:2000],
-                    json.dumps(answer_payload, default=str) if answer_payload is not None else None,
-                    exp,
-                ),
-            )
+        norm_role = "advisor" if str(role).lower() == "assistant" else str(role)
+        payload_s = json.dumps(answer_payload, default=str) if answer_payload is not None else None
+        for cand_role in (norm_role, "advisor" if norm_role != "advisor" else "assistant"):
+            try:
+                async with self._tx(owner="advisor_sess_add") as conn:
+                    await conn.execute(
+                        """
+                        INSERT INTO advisor_session_messages (user_id, session_id, role, text, answer_payload, session_expires_at)
+                        VALUES (%s, %s, %s, %s, %s::jsonb, %s)
+                        """,
+                        (int(user_id), str(session_id), cand_role, str(text)[:2000], payload_s, exp),
+                    )
+                return
+            except Exception as exc:  # noqa: BLE001
+                if self._is_undefined_table_error(exc):
+                    self._record_missing_table("advisor_session_messages")
+                    return
+                if "checkviolation" in type(exc).__name__.lower() or "check constraint" in str(exc).lower():
+                    continue
+                raise
 
     async def list_advisor_session_messages(
         self, user_id: int, session_id: str, *, now_utc: datetime | None = None
@@ -6125,36 +6214,63 @@ class Database:
         if "advisor_session_messages" in self.missing_tables:
             return []
         now_dt = now_utc or datetime.now(timezone.utc)
-        async with self._tx(owner="advisor_sess_list") as conn:
-            cur = await conn.execute(
-                """
-                SELECT * FROM advisor_session_messages
-                WHERE user_id = %s AND session_id = %s AND session_expires_at > %s
-                ORDER BY id ASC LIMIT 50
-                """,
-                (int(user_id), str(session_id), now_dt),
-            )
-            return [dict(r) for r in await cur.fetchall()]
+        try:
+            async with self._tx(owner="advisor_sess_list") as conn:
+                cur = await conn.execute(
+                    """
+                    SELECT * FROM advisor_session_messages
+                    WHERE user_id = %s AND session_id = %s AND session_expires_at > %s
+                    ORDER BY id ASC LIMIT 50
+                    """,
+                    (int(user_id), str(session_id), now_dt),
+                )
+                out: list[dict[str, Any]] = []
+                for r in await cur.fetchall():
+                    item = dict(r)
+                    if item.get("role") == "advisor":
+                        item["role"] = "assistant"
+                    ap = item.get("answer_payload")
+                    if isinstance(ap, str):
+                        try:
+                            item["answer_payload"] = json.loads(ap)
+                        except ValueError:
+                            item["answer_payload"] = None
+                    out.append(item)
+                return out
+        except Exception as exc:  # noqa: BLE001
+            if self._is_undefined_table_error(exc):
+                self._record_missing_table("advisor_session_messages")
+                return []
+            raise
 
     async def delete_advisor_session(self, user_id: int, session_id: str | None = None) -> int:
         deleted = 0
-        async with self._tx(owner="advisor_sess_del") as conn:
-            if "advisor_session_messages" not in self.missing_tables:
-                if session_id:
-                    cur = await conn.execute(
-                        "DELETE FROM advisor_session_messages WHERE user_id = %s AND session_id = %s",
-                        (int(user_id), str(session_id)),
-                    )
-                else:
-                    cur = await conn.execute(
-                        "DELETE FROM advisor_session_messages WHERE user_id = %s",
-                        (int(user_id),),
-                    )
-                deleted = int(cur.rowcount or 0)
-            if "advisor_context" not in self.missing_tables:
-                await conn.execute("DELETE FROM advisor_context WHERE user_id = %s", (int(user_id),))
-            if "advisor_pending_actions" not in self.missing_tables:
-                await conn.execute("DELETE FROM advisor_pending_actions WHERE user_id = %s", (int(user_id),))
+        for tbl in ("advisor_session_messages", "advisor_context", "advisor_pending_actions"):
+            if tbl in self.missing_tables:
+                continue
+            try:
+                async with self._tx(owner="advisor_sess_del") as conn:
+                    if tbl == "advisor_session_messages":
+                        if session_id:
+                            cur = await conn.execute(
+                                "DELETE FROM advisor_session_messages WHERE user_id = %s AND session_id = %s",
+                                (int(user_id), str(session_id)),
+                            )
+                        else:
+                            cur = await conn.execute(
+                                "DELETE FROM advisor_session_messages WHERE user_id = %s",
+                                (int(user_id),),
+                            )
+                        deleted = int(cur.rowcount or 0)
+                    elif tbl == "advisor_context":
+                        await conn.execute("DELETE FROM advisor_context WHERE user_id = %s", (int(user_id),))
+                    else:
+                        await conn.execute("DELETE FROM advisor_pending_actions WHERE user_id = %s", (int(user_id),))
+            except Exception as exc:  # noqa: BLE001
+                if self._is_undefined_table_error(exc):
+                    self._record_missing_table(tbl)
+                    continue
+                raise
         return deleted
 
     async def create_advisor_pending_action(
@@ -6171,26 +6287,38 @@ class Database:
     ) -> None:
         if "advisor_pending_actions" in self.missing_tables:
             return
-        async with self._tx(owner="advisor_pending_add") as conn:
-            await conn.execute(
-                """
-                INSERT INTO advisor_pending_actions (
-                    token, user_id, surface, pending_kind, intent, parameters, options_json, consumed, expires_at
+        norm_surf = "web" if str(surface).lower() == "webapp" else str(surface)
+        norm_kind = (
+            "clarification"
+            if str(pending_kind).lower() in ("clarify", "clarification")
+            else ("confirmation" if str(pending_kind).lower() in ("confirm", "confirmation") else str(pending_kind))
+        )
+        try:
+            async with self._tx(owner="advisor_pending_add") as conn:
+                await conn.execute(
+                    """
+                    INSERT INTO advisor_pending_actions (
+                        token, user_id, surface, pending_kind, intent, parameters, options_json, consumed, expires_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, false, %s)
+                    ON CONFLICT (token) DO NOTHING
+                    """,
+                    (
+                        str(token),
+                        int(user_id),
+                        norm_surf,
+                        norm_kind,
+                        str(intent),
+                        json.dumps(parameters, default=str),
+                        json.dumps(options_json, default=str),
+                        expires_at,
+                    ),
                 )
-                VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, false, %s)
-                ON CONFLICT (token) DO NOTHING
-                """,
-                (
-                    str(token),
-                    int(user_id),
-                    str(surface),
-                    str(pending_kind),
-                    str(intent),
-                    json.dumps(parameters, default=str),
-                    json.dumps(options_json, default=str),
-                    expires_at,
-                ),
-            )
+        except Exception as exc:  # noqa: BLE001
+            if self._is_undefined_table_error(exc):
+                self._record_missing_table("advisor_pending_actions")
+                return
+            raise
 
     async def consume_advisor_pending_action(
         self,
@@ -6203,53 +6331,97 @@ class Database:
         if "advisor_pending_actions" in self.missing_tables:
             return None
         now_dt = now_utc or datetime.now(timezone.utc)
-        async with self._tx(owner="advisor_pending_consume") as conn:
-            cur = await conn.execute(
-                """
-                UPDATE advisor_pending_actions
-                SET consumed = true
-                WHERE token = %s AND user_id = %s AND surface = %s AND consumed = false AND expires_at > %s
-                RETURNING *
-                """,
-                (str(token), int(user_id), str(surface), now_dt),
-            )
-            row = await cur.fetchone()
-            return dict(row) if row else None
+        norm_surf = "web" if str(surface).lower() == "webapp" else str(surface)
+        try:
+            async with self._tx(owner="advisor_pending_consume") as conn:
+                cur = await conn.execute(
+                    """
+                    UPDATE advisor_pending_actions
+                    SET consumed = true
+                    WHERE token = %s AND user_id = %s AND surface IN (%s, %s) AND consumed = false AND expires_at > %s
+                    RETURNING *
+                    """,
+                    (str(token), int(user_id), str(surface), norm_surf, now_dt),
+                )
+                row = await cur.fetchone()
+                if not row:
+                    return None
+                item = dict(row)
+                if item.get("pending_kind") == "clarification":
+                    item["pending_kind"] = "clarify"
+                elif item.get("pending_kind") == "confirmation":
+                    item["pending_kind"] = "confirm"
+                if isinstance(item.get("parameters"), str):
+                    try:
+                        item["parameters"] = json.loads(item["parameters"])
+                    except ValueError:
+                        item["parameters"] = {}
+                if isinstance(item.get("options_json"), str):
+                    try:
+                        item["options_json"] = json.loads(item["options_json"])
+                    except ValueError:
+                        item["options_json"] = []
+                return item
+        except Exception as exc:  # noqa: BLE001
+            if self._is_undefined_table_error(exc):
+                self._record_missing_table("advisor_pending_actions")
+                return None
+            raise
 
     async def add_advisor_watch(
         self, user_id: int, event_id: str, *, created_reward_usdt: Any = None
     ) -> dict[str, Any]:
-        async with self._tx(owner="advisor_watch_add") as conn:
-            cur = await conn.execute(
-                """
-                INSERT INTO advisor_watches (user_id, event_id, created_reward_usdt, last_alerted_reward_usdt)
-                VALUES (%s, %s::uuid, %s, %s)
-                ON CONFLICT (user_id, event_id) DO UPDATE SET
-                    created_reward_usdt = COALESCE(advisor_watches.created_reward_usdt, EXCLUDED.created_reward_usdt)
-                RETURNING *
-                """,
-                (int(user_id), str(event_id), created_reward_usdt, created_reward_usdt),
-            )
-            return dict(await cur.fetchone())
+        if "advisor_watches" in self.missing_tables:
+            return {"user_id": int(user_id), "event_id": str(event_id)}
+        try:
+            async with self._tx(owner="advisor_watch_add") as conn:
+                cur = await conn.execute(
+                    """
+                    INSERT INTO advisor_watches (user_id, event_id, created_reward_usdt, last_alerted_reward_usdt)
+                    VALUES (%s, %s::uuid, %s, %s)
+                    ON CONFLICT (user_id, event_id) DO UPDATE SET
+                        created_reward_usdt = COALESCE(advisor_watches.created_reward_usdt, EXCLUDED.created_reward_usdt)
+                    RETURNING *
+                    """,
+                    (int(user_id), str(event_id), created_reward_usdt, created_reward_usdt),
+                )
+                return dict(await cur.fetchone())
+        except Exception as exc:  # noqa: BLE001
+            if self._is_undefined_table_error(exc):
+                self._record_missing_table("advisor_watches")
+                return {"user_id": int(user_id), "event_id": str(event_id)}
+            raise
 
     async def list_advisor_watches(self, user_id: int) -> list[dict[str, Any]]:
         if "advisor_watches" in self.missing_tables:
             return []
-        async with self._tx(owner="advisor_watch_list") as conn:
-            cur = await conn.execute(
-                "SELECT * FROM advisor_watches WHERE user_id = %s ORDER BY created_at DESC",
-                (int(user_id),),
-            )
-            return [dict(r) for r in await cur.fetchall()]
+        try:
+            async with self._tx(owner="advisor_watch_list") as conn:
+                cur = await conn.execute(
+                    "SELECT * FROM advisor_watches WHERE user_id = %s ORDER BY created_at DESC",
+                    (int(user_id),),
+                )
+                return [dict(r) for r in await cur.fetchall()]
+        except Exception as exc:  # noqa: BLE001
+            if self._is_undefined_table_error(exc):
+                self._record_missing_table("advisor_watches")
+                return []
+            raise
 
     async def list_all_active_advisor_watches(self) -> list[dict[str, Any]]:
         if "advisor_watches" in self.missing_tables:
             return []
-        async with self._tx(owner="advisor_watch_all") as conn:
-            cur = await conn.execute(
-                "SELECT * FROM advisor_watches ORDER BY id ASC LIMIT 5000"
-            )
-            return [dict(r) for r in await cur.fetchall()]
+        try:
+            async with self._tx(owner="advisor_watch_all") as conn:
+                cur = await conn.execute(
+                    "SELECT * FROM advisor_watches ORDER BY id ASC LIMIT 5000"
+                )
+                return [dict(r) for r in await cur.fetchall()]
+        except Exception as exc:  # noqa: BLE001
+            if self._is_undefined_table_error(exc):
+                self._record_missing_table("advisor_watches")
+                return []
+            raise
 
     async def update_advisor_watch_trigger(
         self,
@@ -6260,77 +6432,121 @@ class Database:
     ) -> None:
         if "advisor_watches" in self.missing_tables:
             return
-        async with self._tx(owner="advisor_watch_upd") as conn:
-            if last_alerted_reward_usdt is _UNSET:
-                await conn.execute(
-                    "UPDATE advisor_watches SET trigger_state = %s::jsonb WHERE id = %s",
-                    (json.dumps(trigger_state, default=str), int(watch_id)),
-                )
-            else:
-                await conn.execute(
-                    "UPDATE advisor_watches SET last_alerted_reward_usdt = %s, trigger_state = %s::jsonb WHERE id = %s",
-                    (last_alerted_reward_usdt, json.dumps(trigger_state, default=str), int(watch_id)),
-                )
+        try:
+            async with self._tx(owner="advisor_watch_upd") as conn:
+                if last_alerted_reward_usdt is _UNSET:
+                    await conn.execute(
+                        "UPDATE advisor_watches SET trigger_state = %s::jsonb WHERE id = %s",
+                        (json.dumps(trigger_state, default=str), int(watch_id)),
+                    )
+                else:
+                    await conn.execute(
+                        "UPDATE advisor_watches SET last_alerted_reward_usdt = %s, trigger_state = %s::jsonb WHERE id = %s",
+                        (last_alerted_reward_usdt, json.dumps(trigger_state, default=str), int(watch_id)),
+                    )
+        except Exception as exc:  # noqa: BLE001
+            if self._is_undefined_table_error(exc):
+                self._record_missing_table("advisor_watches")
+                return
+            raise
 
     async def remove_advisor_watch(self, user_id: int, event_id: str) -> bool:
         if "advisor_watches" in self.missing_tables:
             return False
-        async with self._tx(owner="advisor_watch_del") as conn:
-            cur = await conn.execute(
-                "DELETE FROM advisor_watches WHERE user_id = %s AND event_id = %s::uuid",
-                (int(user_id), str(event_id)),
-            )
-            return int(cur.rowcount or 0) > 0
+        try:
+            async with self._tx(owner="advisor_watch_del") as conn:
+                cur = await conn.execute(
+                    "DELETE FROM advisor_watches WHERE user_id = %s AND event_id = %s::uuid",
+                    (int(user_id), str(event_id)),
+                )
+                return int(cur.rowcount or 0) > 0
+        except Exception as exc:  # noqa: BLE001
+            if self._is_undefined_table_error(exc):
+                self._record_missing_table("advisor_watches")
+                return False
+            raise
 
     async def add_advisor_my_event(self, user_id: int, event_id: str, *, joined_note: str | None = None) -> dict[str, Any]:
-        async with self._tx(owner="advisor_myev_add") as conn:
-            cur = await conn.execute(
-                """
-                INSERT INTO advisor_my_events (user_id, event_id, joined_note)
-                VALUES (%s, %s::uuid, %s)
-                ON CONFLICT (user_id, event_id) DO UPDATE SET
-                    joined_note = COALESCE(EXCLUDED.joined_note, advisor_my_events.joined_note)
-                RETURNING *
-                """,
-                (int(user_id), str(event_id), joined_note),
-            )
-            return dict(await cur.fetchone())
+        if "advisor_my_events" in self.missing_tables:
+            return {"user_id": int(user_id), "event_id": str(event_id)}
+        try:
+            async with self._tx(owner="advisor_myev_add") as conn:
+                cur = await conn.execute(
+                    """
+                    INSERT INTO advisor_my_events (user_id, event_id, joined_note)
+                    VALUES (%s, %s::uuid, %s)
+                    ON CONFLICT (user_id, event_id) DO UPDATE SET
+                        joined_note = COALESCE(EXCLUDED.joined_note, advisor_my_events.joined_note)
+                    RETURNING *
+                    """,
+                    (int(user_id), str(event_id), joined_note),
+                )
+                return dict(await cur.fetchone())
+        except Exception as exc:  # noqa: BLE001
+            if self._is_undefined_table_error(exc):
+                self._record_missing_table("advisor_my_events")
+                return {"user_id": int(user_id), "event_id": str(event_id)}
+            raise
 
     async def list_advisor_my_events(self, user_id: int) -> list[dict[str, Any]]:
         if "advisor_my_events" in self.missing_tables:
             return []
-        async with self._tx(owner="advisor_myev_list") as conn:
-            cur = await conn.execute(
-                "SELECT * FROM advisor_my_events WHERE user_id = %s ORDER BY created_at DESC",
-                (int(user_id),),
-            )
-            return [dict(r) for r in await cur.fetchall()]
+        try:
+            async with self._tx(owner="advisor_myev_list") as conn:
+                cur = await conn.execute(
+                    "SELECT * FROM advisor_my_events WHERE user_id = %s ORDER BY created_at DESC",
+                    (int(user_id),),
+                )
+                return [dict(r) for r in await cur.fetchall()]
+        except Exception as exc:  # noqa: BLE001
+            if self._is_undefined_table_error(exc):
+                self._record_missing_table("advisor_my_events")
+                return []
+            raise
 
     async def list_all_advisor_my_events(self) -> list[dict[str, Any]]:
         if "advisor_my_events" in self.missing_tables:
             return []
-        async with self._tx(owner="advisor_myev_all") as conn:
-            cur = await conn.execute("SELECT * FROM advisor_my_events ORDER BY id ASC LIMIT 5000")
-            return [dict(r) for r in await cur.fetchall()]
+        try:
+            async with self._tx(owner="advisor_myev_all") as conn:
+                cur = await conn.execute("SELECT * FROM advisor_my_events ORDER BY id ASC LIMIT 5000")
+                return [dict(r) for r in await cur.fetchall()]
+        except Exception as exc:  # noqa: BLE001
+            if self._is_undefined_table_error(exc):
+                self._record_missing_table("advisor_my_events")
+                return []
+            raise
 
     async def update_advisor_my_event_reminders(self, entry_id: int, claim_reminders_sent: dict[str, Any]) -> None:
         if "advisor_my_events" in self.missing_tables:
             return
-        async with self._tx(owner="advisor_myev_rem") as conn:
-            await conn.execute(
-                "UPDATE advisor_my_events SET claim_reminders_sent = %s::jsonb WHERE id = %s",
-                (json.dumps(claim_reminders_sent, default=str), int(entry_id)),
-            )
+        try:
+            async with self._tx(owner="advisor_myev_rem") as conn:
+                await conn.execute(
+                    "UPDATE advisor_my_events SET claim_reminders_sent = %s::jsonb WHERE id = %s",
+                    (json.dumps(claim_reminders_sent, default=str), int(entry_id)),
+                )
+        except Exception as exc:  # noqa: BLE001
+            if self._is_undefined_table_error(exc):
+                self._record_missing_table("advisor_my_events")
+                return
+            raise
 
     async def remove_advisor_my_event(self, user_id: int, event_id: str) -> bool:
         if "advisor_my_events" in self.missing_tables:
             return False
-        async with self._tx(owner="advisor_myev_del") as conn:
-            cur = await conn.execute(
-                "DELETE FROM advisor_my_events WHERE user_id = %s AND event_id = %s::uuid",
-                (int(user_id), str(event_id)),
-            )
-            return int(cur.rowcount or 0) > 0
+        try:
+            async with self._tx(owner="advisor_myev_del") as conn:
+                cur = await conn.execute(
+                    "DELETE FROM advisor_my_events WHERE user_id = %s AND event_id = %s::uuid",
+                    (int(user_id), str(event_id)),
+                )
+                return int(cur.rowcount or 0) > 0
+        except Exception as exc:  # noqa: BLE001
+            if self._is_undefined_table_error(exc):
+                self._record_missing_table("advisor_my_events")
+                return False
+            raise
 
     async def log_advisor_action(
         self,
@@ -6346,66 +6562,97 @@ class Database:
     ) -> None:
         if "advisor_action_log" in self.missing_tables:
             return
-        async with self._tx(owner="advisor_action_log") as conn:
-            await conn.execute(
-                """
-                INSERT INTO advisor_action_log (
-                    actor_user_id, actor_role, action, target, parameters, before_value, after_value, surface
+        norm_surf = "web" if str(surface).lower() == "webapp" else str(surface)
+        try:
+            async with self._tx(owner="advisor_action_log") as conn:
+                await conn.execute(
+                    """
+                    INSERT INTO advisor_action_log (
+                        actor_user_id, actor_role, action, target, parameters, before_value, after_value, surface
+                    )
+                    VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s, %s)
+                    """,
+                    (
+                        int(actor_user_id),
+                        str(actor_role),
+                        str(action),
+                        target,
+                        json.dumps(parameters or {}, default=str),
+                        before_value,
+                        after_value,
+                        norm_surf,
+                    ),
                 )
-                VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s, %s)
-                """,
-                (
-                    int(actor_user_id),
-                    str(actor_role),
-                    str(action),
-                    target,
-                    json.dumps(parameters or {}, default=str),
-                    before_value,
-                    after_value,
-                    str(surface),
-                ),
-            )
+        except Exception as exc:  # noqa: BLE001
+            if self._is_undefined_table_error(exc):
+                self._record_missing_table("advisor_action_log")
+                return
+            raise
 
     async def list_advisor_action_logs(self, *, limit: int = 25) -> list[dict[str, Any]]:
         if "advisor_action_log" in self.missing_tables:
             return []
-        async with self._tx(owner="advisor_action_logs") as conn:
-            cur = await conn.execute(
-                "SELECT * FROM advisor_action_log ORDER BY created_at DESC LIMIT %s",
-                (max(1, min(100, int(limit))),),
-            )
-            return [dict(r) for r in await cur.fetchall()]
+        try:
+            async with self._tx(owner="advisor_action_logs") as conn:
+                cur = await conn.execute(
+                    "SELECT * FROM advisor_action_log ORDER BY created_at DESC LIMIT %s",
+                    (max(1, min(100, int(limit))),),
+                )
+                return [dict(r) for r in await cur.fetchall()]
+        except Exception as exc:  # noqa: BLE001
+            if self._is_undefined_table_error(exc):
+                self._record_missing_table("advisor_action_log")
+                return []
+            raise
 
     async def increment_advisor_trending(self, question_type: str, language_bucket: str, day_dhaka: Any) -> None:
         if "advisor_trending_counts" in self.missing_tables:
             return
-        async with self._tx(owner="advisor_trend_inc") as conn:
-            await conn.execute(
-                """
-                INSERT INTO advisor_trending_counts (question_type, language_bucket, day_dhaka, answer_count)
-                VALUES (%s, %s, %s, 1)
-                ON CONFLICT (question_type, language_bucket, day_dhaka) DO UPDATE SET
-                    answer_count = advisor_trending_counts.answer_count + 1
-                """,
-                (str(question_type), str(language_bucket), day_dhaka),
-            )
+        try:
+            async with self._tx(owner="advisor_trend_inc") as conn:
+                await conn.execute(
+                    """
+                    INSERT INTO advisor_trending_counts (question_type, language_bucket, day_dhaka, answer_count)
+                    VALUES (%s, %s, %s, 1)
+                    ON CONFLICT (question_type, language_bucket, day_dhaka) DO UPDATE SET
+                        answer_count = advisor_trending_counts.answer_count + 1
+                    """,
+                    (str(question_type), str(language_bucket), day_dhaka),
+                )
+        except Exception as exc:  # noqa: BLE001
+            if self._is_undefined_table_error(exc):
+                self._record_missing_table("advisor_trending_counts")
+                return
+            raise
 
     async def list_advisor_trending_rows(self, since_day_dhaka: Any) -> list[dict[str, Any]]:
         if "advisor_trending_counts" in self.missing_tables:
             return []
-        async with self._tx(owner="advisor_trend_list") as conn:
-            cur = await conn.execute(
-                "SELECT question_type, language_bucket, day_dhaka, answer_count FROM advisor_trending_counts WHERE day_dhaka >= %s",
-                (since_day_dhaka,),
-            )
-            return [dict(r) for r in await cur.fetchall()]
+        try:
+            async with self._tx(owner="advisor_trend_list") as conn:
+                cur = await conn.execute(
+                    "SELECT question_type, language_bucket, day_dhaka, answer_count FROM advisor_trending_counts WHERE day_dhaka >= %s",
+                    (since_day_dhaka,),
+                )
+                return [dict(r) for r in await cur.fetchall()]
+        except Exception as exc:  # noqa: BLE001
+            if self._is_undefined_table_error(exc):
+                self._record_missing_table("advisor_trending_counts")
+                return []
+            raise
 
     async def get_advisor_recommended_pins(self) -> list[dict[str, Any]]:
         if "advisor_recommended_pins" in self.missing_tables:
             return []
-        async with self._tx(owner="advisor_pins_get") as conn:
-            cur = await conn.execute("SELECT * FROM advisor_recommended_pins ORDER BY sort_order ASC NULLS LAST, question_type ASC")
-            return [dict(r) for r in await cur.fetchall()]
+        try:
+            async with self._tx(owner="advisor_pins_get") as conn:
+                cur = await conn.execute("SELECT * FROM advisor_recommended_pins ORDER BY sort_order ASC NULLS LAST, question_type ASC")
+                return [dict(r) for r in await cur.fetchall()]
+        except Exception as exc:  # noqa: BLE001
+            if self._is_undefined_table_error(exc):
+                self._record_missing_table("advisor_recommended_pins")
+                return []
+            raise
 
     async def set_advisor_recommended_pin(
         self,
@@ -6421,92 +6668,108 @@ class Database:
         p_val = bool(existing.get("pinned", False)) if pinned is _UNSET else bool(pinned)
         h_val = bool(existing.get("hidden", False)) if hidden is _UNSET else bool(hidden)
         s_val = existing.get("sort_order") if sort_order is _UNSET else sort_order
-        async with self._tx(owner="advisor_pins_set") as conn:
-            cur = await conn.execute(
-                """
-                INSERT INTO advisor_recommended_pins (question_type, pinned, hidden, sort_order, updated_by, updated_at)
-                VALUES (%s, %s, %s, %s, %s, now())
-                ON CONFLICT (question_type) DO UPDATE SET
-                    pinned = EXCLUDED.pinned,
-                    hidden = EXCLUDED.hidden,
-                    sort_order = EXCLUDED.sort_order,
-                    updated_by = EXCLUDED.updated_by,
-                    updated_at = now()
-                RETURNING *
-                """,
-                (str(question_type), p_val, h_val, s_val, updated_by),
-            )
-            return dict(await cur.fetchone())
+        if "advisor_recommended_pins" in self.missing_tables:
+            return {"question_type": str(question_type), "pinned": p_val, "hidden": h_val, "sort_order": s_val}
+        try:
+            async with self._tx(owner="advisor_pins_set") as conn:
+                cur = await conn.execute(
+                    """
+                    INSERT INTO advisor_recommended_pins (question_type, pinned, hidden, sort_order, updated_by, updated_at)
+                    VALUES (%s, %s, %s, %s, %s, now())
+                    ON CONFLICT (question_type) DO UPDATE SET
+                        pinned = EXCLUDED.pinned,
+                        hidden = EXCLUDED.hidden,
+                        sort_order = EXCLUDED.sort_order,
+                        updated_by = EXCLUDED.updated_by,
+                        updated_at = now()
+                    RETURNING *
+                    """,
+                    (str(question_type), p_val, h_val, s_val, updated_by),
+                )
+                return dict(await cur.fetchone())
+        except Exception as exc:  # noqa: BLE001
+            if self._is_undefined_table_error(exc):
+                self._record_missing_table("advisor_recommended_pins")
+                return {"question_type": str(question_type), "pinned": p_val, "hidden": h_val, "sort_order": s_val}
+            raise
 
     async def reset_advisor_trending_counts(self, *, also_clear_pins: bool = False) -> None:
-        async with self._tx(owner="advisor_trend_reset") as conn:
-            if "advisor_trending_counts" not in self.missing_tables:
-                await conn.execute("DELETE FROM advisor_trending_counts")
-            if also_clear_pins and "advisor_recommended_pins" not in self.missing_tables:
-                await conn.execute("DELETE FROM advisor_recommended_pins")
+        tables = ("advisor_trending_counts", "advisor_recommended_pins") if also_clear_pins else ("advisor_trending_counts",)
+        for tbl in tables:
+            if tbl in self.missing_tables:
+                continue
+            try:
+                async with self._tx(owner="advisor_trend_reset") as conn:
+                    await conn.execute(f"DELETE FROM {tbl}")
+            except Exception as exc:  # noqa: BLE001
+                if self._is_undefined_table_error(exc):
+                    self._record_missing_table(tbl)
+                    continue
+                raise
 
     async def list_daily_brief_candidates(self) -> list[dict[str, Any]]:
         if "advisor_profiles" in self.missing_tables:
             return []
-        async with self._tx(owner="advisor_brief_cands") as conn:
-            cur = await conn.execute(
-                """
-                SELECT ap.*, u.language, u.is_blocked, u.notifications_on
-                FROM advisor_profiles ap
-                JOIN users u ON u.id = ap.user_id
-                WHERE ap.daily_brief_opt_in = true
-                  AND COALESCE(u.is_blocked, false) = false
-                  AND COALESCE(u.notifications_on, true) = true
-                """
-            )
-            return [dict(r) for r in await cur.fetchall()]
+        try:
+            async with self._tx(owner="advisor_brief_cands") as conn:
+                cur = await conn.execute(
+                    """
+                    SELECT ap.*, u.language, u.is_blocked, u.notifications_on
+                    FROM advisor_profiles ap
+                    JOIN users u ON u.id = ap.user_id
+                    WHERE ap.daily_brief_opt_in = true
+                      AND COALESCE(u.is_blocked, false) = false
+                      AND COALESCE(u.notifications_on, true) = true
+                    """
+                )
+                return [dict(r) for r in await cur.fetchall()]
+        except Exception as exc:  # noqa: BLE001
+            if self._is_undefined_table_error(exc):
+                self._record_missing_table("advisor_profiles")
+                return []
+            raise
 
     async def mark_daily_brief_sent(self, user_id: int, sent_date_dhaka: Any) -> bool:
         if "advisor_profiles" in self.missing_tables:
             return False
-        async with self._tx(owner="advisor_brief_mark") as conn:
-            cur = await conn.execute(
-                """
-                UPDATE advisor_profiles
-                SET daily_brief_last_sent_date = %s, updated_at = now()
-                WHERE user_id = %s AND (daily_brief_last_sent_date IS DISTINCT FROM %s)
-                """,
-                (sent_date_dhaka, int(user_id), sent_date_dhaka),
-            )
-            return int(cur.rowcount or 0) > 0
+        try:
+            async with self._tx(owner="advisor_brief_mark") as conn:
+                cur = await conn.execute(
+                    """
+                    UPDATE advisor_profiles
+                    SET daily_brief_last_sent_date = %s, updated_at = now()
+                    WHERE user_id = %s AND (daily_brief_last_sent_date IS DISTINCT FROM %s)
+                    """,
+                    (sent_date_dhaka, int(user_id), sent_date_dhaka),
+                )
+                return int(cur.rowcount or 0) > 0
+        except Exception as exc:  # noqa: BLE001
+            if self._is_undefined_table_error(exc):
+                self._record_missing_table("advisor_profiles")
+                return False
+            raise
 
     async def prune_expired_advisor_data(self, *, now_utc: datetime | None = None) -> int:
         now_dt = now_utc or datetime.now(timezone.utc)
         total = 0
-        async with self._tx(owner="advisor_prune", lane="backfills") as conn:
-            if "advisor_session_messages" not in self.missing_tables:
-                c = await conn.execute("DELETE FROM advisor_session_messages WHERE session_expires_at <= %s", (now_dt,))
-                total += int(c.rowcount or 0)
-            if "advisor_context" not in self.missing_tables:
-                c = await conn.execute("DELETE FROM advisor_context WHERE expires_at <= %s", (now_dt,))
-                total += int(c.rowcount or 0)
-            if "advisor_pending_actions" not in self.missing_tables:
-                c = await conn.execute(
-                    "DELETE FROM advisor_pending_actions WHERE expires_at <= %s OR consumed = true",
-                    (now_dt - timedelta(hours=1),),
-                )
-                total += int(c.rowcount or 0)
-            if "advisor_daily_usage" not in self.missing_tables:
-                c = await conn.execute(
-                    "DELETE FROM advisor_daily_usage WHERE usage_date_dhaka < (%s::date - 90)",
-                    (now_dt.date(),),
-                )
-                total += int(c.rowcount or 0)
-            if "advisor_trending_counts" not in self.missing_tables:
-                c = await conn.execute(
-                    "DELETE FROM advisor_trending_counts WHERE day_dhaka < (%s::date - 30)",
-                    (now_dt.date(),),
-                )
-                total += int(c.rowcount or 0)
-            if "advisor_action_log" not in self.missing_tables:
-                c = await conn.execute(
-                    "DELETE FROM advisor_action_log WHERE created_at < %s",
-                    (now_dt - timedelta(days=180),),
-                )
-                total += int(c.rowcount or 0)
+        queries = (
+            ("advisor_session_messages", "DELETE FROM advisor_session_messages WHERE session_expires_at <= %s", (now_dt,)),
+            ("advisor_context", "DELETE FROM advisor_context WHERE expires_at <= %s", (now_dt,)),
+            ("advisor_pending_actions", "DELETE FROM advisor_pending_actions WHERE expires_at <= %s OR consumed = true", (now_dt - timedelta(hours=1),)),
+            ("advisor_daily_usage", "DELETE FROM advisor_daily_usage WHERE usage_date_dhaka < (%s::date - 90)", (now_dt.date(),)),
+            ("advisor_trending_counts", "DELETE FROM advisor_trending_counts WHERE day_dhaka < (%s::date - 30)", (now_dt.date(),)),
+            ("advisor_action_log", "DELETE FROM advisor_action_log WHERE created_at < %s", (now_dt - timedelta(days=180),)),
+        )
+        for tbl, sql, params in queries:
+            if tbl in self.missing_tables:
+                continue
+            try:
+                async with self._tx(owner="advisor_prune", lane="backfills") as conn:
+                    c = await conn.execute(sql, params)
+                    total += int(c.rowcount or 0)
+            except Exception as exc:  # noqa: BLE001
+                if self._is_undefined_table_error(exc):
+                    self._record_missing_table(tbl)
+                    continue
+                raise
         return total

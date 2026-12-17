@@ -72,12 +72,18 @@ class SourceScanResult:
 
 @dataclass
 class ScanReport:
-    status: str  # "completed" | "already_running" | "cooldown"
-    outcome: str = "success"  # "success" | "partial" | "all_failed"
+    status: str  # "completed" | "already_running" | "cooldown" | "cancelled"
+    outcome: str = "success"  # "success" | "partial" | "all_failed" | "cancelled"
     cooldown_remaining: int = 0
     found: int = 0
     skipped: int = 0
     skipped_hidden_or_deleted: int = 0
+    known_count: int = 0
+    skipped_other_count: int = 0
+    pending_review_count: int = 0
+    failed_candidates_count: int = 0
+    cancelled: bool = False
+    gate_wait_ms: float = 0.0
     newly_added: list[dict[str, str]] = field(default_factory=list)
     failed_invalid: list[dict[str, str]] = field(default_factory=list)
     failed_sources: list[dict[str, str]] = field(default_factory=list)
@@ -104,6 +110,12 @@ class ScanReport:
             "found": self.found,
             "skipped": self.skipped,
             "skipped_hidden_or_deleted": self.skipped_hidden_or_deleted,
+            "known_count": self.known_count,
+            "skipped_other_count": self.skipped_other_count,
+            "pending_review_count": self.pending_review_count,
+            "failed_candidates_count": self.failed_candidates_count,
+            "cancelled": self.cancelled,
+            "gate_wait_ms": round(self.gate_wait_ms, 1),
             "newly_added_count": len(self.newly_added),
             "newly_added_titles": [x["title"] for x in self.newly_added[:20]],
             "failed_invalid_count": len(self.failed_invalid),
@@ -238,9 +250,21 @@ def format_scan_summary(report: ScanReport, lang: str) -> str:
 
     dur_str = f"{report.duration_seconds:.1f}s"
 
-    # Never report an all-failed scan as "Found: 0" as if zero events exist!
-    if report.outcome == "all_failed":
-        lines: list[str] = [
+    # Never report an all-failed or cancelled scan as "Found: 0" success!
+    if report.status == "cancelled" or report.outcome == "cancelled":
+        lines = [
+            t(
+                norm,
+                "scan_summary_cancelled_header",
+                found=report.found,
+                skipped=report.skipped,
+                added=len(report.newly_added),
+                invalid=len(report.failed_invalid),
+                duration=dur_str,
+            )
+        ]
+    elif report.outcome == "all_failed":
+        lines = [
             t(norm, "scan_summary_all_failed_header", duration=dur_str)
         ]
     elif report.outcome == "partial":
@@ -267,6 +291,24 @@ def format_scan_summary(report: ScanReport, lang: str) -> str:
                 duration=dur_str,
             )
         ]
+
+    # Explicit reconciled accounting formula
+    added_n = len(report.newly_added)
+    pending_n = report.pending_review_count or len(report.failed_invalid)
+    known_n = report.known_count
+    skipped_other_n = report.skipped_other_count
+    if known_n == 0 and skipped_other_n == 0 and report.skipped > 0:
+        skipped_other_n = report.skipped
+    failed_cand_n = report.failed_candidates_count
+    failed_feeds_n = len(report.failed_sources)
+    if norm == "bn":
+        lines.append(
+            f"<i>হিসাব: নতুন {added_n} + বিদ্যমান {known_n} + পেন্ডিং {pending_n} + স্কিপড {skipped_other_n} + ব্যর্থ {failed_cand_n} = {report.found} | ব্যর্থ ফিড: {failed_feeds_n}</i>"
+        )
+    else:
+        lines.append(
+            f"<i>Reconciled: {added_n} new + {known_n} known + {pending_n} pending + {skipped_other_n} skipped + {failed_cand_n} failed = {report.found} | failed feeds: {failed_feeds_n}</i>"
+        )
 
     if report.timed_out_total_cap:
         lines.append(f"\n{t(norm, 'scan_total_cap_note')}")
@@ -414,6 +456,74 @@ class FullScanService:
         self.translation_service = translation_service
         self._scan_lock = asyncio.Lock()
         self._last_finished_monotonic: float = 0.0
+        self._cancel_event: asyncio.Event | None = None
+        self._active_task: asyncio.Task[ScanReport] | None = None
+
+    def _is_cancelled(self) -> bool:
+        return bool(self._cancel_event is not None and self._cancel_event.is_set())
+
+    def request_cancel(self) -> bool:
+        """Signal any active owner full scan to stop cleanly at the next safe checkpoint."""
+        if not self.is_running or self._cancel_event is None:
+            return False
+        self._cancel_event.set()
+        return True
+
+    async def wait_for_active_scan(self, timeout: float | None = None) -> ScanReport | None:
+        task = self._active_task
+        if task is None:
+            return None
+        if timeout is not None:
+            return await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+        return await task
+
+    def start_background_scan(
+        self,
+        owner_id: int,
+        progress_cb: Callable[[str], Awaitable[None]] | None = None,
+        now_utc: datetime | None = None,
+        *,
+        on_progress: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        on_complete: Callable[[ScanReport | None, BaseException | None], Awaitable[None]] | None = None,
+    ) -> tuple[bool, ScanReport | None, asyncio.Task[ScanReport] | None]:
+        """Launch run_full_scan in a background asyncio.Task without blocking the caller."""
+        if self._scan_lock.locked() or (self._active_task is not None and not self._active_task.done()):
+            return False, ScanReport(status="already_running"), None
+        rem_cd = self.cooldown_remaining_seconds()
+        if rem_cd > 0:
+            return False, ScanReport(status="cooldown", cooldown_remaining=rem_cd), None
+
+        async def _runner() -> ScanReport:
+            try:
+                rep = await self.run_full_scan(
+                    owner_id=owner_id,
+                    progress_cb=progress_cb,
+                    now_utc=now_utc,
+                    on_progress=on_progress,
+                )
+            except Exception as exc:  # noqa: BLE001
+                if on_complete is not None:
+                    try:
+                        await on_complete(None, exc)
+                    except Exception:  # noqa: BLE001
+                        pass
+                raise
+            if on_complete is not None:
+                try:
+                    await on_complete(rep, None)
+                except Exception:  # noqa: BLE001
+                    pass
+            return rep
+
+        task = asyncio.create_task(_runner(), name=f"bme-owner-scan-{owner_id}")
+        self._active_task = task
+
+        def _cleanup_task(t: asyncio.Task[ScanReport]) -> None:
+            if self._active_task is t:
+                self._active_task = None
+
+        task.add_done_callback(_cleanup_task)
+        return True, None, task
 
     @property
     def is_running(self) -> bool:
@@ -505,8 +615,17 @@ class FullScanService:
         succeeded_catalogs = 0
         cms_consecutive_failures = 0
 
+        batch_tomb_codes: set[str] | None = None
+        if self.db is not None and hasattr(self.db, "list_known_tombstone_and_ended_codes"):
+            try:
+                batch_tomb_codes, _ = await self.db.list_known_tombstone_and_ended_codes()
+            except Exception:  # noqa: BLE001
+                batch_tomb_codes = None
+
         # 1. Sweep CMS catalogs independently in bounded pages with early-stop & loop guards
         for catalog_id, default_pages in CATALOG_PAGES:
+            if self._is_cancelled():
+                break
             if cms_consecutive_failures >= self.circuit_breaker_threshold:
                 partial_errors.append(
                     {
@@ -520,6 +639,8 @@ class FullScanService:
             catalog_failures = 0
 
             for page_no in range(1, cap + 1):
+                if self._is_cancelled():
+                    break
                 rem = min(source_deadline, scan_deadline) - time.monotonic()
                 if rem <= 0.05:
                     partial_errors.append(
@@ -576,7 +697,10 @@ class FullScanService:
                             continue
                         seen_codes.add(code)
                         new_in_page += 1
-                        is_tomb = await ann._is_tombstoned(code) if hasattr(ann, "_is_tombstoned") else False
+                        if batch_tomb_codes is not None:
+                            is_tomb = code in batch_tomb_codes
+                        else:
+                            is_tomb = await ann._is_tombstoned(code) if hasattr(ann, "_is_tombstoned") else False
                         if not is_tomb:
                             unhandled_in_page += 1
                             articles.append(art)
@@ -589,6 +713,8 @@ class FullScanService:
                 succeeded_catalogs += 1
 
         if succeeded_catalogs == 0:
+            if self._is_cancelled():
+                return [], partial_errors, False
             err_summary = (
                 partial_errors[0]["error"]
                 if partial_errors
@@ -617,10 +743,20 @@ class FullScanService:
 
         async def _inspect_article(code: str, title: str, pre_cls: str | None) -> list[EventCandidate]:
             nonlocal detail_failures, detail_breaker_tripped
-            if detail_breaker_tripped:
+            if detail_breaker_tripped or self._is_cancelled():
                 return []
             rem = min(source_deadline, scan_deadline) - time.monotonic()
             if rem <= 0.05:
+                return []
+            try:
+                from bot.perf import GLOBAL_BG_GATE, PRIORITY_P1
+
+                await GLOBAL_BG_GATE.yield_unit_if_pressure(
+                    "owner_full_scan", priority=PRIORITY_P1, max_deferral_seconds=10.0
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            if self._is_cancelled():
                 return []
             async with detail_sem:
                 if detail_breaker_tripped:
@@ -733,9 +869,61 @@ class FullScanService:
             return ScanReport(status="cooldown", cooldown_remaining=rem_cd)
 
         async with self._scan_lock:
+            from bot.perf import GLOBAL_BG_GATE, GLOBAL_PERF, PRIORITY_P1
+
+            self._cancel_event = asyncio.Event()
+            perf_started = GLOBAL_PERF.start_job("owner_full_scan", "owner_full_scan", stage="gate_wait")
+            gate_wait_ms = 0.0
+            try:
+                async with GLOBAL_BG_GATE.acquire("owner_full_scan", priority=PRIORITY_P1) as gw_ms:
+                    gate_wait_ms = float(gw_ms or 0.0)
+                    report = await self._run_full_scan_locked(
+                        owner_id=owner_id,
+                        progress_cb=progress_cb,
+                        now_utc=now_utc,
+                        on_progress=on_progress,
+                        gate_wait_ms=gate_wait_ms,
+                    )
+                    perf_outcome = "cancelled" if report.cancelled else ("ok" if report.outcome == "success" else report.outcome)
+                    GLOBAL_PERF.finish_job(
+                        "owner_full_scan",
+                        "owner_full_scan",
+                        perf_started,
+                        items=report.found,
+                        deliveries=len(report.newly_added),
+                        outcome=perf_outcome,
+                        gate_wait_ms=gate_wait_ms,
+                        manual=True,
+                    )
+                    return report
+            except BaseException as exc:
+                GLOBAL_PERF.finish_job(
+                    "owner_full_scan",
+                    "owner_full_scan",
+                    perf_started,
+                    items=0,
+                    deliveries=0,
+                    outcome=f"err:{type(exc).__name__}",
+                    gate_wait_ms=gate_wait_ms,
+                    manual=True,
+                )
+                raise
+            finally:
+                self._cancel_event = None
+
+    async def _run_full_scan_locked(
+        self,
+        *,
+        owner_id: int,
+        progress_cb: Callable[[str], Awaitable[None]] | None,
+        now_utc: datetime | None,
+        on_progress: Callable[[dict[str, Any]], Awaitable[None]] | None,
+        gate_wait_ms: float,
+    ) -> ScanReport:
+        if True:
             started = time.monotonic()
             scan_deadline = started + self.total_timeout
-            report = ScanReport(status="completed")
+            report = ScanReport(status="completed", gate_wait_ms=gate_wait_ms)
             sem = asyncio.Semaphore(self.max_concurrency)
             completed_progress: list[dict[str, Any]] = []
             progress_lock = asyncio.Lock()
@@ -935,6 +1123,12 @@ class FullScanService:
                         return source_name, [], sr, []
 
             # Stage 1: Sweep every discovery source independently with bounded concurrency & caps
+            if self._is_cancelled():
+                report.status = "cancelled"
+                report.outcome = "cancelled"
+                report.cancelled = True
+                report.duration_seconds = time.monotonic() - started
+                return report
             await _emit_progress("spot_alpha_web3")
             stage1_tasks = []
             for s_name, s_fn in source_specs:
@@ -1018,8 +1212,21 @@ class FullScanService:
 
             # Stage 2: Validate, deduplicate, skip existing/hidden/deleted/ended/tombstoned, add missing
             await _emit_progress("validating")
+            inspected_count = 0
             for cand in all_candidates:
+                if self._is_cancelled():
+                    report.cancelled = True
+                    report.status = "cancelled"
+                    report.outcome = "cancelled"
+                    break
+                inspected_count += 1
                 if cand.event_type not in EVENT_TYPE_TO_SUBCATEGORY_KEY:
+                    report.skipped += 1
+                    report.skipped_other_count += 1
+                    src_name = cand_source_map.get((cand.source, cand.source_event_id))
+                    sr_obj = source_result_map.get(src_name) if src_name else None
+                    if sr_obj is not None:
+                        sr_obj.skipped += 1
                     continue
                 is_defi = cand.event_type == "defi"
                 src_name = cand_source_map.get((cand.source, cand.source_event_id))
@@ -1071,6 +1278,7 @@ class FullScanService:
 
                 if existing is None and is_event_already_ended(cand.end_at, now_utc=now_utc):
                     report.skipped += 1
+                    report.skipped_other_count += 1
                     bucket["skipped"] += 1
                     if sr_obj is not None:
                         sr_obj.skipped += 1
@@ -1080,22 +1288,43 @@ class FullScanService:
 
                 if existing is not None and not should_try_defi_enrich:
                     report.skipped += 1
-                    bucket["skipped"] += 1
-                    if sr_obj is not None:
-                        sr_obj.skipped += 1
-                    if is_defi:
-                        report.defi_skipped += 1
                     if existing.get("is_hidden") or existing.get("status") in (
                         "hidden",
                         "deleted",
                     ):
                         report.skipped_hidden_or_deleted += 1
+                        report.skipped_other_count += 1
+                    else:
+                        report.known_count += 1
+                    bucket["skipped"] += 1
+                    if sr_obj is not None:
+                        sr_obj.skipped += 1
+                    if is_defi:
+                        report.defi_skipped += 1
                     continue
 
                 should_notify = existing is None or was_needs_review
-                ev_row, action = await self.event_service.ingest_candidate(
-                    cand, now_utc=now_utc, allow_ended=False, notify=should_notify
-                )
+                try:
+                    ev_row, action = await self.event_service.ingest_candidate(
+                        cand, now_utc=now_utc, allow_ended=False, notify=should_notify
+                    )
+                except Exception as ing_exc:  # noqa: BLE001
+                    logger.warning(
+                        "Owner scan candidate ingest failed (src=%s id=%s): %s",
+                        cand.source,
+                        cand.source_event_id,
+                        ing_exc,
+                    )
+                    report.failed_candidates_count += 1
+                    report.failed_invalid.append(
+                        {"title": title, "reason": f"Ingest error: {type(ing_exc).__name__}"}
+                    )
+                    bucket["needs_review"] += 1
+                    if sr_obj is not None:
+                        sr_obj.needs_review += 1
+                    if is_defi:
+                        report.defi_needs_review += 1
+                    continue
                 if (action == "created" or (action == "updated" and was_needs_review)) and ev_row is not None:
                     bucket["added"] += 1
                     if sr_obj is not None:
@@ -1123,6 +1352,10 @@ class FullScanService:
                     "rejected_keep_old",
                 ):
                     report.skipped += 1
+                    if action in ("unchanged", "updated", "rejected_keep_old"):
+                        report.known_count += 1
+                    else:
+                        report.skipped_other_count += 1
                     bucket["skipped"] += 1
                     if sr_obj is not None:
                         sr_obj.skipped += 1
@@ -1131,6 +1364,7 @@ class FullScanService:
                     if action == "skipped_hidden_or_deleted":
                         report.skipped_hidden_or_deleted += 1
                 else:
+                    report.pending_review_count += 1
                     bucket["needs_review"] += 1
                     if sr_obj is not None:
                         sr_obj.needs_review += 1
@@ -1142,9 +1376,22 @@ class FullScanService:
                     )
                     report.failed_invalid.append({"title": title, "reason": str(reason)})
 
+            # Reconcile found count cleanly (especially if cancelled mid-Stage 2)
+            report.pending_review_count = len(report.failed_invalid) - report.failed_candidates_count
+            report.found = (
+                len(report.newly_added)
+                + report.known_count
+                + report.pending_review_count
+                + report.skipped_other_count
+                + report.failed_candidates_count
+            )
+
             # Stage 3: Live on-chain counts + Spot leaderboards (bounded within remaining scan budget)
-            await _emit_progress("live_data")
-            extra_tasks: list[Awaitable[Any]] = []
+            if not self._is_cancelled():
+                await _emit_progress("live_data")
+                extra_tasks: list[Awaitable[Any]] = []
+            else:
+                extra_tasks = []
 
             async def _run_aux(name: str, op_factory: Callable[[], Awaitable[Any]]) -> None:
                 async with sem:
@@ -1200,11 +1447,11 @@ class FullScanService:
                         await _log_source_error(name, exc, msg)
 
             lb = self.checkers.get("leaderboard")
-            if lb is not None:
+            if not self._is_cancelled() and lb is not None:
                 extra_tasks.append(_run_aux("Spot Leaderboards", lambda l=lb: l.run_once()))
 
             onchain = self.checkers.get("onchain")
-            if onchain is not None:
+            if not self._is_cancelled() and onchain is not None:
                 extra_tasks.append(_run_aux("On-Chain DeFi Vaults", lambda o=onchain: o.run_once()))
 
             if extra_tasks:
@@ -1213,7 +1460,8 @@ class FullScanService:
             # Backfill missing/stale BN translation (strictly bounded within remaining scan budget)
             rem_tr = scan_deadline - time.monotonic()
             if (
-                rem_tr > 1.0
+                not self._is_cancelled()
+                and rem_tr > 1.0
                 and self.translation_service is not None
                 and hasattr(self.translation_service, "process_pending_and_backfill")
             ):
@@ -1229,7 +1477,11 @@ class FullScanService:
 
             # Determine honest overall outcome
             report.total_sources_failed = len(report.failed_sources)
-            if total_discovery_sources > 0 and discovery_succeeded_count == 0 and discovery_failed_count > 0:
+            if self._is_cancelled() or report.cancelled:
+                report.cancelled = True
+                report.status = "cancelled"
+                report.outcome = "cancelled"
+            elif total_discovery_sources > 0 and discovery_succeeded_count == 0 and discovery_failed_count > 0:
                 report.outcome = "all_failed"
             elif report.failed_sources:
                 report.outcome = "partial"
@@ -1237,7 +1489,8 @@ class FullScanService:
                 report.outcome = "success"
 
             report.duration_seconds = time.monotonic() - started
-            self._last_finished_monotonic = time.monotonic()
+            if not report.cancelled:
+                self._last_finished_monotonic = time.monotonic()
 
             try:
                 await self.db.log_audit(

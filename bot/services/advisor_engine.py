@@ -6,6 +6,7 @@ import asyncio
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+import hashlib
 from html import escape
 import json
 import logging
@@ -139,6 +140,52 @@ _RECOMMENDED_CATALOG: dict[str, dict[str, Any]] = {
         "prompt_bn": "$200 budget-এ আজ কী করা উচিত?",
     },
 }
+
+
+_RECOMMENDED_PROMPTS: frozenset[str] = frozenset(
+    str(v.get(k) or "").strip()
+    for v in _RECOMMENDED_CATALOG.values()
+    for k in ("q_en", "q_bn", "prompt_en", "prompt_bn")
+    if str(v.get(k) or "").strip()
+)
+
+
+def _uid_hash(user_id: int) -> str:
+    return hashlib.sha256(str(int(user_id)).encode("utf-8")).hexdigest()[:8]
+
+
+def _extract_volume_usd(raw_text: str) -> Decimal | None:
+    """Extract requested volume in USD without mistaking leading list numbers (e.g. '2. 1,000 volume') for $2."""
+    cleaned_txt = re.sub(r"^\s*\d+[.)]\s+", "", (raw_text or "").strip())
+    low = cleaned_txt.lower()
+    # 1. Prefer explicit unit-tagged or $-prefixed amounts first
+    explicit_patterns = (
+        r"\$\s*([\d,]+(?:\.\d+)?)",
+        r"([\d,]+(?:\.\d+)?)\s*(?:volume|vol|usdt|usd|ভলিউম|ডলার|টাকা)\b",
+    )
+    for pat in explicit_patterns:
+        for m in re.finditer(pat, cleaned_txt, re.I):
+            num_s = re.sub(r"[^0-9.]", "", m.group(1))
+            try:
+                v = Decimal(num_s)
+                if v.is_finite() and v > 0:
+                    return v
+            except InvalidOperation:
+                continue
+    # 2. Fallback to numbers >= 50 or explicit volume context (ignore small list/season numbers)
+    for m in re.finditer(r"([\d,]+(?:\.\d+)?)", cleaned_txt):
+        num_s = re.sub(r"[^0-9.]", "", m.group(1))
+        try:
+            v = Decimal(num_s)
+            if not v.is_finite() or v <= 0:
+                continue
+            if v >= Decimal("50"):
+                return v
+            if ("$" in cleaned_txt or "vol" in low or "ভলিউম" in low) and v >= Decimal("10"):
+                return v
+        except InvalidOperation:
+            continue
+    return None
 
 
 def dhaka_now(now_utc: datetime | None = None) -> datetime:
@@ -355,14 +402,18 @@ class AdvisorEngine:
         used_before = int(quota["used_today"])
         if limit <= 0 or used_before >= limit:
             return False, used_before, 0
-        ok, new_count = await self.db.atomic_increment_advisor_daily_usage(
-            user_id,
-            quota["usage_date_dhaka"],
-            limit=limit,
-            premium_at_count=bool(quota["is_premium"]),
-        )
-        rem = max(0, limit - new_count)
-        return ok, new_count, rem
+        try:
+            ok, new_count = await self.db.atomic_increment_advisor_daily_usage(
+                user_id,
+                quota["usage_date_dhaka"],
+                limit=limit,
+                premium_at_count=bool(quota["is_premium"]),
+            )
+            rem = max(0, limit - new_count)
+            return ok, new_count, rem
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Advisor usage increment failed softly: %s: %s", type(exc).__name__, exc)
+            return True, used_before, max(0, limit - used_before)
 
     async def get_recommended_questions(
         self, lang: str, *, now_utc: datetime | None = None
@@ -578,6 +629,51 @@ class AdvisorEngine:
             consumed_quota=False,
         )
 
+    async def _record_advisor_error(
+        self,
+        *,
+        user_id: int,
+        surface: str,
+        stage: str,
+        exc: BaseException,
+        lang: str = "en",
+        remaining: int = 0,
+        daily_limit: int = 3,
+    ) -> AdvisorResponse:
+        log_id: str | None = None
+        if self.error_log is not None:
+            try:
+                entry = await self.error_log.log(
+                    severity="ERROR",
+                    component="advisor",
+                    error_type=type(exc).__name__,
+                    message=f"Advisor {stage} failed (surface={surface}, uid={_uid_hash(user_id)}): {exc}",
+                    exc=exc,
+                    bot_action="returned safe deterministic Advisor error card",
+                )
+                log_id = (entry or {}).get("log_id") if isinstance(entry, dict) else None
+            except Exception:  # noqa: BLE001
+                pass
+        if lang == "bn":
+            msg = "দুঃখিত, BME Advisor এখন উত্তর দিতে সাময়িক সমস্যায় পড়েছে — একটু পর আবার চেষ্টা করুন।"
+            title = "সাময়িক সমস্যা"
+        else:
+            msg = "Sorry, BME Advisor hit a temporary issue processing that request — please try again."
+            title = "Temporary Issue"
+        if log_id:
+            msg = f"{msg}\nLog ID: {log_id}"
+        return AdvisorResponse(
+            ok=False,
+            kind="error",
+            language=lang,
+            title=title,
+            body_text=msg,
+            html_text=f"<b>{escape(title)}</b>\n{escape(msg)}",
+            remaining=remaining,
+            daily_limit=daily_limit,
+            consumed_quota=False,
+        )
+
     async def process_message(
         self,
         *,
@@ -587,133 +683,196 @@ class AdvisorEngine:
         session_id: str | None = None,
         now_utc: datetime | None = None,
         skip_charge: bool = False,
+        is_recommended: bool = False,
     ) -> AdvisorResponse:
-        user = await self.db.get_user(int(user_id)) or {}
+        t0 = time.monotonic()
+        ground_ms = 0.0
+        gemini_ms = 0.0
+        outcome = "ok"
+        lang = "en"
+        quota: dict[str, Any] = {"remaining": 0, "daily_limit": 3}
         raw_txt = (text or "").strip()
-        lang, is_banglish = detect_effective_lang(raw_txt, user.get("language"))
-        role = await self.get_role(int(user_id))
-        quota = await self.get_user_quota_state(int(user_id), role=role, now_utc=now_utc)
+        clean_prompt = re.sub(r"^\s*\d+[.)]\s+", "", raw_txt).strip()
+        eff_rec = bool(is_recommended or (raw_txt in _RECOMMENDED_PROMPTS) or (clean_prompt in _RECOMMENDED_PROMPTS))
+        try:
+            user = await self.db.get_user(int(user_id)) or {}
+            lang, _is_banglish = detect_effective_lang(clean_prompt or raw_txt, user.get("language"))
+            role = await self.get_role(int(user_id))
+            quota = await self.get_user_quota_state(int(user_id), role=role, now_utc=now_utc)
 
-        # Surface gate (WebApp always Premium-only; Bot checks feature flag)
-        if surface == "webapp":
-            if not quota["is_premium"]:
-                txt = (
-                    "BME Advisor (WebApp) শুধুমাত্র Premium ব্যবহারকারীদের জন্য।"
-                    if lang == "bn"
-                    else "BME Advisor in the WebApp is exclusively for Premium members."
-                )
-                return AdvisorResponse(
-                    ok=False, kind="refusal", language=lang,
-                    title="Premium Required", body_text=txt, html_text=escape(txt),
-                    remaining=quota["remaining"], daily_limit=quota["daily_limit"], consumed_quota=False,
-                )
-        else:
-            if self.subscription_service is not None:
-                allowed = await self.subscription_service.has_feature_access(int(user_id), "bme_advisor", role=role)
-                if not allowed:
+            # Surface gate (WebApp always Premium-only; Bot checks feature flag)
+            if surface == "webapp":
+                if not quota["is_premium"]:
                     txt = (
-                        "BME Advisor ব্যবহার করতে Premium প্রয়োজন।"
+                        "BME Advisor (WebApp) শুধুমাত্র Premium ব্যবহারকারীদের জন্য।"
                         if lang == "bn"
-                        else "Premium access is required for BME Advisor."
+                        else "BME Advisor in the WebApp is exclusively for Premium members."
                     )
+                    outcome = "refusal_premium"
                     return AdvisorResponse(
                         ok=False, kind="refusal", language=lang,
                         title="Premium Required", body_text=txt, html_text=escape(txt),
                         remaining=quota["remaining"], daily_limit=quota["daily_limit"], consumed_quota=False,
                     )
+            else:
+                if self.subscription_service is not None:
+                    allowed = await self.subscription_service.has_feature_access(int(user_id), "bme_advisor", role=role)
+                    if not allowed:
+                        txt = (
+                            "BME Advisor ব্যবহার করতে Premium প্রয়োজন।"
+                            if lang == "bn"
+                            else "Premium access is required for BME Advisor."
+                        )
+                        outcome = "refusal_premium"
+                        return AdvisorResponse(
+                            ok=False, kind="refusal", language=lang,
+                            title="Premium Required", body_text=txt, html_text=escape(txt),
+                            remaining=quota["remaining"], daily_limit=quota["daily_limit"], consumed_quota=False,
+                        )
 
-        # Admin emergency brake
-        if not quota["advisor_enabled"]:
-            txt = (
-                "অ্যাডমিন সাময়িকভাবে BME Advisor বন্ধ রেখেছেন। কিছুক্ষণ পর চেষ্টা করুন।"
-                if lang == "bn"
-                else "BME Advisor is temporarily paused by an admin. Please check back soon."
-            )
-            return AdvisorResponse(
-                ok=False, kind="refusal", language=lang,
-                title="Temporarily Paused", body_text=txt, html_text=escape(txt),
-                remaining=quota["remaining"], daily_limit=quota["daily_limit"], consumed_quota=False,
-            )
-
-        # Empty or oversized text
-        if not raw_txt:
-            return await self.handle_non_text_input(user_id, lang=lang, surface=surface)
-        if len(raw_txt) > MAX_ADVISOR_INPUT_CHARS:
-            txt = (
-                f"অনুগ্রহ করে {MAX_ADVISOR_INPUT_CHARS} অক্ষরের মধ্যে লিখে পাঠান। (প্রশ্ন কাটা হয়নি)"
-                if lang == "bn"
-                else f"Please keep your question under {MAX_ADVISOR_INPUT_CHARS} characters. (No question counted)"
-            )
-            return AdvisorResponse(
-                ok=False, kind="refusal", language=lang,
-                title="Too Long", body_text=txt, html_text=escape(txt),
-                remaining=quota["remaining"], daily_limit=quota["daily_limit"], consumed_quota=False,
-            )
-
-        # Hard security & wallet exclusion checks BEFORE limits or Gemini (0 charge)
-        if _WALLET_SENSITIVE_RE.search(raw_txt):
-            return self._refusal_response("wallet", lang, quota)
-        if _SECURITY_REFUSAL_RE.search(raw_txt):
-            return self._refusal_response("security", lang, quota)
-
-        ctx = await self.db.get_advisor_context(int(user_id), now_utc=now_utc)
-        has_open_ctx = bool(ctx)
-
-        # Scope lock (0 charge)
-        if _OUT_OF_SCOPE_RE.search(raw_txt) and not _INSCOPE_RE.search(raw_txt):
-            return self._refusal_response("scope", lang, quota)
-        if not _INSCOPE_RE.search(raw_txt) and not is_official_binance_url(raw_txt) and "http" not in raw_txt.lower():
-            if not (has_open_ctx and len(raw_txt) <= 80):
-                return self._refusal_response("scope", lang, quota)
-
-        # Daily limit check
-        if not skip_charge and (quota["daily_limit"] <= 0 or quota["remaining"] <= 0):
-            return self._limit_reached_response(lang, quota)
-
-        # Burst & repeat-cache check (under per-user lock)
-        lock = self._get_user_lock(int(user_id))
-        async with lock:
-            now_m = time.monotonic()
-            hist = [ts for ts in self._burst_history.get(int(user_id), []) if (now_m - ts) < 60.0]
-            if len(hist) >= BURST_MAX_PER_MIN:
+            # Admin emergency brake
+            if not quota["advisor_enabled"]:
                 txt = (
-                    "ধীরে বলুন — ১ মিনিটে সর্বোচ্চ ৫টি প্রশ্ন পাঠানো যায়।"
+                    "অ্যাডমিন সাময়িকভাবে BME Advisor বন্ধ রেখেছেন। কিছুক্ষণ পর চেষ্টা করুন।"
                     if lang == "bn"
-                    else "Please slow down — maximum 5 questions per minute."
+                    else "BME Advisor is temporarily paused by an admin. Please check back soon."
                 )
+                outcome = "paused"
                 return AdvisorResponse(
-                    ok=False, kind="limit", language=lang,
-                    title="Cooldown", body_text=txt, html_text=escape(txt),
+                    ok=False, kind="refusal", language=lang,
+                    title="Temporarily Paused", body_text=txt, html_text=escape(txt),
                     remaining=quota["remaining"], daily_limit=quota["daily_limit"], consumed_quota=False,
                 )
-            hist.append(now_m)
-            self._burst_history[int(user_id)] = hist
 
-            norm_key = (int(user_id), re.sub(r"\s+", " ", raw_txt.lower()))
-            cached = self._repeat_cache.get(norm_key)
-            if cached and (now_m - cached[0]) < REPEAT_CACHE_TTL_SECONDS:
-                resp = cached[1]
-                resp.consumed_quota = False
-                resp.remaining = quota["remaining"]
+            # Empty or oversized text
+            if not raw_txt:
+                outcome = "non_text"
+                return await self.handle_non_text_input(user_id, lang=lang, surface=surface)
+            if len(raw_txt) > MAX_ADVISOR_INPUT_CHARS:
+                txt = (
+                    f"অনুগ্রহ করে {MAX_ADVISOR_INPUT_CHARS} অক্ষরের মধ্যে লিখে পাঠান। (প্রশ্ন কাটা হয়নি)"
+                    if lang == "bn"
+                    else f"Please keep your question under {MAX_ADVISOR_INPUT_CHARS} characters. (No question counted)"
+                )
+                outcome = "too_long"
+                return AdvisorResponse(
+                    ok=False, kind="refusal", language=lang,
+                    title="Too Long", body_text=txt, html_text=escape(txt),
+                    remaining=quota["remaining"], daily_limit=quota["daily_limit"], consumed_quota=False,
+                )
+
+            # Hard security & wallet exclusion checks BEFORE limits or Gemini (0 charge)
+            if _WALLET_SENSITIVE_RE.search(raw_txt):
+                outcome = "refusal_wallet"
+                return self._refusal_response("wallet", lang, quota)
+            if _SECURITY_REFUSAL_RE.search(raw_txt):
+                outcome = "refusal_security"
+                return self._refusal_response("security", lang, quota)
+
+            ctx = await self.db.get_advisor_context(int(user_id), now_utc=now_utc)
+            has_open_ctx = bool(ctx)
+
+            # Scope lock (0 charge)
+            if _OUT_OF_SCOPE_RE.search(raw_txt) and not _INSCOPE_RE.search(raw_txt):
+                outcome = "refusal_scope"
+                return self._refusal_response("scope", lang, quota)
+            if not eff_rec and not _INSCOPE_RE.search(raw_txt) and not is_official_binance_url(raw_txt) and "http" not in raw_txt.lower():
+                if not (has_open_ctx and len(raw_txt) <= 80):
+                    outcome = "refusal_scope"
+                    return self._refusal_response("scope", lang, quota)
+
+            # Daily limit check
+            if not skip_charge and (quota["daily_limit"] <= 0 or quota["remaining"] <= 0):
+                outcome = "limit_reached"
+                return self._limit_reached_response(lang, quota)
+
+            # Burst & repeat-cache check (under per-user lock with strict timeout so queues never wedge)
+            lock = self._get_user_lock(int(user_id))
+            async with lock:
+                now_m = time.monotonic()
+                hist = [ts for ts in self._burst_history.get(int(user_id), []) if (now_m - ts) < 60.0]
+                if len(hist) >= BURST_MAX_PER_MIN:
+                    txt = (
+                        "ধীরে বলুন — ১ মিনিটে সর্বোচ্চ ৫টি প্রশ্ন পাঠানো যায়।"
+                        if lang == "bn"
+                        else "Please slow down — maximum 5 questions per minute."
+                    )
+                    outcome = "cooldown"
+                    return AdvisorResponse(
+                        ok=False, kind="limit", language=lang,
+                        title="Cooldown", body_text=txt, html_text=escape(txt),
+                        remaining=quota["remaining"], daily_limit=quota["daily_limit"], consumed_quota=False,
+                    )
+                hist.append(now_m)
+                self._burst_history[int(user_id)] = hist
+
+                norm_key = (int(user_id), re.sub(r"\s+", " ", (clean_prompt or raw_txt).lower()))
+                cached = self._repeat_cache.get(norm_key)
+                if cached and (now_m - cached[0]) < REPEAT_CACHE_TTL_SECONDS:
+                    resp = cached[1]
+                    resp.consumed_quota = False
+                    resp.remaining = quota["remaining"]
+                    outcome = "repeat_cache"
+                    return resp
+
+                stage_timings: dict[str, float] = {}
+                resp = await asyncio.wait_for(
+                    self._route_and_execute(
+                        user_id=int(user_id),
+                        raw_text=clean_prompt or raw_txt,
+                        lang=lang,
+                        role=role,
+                        surface=surface,
+                        session_id=session_id,
+                        quota=quota,
+                        ctx=ctx,
+                        now_utc=now_utc,
+                        skip_charge=skip_charge,
+                        skip_gemini=eff_rec,
+                        timings=stage_timings,
+                    ),
+                    timeout=12.0,
+                )
+                ground_ms = float(stage_timings.get("ground_ms", 0.0))
+                gemini_ms = float(stage_timings.get("gemini_ms", 0.0))
+                outcome = f"{resp.kind}:{'ok' if resp.ok else 'err'}"
+                if resp.ok and resp.kind in ("answer", "chart"):
+                    self._repeat_cache[norm_key] = (now_m, resp)
+                if session_id and resp.ok:
+                    await self._record_session_turn(int(user_id), session_id, clean_prompt or raw_txt, resp, now_utc=now_utc)
                 return resp
-
-            resp = await self._route_and_execute(
-                user_id=int(user_id),
-                raw_text=raw_txt,
-                lang=lang,
-                role=role,
-                surface=surface,
-                session_id=session_id,
-                quota=quota,
-                ctx=ctx,
-                now_utc=now_utc,
-                skip_charge=skip_charge,
+        except Exception as exc:  # noqa: BLE001
+            outcome = f"err:{type(exc).__name__}"
+            logger.warning(
+                "Advisor process_message recovered from error (surface=%s uid=%s rec=%s): %s: %s",
+                surface,
+                _uid_hash(user_id),
+                eff_rec,
+                type(exc).__name__,
+                exc,
             )
-            if resp.ok and resp.kind in ("answer", "chart"):
-                self._repeat_cache[norm_key] = (now_m, resp)
-            if session_id and resp.ok:
-                await self._record_session_turn(int(user_id), session_id, raw_txt, resp, now_utc=now_utc)
-            return resp
+            return await self._record_advisor_error(
+                user_id=user_id,
+                surface=surface,
+                stage="process_message",
+                exc=exc,
+                lang=lang,
+                remaining=int(quota.get("remaining", 0)),
+                daily_limit=int(quota.get("daily_limit", 3)),
+            )
+        finally:
+            total_ms = max(0.0, (time.monotonic() - t0) * 1000.0)
+            logger.info(
+                "advisor_question surface=%s uid=%s rec=%s lang=%s resolve_ms=%.1f ground_ms=%.1f gemini_ms=%.1f outcome=%s",
+                surface,
+                _uid_hash(user_id),
+                int(eff_rec),
+                lang,
+                total_ms,
+                ground_ms,
+                gemini_ms,
+                outcome,
+            )
 
     async def _record_session_turn(
         self,
@@ -996,6 +1155,8 @@ class AdvisorEngine:
         ctx: dict[str, Any] | None,
         now_utc: datetime | None,
         skip_charge: bool,
+        skip_gemini: bool = False,
+        timings: dict[str, float] | None = None,
     ) -> AdvisorResponse:
         low = raw_text.lower()
 
@@ -1040,12 +1201,15 @@ class AdvisorEngine:
             return mut_resp
 
         # 6. Event / profit / risk / compare / plan / price query using Snapshot
+        tg0 = time.monotonic()
         snap = await build_advisor_snapshot(
             db=self.db,
             market_data=self.market_data,
             price_service=self.price_service,
             now_utc=now_utc,
         )
+        if timings is not None:
+            timings["ground_ms"] = max(0.0, (time.monotonic() - tg0) * 1000.0)
 
         # Follow-up short query against active chart context ("কেন নামছে?")
         if ctx and ctx.get("topic") == "chart" and re.search(r"(?i)(?:why|drop|down|dump|pump|up|কেন|নামছে|বাড়ছে|বাড়ছে)", low):
@@ -1096,19 +1260,9 @@ class AdvisorEngine:
             )
 
         # Profit simulator ("1,000 volume-এ কত reward পাবো?" or "Season 17-তে কত পাবো?")
-        vol_match = re.search(r"(\$?\s*[\d,]+(?:\.\d+)?)\s*(?:volume|vol|usdt|usd|ভলিউম|টাকা)?", raw_text, re.I)
         if re.search(r"(?i)(?:volume|reward|earn|profit|কত\s*পাবো|কত\s*পাব|লাভ\s*কত|কত\s*রিওয়ার্ড|simulate)", low):
             ev = self._pick_target_event(snap, raw_text, ctx)
-            vol_num: Decimal | None = None
-            if vol_match:
-                num_s = re.sub(r"[^0-9.]", "", vol_match.group(1))
-                try:
-                    cand_v = Decimal(num_s)
-                    # Avoid treating "Season 17" -> 17 as volume unless explicitly paired with $ or volume
-                    if "$" in vol_match.group(0) or "vol" in low or "ভলিউম" in low or cand_v >= Decimal("50"):
-                        vol_num = cand_v
-                except InvalidOperation:
-                    vol_num = None
+            vol_num = _extract_volume_usd(raw_text)
             if ev is not None:
                 rem = await self._charge_and_record_trending(
                     user_id=user_id, quota=quota,
@@ -1132,6 +1286,7 @@ class AdvisorEngine:
         return await self._answer_event_discovery(
             user_id=user_id, snap=snap, raw_text=raw_text, low=low, lang=lang,
             quota=quota, ctx=ctx, skip_charge=skip_charge, now_utc=now_utc,
+            skip_gemini=skip_gemini, timings=timings,
         )
 
     def _pick_target_event(
@@ -1690,6 +1845,8 @@ class AdvisorEngine:
         ctx: dict[str, Any] | None,
         skip_charge: bool,
         now_utc: datetime | None,
+        skip_gemini: bool = False,
+        timings: dict[str, float] | None = None,
     ) -> AdvisorResponse:
         mode = "best"
         q_type: str | None = None
@@ -1750,9 +1907,15 @@ class AdvisorEngine:
                 extra_rows.append({"label": "অন্য অপশন" if lang == "bn" else "Also active", "value": alt.short_title_bn if lang == "bn" else alt.short_title_en})
 
         why_text = top.why_bn if lang == "bn" else top.why_en
-        gemini_note = await self._maybe_gemini_prose(
-            raw_text=raw_text, events=ranked, lang=lang, beginner=bool((await self.db.get_advisor_profile(user_id) or {}).get("beginner_mode")),
-        )
+        gemini_note: str | None = None
+        if not skip_gemini:
+            t_g0 = time.monotonic()
+            prof = await self.db.get_advisor_profile(user_id) or {}
+            gemini_note = await self._maybe_gemini_prose(
+                raw_text=raw_text, events=ranked, lang=lang, beginner=bool(prof.get("beginner_mode")),
+            )
+            if timings is not None:
+                timings["gemini_ms"] = max(0.0, (time.monotonic() - t_g0) * 1000.0)
         lines = [gemini_note or why_text]
         return self._build_event_card_response(
             ev=top, lang=lang,
@@ -1784,20 +1947,28 @@ class AdvisorEngine:
             + (" in simple beginner-friendly words." if beginner else " concisely in 1-2 sentences.")
         )
         user_prompt = f"USER_QUESTION: {raw_text}\nDATA: {json.dumps(facts_payload, ensure_ascii=False)}"
-        for attempt in range(2):
-            res = await self.gemini.generate_advisor_json(
-                feature="advisor_answer",
-                system_instruction=sys_inst,
-                user_prompt=user_prompt,
-                max_output_tokens=300,
-                bypass_cache=True,
-            )
+        for _attempt in range(2):
+            try:
+                res = await asyncio.wait_for(
+                    self.gemini.generate_advisor_json(
+                        feature="advisor_answer",
+                        system_instruction=sys_inst,
+                        user_prompt=user_prompt,
+                        max_output_tokens=300,
+                        bypass_cache=True,
+                    ),
+                    timeout=4.0,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Advisor Gemini call degraded safely: %s: %s", type(exc).__name__, exc)
+                return None
             if not isinstance(res, dict):
                 return None
             if self._validate_gemini_payload(res, allowed_ids=allowed_ids, allowed_nums=allowed_nums):
                 self._last_success_at = datetime.now(timezone.utc)
                 return str(res.get("explanation") or "").strip() or None
             sys_inst += " STRICT FIX: Only copy numbers verbatim from DATA."
+        return None
         return None
 
     def _validate_gemini_payload(

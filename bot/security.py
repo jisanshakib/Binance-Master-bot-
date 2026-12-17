@@ -499,34 +499,42 @@ async def resolve_user_role(
     db = bot_data.get("db")
     error_log = bot_data.get("error_log")
 
-    # 1. Owner env ID is ALWAYS authoritative (checked first as int)
+    # 1. Owner env ID is ALWAYS authoritative (checked first as int, 0 DB blocking RTT)
     configured_owner = get_configured_owner_id(context)
     if configured_owner is not None and uid == configured_owner:
-        # Best-effort heal of DB admins row once per (db, owner_id) (never blocks owner access!)
+        # Schedule best-effort DB admins row heal asynchronously so cold taps never pay 2 DB RTTs
         if db is not None:
             verified_set = bot_data.get("_owner_db_verified_ids")
             verify_key = (id(db), uid)
             if not isinstance(verified_set, set) or verify_key not in verified_set:
+                if isinstance(bot_data, dict):
+                    bot_data.setdefault("_owner_db_verified_ids", set()).add(verify_key)
+
+                async def _bg_sync_owner_row() -> None:
+                    try:
+                        adm = await db.get_admin(uid)
+                        if not adm or adm.get("role") != "owner":
+                            await db.ensure_owner(uid)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("Owner DB row verification failed (env owner still honored): %s", type(exc).__name__)
+                        if error_log is not None:
+                            try:
+                                await error_log.log(
+                                    severity="ERROR",
+                                    component="admin",
+                                    error_type="OwnerRoleDbSyncError",
+                                    message=f"Failed verifying owner row in DB ({type(exc).__name__}); env owner ID still honored.",
+                                    exc=exc,
+                                    bot_action="granted owner role from env owner ID",
+                                )
+                            except Exception:  # noqa: BLE001
+                                pass
+
                 try:
-                    adm = await db.get_admin(uid)
-                    if not adm or adm.get("role") != "owner":
-                        await db.ensure_owner(uid)
-                    if isinstance(bot_data, dict):
-                        bot_data.setdefault("_owner_db_verified_ids", set()).add(verify_key)
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("Owner DB row verification failed (env owner still honored): %s", type(exc).__name__)
-                    if error_log is not None:
-                        try:
-                            await error_log.log(
-                                severity="ERROR",
-                                component="admin",
-                                error_type="OwnerRoleDbSyncError",
-                                message=f"Failed verifying owner row in DB ({type(exc).__name__}); env owner ID still honored.",
-                                exc=exc,
-                                bot_action="granted owner role from env owner ID",
-                            )
-                        except Exception:  # noqa: BLE001
-                            pass
+                    import asyncio as _asyncio
+                    _asyncio.create_task(_bg_sync_owner_row())
+                except Exception:  # noqa: BLE001
+                    pass
         return _remember("owner")
 
     # 2. Live/epoch-cached DB check for appointed admins (0 RTT on repeat taps, 0ms stale on mutation)

@@ -354,7 +354,15 @@ def build_application(
         finally:
             if t0 is None:
                 t0 = t_sem0
+            coro_bound = getattr(coro_fn, "__self__", None)
+            summary = getattr(coro_bound, "last_run_summary", None) if coro_bound is not None else None
             items, db_q, up_c, deliv, res_out = _extract_job_telemetry(res, jc)
+            if isinstance(summary, dict) and summary.get("scanned") is not None:
+                items = max(items, int(summary.get("scanned") or 0))
+                if outcome == "ok" and isinstance(summary.get("outcome"), str) and summary["outcome"]:
+                    res_out = str(summary["outcome"])
+                if isinstance(summary.get("work_ms"), (int, float)):
+                    stage_timings["work_ms"] = float(summary["work_ms"])
             if isinstance(res, dict) and isinstance(res.get("stage_timings"), dict):
                 stage_timings.update(res["stage_timings"])
             final_outcome = res_out if outcome == "ok" else outcome
@@ -412,7 +420,15 @@ def build_application(
         finally:
             if t0 is None:
                 t0 = t_sem0
+            coro_bound = getattr(coro_fn, "__self__", None)
+            summary = getattr(coro_bound, "last_run_summary", None) if coro_bound is not None else None
             items, db_q, up_c, deliv, res_out = _extract_job_telemetry(res, jc)
+            if isinstance(summary, dict) and summary.get("scanned") is not None:
+                items = max(items, int(summary.get("scanned") or 0))
+                if outcome == "ok" and isinstance(summary.get("outcome"), str) and summary["outcome"]:
+                    res_out = str(summary["outcome"])
+                if isinstance(summary.get("work_ms"), (int, float)):
+                    stage_timings["work_ms"] = float(summary["work_ms"])
             final_outcome = res_out if outcome == "ok" else outcome
             GLOBAL_PERF.finish_job(
                 job_id,
@@ -461,7 +477,15 @@ def build_application(
                 logger.exception("Scheduled job %s failed (%s): %s", job_id, type(exc).__name__, exc)
                 raise
             finally:
-                items, db_q, up_c, deliv, res_out = _extract_job_telemetry(res, jc)
+                coro_bound = getattr(coro_fn, "__self__", None)
+            summary = getattr(coro_bound, "last_run_summary", None) if coro_bound is not None else None
+            items, db_q, up_c, deliv, res_out = _extract_job_telemetry(res, jc)
+            if isinstance(summary, dict) and summary.get("scanned") is not None:
+                items = max(items, int(summary.get("scanned") or 0))
+                if outcome == "ok" and isinstance(summary.get("outcome"), str) and summary["outcome"]:
+                    res_out = str(summary["outcome"])
+                if isinstance(summary.get("work_ms"), (int, float)):
+                    stage_timings["work_ms"] = float(summary["work_ms"])
                 final_outcome = res_out if outcome == "ok" else outcome
                 GLOBAL_PERF.finish_job(
                     job_id,
@@ -813,7 +837,7 @@ def build_application(
         scheduler.add_job(
             _bounded,
             "interval",
-            args=[ann_checker.run_once],
+            args=[lambda: ann_checker.run_once(soft_budget_seconds=18.0)],
             kwargs={
                 "job_id": "announcements",
                 "job_name": "Binance Announcements",
@@ -1311,20 +1335,114 @@ def build_application(
                 await asyncio.sleep(delay_seconds)
             await lb_checker.run_startup_catchup_probe()
 
-        # Startup L2-only hydration + small menu preload (network catalog refreshes deferred past grace!)
-        async def _warmup_and_migrate() -> None:
-            await market_data.warmup(defer_network_refresh=True)
+        # Startup staged warmup (Item D): warm hot first-tap menu/flags/admins/event lists BEFORE deep market catalogs!
+        async def _warmup_and_migrate() -> dict[str, Any]:
+            from bot.formatting import render_event_button_label
+            from bot.ui import make_unique_button_labels
+
+            stage_timings: dict[str, float] = {}
+            stage_counts: dict[str, int] = {"flags": 0, "admins": 0, "categories": 0, "event_lists": 0, "market": 0}
+            deferred_jobs: list[str] = ["network_catalog_refresh", "legacy_alert_migration"]
+
+            # Stage 1: Hot interactive first-tap caches (flags, admin snapshot, categories, subcategories, event lists)
+            ts1 = time.monotonic()
             try:
+                if hasattr(subscription_service, "get_settings"):
+                    await subscription_service.get_settings()
+                if hasattr(subscription_service, "get_feature_flags"):
+                    await subscription_service.get_feature_flags()
                 await subscription_service.get_global_flags()
+                stage_counts["flags"] = 1
+            except Exception as f_exc:  # noqa: BLE001
+                logger.debug("Warmup flags skipped: %s", type(f_exc).__name__)
+
+            try:
+                if getattr(settings, "owner_telegram_id", None) and hasattr(db, "ensure_owner"):
+                    await db.ensure_owner(int(settings.owner_telegram_id))
+                    if isinstance(app.bot_data, dict):
+                        app.bot_data.setdefault("_owner_db_verified_ids", set()).add((id(db), int(settings.owner_telegram_id)))
+                if hasattr(db, "list_admins") and hasattr(cache, "seed_admin_snapshot"):
+                    adm_rows = await db.list_admins()
+                    epoch = int(getattr(db, "_admin_cache_epoch", 0) or 0)
+                    stage_counts["admins"] = cache.seed_admin_snapshot(adm_rows, epoch=epoch)
+            except Exception as adm_exc:  # noqa: BLE001
+                logger.debug("Warmup admins skipped: %s", type(adm_exc).__name__)
+
+            try:
                 if hasattr(db, "list_categories"):
-                    await db.list_categories()
-            except Exception as w_exc:  # noqa: BLE001
-                logger.debug("Hot menu warmup note: %s", type(w_exc).__name__)
+                    cats = await db.list_categories()
+                    cache.set_categories(cats)
+                    stage_counts["categories"] = len(cats)
+                    for cat in cats:
+                        cid = int(cat["id"])
+                        subs = await db.list_subcategories(cid)
+                        cache.set_subcategories(cid, subs)
+                        if cat.get("is_visible", True):
+                            for sc in subs:
+                                scid = int(sc["id"])
+                                for lg in ("en", "bn"):
+                                    evs = await db.list_visible_events_for_subcategory(scid, lg)
+                                    pairs = make_unique_button_labels(
+                                        [(render_event_button_label(e, d, lg), str(e["id"])) for e, d in evs]
+                                    )
+                                    cache.set_event_list(
+                                        scid,
+                                        lg,
+                                        {
+                                            "sub_name": sc["name_bn"] if lg == "bn" else sc["name_en"],
+                                            "category_id": cid,
+                                            "items": [{"id": eid, "label": lbl} for lbl, eid in pairs],
+                                        },
+                                    )
+                                    stage_counts["event_lists"] += 1
+            except Exception as cat_exc:  # noqa: BLE001
+                logger.debug("Warmup categories/events note: %s", type(cat_exc).__name__)
+            stage_timings["hot_menu_ms"] = round((time.monotonic() - ts1) * 1000.0, 1)
+
+            # Stage 2: Market L2 hydration (bounded to <= 8s so warmup never stalls 20s)
+            ts2 = time.monotonic()
+            md_res: dict[str, Any] = {}
+            outcome_str = "ok"
+            try:
+                md_res = await asyncio.wait_for(market_data.warmup(defer_network_refresh=True), timeout=8.0)
+                stage_counts["market"] = int(md_res.get("registry_count") or md_res.get("count") or 0)
+            except asyncio.TimeoutError:
+                outcome_str = "yielded_budget"
+                deferred_jobs.append("market_l2_remainder")
+            except Exception as md_exc:  # noqa: BLE001
+                logger.debug("Warmup market L2 note: %s", type(md_exc).__name__)
+            stage_timings["market_l2_ms"] = round((time.monotonic() - ts2) * 1000.0, 1)
+
+            total_items = sum(stage_counts.values())
+            logger.info(
+                "startup_warmup outcome=%s items=%d flags=%d admins=%d categories=%d event_lists=%d market=%d hot_ms=%.1f market_ms=%.1f deferred=%s",
+                outcome_str,
+                total_items,
+                stage_counts["flags"],
+                stage_counts["admins"],
+                stage_counts["categories"],
+                stage_counts["event_lists"],
+                stage_counts["market"],
+                stage_timings["hot_menu_ms"],
+                stage_timings["market_l2_ms"],
+                ",".join(deferred_jobs),
+            )
+            return {
+                "items": total_items,
+                "stage_timings": stage_timings,
+                "stages": stage_counts,
+                "deferred_jobs": deferred_jobs,
+                "outcome": outcome_str,
+            }
+
+        async def _deferred_legacy_migration() -> dict[str, Any]:
+            migrated = 0
             if market_data._registry_snapshot is not None and hasattr(db, "migrate_legacy_alert_identities"):
                 try:
-                    await db.migrate_legacy_alert_identities(market_data._registry_snapshot)
+                    migrated = int(await db.migrate_legacy_alert_identities(market_data._registry_snapshot) or 0)
                 except Exception as mig_exc:  # noqa: BLE001
                     logger.debug("Legacy alert identity migration skipped: %s", type(mig_exc).__name__)
+            return {"items": migrated, "outcome": "ok"}
 
         app.bot_data["startup_alpha_warmup_task"] = _attach_task_logger(
             asyncio.create_task(_staggered_startup(1.5, _warmup_and_migrate, job_id="startup_warmup", priority=PRIORITY_P3)),
@@ -1335,8 +1453,9 @@ def build_application(
             asyncio.create_task(_independent_lb_startup(3.0)),
             "startup_probe",
         )
-        # In-place repair deferred past minute-0 interactive window
+        # In-place repair + legacy migration deferred cleanly past minute-0 interactive window
         async def _startup_repairs() -> None:
+            await _deferred_legacy_migration()
             await event_service.migrate_booster_and_pre_tge_rows()
             await event_service.cleanup_ended_first_seen_rows()
             await event_service.repair_broken_defi_events(ann_checker=ann_checker)

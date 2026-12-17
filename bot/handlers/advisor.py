@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from html import escape
 import logging
+import time
 import uuid
 from typing import Any
 
@@ -228,6 +229,7 @@ async def _render_advisor_response(
 
     text_html = _format_card_html(resp, lang)
     png_bytes = resp.chart.get("png_bytes") if isinstance(resp.chart, dict) else None
+    t_send0 = time.monotonic()
     await show_screen(
         update,
         context,
@@ -238,6 +240,65 @@ async def _render_advisor_response(
         lang=lang,
         state_json={"advisor_session_id": sess_id},
         photo_bytes=png_bytes if isinstance(png_bytes, (bytes, bytearray)) else None,
+    )
+    send_ms = max(0.0, (time.monotonic() - t_send0) * 1000.0)
+    logger.info(
+        "advisor_bot_render screen=%s kind=%s ok=%s send_ms=%.1f",
+        screen,
+        resp.kind,
+        resp.ok,
+        send_ms,
+    )
+
+
+async def _send_advisor_error_recovery(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    lang: str,
+    sess_id: str,
+    exc: BaseException,
+    action_label: str,
+) -> None:
+    """Record redacted Advisor error and render an honest recoverable message with working Advisor buttons."""
+    error_log = context.bot_data.get("error_log") if hasattr(context, "bot_data") else None
+    log_id: str | None = None
+    if error_log is not None:
+        try:
+            entry = await error_log.log(
+                severity="ERROR",
+                component="advisor",
+                error_type=type(exc).__name__,
+                message=f"Advisor handler '{action_label}' failed: {exc}",
+                exc=exc,
+                bot_action="returned safe Advisor error message and preserved keyboard",
+            )
+            log_id = (entry or {}).get("log_id") if isinstance(entry, dict) else None
+        except Exception:  # noqa: BLE001
+            pass
+    uid = update.effective_user.id if update.effective_user else 0
+    role = await resolve_user_role(context, uid, update=update) if uid else "user"
+    exit_lbl = t(lang, "common_back") if role in ("owner", "admin") else t(lang, "common_home")
+    home_lbl = "🤖 Advisor" if lang == "en" else "🤖 Advisor মেনু"
+    msg = (
+        "দুঃখিত, BME Advisor এখন উত্তর দিতে সাময়িক সমস্যায় পড়েছে — আবার চেষ্টা করুন।"
+        if lang == "bn"
+        else "Sorry, BME Advisor hit a temporary issue answering that — please try again."
+    )
+    if log_id:
+        msg += f"\n🆔 <code>{escape(str(log_id))}</code>"
+    await show_screen(
+        update,
+        context,
+        screen="advisor_home",
+        text=f"🤖 <b>BME Advisor</b>\n\n{msg}",
+        rows=[[home_lbl, exit_lbl]],
+        button_map={
+            home_lbl: {"action": "adv_home"},
+            exit_lbl: {"action": "adv_exit"},
+        },
+        lang=lang,
+        state_json={"advisor_session_id": sess_id},
     )
 
 
@@ -270,42 +331,53 @@ async def handle_advisor_action(
         await show_advisor_home(update, context)
         return
 
-    if act == "adv_rec":
-        prompt = str(action_obj.get("prompt") or "")
-        resp = await eng.process_message(user_id=user_id, text=prompt, surface="bot", session_id=sess_id)
-        await _render_advisor_response(update, context, resp=resp, lang=lang, sess_id=sess_id)
-        return
+    try:
+        if act == "adv_rec":
+            prompt = str(action_obj.get("prompt") or "")
+            resp = await eng.process_message(
+                user_id=user_id, text=prompt, surface="bot", session_id=sess_id, is_recommended=True
+            )
+            await _render_advisor_response(update, context, resp=resp, lang=lang, sess_id=sess_id)
+            return
 
-    if act == "adv_my_alerts":
-        prompt = "আমার alert গুলো দেখাও" if lang == "bn" else "Show my alerts"
-        resp = await eng.process_message(user_id=user_id, text=prompt, surface="bot", session_id=sess_id)
-        await _render_advisor_response(update, context, resp=resp, lang=lang, sess_id=sess_id)
-        return
+        if act == "adv_my_alerts":
+            prompt = "আমার alert গুলো দেখাও" if lang == "bn" else "Show my alerts"
+            resp = await eng.process_message(
+                user_id=user_id, text=prompt, surface="bot", session_id=sess_id, is_recommended=True
+            )
+            await _render_advisor_response(update, context, resp=resp, lang=lang, sess_id=sess_id)
+            return
 
-    if act == "adv_my_events":
-        prompt = "আমার ইভেন্ট দেখাও" if lang == "bn" else "Show my events"
-        resp = await eng.process_message(user_id=user_id, text=prompt, surface="bot", session_id=sess_id)
-        await _render_advisor_response(update, context, resp=resp, lang=lang, sess_id=sess_id)
-        return
+        if act == "adv_my_events":
+            prompt = "আমার ইভেন্ট দেখাও" if lang == "bn" else "Show my events"
+            resp = await eng.process_message(
+                user_id=user_id, text=prompt, surface="bot", session_id=sess_id, is_recommended=True
+            )
+            await _render_advisor_response(update, context, resp=resp, lang=lang, sess_id=sess_id)
+            return
 
-    if act == "adv_clarify":
-        resp = await eng.resolve_clarification(
-            user_id=user_id,
-            token=str(action_obj.get("token") or ""),
-            choice_index=int(action_obj.get("choice_index", 0)),
-            surface="bot",
-        )
-        await _render_advisor_response(update, context, resp=resp, lang=lang, sess_id=sess_id)
-        return
+        if act == "adv_clarify":
+            resp = await eng.resolve_clarification(
+                user_id=user_id,
+                token=str(action_obj.get("token") or ""),
+                choice_index=int(action_obj.get("choice_index", 0)),
+                surface="bot",
+            )
+            await _render_advisor_response(update, context, resp=resp, lang=lang, sess_id=sess_id)
+            return
 
-    if act == "adv_confirm":
-        resp = await eng.resolve_confirmation(
-            user_id=user_id,
-            token=str(action_obj.get("token") or ""),
-            confirmed=bool(action_obj.get("confirmed", False)),
-            surface="bot",
-        )
-        await _render_advisor_response(update, context, resp=resp, lang=lang, sess_id=sess_id)
+        if act == "adv_confirm":
+            resp = await eng.resolve_confirmation(
+                user_id=user_id,
+                token=str(action_obj.get("token") or ""),
+                confirmed=bool(action_obj.get("confirmed", False)),
+                surface="bot",
+            )
+            await _render_advisor_response(update, context, resp=resp, lang=lang, sess_id=sess_id)
+            return
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Advisor action '%s' failed cleanly: %s: %s", act, type(exc).__name__, exc)
+        await _send_advisor_error_recovery(update, context, lang=lang, sess_id=sess_id, exc=exc, action_label=act)
         return
 
     await show_advisor_home(update, context)
@@ -324,8 +396,12 @@ async def handle_advisor_text_input(
     lang = normalize_lang(user.get("language") or "en")
     eng = get_or_build_advisor_engine(context)
     sess_id = ((session or {}).get("state_json") or {}).get("advisor_session_id") or uuid.uuid4().hex[:16]
-    resp = await eng.process_message(user_id=user_id, text=text, surface="bot", session_id=sess_id)
-    await _render_advisor_response(update, context, resp=resp, lang=lang, sess_id=sess_id)
+    try:
+        resp = await eng.process_message(user_id=user_id, text=text, surface="bot", session_id=sess_id)
+        await _render_advisor_response(update, context, resp=resp, lang=lang, sess_id=sess_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Advisor text input failed cleanly: %s: %s", type(exc).__name__, exc)
+        await _send_advisor_error_recovery(update, context, lang=lang, sess_id=sess_id, exc=exc, action_label="text")
 
 
 async def handle_advisor_non_text(

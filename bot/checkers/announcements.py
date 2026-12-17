@@ -2720,6 +2720,56 @@ class AnnouncementChecker:
         self._max_seen_codes = 2000
         # Honest per-source status map (reported in FullScanService; failed != 0)
         self.last_source_status: dict[str, dict[str, Any]] = {}
+        # Persisted resume cursor across budget yields and restarts (v2.2.1 Item C)
+        self._cycle_cursor: dict[str, Any] | None = None
+        self.last_run_summary: dict[str, Any] = {}
+
+    async def _load_resume_cursor(self) -> dict[str, Any]:
+        if isinstance(self._cycle_cursor, dict) and self._cycle_cursor:
+            return dict(self._cycle_cursor)
+        if self.db is not None and hasattr(self.db, "load_market_snapshot"):
+            try:
+                cs = await self.db.load_market_snapshot("announcements_cursor")
+                pj = (cs or {}).get("payload_json") if isinstance(cs, dict) else None
+                if isinstance(pj, dict) and pj:
+                    self._cycle_cursor = pj
+                    return dict(pj)
+            except Exception:  # noqa: BLE001
+                pass
+        return {"cycle_id": 1, "index": 0, "article_code": None, "head_anchor_code": None, "total": 0}
+
+    async def _save_resume_cursor(
+        self,
+        *,
+        cycle_id: int,
+        index: int,
+        article_code: str | None,
+        head_anchor_code: str | None,
+        total: int,
+        completed: bool,
+        now_utc: datetime | None = None,
+    ) -> None:
+        ts = now_utc or datetime.now(timezone.utc)
+        cursor_obj = {
+            "cycle_id": int(cycle_id),
+            "index": int(index),
+            "article_code": article_code,
+            "head_anchor_code": head_anchor_code,
+            "total": int(total),
+            "completed": bool(completed),
+            "updated_at": ts.astimezone(timezone.utc).isoformat(),
+        }
+        self._cycle_cursor = cursor_obj
+        if self.db is not None and hasattr(self.db, "save_market_snapshot"):
+            try:
+                await self.db.save_market_snapshot(
+                    "announcements_cursor",
+                    cursor_obj,
+                    item_count=1,
+                    fetched_at=ts,
+                )
+            except Exception:  # noqa: BLE001
+                pass
 
     def _mark_seen(self, store: OrderedDict[str, None], code: str) -> None:
         store[code] = None
@@ -3255,12 +3305,17 @@ class AnnouncementChecker:
         return candidates
 
     async def run_once(
-        self, *, now_utc: datetime | None = None, soft_budget_seconds: float = 20.0
+        self, *, now_utc: datetime | None = None, soft_budget_seconds: float = 18.0
     ) -> int:
-        from bot.perf import GLOBAL_BG_GATE, PRIORITY_P2
+        from bot.perf import GLOBAL_BG_GATE, PRIORITY_P2, record_job_items
 
         processed = 0
-        t0 = time.monotonic()
+        scanned = 0
+        skipped_known = 0
+        detail_fetched = 0
+        failed_articles = 0
+        outcome = "ok"
+        t0 = time.monotonic()  # Work budget starts ONLY inside run_once (never inherits gate_wait_ms)
         budget_deadline = (t0 + soft_budget_seconds) if soft_budget_seconds > 0 else None
         list_deadline = (t0 + soft_budget_seconds * 0.45) if soft_budget_seconds > 0 else None
         gemini_checks_done = 0
@@ -3271,13 +3326,27 @@ class AnnouncementChecker:
                 budget_deadline=list_deadline,
                 timeout=5.0,
             )
-            try:
-                from bot.perf import record_job_items
+            cursor = await self._load_resume_cursor()
+            cycle_id = int(cursor.get("cycle_id") or 1)
+            resume_code = cursor.get("article_code")
+            raw_resume_idx = max(0, int(cursor.get("index") or 0))
+            total_articles = len(articles)
 
-                record_job_items(len(articles))
-            except Exception:
-                pass
-            # Batch-filter already tombstoned & ended-first-seen codes in 2 SQL queries (replaces ~280 per-article queries!)
+            # Resolve resume index stably across list shifts via article_code first
+            if resume_code:
+                matched_idx = next(
+                    (
+                        i
+                        for i, a in enumerate(articles)
+                        if str(a.get("code") or a.get("id") or "").strip() == str(resume_code)
+                    ),
+                    None,
+                )
+                resume_idx = matched_idx if matched_idx is not None else min(raw_resume_idx, total_articles)
+            else:
+                resume_idx = min(raw_resume_idx, total_articles)
+
+            # Batch-filter already tombstoned & ended-first-seen codes in 2 SQL queries (0 upstream on known skips)
             batch_tomb_codes: set[str] | None = None
             batch_ended_codes: set[str] | None = None
             all_art_codes = [
@@ -3294,58 +3363,114 @@ class AnnouncementChecker:
                     batch_tomb_codes = None
                     batch_ended_codes = None
 
+            # Head-freshness every cycle: scan ONLY truly new articles at head above prev head_anchor_code,
+            # then resume backlog sequentially from resume_idx!
+            head_anchor = cursor.get("head_anchor_code")
+            head_new_limit = min(20, total_articles)
+            scan_indices: list[int] = []
+            if resume_idx > 0 and resume_idx < total_articles:
+                if head_anchor:
+                    for hi in range(head_new_limit):
+                        h_code = str(articles[hi].get("code") or articles[hi].get("id") or "").strip()
+                        if h_code == str(head_anchor):
+                            break
+                        if hi < resume_idx:
+                            scan_indices.append(hi)
+                for bi in range(resume_idx, total_articles):
+                    scan_indices.append(bi)
+            else:
+                resume_idx = 0
+                scan_indices = list(range(total_articles))
+
+            top_head_code = (
+                str(articles[0].get("code") or articles[0].get("id") or "").strip()
+                if total_articles > 0
+                else None
+            )
+            effective_head_anchor = top_head_code or head_anchor
+
+            next_backlog_idx = resume_idx
+            next_backlog_code: str | None = (
+                str(articles[resume_idx].get("code") or articles[resume_idx].get("id") or "").strip()
+                if resume_idx < total_articles
+                else None
+            )
+            yielded_early = False
+
             parsed_batch: list[EventCandidate] = []
-            for idx, art in enumerate(articles):
-                if idx > 0 and idx % 5 == 0:
+            for step_pos, idx in enumerate(scan_indices):
+                art = articles[idx]
+                if step_pos > 0 and step_pos % 5 == 0:
                     should_yield, _reason = await GLOBAL_BG_GATE.yield_unit_if_pressure(
                         "announcements", priority=PRIORITY_P2
                     )
                     if should_yield:
+                        yielded_early = True
+                        outcome = "yielded_pressure"
                         logger.info(
-                            "Announcement cycle yielded cleanly on interactive pressure at article %d/%d",
+                            "Announcement cycle yielded cleanly on interactive pressure at idx=%d/%d (cycle=%d)",
                             idx,
-                            len(articles),
+                            total_articles,
+                            cycle_id,
                         )
                         break
                 if budget_deadline is not None and time.monotonic() >= budget_deadline:
+                    yielded_early = True
+                    outcome = "yielded_budget"
                     logger.info(
-                        "Announcement cycle reached %.1fs soft budget at article %d/%d; resuming next cycle",
+                        "Announcement cycle reached %.1fs soft budget at idx=%d/%d (cycle=%d); saving resume cursor",
                         soft_budget_seconds,
                         idx,
-                        len(articles),
+                        total_articles,
+                        cycle_id,
                     )
                     break
                 if hasattr(self.http, "backoff_remaining"):
                     rem = float(self.http.backoff_remaining(CMS_DETAIL_URL) or 0.0)
                     if rem > 0.0:
+                        yielded_early = True
+                        outcome = "yielded_backoff"
                         logger.info(
-                            "CMS host resting for %.1fs; yielding announcement article scan cleanly",
+                            "CMS host resting for %.1fs; saving announcement resume cursor at idx=%d/%d",
                             rem,
+                            idx,
+                            total_articles,
                         )
                         break
                 code = str(art.get("code") or art.get("id") or "").strip()
                 title = str(art.get("title") or "").strip()
+                if idx >= resume_idx:
+                    next_backlog_idx = idx + 1
+                    next_backlog_code = (
+                        str(articles[next_backlog_idx].get("code") or articles[next_backlog_idx].get("id") or "").strip()
+                        if next_backlog_idx < total_articles
+                        else None
+                    )
+                scanned += 1
                 if not code or not title:
                     continue
                 if batch_tomb_codes is not None and batch_ended_codes is not None:
                     if code in batch_tomb_codes:
+                        skipped_known += 1
                         self._mark_seen(self._seen_non_event_codes, code)
                         self._mark_seen(self._gemini_seen_codes, code)
                         continue
                     if code in batch_ended_codes:
+                        skipped_known += 1
                         continue
                 else:
                     if await self._is_tombstoned(code):
+                        skipped_known += 1
                         self._mark_seen(self._seen_non_event_codes, code)
                         self._mark_seen(self._gemini_seen_codes, code)
                         continue
                     if await self._has_ended_seen_marker(code):
+                        skipped_known += 1
                         continue
                 # Quick pre-filter on title (also inspect body for body-disambiguated campaign titles)
                 pre_cls = classify_announcement(title, "")
                 needs_body = pre_cls is None and self._title_needs_body_inspection(title)
                 if pre_cls is None and not needs_body:
-                    # Optional guarded Gemini fallback ONLY for unseen, non-excluded ambiguous articles (capped per cycle)
                     if (
                         gemini_checks_done < max_gemini_checks_per_cycle
                         and self.gemini is not None
@@ -3357,9 +3482,11 @@ class AnnouncementChecker:
                         try:
                             existing = await self.db.get_event_by_source("binance_announcement", code)
                             if existing is not None:
+                                skipped_known += 1
                                 self._mark_seen(self._gemini_seen_codes, code)
                                 continue
-                            detail = await self.fetch_article_detail(code)
+                            detail = await asyncio.wait_for(self.fetch_article_detail(code, timeout=5.0), timeout=6.0)
+                            detail_fetched += 1
                             if detail:
                                 body = _extract_body_text(detail)
                                 landing_url = _extract_landing_url(detail, body)
@@ -3380,12 +3507,17 @@ class AnnouncementChecker:
                             logger.warning(
                                 "Non-blocking Gemini check failed for code=%s: %s", code, g_exc
                             )
+                    else:
+                        skipped_known += 1
                     continue
                 if pre_cls is None and code in self._seen_non_event_codes:
+                    skipped_known += 1
                     continue
                 try:
-                    detail = await self.fetch_article_detail(code)
+                    detail = await asyncio.wait_for(self.fetch_article_detail(code, timeout=5.0), timeout=6.0)
+                    detail_fetched += 1
                     if not detail:
+                        failed_articles += 1
                         continue
                     body = _extract_body_text(detail)
                     if pre_cls is None and classify_announcement(title, body) is None:
@@ -3420,6 +3552,7 @@ class AnnouncementChecker:
                         code, title, body, landing_url=landing_url
                     )
                     if not parsed_cands:
+                        failed_articles += 1
                         logger.warning(
                             "Classified announcement could not be parsed (missing dates/core fields): code=%s title=%s",
                             code,
@@ -3470,6 +3603,7 @@ class AnnouncementChecker:
                             await self._clear_ended_seen_marker(cand_src_id)
                         parsed_batch.append(candidate)
                 except Exception as exc:  # noqa: BLE001
+                    failed_articles += 1
                     logger.warning(
                         "Failed processing announcement code=%s: %s", code, exc
                     )
@@ -3483,6 +3617,29 @@ class AnnouncementChecker:
                             event_name=title,
                             bot_action="skipped announcement, continued cycle",
                         )
+
+            # Persist resume cursor BEFORE ingest so progress is durable even if process stops mid-batch
+            if yielded_early and next_backlog_idx < total_articles:
+                await self._save_resume_cursor(
+                    cycle_id=cycle_id,
+                    index=next_backlog_idx,
+                    article_code=next_backlog_code,
+                    head_anchor_code=effective_head_anchor,
+                    total=total_articles,
+                    completed=False,
+                    now_utc=now_utc,
+                )
+            else:
+                await self._save_resume_cursor(
+                    cycle_id=cycle_id + 1,
+                    index=0,
+                    article_code=None,
+                    head_anchor_code=effective_head_anchor,
+                    total=total_articles,
+                    completed=True,
+                    now_utc=now_utc,
+                )
+
             # Priority: Equal-share DeFi announcements (whole or per-session) are ingested & notified FIRST
             parsed_batch.sort(
                 key=lambda c: 0
@@ -3509,8 +3666,43 @@ class AnnouncementChecker:
                         candidate.source_event_id,
                         exc,
                     )
+            try:
+                record_job_items(max(scanned, processed))
+            except Exception:
+                pass
+            work_ms = max(0.0, (time.monotonic() - t0) * 1000.0)
+            self.last_run_summary = {
+                "cycle_id": cycle_id,
+                "outcome": outcome,
+                "total_articles": total_articles,
+                "resumed_from_index": resume_idx,
+                "scanned": scanned,
+                "skipped_known": skipped_known,
+                "detail_fetched": detail_fetched,
+                "ingested": processed,
+                "failed": failed_articles,
+                "next_cursor_index": next_backlog_idx if yielded_early else 0,
+                "next_cursor_code": next_backlog_code if yielded_early else None,
+                "work_ms": round(work_ms, 1),
+            }
+            logger.info(
+                "announcements_cycle cycle=%d total=%d resumed_idx=%d scanned=%d skipped_known=%d fetched=%d ingested=%d failed=%d next_idx=%s next_code=%s work_ms=%.1f outcome=%s",
+                cycle_id,
+                total_articles,
+                resume_idx,
+                scanned,
+                skipped_known,
+                detail_fetched,
+                processed,
+                failed_articles,
+                self.last_run_summary["next_cursor_index"],
+                self.last_run_summary["next_cursor_code"] or "-",
+                work_ms,
+                outcome,
+            )
             await self.db.record_checker_run("announcements", True)
         except Exception as exc:  # noqa: BLE001
+            self.last_run_summary = {"outcome": f"err:{type(exc).__name__}", "scanned": scanned, "ingested": processed}
             logger.exception("Announcement checker run failed: %s", exc)
             await self.db.record_checker_run("announcements", False, str(exc))
             if self.error_log is not None:

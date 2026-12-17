@@ -62,8 +62,10 @@ from bot.services.gemini import format_gemini_failure_message
 from bot.services.scanner import format_scan_progress, format_scan_summary
 from bot.services.prices import format_price_source_label
 from bot.ui import (
+    build_reply_keyboard,
     load_user_session,
     make_unique_button_labels,
+    mark_protected_notification_message,
     send_transient_screen,
     show_screen,
 )
@@ -653,6 +655,8 @@ async def _dispatch_admin_action(
         await _admin_after_1000_prompt(update, context, str(action_obj["event_id"]))
     elif act == "adm_scan_all":
         await _owner_scan_all(update, context)
+    elif act == "adm_scan_cancel":
+        await _owner_scan_cancel(update, context)
     # Event ID Setup (Owner Panel home + Edit Details shared flow)
     elif act == "adm_evid_list":
         await _show_event_id_setup_list(
@@ -3852,10 +3856,14 @@ async def _owner_scan_all(
         return
 
     db = context.bot_data["db"]
+    cache = context.bot_data.get("cache")
     lang = await _get_admin_lang(db, user_id)
     scanner = context.bot_data.get("scanner")
     back_lbl = t(lang, "btn_back")
     panel_lbl = t(lang, "btn_admin_panel")
+    cancel_scan_lbl = t(lang, "btn_cancel_scan")
+    done_rows = [[back_lbl, panel_lbl]]
+    done_bmap = {back_lbl: {"action": "adm_menu"}, panel_lbl: {"action": "adm_menu"}}
 
     if scanner is None:
         await show_screen(
@@ -3863,20 +3871,25 @@ async def _owner_scan_all(
             context,
             screen="adm_scan_done",
             text="Scanner service is not initialized.",
-            rows=[[back_lbl, panel_lbl]],
-            button_map={back_lbl: {"action": "adm_menu"}, panel_lbl: {"action": "adm_menu"}},
+            rows=done_rows,
+            button_map=done_bmap,
             lang=lang,
         )
         return
 
     if scanner.is_running:
+        running_bmap = {
+            cancel_scan_lbl: {"action": "adm_scan_cancel"},
+            back_lbl: {"action": "adm_menu"},
+            panel_lbl: {"action": "adm_menu"},
+        }
         await show_screen(
             update,
             context,
-            screen="adm_scan_done",
+            screen="adm_scan_running",
             text=t(lang, "scan_already_running"),
-            rows=[[back_lbl, panel_lbl]],
-            button_map={back_lbl: {"action": "adm_menu"}, panel_lbl: {"action": "adm_menu"}},
+            rows=[[cancel_scan_lbl], [back_lbl, panel_lbl]],
+            button_map=running_bmap,
             lang=lang,
         )
         return
@@ -3892,41 +3905,143 @@ async def _owner_scan_all(
             context,
             screen="adm_scan_done",
             text=t(lang, "scan_cooldown", seconds=rem_cd),
-            rows=[[back_lbl, panel_lbl]],
-            button_map={back_lbl: {"action": "adm_menu"}, panel_lbl: {"action": "adm_menu"}},
+            rows=done_rows,
+            button_map=done_bmap,
             lang=lang,
         )
         return
 
-    progress_msg = await send_transient_screen(
-        update,
-        context,
-        t(lang, "scan_progress_start"),
-        parse_mode=ParseMode.HTML,
+    chat_id = (
+        update.effective_chat.id
+        if getattr(update, "effective_chat", None) is not None
+        else user_id
     )
-    last_progress_text = t(lang, "scan_progress_start")
+    started_text = t(lang, "scan_progress_start") + t(lang, "scan_progress_cancel_hint")
+    started_msg_holder: dict[str, Any] = {"msg": None, "mid": None}
+    last_progress_text = started_text
+    last_edit_mono = time.monotonic()
 
     async def _on_progress(progress_payload: dict[str, Any]) -> None:
-        nonlocal last_progress_text
-        if progress_msg is None or not hasattr(progress_msg, "edit_text"):
+        nonlocal last_progress_text, last_edit_mono
+        pmsg = started_msg_holder.get("msg")
+        bot = getattr(context, "bot", None)
+        pmid = started_msg_holder.get("mid")
+        if pmsg is None and (bot is None or pmid is None):
             return
-        new_text = format_scan_progress(progress_payload, lang)
+        new_text = format_scan_progress(progress_payload, lang) + t(
+            lang, "scan_progress_cancel_hint"
+        )
         if not new_text or new_text == last_progress_text:
             return
+        stage = str(progress_payload.get("stage") or "")
+        now_m = time.monotonic()
+        if stage not in ("validating", "live_data") and (now_m - last_edit_mono) < 1.5:
+            return
         try:
-            await progress_msg.edit_text(
-                text=new_text,
-                parse_mode=ParseMode.HTML,
-                disable_web_page_preview=True,
-            )
+            if pmsg is not None and hasattr(pmsg, "edit_text"):
+                await pmsg.edit_text(
+                    text=new_text,
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                )
+            elif bot is not None and pmid is not None and hasattr(bot, "edit_message_text"):
+                await bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=pmid,
+                    text=new_text,
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                )
             last_progress_text = new_text
+            last_edit_mono = now_m
         except Exception:  # noqa: BLE001
             pass
 
-    try:
-        report = await scanner.run_full_scan(
-            owner_id=user_id, on_progress=_on_progress
+    async def _on_complete(report: Any, exc: BaseException | None) -> None:
+        if exc is not None or report is None:
+            logger.warning("Owner full scan unexpected failure: %s", exc)
+            summary_text = (
+                "❌ <b>ওনার ফুল স্ক্যান ব্যর্থ হয়েছে</b>\nআগের কোনো ইভেন্ট বদলানো হয়নি — পরে আবার চেষ্টা করুন।"
+                if lang == "bn"
+                else "❌ <b>Owner Full Scan Failed</b>\nExisting events are untouched — please try again later."
+            )
+        else:
+            summary_text = format_scan_summary(report, lang)
+
+        bot = getattr(context, "bot", None)
+        if bot is None or not hasattr(bot, "send_message"):
+            return
+
+        # Keep active keyboard responsive if owner is still viewing adm_scan_running
+        send_markup = None
+        try:
+            cur_sess = await load_user_session(db, user_id, cache)
+            if cur_sess and cur_sess.get("screen") == "adm_scan_running":
+                send_markup = build_reply_keyboard(done_rows)
+                await db.save_user_session(
+                    user_id,
+                    screen="adm_scan_done",
+                    language=lang,
+                    button_map=done_bmap,
+                    keyboard_rows=done_rows,
+                    state_json=cur_sess.get("state_json") or {},
+                )
+                if cache is not None:
+                    cache.invalidate_session(user_id)
+        except Exception:  # noqa: BLE001
+            send_markup = None
+
+        try:
+            final_msg = await bot.send_message(
+                chat_id=chat_id,
+                text=summary_text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=send_markup,
+                disable_web_page_preview=True,
+            )
+            mark_protected_notification_message(chat_id, final_msg)
+        except Exception as send_exc:  # noqa: BLE001
+            logger.warning("Owner scan final summary send failed: %s", type(send_exc).__name__)
+
+    if hasattr(scanner, "start_background_scan"):
+        running_bmap = {
+            cancel_scan_lbl: {"action": "adm_scan_cancel"},
+            back_lbl: {"action": "adm_menu"},
+            panel_lbl: {"action": "adm_menu"},
+        }
+        sent_started = await show_screen(
+            update,
+            context,
+            screen="adm_scan_running",
+            text=started_text,
+            rows=[[cancel_scan_lbl], [back_lbl, panel_lbl]],
+            button_map=running_bmap,
+            lang=lang,
         )
+        started_msg_holder["msg"] = sent_started
+        started_msg_holder["mid"] = mark_protected_notification_message(chat_id, sent_started)
+
+        started, imm_report, _task = scanner.start_background_scan(
+            owner_id=user_id,
+            on_progress=_on_progress,
+            on_complete=_on_complete,
+        )
+        if not started:
+            imm_text = format_scan_summary(imm_report, lang) if imm_report is not None else t(lang, "scan_already_running")
+            await show_screen(
+                update,
+                context,
+                screen="adm_scan_done",
+                text=imm_text,
+                rows=done_rows,
+                button_map=done_bmap,
+                lang=lang,
+            )
+        return
+
+    # Fallback for custom mock scanners without start_background_scan
+    try:
+        report = await scanner.run_full_scan(owner_id=user_id, on_progress=_on_progress)
         summary_text = format_scan_summary(report, lang)
     except Exception as exc:  # noqa: BLE001
         logger.warning("Owner full scan unexpected failure: %s", exc)
@@ -3935,11 +4050,38 @@ async def _owner_scan_all(
             if lang == "bn"
             else "❌ <b>Owner Full Scan Failed</b>\nExisting events are untouched — please try again later."
         )
-    await show_screen(
+    sent_done = await show_screen(
         update,
         context,
         screen="adm_scan_done",
         text=summary_text,
+        rows=done_rows,
+        button_map=done_bmap,
+        lang=lang,
+    )
+    mark_protected_notification_message(chat_id, sent_done)
+
+
+async def _owner_scan_cancel(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    user_id = update.effective_user.id
+    if not await _is_live_owner(context, user_id):
+        await _reply_owner_only(update, context, {"action": "adm_menu"})
+        return
+    db = context.bot_data["db"]
+    lang = await _get_admin_lang(db, user_id)
+    scanner = context.bot_data.get("scanner")
+    did_cancel = bool(
+        scanner is not None and hasattr(scanner, "request_cancel") and scanner.request_cancel()
+    )
+    back_lbl = t(lang, "btn_back")
+    panel_lbl = t(lang, "btn_admin_panel")
+    await show_screen(
+        update,
+        context,
+        screen="adm_scan_done",
+        text=t(lang, "scan_cancelling") if did_cancel else t(lang, "scan_nothing_to_cancel"),
         rows=[[back_lbl, panel_lbl]],
         button_map={back_lbl: {"action": "adm_menu"}, panel_lbl: {"action": "adm_menu"}},
         lang=lang,

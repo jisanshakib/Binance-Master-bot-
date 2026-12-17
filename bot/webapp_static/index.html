@@ -1598,7 +1598,7 @@
   }
 
   /* BME Advisor Locked Chat UI (v2.2.0) */
-  .adv-shell { display: flex; flex-direction: column; min-height: calc(100vh - 88px); padding-bottom: calc(98px + var(--adv-kb-inset, 0px)); }
+  .adv-shell { display: flex; flex-direction: column; min-height: calc(100vh - 88px); padding-bottom: calc(112px + var(--adv-kb-inset, 0px)); }
   .adv-topbar { display: flex; align-items: center; justify-content: space-between; padding: 10px 4px 12px; border-bottom: 1px solid #212933; margin-bottom: 12px; }
   .adv-brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
   .adv-avatar-wrap { position: relative; width: 32px; height: 32px; border-radius: 50%; background: #F0B90B; color: #0B0E14; font-weight: 800; font-size: 11px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
@@ -1637,7 +1637,10 @@
   .adv-confirm-row { display: grid; grid-template-columns: 1.4fr 1fr; gap: 8px; margin-top: 10px; }
   .adv-chart-img { width: 100%; border-radius: 10px; border: 1px solid #212933; margin-top: 8px; cursor: zoom-in; background: #0B0E14; }
   .adv-chart-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; }
-  .adv-composer { position: fixed; left: 0; right: 0; bottom: calc(58px + env(safe-area-inset-bottom, 0px) + var(--adv-kb-inset, 0px)); z-index: 90; background: #0B0E14; border-top: 1px solid #212933; padding: 8px 12px; }
+  .adv-composer { position: fixed; left: 0; right: 0; bottom: var(--adv-composer-bottom, calc(var(--adv-nav-h, 58px) + env(safe-area-inset-bottom, 0px))); z-index: 90; background: #0B0E14; border-top: 1px solid #212933; padding: 8px 12px; transition: bottom 0.14s ease-out; }
+  .adv-card-loading { display: flex; align-items: center; gap: 8px; color: #C2CAD4; font-size: 13px; padding: 4px 0; }
+  .adv-card-error { border-color: rgba(234, 57, 67, 0.45); background: rgba(234, 57, 67, 0.08); }
+  .adv-retry-btn { margin-top: 8px; padding: 6px 12px; border-radius: 9px; border: 1px solid rgba(240, 185, 11, 0.65); background: rgba(240, 185, 11, 0.10); color: #F0B90B; font-size: 12px; font-weight: 700; cursor: pointer; }
   .adv-quick-row { display: flex; align-items: center; gap: 6px; overflow-x: auto; margin-bottom: 7px; scrollbar-width: none; }
   .adv-quick-chip { padding: 4px 10px; border-radius: 999px; border: 1px solid #2B3440; background: #12161C; color: #C2CAD4; font-size: 11.5px; white-space: nowrap; cursor: pointer; }
   .adv-input-row { display: flex; align-items: center; gap: 8px; }
@@ -1966,7 +1969,7 @@
       </span>
     </button>
 
-    <div class="build-marker" id="admin-build-marker">BME WebApp v2.2.0 · Build 2026-12-17</div>
+    <div class="build-marker" id="admin-build-marker">BME WebApp v2.2.1 · Build 2026-12-17</div>
   </section>
 
   <!-- =================================================================== -->
@@ -2689,7 +2692,7 @@ const STATE = {
   pendingFeatureToggle: null,
   pvState: "",
   pvDetailText: "",
-  version: "2.2.0",
+  version: "2.2.1",
   buildDate: "2026-12-17",
   advisorSessionId: (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : ("adv_" + Math.random().toString(36).slice(2, 14)),
   advisorMessages: [],
@@ -4147,15 +4150,33 @@ function copyInput(elId, btn) {
 
 async function api(path, method = "GET", body = null, optsExtra = {}) {
   const allowCache = Boolean(optsExtra && optsExtra.allowCache) && method === "GET";
+  const timeoutMs = Number((optsExtra && optsExtra.timeoutMs) || 16000);
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, timeoutMs) : null;
   const opts = { method, headers: {}, cache: allowCache ? "default" : "no-store" };
+  if (ctrl) opts.signal = ctrl.signal;
   if (STATE.initData) opts.headers["X-Telegram-Init-Data"] = STATE.initData;
   if (body !== null) {
     opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify({ ...body, ...(STATE.initData ? { init_data: STATE.initData } : {}) });
   }
-  const res = await fetch(path, opts);
-  const data = await res.json().catch(() => ({ ok: false, error: `http_${res.status}` }));
-  return { status: res.status, data };
+  try {
+    const res = await fetch(path, opts);
+    const data = await res.json().catch(() => ({ ok: false, error: `http_${res.status}` }));
+    return { status: res.status, data };
+  } catch (err) {
+    const isAbort = err && err.name === "AbortError";
+    return {
+      status: 0,
+      data: {
+        ok: false,
+        kind: "error",
+        error: isAbort ? "request_timeout" : "network_error",
+      },
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 /* Full-Screen Overlay Animation Helpers (Preserved for locked compatibility) */
@@ -4650,17 +4671,45 @@ async function loadAdminApps() {
   });
   window.addEventListener("pagehide", closeAdvisorSessionBeacon);
   window.addEventListener("beforeunload", closeAdvisorSessionBeacon);
-  if (window.visualViewport) {
-    const syncKb = () => {
-      const vv = window.visualViewport;
-      const kb = Math.max(0, Math.round(window.innerHeight - (vv.height + vv.offsetTop)));
-      document.documentElement.style.setProperty("--adv-kb-inset", kb + "px");
+  const navH = () => {
+    const navEl = document.getElementById("bottom-nav");
+    const r = navEl && !navEl.classList.contains("hidden") ? navEl.getBoundingClientRect() : null;
+    return r && r.height > 20 ? Math.round(r.height) : 58;
+  };
+  let baseVpHeight = (window.visualViewport && window.visualViewport.height) || window.innerHeight || 0;
+  const syncAdvComposerMetrics = () => {
+    const root = document.documentElement.style;
+    const nh = navH();
+    root.setProperty("--adv-nav-h", nh + "px");
+    const vv = window.visualViewport;
+    const advInp = document.getElementById("adv-text-input");
+    const inpFocused = Boolean(advInp && document.activeElement === advInp);
+    if (!vv || !inpFocused) {
+      if (vv && !inpFocused) baseVpHeight = Math.max(baseVpHeight, vv.height, window.innerHeight || 0);
+      root.setProperty("--adv-kb-inset", "0px");
+      root.setProperty("--adv-composer-bottom", `calc(${nh}px + env(safe-area-inset-bottom, 0px))`);
+      return;
+    }
+    const winDelta = Math.max(0, Math.round((window.innerHeight || baseVpHeight) - vv.height - vv.offsetTop));
+    const baseDelta = Math.max(0, Math.round(baseVpHeight - vv.height));
+    const kbHeight = Math.max(winDelta, baseDelta);
+    if (kbHeight > 120) {
+      root.setProperty("--adv-kb-inset", kbHeight + "px");
+      root.setProperty("--adv-composer-bottom", `${kbHeight}px`);
       const feed = document.getElementById("adv-feed");
       if (feed && STATE.activeTab === "advisor") window.scrollTo(0, document.body.scrollHeight);
-    };
-    window.visualViewport.addEventListener("resize", syncKb);
-    window.visualViewport.addEventListener("scroll", syncKb);
+    } else {
+      root.setProperty("--adv-kb-inset", "0px");
+      root.setProperty("--adv-composer-bottom", `calc(${nh}px + env(safe-area-inset-bottom, 0px))`);
+    }
+  };
+  window._syncAdvComposerMetrics = syncAdvComposerMetrics;
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener("resize", syncAdvComposerMetrics);
+    window.visualViewport.addEventListener("scroll", syncAdvComposerMetrics);
   }
+  window.addEventListener("focusin", () => setTimeout(syncAdvComposerMetrics, 60));
+  window.addEventListener("focusout", () => setTimeout(syncAdvComposerMetrics, 120));
   setInterval(() => {
     if (document.visibilityState === "visible" && STATE.authenticated && (STATE.activeTab === "plans" || STATE.activeTab === "pay")) {
       refreshCheckoutFeatures();
@@ -4675,8 +4724,13 @@ async function openAdvisorTab() {
   const lockedEl = document.getElementById("adv-locked-view");
   const chatEl = document.getElementById("adv-chat-view");
   const compEl = document.getElementById("adv-composer");
+  if (typeof window._syncAdvComposerMetrics === "function") window._syncAdvComposerMetrics();
   const res = await api("/api/webapp/advisor/session", "POST", { session_id: STATE.advisorSessionId });
   if (!res || !res.data || !res.data.ok) {
+    if (res && res.data && res.data.error !== "premium_required") {
+      const msgEl = document.getElementById("adv-locked-msg");
+      if (msgEl) msgEl.textContent = res.data.body_text || "BME Advisor is temporarily unavailable — please retry.";
+    }
     lockedEl.classList.remove("hidden");
     chatEl.classList.add("hidden");
     compEl.classList.add("hidden");
@@ -4688,6 +4742,7 @@ async function openAdvisorTab() {
   compEl.classList.remove("hidden");
   renderAdvisorHeaderAndRec();
   renderAdvisorFeed();
+  if (typeof window._syncAdvComposerMetrics === "function") setTimeout(window._syncAdvComposerMetrics, 30);
 }
 
 function renderAdvisorHeaderAndRec() {
@@ -4732,35 +4787,102 @@ function renderAdvisorHeaderAndRec() {
 function sendAdvisorRecommended(idx) {
   const items = (STATE.advisorBundle && STATE.advisorBundle.recommended && STATE.advisorBundle.recommended.items) || [];
   const it = items[idx];
-  if (it && it.prompt) sendAdvisorMessage(it.prompt);
+  if (it && it.prompt) sendAdvisorMessage(it.prompt, { isRecommended: true });
 }
 
 function sendAdvisorQuick(kind) {
   const bn = STATE.lang === "bn";
   if (kind === "price") sendAdvisorMessage(bn ? "BNB দাম কত?" : "What is BNB price?");
   else if (kind === "alert") sendAdvisorMessage(bn ? "BNB alert লাগবে" : "Need BNB alert");
-  else if (kind === "tournament") sendAdvisorMessage(bn ? "এখন কোন Spot Tournament চলছে?" : "Which Spot Tournament is running now?");
+  else if (kind === "tournament") sendAdvisorMessage(bn ? "এখন কোন Spot Tournament চলছে?" : "Which Spot Tournament is running now?", { isRecommended: true });
 }
 
-async function sendAdvisorMessage(overrideText) {
+function _buildAdvisorErrorPayload(rawData, rawPrompt) {
+  const bn = STATE.lang === "bn";
+  const errCode = (rawData && rawData.error) ? String(rawData.error) : "request_failed";
+  let msg = rawData && (rawData.body_text || rawData.message_en || rawData.message) ? String(rawData.body_text || (bn ? rawData.message_bn : rawData.message_en) || rawData.message) : "";
+  if (!msg) {
+    if (errCode === "request_timeout") msg = bn ? "উত্তর আসতে বেশি সময় লাগছে — আবার চেষ্টা করুন।" : "Request timed out — please retry.";
+    else if (errCode === "network_error") msg = bn ? "নেটওয়ার্ক সংযোগ সমস্যা — আবার চেষ্টা করুন।" : "Network error — please retry.";
+    else if (errCode === "schema_not_migrated") msg = bn ? "Advisor ডাটাবেস প্রস্তুত হচ্ছে — কিছুক্ষণ পর চেষ্টা করুন।" : "Advisor database tables are missing — ask admin to run schema migration.";
+    else msg = bn ? "দুঃখিত, এই মুহূর্তে উত্তর দেওয়া যায়নি — নিচে Retry চাপুন।" : "Sorry, could not answer that right now — tap Retry below.";
+  }
+  return {
+    ok: false,
+    kind: "error",
+    title: (rawData && rawData.title) || "BME Advisor",
+    badge: "ERROR",
+    body_text: msg,
+    rows: [],
+    retry_prompt: rawPrompt || "",
+  };
+}
+
+function retryAdvisorMessage(msgIdx) {
+  const item = STATE.advisorMessages[msgIdx];
+  const prompt = item && item.payload && item.payload.retry_prompt;
+  if (prompt) sendAdvisorMessage(prompt);
+}
+
+async function sendAdvisorMessage(overrideText, optsExtra = {}) {
   const inp = document.getElementById("adv-text-input");
   const txt = String(overrideText != null ? overrideText : (inp ? inp.value : "")).trim();
-  if (!txt) return;
+  if (!txt || STATE.advisorBusy) return;
+  STATE.advisorBusy = true;
   if (overrideText == null && inp) inp.value = "";
+  const pendingId = `pending_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   STATE.advisorMessages.push({ role: "user", text: txt });
+  STATE.advisorMessages.push({ role: "assistant", pendingId, loading: true, payload: { title: "BME Advisor", body_text: STATE.lang === "bn" ? "উত্তর তৈরি হচ্ছে..." : "Checking live Binance data..." } });
   renderAdvisorFeed();
-  const { data } = await api("/api/webapp/advisor/message", "POST", { text: txt, session_id: STATE.advisorSessionId });
-  if (data) handleAdvisorTurnPayload(data);
+  try {
+    const res = await api("/api/webapp/advisor/message", "POST", {
+      text: txt,
+      session_id: STATE.advisorSessionId,
+      is_recommended: Boolean(optsExtra && optsExtra.isRecommended),
+    }, { timeoutMs: 16000 });
+    const data = res && res.data ? res.data : null;
+    const pIdx = STATE.advisorMessages.findIndex(m => m.pendingId === pendingId);
+    const hasContent = Boolean(data && (data.title || data.body_text || (Array.isArray(data.rows) && data.rows.length) || data.chart || (Array.isArray(data.options) && data.options.length) || data.confirm_action));
+    const finalPayload = hasContent ? data : _buildAdvisorErrorPayload(data, txt);
+    if (pIdx >= 0) STATE.advisorMessages.splice(pIdx, 1);
+    handleAdvisorTurnPayload(finalPayload);
+  } catch (_) {
+    const pIdx = STATE.advisorMessages.findIndex(m => m.pendingId === pendingId);
+    if (pIdx >= 0) STATE.advisorMessages.splice(pIdx, 1);
+    handleAdvisorTurnPayload(_buildAdvisorErrorPayload({ error: "network_error" }, txt));
+  } finally {
+    STATE.advisorBusy = false;
+  }
 }
 
 async function resolveAdvisorClarify(token, choiceIdx) {
-  const { data } = await api("/api/webapp/advisor/clarify", "POST", { token, choice_index: choiceIdx });
-  if (data) handleAdvisorTurnPayload(data);
+  if (STATE.advisorBusy) return;
+  STATE.advisorBusy = true;
+  try {
+    const res = await api("/api/webapp/advisor/clarify", "POST", { token, choice_index: choiceIdx }, { timeoutMs: 16000 });
+    const data = res && res.data ? res.data : null;
+    const hasContent = Boolean(data && (data.title || data.body_text || (Array.isArray(data.rows) && data.rows.length) || data.chart));
+    handleAdvisorTurnPayload(hasContent ? data : _buildAdvisorErrorPayload(data, ""));
+  } catch (_) {
+    handleAdvisorTurnPayload(_buildAdvisorErrorPayload({ error: "network_error" }, ""));
+  } finally {
+    STATE.advisorBusy = false;
+  }
 }
 
 async function resolveAdvisorConfirm(token, confirmed) {
-  const { data } = await api("/api/webapp/advisor/confirm", "POST", { token, confirmed: Boolean(confirmed) });
-  if (data) handleAdvisorTurnPayload(data);
+  if (STATE.advisorBusy) return;
+  STATE.advisorBusy = true;
+  try {
+    const res = await api("/api/webapp/advisor/confirm", "POST", { token, confirmed: Boolean(confirmed) }, { timeoutMs: 16000 });
+    const data = res && res.data ? res.data : null;
+    const hasContent = Boolean(data && (data.title || data.body_text || (Array.isArray(data.rows) && data.rows.length)));
+    handleAdvisorTurnPayload(hasContent ? data : _buildAdvisorErrorPayload(data, ""));
+  } catch (_) {
+    handleAdvisorTurnPayload(_buildAdvisorErrorPayload({ error: "network_error" }, ""));
+  } finally {
+    STATE.advisorBusy = false;
+  }
 }
 
 function handleAdvisorTurnPayload(data) {
@@ -4809,17 +4931,24 @@ function renderAdvisorFeed() {
           <span style="font-size:11px;color:#7C8798">${STATE.lang === "bn" ? "ট্যাপ করে বড় করুন বা Save দিন" : "Tap to zoom or Save"}</span>
         </div>`;
     }
+    const isErr = d.kind === "error" || d.ok === false && !d.body_text && !rowsHtml && !optsHtml && !confHtml && !chartHtml;
+    const bodyText = d.body_text || (isErr ? (STATE.lang === "bn" ? "উত্তর পাওয়া যায়নি — আবার চেষ্টা করুন।" : "Could not load answer — please try again.") : "");
+    const titleText = d.title || (isErr ? "BME Advisor" : "");
+    const retryHtml = d.retry_prompt
+      ? `<button class="adv-retry-btn" type="button" onclick="retryAdvisorMessage(${mIdx})">${STATE.lang === "bn" ? "↻ আবার চেষ্টা করুন" : "↻ Retry"}</button>`
+      : "";
     return `
       <div class="adv-msg-bot-row">
         <div class="adv-bot-mini">BME</div>
-        <div class="adv-card">
-          ${d.title ? `<div class="adv-card-head"><span class="adv-card-title">${esc(d.title)}</span>${d.badge ? `<span class="adv-live-tag">${esc(d.badge)}</span>` : ""}</div>` : ""}
+        <div class="adv-card ${isErr ? "adv-card-error" : ""}">
+          ${titleText ? `<div class="adv-card-head"><span class="adv-card-title">${esc(titleText)}</span>${d.badge ? `<span class="adv-live-tag">${esc(d.badge)}</span>` : ""}</div>` : ""}
           ${d.subtitle ? `<div class="adv-card-sub">${esc(d.subtitle)}</div>` : ""}
           ${rowsHtml}
           ${chartHtml}
-          ${d.body_text && d.kind !== "chart" ? `<div class="adv-card-body">${esc(d.body_text)}</div>` : ""}
+          ${bodyText && d.kind !== "chart" ? `<div class="adv-card-body ${m.loading ? "adv-card-loading" : ""}">${esc(bodyText)}</div>` : ""}
           ${optsHtml}
           ${confHtml}
+          ${retryHtml}
           ${d.footnote ? `<div class="adv-card-foot">${esc(d.footnote)}</div>` : ""}
         </div>
       </div>`;

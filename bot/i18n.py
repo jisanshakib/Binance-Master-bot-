@@ -596,6 +596,17 @@ STRINGS: dict[str, dict[str, str]] = {
         "scan_section_invalid": "Flagged / Invalid Events",
         "scan_section_source_errors": "Failed Sources",
         "scan_source_error_note": "Existing events were kept untouched. Failed sources are reported above instead of claiming zero events.",
+        "btn_cancel_scan": "❌ Cancel Scan",
+        "scan_progress_cancel_hint": "\n<i>Running in background — tap Cancel Scan or navigate freely.</i>",
+        "scan_cancelling": "🛑 <b>Cancelling Full Scan…</b>\nStopping cleanly at the next safe checkpoint; partial results will be sent shortly.",
+        "scan_nothing_to_cancel": "ℹ️ No full scan is currently running.",
+        "scan_summary_cancelled_header": (
+            "🛑 <b>Owner Full Scan Cancelled</b> ({duration})\n\n"
+            "• Found (inspected): <b>{found}</b>\n"
+            "• Already in bot / skipped: <b>{skipped}</b>\n"
+            "• Newly added: <b>{added}</b>\n"
+            "• Failed / invalid: <b>{invalid}</b>"
+        ),
         "admin_events_filter": "📋 <b>Manage Events</b>\nFilter by status:",
         "btn_filter_running": "🟢 Running",
         "btn_filter_upcoming": "🟡 Upcoming",
@@ -1564,6 +1575,17 @@ STRINGS: dict[str, dict[str, str]] = {
         "scan_section_invalid": "অবৈধ / রিভিউ প্রয়োজন",
         "scan_section_source_errors": "ব্যর্থ সূত্রসমূহ",
         "scan_source_error_note": "আগের কোনো ইভেন্ট মুছে ফেলা হয়নি। ব্যর্থ সূত্রগুলো উপরে জানানো হয়েছে।",
+        "btn_cancel_scan": "❌ স্ক্যান বাতিল করুন",
+        "scan_progress_cancel_hint": "\n<i>ব্যাকগ্রাউন্ডে চলছে — চাইলে স্ক্যান বাতিল বা অন্য মেনুতে যেতে পারেন।</i>",
+        "scan_cancelling": "🛑 <b>ফুল স্ক্যান বাতিল করা হচ্ছে…</b>\nনিরাপদ ধাপে থামিয়ে আংশিক ফলাফল শীঘ্রই পাঠানো হবে।",
+        "scan_nothing_to_cancel": "ℹ️ এই মুহূর্তে কোনো ফুল স্ক্যান চলছে না।",
+        "scan_summary_cancelled_header": (
+            "🛑 <b>ওনার ফুল স্ক্যান বাতিল হয়েছে</b> ({duration})\n\n"
+            "• পাওয়া গেছে (যাচাইকৃত): <b>{found}</b>\n"
+            "• ইতিমধ্যেই আছে / স্কিপড: <b>{skipped}</b>\n"
+            "• নতুন যোগ হয়েছে: <b>{added}</b>\n"
+            "• ব্যর্থ / অবৈধ: <b>{invalid}</b>"
+        ),
         "admin_events_filter": "📋 <b>ইভেন্ট পরিচালনা</b>\nস্ট্যাটাস অনুযায়ী ফিল্টার করুন:",
         "btn_filter_running": "🟢 চলমান",
         "btn_filter_upcoming": "🟡 আসন্ন",

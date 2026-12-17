@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from datetime import datetime, timezone
@@ -967,7 +968,10 @@ async def dispatch_text_message(
                 return
 
         with GLOBAL_PERF.measure_tap_span("prep_ms"):
-            user = await get_cached_user(context, user_id)
+            user, session = await asyncio.gather(
+                get_cached_user(context, user_id),
+                load_user_session(db, user_id, cache=cache),
+            )
             if user is None:
                 user = await db.upsert_user(
                     user_id,
@@ -980,8 +984,6 @@ async def dispatch_text_message(
 
             if user and user.get("language"):
                 tm.lang = normalize_lang(user["language"])
-
-            session = await load_user_session(db, user_id, cache=cache)
 
         # 1. Exact button label match on THAT user's CURRENT screen ONLY
         if session is not None:

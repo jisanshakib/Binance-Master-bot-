@@ -30,6 +30,7 @@ LOOP_LAG_WARN_MS = 50.0
 LOOP_LAG_ERROR_MS = 200.0
 LAG_CAPTURE_COOLDOWN_SECONDS = 5.0
 PRESSURE_LOOP_LAG_MS = 100.0
+PRIORITY_P1 = 1
 PRIORITY_P2 = 2
 PRIORITY_P3 = 3
 PRIORITY_P4 = 4
@@ -673,6 +674,7 @@ class PerfTracker:
         wait_reason: str = "",
         gate_wait_ms: float = 0.0,
         stage_timings: dict[str, float] | None = None,
+        manual: bool = False,
     ) -> None:
         dur_ms = max(0.0, (time.monotonic() - started_mono) * 1000.0)
         try:
@@ -694,6 +696,8 @@ class PerfTracker:
             js.current_stage = "idle"
             log_fn = logger.warning if (dur_ms > 20_000.0 or outcome.startswith("err:")) else logger.info
             extra_parts: list[str] = []
+            if manual:
+                extra_parts.append("manual=true")
             if js.last_gate_wait_ms > 0.0:
                 extra_parts.append(f"gate_wait_ms={js.last_gate_wait_ms:.1f}")
             if js.last_wait_reason:

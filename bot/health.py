@@ -275,6 +275,9 @@ class HealthState:
             except Exception:  # noqa: BLE001
                 pass
 
+        missing_tables = list(getattr(self.db, "missing_tables", []) or []) if self.db is not None else []
+        missing_cols = list(getattr(self.db, "missing_columns", []) or []) if self.db is not None else []
+
         return {
             "status": "degraded" if is_degraded else "ok",
             "service": SERVICE_NAME,
@@ -287,6 +290,8 @@ class HealthState:
                 "probe_age_seconds": probe_age,
                 "last_ok_age_seconds": last_ok_age,
                 "last_probe_error": self._last_probe_error,
+                "missing_tables": missing_tables,
+                "missing_columns": missing_cols,
                 **pool_info,
             },
             "checkers": dict(self._checkers),

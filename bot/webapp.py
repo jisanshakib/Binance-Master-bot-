@@ -901,13 +901,30 @@ class WebAppRouter:
 
         # BME Advisor WebApp endpoints (STRICTLY Premium-only on WebApp)
         if clean_path == "/api/webapp/advisor/session" and m in ("GET", "POST"):
-            eng = self._get_or_build_advisor_engine()
-            is_prem = await eng.is_premium_user(uid, role)
-            if not is_prem:
-                return _json_response(403, "Forbidden", {"ok": False, "error": "premium_required"})
-            sess_id = str(payload.get("session_id") or qs_map.get("session_id") or "").strip() or None
-            bundle = await eng.get_session_bundle(uid, surface="webapp", session_id=sess_id)
-            return _json_response(200, "OK", {"ok": True, **bundle}, req_headers=headers)
+            try:
+                eng = self._get_or_build_advisor_engine()
+                is_prem = await eng.is_premium_user(uid, role)
+                if not is_prem:
+                    return _json_response(403, "Forbidden", {"ok": False, "error": "premium_required"})
+                sess_id = str(payload.get("session_id") or qs_map.get("session_id") or "").strip() or None
+                bundle = await eng.get_session_bundle(uid, surface="webapp", session_id=sess_id)
+                return _json_response(200, "OK", {"ok": True, **bundle}, req_headers=headers)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("WebApp advisor/session failed: %s: %s", type(exc).__name__, exc)
+                err_low = str(exc).lower()
+                is_schema = "does not exist" in err_low or "undefinedtable" in type(exc).__name__.lower()
+                return _json_response(
+                    503 if is_schema else 500,
+                    "Service Unavailable" if is_schema else "Internal Server Error",
+                    {
+                        "ok": False,
+                        "kind": "error",
+                        "error": "schema_not_migrated" if is_schema else "advisor_session_error",
+                        "title": "BME Advisor",
+                        "body_text": "Advisor database tables are not ready yet — please try again shortly.",
+                    },
+                    req_headers=headers,
+                )
 
         if clean_path == "/api/webapp/advisor/message" and m == "POST":
             eng = self._get_or_build_advisor_engine()
@@ -915,58 +932,112 @@ class WebAppRouter:
             if not is_prem:
                 return _json_response(403, "Forbidden", {"ok": False, "error": "premium_required"})
             sess_id = str(payload.get("session_id") or "").strip() or None
-            if payload.get("non_text"):
-                resp = await eng.handle_non_text_input(uid, surface="webapp")
-            else:
-                resp = await eng.process_message(
-                    user_id=uid,
-                    text=str(payload.get("text") or ""),
-                    surface="webapp",
-                    session_id=sess_id,
+            try:
+                if payload.get("non_text"):
+                    resp = await eng.handle_non_text_input(uid, surface="webapp")
+                else:
+                    resp = await eng.process_message(
+                        user_id=uid,
+                        text=str(payload.get("text") or ""),
+                        surface="webapp",
+                        session_id=sess_id,
+                        is_recommended=bool(payload.get("is_recommended")),
+                    )
+                out = resp.to_webapp_dict()
+                if out.get("chart") and out["chart"].get("token_id"):
+                    tid = str(out["chart"]["token_id"])
+                    iv = str(out["chart"].get("interval") or "1h")
+                    out["chart"]["chart_url"] = f"/api/webapp/advisor/chart?token_id={tid}&interval={iv}&download=0"
+                    out["chart"]["download_url"] = f"/api/webapp/advisor/chart?token_id={tid}&interval={iv}&download=1"
+                return _json_response(200, "OK", out, req_headers=headers)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("WebApp advisor/message failed: %s: %s", type(exc).__name__, exc)
+                err_low = str(exc).lower()
+                is_schema = "does not exist" in err_low or "undefinedtable" in type(exc).__name__.lower()
+                return _json_response(
+                    503 if is_schema else 500,
+                    "Service Unavailable" if is_schema else "Internal Server Error",
+                    {
+                        "ok": False,
+                        "kind": "error",
+                        "error": "schema_not_migrated" if is_schema else "advisor_error",
+                        "title": "BME Advisor",
+                        "body_text": (
+                            "Advisor hit a temporary error processing your question — please try again."
+                        ),
+                    },
+                    req_headers=headers,
                 )
-            out = resp.to_webapp_dict()
-            if out.get("chart") and out["chart"].get("token_id"):
-                tid = str(out["chart"]["token_id"])
-                iv = str(out["chart"].get("interval") or "1h")
-                out["chart"]["chart_url"] = f"/api/webapp/advisor/chart?token_id={tid}&interval={iv}&download=0"
-                out["chart"]["download_url"] = f"/api/webapp/advisor/chart?token_id={tid}&interval={iv}&download=1"
-            return _json_response(200, "OK", out, req_headers=headers)
 
         if clean_path == "/api/webapp/advisor/clarify" and m == "POST":
-            eng = self._get_or_build_advisor_engine()
-            if not await eng.is_premium_user(uid, role):
-                return _json_response(403, "Forbidden", {"ok": False, "error": "premium_required"})
-            resp = await eng.resolve_clarification(
-                user_id=uid,
-                token=str(payload.get("token") or ""),
-                choice_index=int(payload.get("choice_index") or 0),
-                surface="webapp",
-            )
-            out = resp.to_webapp_dict()
-            if out.get("chart") and out["chart"].get("token_id"):
-                tid = str(out["chart"]["token_id"])
-                iv = str(out["chart"].get("interval") or "1h")
-                out["chart"]["chart_url"] = f"/api/webapp/advisor/chart?token_id={tid}&interval={iv}&download=0"
-                out["chart"]["download_url"] = f"/api/webapp/advisor/chart?token_id={tid}&interval={iv}&download=1"
-            return _json_response(200, "OK", out, req_headers=headers)
+            try:
+                eng = self._get_or_build_advisor_engine()
+                if not await eng.is_premium_user(uid, role):
+                    return _json_response(403, "Forbidden", {"ok": False, "error": "premium_required"})
+                resp = await eng.resolve_clarification(
+                    user_id=uid,
+                    token=str(payload.get("token") or ""),
+                    choice_index=int(payload.get("choice_index") or 0),
+                    surface="webapp",
+                )
+                out = resp.to_webapp_dict()
+                if out.get("chart") and out["chart"].get("token_id"):
+                    tid = str(out["chart"]["token_id"])
+                    iv = str(out["chart"].get("interval") or "1h")
+                    out["chart"]["chart_url"] = f"/api/webapp/advisor/chart?token_id={tid}&interval={iv}&download=0"
+                    out["chart"]["download_url"] = f"/api/webapp/advisor/chart?token_id={tid}&interval={iv}&download=1"
+                return _json_response(200, "OK", out, req_headers=headers)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("WebApp advisor/clarify failed: %s: %s", type(exc).__name__, exc)
+                return _json_response(
+                    500,
+                    "Internal Server Error",
+                    {
+                        "ok": False,
+                        "kind": "error",
+                        "error": "advisor_clarify_error",
+                        "title": "BME Advisor",
+                        "body_text": "Could not resolve that option right now — please ask again.",
+                    },
+                    req_headers=headers,
+                )
 
         if clean_path == "/api/webapp/advisor/confirm" and m == "POST":
-            eng = self._get_or_build_advisor_engine()
-            if not await eng.is_premium_user(uid, role):
-                return _json_response(403, "Forbidden", {"ok": False, "error": "premium_required"})
-            resp = await eng.resolve_confirmation(
-                user_id=uid,
-                token=str(payload.get("token") or ""),
-                confirmed=bool(payload.get("confirmed", False)),
-                surface="webapp",
-            )
-            return _json_response(200, "OK", resp.to_webapp_dict(), req_headers=headers)
+            try:
+                eng = self._get_or_build_advisor_engine()
+                if not await eng.is_premium_user(uid, role):
+                    return _json_response(403, "Forbidden", {"ok": False, "error": "premium_required"})
+                resp = await eng.resolve_confirmation(
+                    user_id=uid,
+                    token=str(payload.get("token") or ""),
+                    confirmed=bool(payload.get("confirmed", False)),
+                    surface="webapp",
+                )
+                return _json_response(200, "OK", resp.to_webapp_dict(), req_headers=headers)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("WebApp advisor/confirm failed: %s: %s", type(exc).__name__, exc)
+                return _json_response(
+                    500,
+                    "Internal Server Error",
+                    {
+                        "ok": False,
+                        "kind": "error",
+                        "error": "advisor_confirm_error",
+                        "title": "BME Advisor",
+                        "body_text": "Could not confirm that action right now — please try again.",
+                    },
+                    req_headers=headers,
+                )
 
         if clean_path == "/api/webapp/advisor/close" and m == "POST":
-            eng = self._get_or_build_advisor_engine()
-            sess_id = str(payload.get("session_id") or "").strip() or None
-            deleted = await eng.close_session(uid, session_id=sess_id)
-            return _json_response(200, "OK", {"ok": True, "deleted": int(deleted)})
+            try:
+                eng = self._get_or_build_advisor_engine()
+                sess_id = str(payload.get("session_id") or "").strip() or None
+                deleted = await eng.close_session(uid, session_id=sess_id)
+                return _json_response(200, "OK", {"ok": True, "deleted": int(deleted)})
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("WebApp advisor/close failed: %s: %s", type(exc).__name__, exc)
+                return _json_response(200, "OK", {"ok": True, "deleted": 0})
 
         if clean_path == "/api/webapp/advisor/chart" and m in ("GET", "HEAD"):
             eng = self._get_or_build_advisor_engine()

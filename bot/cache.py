@@ -150,6 +150,9 @@ class BotCache:
         self.rendered_screens = _NamespaceCache(60.0, max_size=512)
         self.admin_stats = _NamespaceCache(TTL_ADMIN_STATS, max_size=16)
         self.admins = _NamespaceCache(TTL_ADMIN_ROLES, max_size=512)
+        self._admin_snapshot: dict[int, str] | None = None
+        self._admin_snapshot_epoch: int = -1
+        self._admin_snapshot_expires_at: float = 0.0
 
     # ---- Category & Subcategory helpers ----
     def get_categories(self) -> tuple[bool, list[dict[str, Any]] | None]:
@@ -228,16 +231,42 @@ class BotCache:
         self.admins.delete(int(user_id))
 
     def get_admin_role(self, user_id: int, *, epoch: int = 0) -> tuple[bool, str | None]:
-        hit, val = self.admins.get(int(user_id))
-        if hit and isinstance(val, tuple) and len(val) == 2 and int(val[1]) == int(epoch):
+        uid = int(user_id)
+        ep = int(epoch)
+        hit, val = self.admins.get(uid)
+        if hit and isinstance(val, tuple) and len(val) == 2 and int(val[1]) == ep:
             return True, str(val[0])
+        if (
+            self._admin_snapshot is not None
+            and self._admin_snapshot_epoch == ep
+            and time.monotonic() < self._admin_snapshot_expires_at
+        ):
+            return True, self._admin_snapshot.get(uid, "public")
         return False, None
 
     def set_admin_role(self, user_id: int, role: str, *, epoch: int = 0) -> None:
         self.admins.set(int(user_id), (str(role), int(epoch)))
 
+    def seed_admin_snapshot(
+        self, admins: list[dict[str, Any]], *, epoch: int = 0, ttl: float = TTL_ADMIN_ROLES
+    ) -> int:
+        snap: dict[int, str] = {}
+        for adm in admins:
+            if not isinstance(adm, dict) or adm.get("user_id") is None:
+                continue
+            r = str(adm.get("role") or "admin").lower()
+            snap[int(adm["user_id"])] = "owner" if r == "owner" else "admin"
+        self._admin_snapshot = snap
+        self._admin_snapshot_epoch = int(epoch)
+        self._admin_snapshot_expires_at = time.monotonic() + float(ttl)
+        for uid, role in snap.items():
+            self.admins.set(uid, (role, int(epoch)), ttl=ttl)
+        return len(snap)
+
     def invalidate_admins(self) -> None:
         self.admins.clear()
+        self._admin_snapshot = None
+        self._admin_snapshot_expires_at = 0.0
 
     # ---- Leaderboard & On-chain ----
     def get_leaderboard(self, event_id: str) -> tuple[bool, dict[str, Any] | None]:

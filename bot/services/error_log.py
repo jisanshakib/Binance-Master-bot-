@@ -31,6 +31,7 @@ VALID_COMPONENTS = (
     "announcements",
     "alpha",
     "web3",
+    "booster",
     "leaderboard",
     "onchain",
     "notify",
@@ -41,6 +42,7 @@ VALID_COMPONENTS = (
     "cache",
     "health",
     "gemini",
+    "advisor",
     "main",
 )
 
