@@ -418,7 +418,7 @@ async def test_v200_permissions_unlimited_owner_only_channel_admin_flow_and_live
         async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=5.0) as client:
             # Health endpoint untouched
             r_h = await client.get("/healthz")
-            assert r_h.status_code == 200 and r_h.json()["version"] == "2.1.7"
+            assert r_h.status_code == 200 and r_h.json()["version"] == "2.2.0"
 
             # Static Web App HTML (ETag + must-revalidate) + version-busted long-cached BME logo PNG
             r_html = await client.get("/webapp")
@@ -512,8 +512,8 @@ async def test_v200_permissions_unlimited_owner_only_channel_admin_flow_and_live
 
 def test_v200_schema_sql_contains_all_premium_tables_and_version() -> None:
     """Confirm single idempotent db/schema.sql includes all 5 premium tables + tx_hash UNIQUE + v2.0.1."""
-    assert BOT_VERSION == "2.1.7"
-    assert HealthState().build_payload()["version"] == "2.1.7"
+    assert BOT_VERSION == "2.2.0"
+    assert HealthState().build_payload()["version"] == "2.2.0"
     sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
     assert "Schema Version : 2.1.0" in sql[:400]
     for tbl in (
@@ -600,7 +600,7 @@ async def test_v201_real_initdata_large_headers_api_me_roles_and_unset_fee_place
             assert r_me.status_code == 200
             me_data = r_me.json()
             assert me_data["ok"] is True
-            assert me_data["version"] == "2.1.7"
+            assert me_data["version"] == "2.2.0"
             assert me_data["build_date"] == "2026-12-17"
             assert me_data["user"]["role"] == "owner"
             assert me_data["public_config"]["monthly_fee_usdt"] == ""
@@ -1272,8 +1272,8 @@ async def test_v202_pdf_webapp_unlimited_plans_revenue_toggles_and_locked_design
                 "Revenue · last 7 days",
                 "Pending channel applications",
                 "Create as many plans as you need. There is no limit.",
-                '["plans", "support", "profile"]',
-                '["admin", "users", "channels", "settings"]',
+                '["plans", "advisor", "support", "profile"]',
+                '["admin", "users", "channels", "advisor", "settings"]',
             ):
                 assert must_have in html, f"Missing PDF WebApp element: {must_have!r}"
             # Never hardcode fake support admins from PDF mockup!

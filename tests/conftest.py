@@ -12,6 +12,8 @@ from typing import Any
 
 from telegram.error import BadRequest, Forbidden, RetryAfter
 
+from bot.db import _UNSET
+
 _TEST_UNSET: Any = object()
 _NEXT_FAKE_MSG_ID = 1000
 
@@ -137,6 +139,7 @@ class InMemoryStore:
             "notifications": False,
             "live_data": False,
             "equal_share_priority": False,
+            "bme_advisor": True,
         }
         self.alpha_tokens: dict[str, dict[str, Any]] = {}
         self.market_cache: dict[str, dict[str, Any]] = {}
@@ -153,6 +156,25 @@ class InMemoryStore:
         self.details_curated: dict[str, dict[str, Any]] = {}
         self.provider_key_health: dict[int, dict[str, Any]] = {}
         self.admin_cache_epoch: int = 0
+        self.advisor_settings: dict[str, Any] = {
+            "id": 1,
+            "advisor_enabled": True,
+            "daily_brief_hour_dhaka": 9,
+            "free_daily_limit": 3,
+            "premium_daily_limit": 50,
+            "updated_by": None,
+            "updated_at": None,
+        }
+        self.advisor_profiles: dict[int, dict[str, Any]] = {}
+        self.advisor_daily_usage: dict[tuple[int, Any], dict[str, Any]] = {}
+        self.advisor_context: dict[int, tuple[datetime, dict[str, Any]]] = {}
+        self.advisor_session_messages: list[dict[str, Any]] = []
+        self.advisor_pending_actions: dict[str, dict[str, Any]] = {}
+        self.advisor_watches: list[dict[str, Any]] = []
+        self.advisor_my_events: list[dict[str, Any]] = []
+        self.advisor_action_log: list[dict[str, Any]] = []
+        self.advisor_trending_counts: dict[tuple[str, str, Any], int] = {}
+        self.advisor_recommended_pins: dict[str, dict[str, Any]] = {}
 
 
 class InMemoryDatabase:
@@ -3116,6 +3138,414 @@ class InMemoryDatabase:
             "alerts_stats": alerts_stats,
             "cg_keys": cg_keys,
         }
+
+    # --- BME Advisor v2.2.0 InMemory methods ---
+    async def get_advisor_settings(self) -> dict[str, Any]:
+        return copy.deepcopy(self.store.advisor_settings)
+
+    async def update_advisor_settings(
+        self,
+        *,
+        advisor_enabled: Any = _UNSET,
+        daily_brief_hour_dhaka: Any = _UNSET,
+        free_daily_limit: Any = _UNSET,
+        premium_daily_limit: Any = _UNSET,
+        updated_by: int | None = None,
+    ) -> dict[str, Any]:
+        st = self.store.advisor_settings
+        if advisor_enabled is not _UNSET:
+            st["advisor_enabled"] = bool(advisor_enabled)
+        if daily_brief_hour_dhaka is not _UNSET:
+            st["daily_brief_hour_dhaka"] = max(0, min(23, int(daily_brief_hour_dhaka)))
+        if free_daily_limit is not _UNSET:
+            st["free_daily_limit"] = max(0, min(1000, int(free_daily_limit)))
+        if premium_daily_limit is not _UNSET:
+            st["premium_daily_limit"] = max(0, min(1000, int(premium_daily_limit)))
+        st["updated_by"] = updated_by
+        st["updated_at"] = datetime.now(timezone.utc)
+        return copy.deepcopy(st)
+
+    async def get_advisor_profile(self, user_id: int) -> dict[str, Any] | None:
+        row = self.store.advisor_profiles.get(int(user_id))
+        return copy.deepcopy(row) if row is not None else None
+
+    async def upsert_advisor_profile(
+        self,
+        user_id: int,
+        *,
+        budget_usdt: Any = _UNSET,
+        alpha_points: Any = _UNSET,
+        alpha_points_stated_at: Any = _UNSET,
+        preferred_category: Any = _UNSET,
+        risk_style: Any = _UNSET,
+        beginner_mode: Any = _UNSET,
+        daily_brief_opt_in: Any = _UNSET,
+    ) -> dict[str, Any]:
+        uid = int(user_id)
+        now_dt = datetime.now(timezone.utc)
+        prev = self.store.advisor_profiles.get(uid) or {
+            "user_id": uid,
+            "budget_usdt": None,
+            "alpha_points": None,
+            "alpha_points_stated_at": None,
+            "preferred_category": None,
+            "risk_style": None,
+            "beginner_mode": False,
+            "daily_brief_opt_in": False,
+            "daily_brief_last_sent_date": None,
+            "created_at": now_dt,
+            "updated_at": now_dt,
+        }
+        if budget_usdt is not _UNSET:
+            prev["budget_usdt"] = budget_usdt
+        if alpha_points is not _UNSET:
+            prev["alpha_points"] = alpha_points
+        if alpha_points_stated_at is not _UNSET:
+            prev["alpha_points_stated_at"] = alpha_points_stated_at
+        if preferred_category is not _UNSET:
+            prev["preferred_category"] = preferred_category
+        if risk_style is not _UNSET:
+            prev["risk_style"] = risk_style
+        if beginner_mode is not _UNSET:
+            prev["beginner_mode"] = bool(beginner_mode)
+        if daily_brief_opt_in is not _UNSET:
+            prev["daily_brief_opt_in"] = bool(daily_brief_opt_in)
+        prev["updated_at"] = now_dt
+        self.store.advisor_profiles[uid] = prev
+        return copy.deepcopy(prev)
+
+    async def delete_advisor_profile_figures(self, user_id: int) -> bool:
+        uid = int(user_id)
+        row = self.store.advisor_profiles.get(uid)
+        if row is not None:
+            row["budget_usdt"] = None
+            row["alpha_points"] = None
+            row["alpha_points_stated_at"] = None
+            row["preferred_category"] = None
+            row["risk_style"] = None
+            row["updated_at"] = datetime.now(timezone.utc)
+        return True
+
+    async def get_advisor_daily_usage(self, user_id: int, usage_date_dhaka: Any) -> int:
+        row = self.store.advisor_daily_usage.get((int(user_id), usage_date_dhaka))
+        return int(row["question_count"]) if row else 0
+
+    async def atomic_increment_advisor_daily_usage(
+        self, user_id: int, usage_date_dhaka: Any, *, limit: int, premium_at_count: bool
+    ) -> tuple[bool, int]:
+        key = (int(user_id), usage_date_dhaka)
+        row = self.store.advisor_daily_usage.get(key)
+        cur = int(row["question_count"]) if row else 0
+        if limit <= 0 or cur >= int(limit):
+            return False, cur
+        new_c = cur + 1
+        self.store.advisor_daily_usage[key] = {
+            "user_id": int(user_id),
+            "usage_date_dhaka": usage_date_dhaka,
+            "question_count": new_c,
+            "premium_at_count": bool(premium_at_count),
+            "limit_applied": int(limit),
+            "updated_at": datetime.now(timezone.utc),
+        }
+        return True, new_c
+
+    async def get_advisor_stats_for_date(self, usage_date_dhaka: Any) -> dict[str, Any]:
+        tot = free_q = prem_q = 0
+        for (uid, d), row in self.store.advisor_daily_usage.items():
+            if d == usage_date_dhaka:
+                c = int(row["question_count"])
+                tot += c
+                if row.get("premium_at_count"):
+                    prem_q += c
+                else:
+                    free_q += c
+        briefs = sum(1 for p in self.store.advisor_profiles.values() if p.get("daily_brief_last_sent_date") == usage_date_dhaka)
+        return {
+            "total_questions": tot,
+            "free_questions": free_q,
+            "premium_questions": prem_q,
+            "active_watches": len(self.store.advisor_watches),
+            "briefs_sent_today": briefs,
+            "actions_today": len(self.store.advisor_action_log),
+        }
+
+    async def get_advisor_context(self, user_id: int, *, now_utc: datetime | None = None) -> dict[str, Any] | None:
+        now_dt = now_utc or datetime.now(timezone.utc)
+        hit = self.store.advisor_context.get(int(user_id))
+        if not hit:
+            return None
+        exp, ctx_j = hit
+        if exp <= now_dt:
+            return None
+        return copy.deepcopy(ctx_j)
+
+    async def upsert_advisor_context(self, user_id: int, context_json: dict[str, Any], *, expires_at: datetime) -> None:
+        self.store.advisor_context[int(user_id)] = (expires_at, copy.deepcopy(context_json))
+
+    async def delete_advisor_context(self, user_id: int) -> None:
+        self.store.advisor_context.pop(int(user_id), None)
+
+    async def append_advisor_session_message(
+        self,
+        user_id: int,
+        session_id: str,
+        role: str,
+        text: str,
+        *,
+        answer_payload: dict[str, Any] | None = None,
+        session_expires_at: datetime | None = None,
+    ) -> None:
+        exp = session_expires_at or (datetime.now(timezone.utc) + timedelta(minutes=20))
+        self.store.advisor_session_messages.append({
+            "id": len(self.store.advisor_session_messages) + 1,
+            "user_id": int(user_id),
+            "session_id": str(session_id),
+            "role": str(role),
+            "text": str(text)[:2000],
+            "answer_payload": copy.deepcopy(answer_payload),
+            "created_at": datetime.now(timezone.utc),
+            "session_expires_at": exp,
+        })
+
+    async def list_advisor_session_messages(
+        self, user_id: int, session_id: str, *, now_utc: datetime | None = None
+    ) -> list[dict[str, Any]]:
+        now_dt = now_utc or datetime.now(timezone.utc)
+        return [
+            copy.deepcopy(m)
+            for m in self.store.advisor_session_messages
+            if m["user_id"] == int(user_id) and m["session_id"] == str(session_id) and m["session_expires_at"] > now_dt
+        ]
+
+    async def delete_advisor_session(self, user_id: int, session_id: str | None = None) -> int:
+        uid = int(user_id)
+        before = len(self.store.advisor_session_messages)
+        if session_id:
+            self.store.advisor_session_messages = [
+                m for m in self.store.advisor_session_messages
+                if not (m["user_id"] == uid and m["session_id"] == str(session_id))
+            ]
+        else:
+            self.store.advisor_session_messages = [m for m in self.store.advisor_session_messages if m["user_id"] != uid]
+        self.store.advisor_context.pop(uid, None)
+        for tk in [k for k, v in self.store.advisor_pending_actions.items() if v["user_id"] == uid]:
+            self.store.advisor_pending_actions.pop(tk, None)
+        return before - len(self.store.advisor_session_messages)
+
+    async def create_advisor_pending_action(
+        self,
+        *,
+        token: str,
+        user_id: int,
+        surface: str,
+        pending_kind: str,
+        intent: str,
+        parameters: dict[str, Any],
+        options_json: list[dict[str, Any]],
+        expires_at: datetime,
+    ) -> None:
+        self.store.advisor_pending_actions[str(token)] = {
+            "token": str(token),
+            "user_id": int(user_id),
+            "surface": str(surface),
+            "pending_kind": str(pending_kind),
+            "intent": str(intent),
+            "parameters": copy.deepcopy(parameters),
+            "options_json": copy.deepcopy(options_json),
+            "consumed": False,
+            "expires_at": expires_at,
+            "created_at": datetime.now(timezone.utc),
+        }
+
+    async def consume_advisor_pending_action(
+        self, token: str, user_id: int, *, surface: str, now_utc: datetime | None = None
+    ) -> dict[str, Any] | None:
+        now_dt = now_utc or datetime.now(timezone.utc)
+        row = self.store.advisor_pending_actions.get(str(token))
+        if (
+            not row
+            or row["consumed"]
+            or row["user_id"] != int(user_id)
+            or row["surface"] != str(surface)
+            or row["expires_at"] <= now_dt
+        ):
+            return None
+        row["consumed"] = True
+        return copy.deepcopy(row)
+
+    async def add_advisor_watch(self, user_id: int, event_id: str, *, created_reward_usdt: Any = None) -> dict[str, Any]:
+        for w in self.store.advisor_watches:
+            if w["user_id"] == int(user_id) and str(w["event_id"]) == str(event_id):
+                return copy.deepcopy(w)
+        row = {
+            "id": len(self.store.advisor_watches) + 1,
+            "user_id": int(user_id),
+            "event_id": str(event_id),
+            "created_reward_usdt": created_reward_usdt,
+            "last_alerted_reward_usdt": created_reward_usdt,
+            "trigger_state": {},
+            "created_at": datetime.now(timezone.utc),
+        }
+        self.store.advisor_watches.append(row)
+        return copy.deepcopy(row)
+
+    async def list_advisor_watches(self, user_id: int) -> list[dict[str, Any]]:
+        return [copy.deepcopy(w) for w in self.store.advisor_watches if w["user_id"] == int(user_id)]
+
+    async def list_all_active_advisor_watches(self) -> list[dict[str, Any]]:
+        return [copy.deepcopy(w) for w in self.store.advisor_watches]
+
+    async def update_advisor_watch_trigger(
+        self, watch_id: int, *, last_alerted_reward_usdt: Any = _UNSET, trigger_state: dict[str, Any]
+    ) -> None:
+        for w in self.store.advisor_watches:
+            if int(w["id"]) == int(watch_id):
+                if last_alerted_reward_usdt is not _UNSET:
+                    w["last_alerted_reward_usdt"] = last_alerted_reward_usdt
+                w["trigger_state"] = copy.deepcopy(trigger_state)
+
+    async def remove_advisor_watch(self, user_id: int, event_id: str) -> bool:
+        before = len(self.store.advisor_watches)
+        self.store.advisor_watches = [
+            w for w in self.store.advisor_watches
+            if not (w["user_id"] == int(user_id) and str(w["event_id"]) == str(event_id))
+        ]
+        return len(self.store.advisor_watches) < before
+
+    async def add_advisor_my_event(self, user_id: int, event_id: str, *, joined_note: str | None = None) -> dict[str, Any]:
+        for e in self.store.advisor_my_events:
+            if e["user_id"] == int(user_id) and str(e["event_id"]) == str(event_id):
+                if joined_note:
+                    e["joined_note"] = joined_note
+                return copy.deepcopy(e)
+        row = {
+            "id": len(self.store.advisor_my_events) + 1,
+            "user_id": int(user_id),
+            "event_id": str(event_id),
+            "joined_note": joined_note,
+            "claim_reminders_sent": {},
+            "created_at": datetime.now(timezone.utc),
+        }
+        self.store.advisor_my_events.append(row)
+        return copy.deepcopy(row)
+
+    async def list_advisor_my_events(self, user_id: int) -> list[dict[str, Any]]:
+        return [copy.deepcopy(e) for e in self.store.advisor_my_events if e["user_id"] == int(user_id)]
+
+    async def list_all_advisor_my_events(self) -> list[dict[str, Any]]:
+        return [copy.deepcopy(e) for e in self.store.advisor_my_events]
+
+    async def update_advisor_my_event_reminders(self, entry_id: int, claim_reminders_sent: dict[str, Any]) -> None:
+        for e in self.store.advisor_my_events:
+            if int(e["id"]) == int(entry_id):
+                e["claim_reminders_sent"] = copy.deepcopy(claim_reminders_sent)
+
+    async def remove_advisor_my_event(self, user_id: int, event_id: str) -> bool:
+        before = len(self.store.advisor_my_events)
+        self.store.advisor_my_events = [
+            e for e in self.store.advisor_my_events
+            if not (e["user_id"] == int(user_id) and str(e["event_id"]) == str(event_id))
+        ]
+        return len(self.store.advisor_my_events) < before
+
+    async def log_advisor_action(
+        self,
+        actor_user_id: int,
+        actor_role: str,
+        action: str,
+        *,
+        target: str | None = None,
+        parameters: dict[str, Any] | None = None,
+        before_value: str | None = None,
+        after_value: str | None = None,
+        surface: str = "bot",
+    ) -> None:
+        self.store.advisor_action_log.append({
+            "id": len(self.store.advisor_action_log) + 1,
+            "actor_user_id": int(actor_user_id),
+            "actor_role": str(actor_role),
+            "action": str(action),
+            "target": target,
+            "parameters": copy.deepcopy(parameters or {}),
+            "before_value": before_value,
+            "after_value": after_value,
+            "surface": str(surface),
+            "created_at": datetime.now(timezone.utc),
+        })
+
+    async def list_advisor_action_logs(self, *, limit: int = 25) -> list[dict[str, Any]]:
+        return [copy.deepcopy(x) for x in reversed(self.store.advisor_action_log[-limit:])]
+
+    async def increment_advisor_trending(self, question_type: str, language_bucket: str, day_dhaka: Any) -> None:
+        key = (str(question_type), str(language_bucket), day_dhaka)
+        self.store.advisor_trending_counts[key] = self.store.advisor_trending_counts.get(key, 0) + 1
+
+    async def list_advisor_trending_rows(self, since_day_dhaka: Any) -> list[dict[str, Any]]:
+        return [
+            {"question_type": qt, "language_bucket": lb, "day_dhaka": d, "answer_count": cnt}
+            for (qt, lb, d), cnt in self.store.advisor_trending_counts.items()
+            if d >= since_day_dhaka
+        ]
+
+    async def get_advisor_recommended_pins(self) -> list[dict[str, Any]]:
+        rows = [copy.deepcopy(v) for v in self.store.advisor_recommended_pins.values()]
+        rows.sort(key=lambda r: (r.get("sort_order") if r.get("sort_order") is not None else 999, r["question_type"]))
+        return rows
+
+    async def set_advisor_recommended_pin(
+        self,
+        question_type: str,
+        *,
+        pinned: Any = _UNSET,
+        hidden: Any = _UNSET,
+        sort_order: Any = _UNSET,
+        updated_by: int | None = None,
+    ) -> dict[str, Any]:
+        qt = str(question_type)
+        prev = self.store.advisor_recommended_pins.get(qt) or {
+            "question_type": qt, "pinned": False, "hidden": False, "sort_order": None, "updated_by": None, "updated_at": datetime.now(timezone.utc)
+        }
+        if pinned is not _UNSET:
+            prev["pinned"] = bool(pinned)
+        if hidden is not _UNSET:
+            prev["hidden"] = bool(hidden)
+        if sort_order is not _UNSET:
+            prev["sort_order"] = sort_order
+        prev["updated_by"] = updated_by
+        prev["updated_at"] = datetime.now(timezone.utc)
+        self.store.advisor_recommended_pins[qt] = prev
+        return copy.deepcopy(prev)
+
+    async def reset_advisor_trending_counts(self, *, also_clear_pins: bool = False) -> None:
+        self.store.advisor_trending_counts.clear()
+        if also_clear_pins:
+            self.store.advisor_recommended_pins.clear()
+
+    async def list_daily_brief_candidates(self) -> list[dict[str, Any]]:
+        out = []
+        for uid, ap in self.store.advisor_profiles.items():
+            u = self.store.users.get(uid) or {}
+            if ap.get("daily_brief_opt_in") and not u.get("is_blocked") and u.get("notifications_on", True):
+                out.append({**copy.deepcopy(ap), "language": u.get("language") or "en", "is_blocked": False, "notifications_on": True})
+        return out
+
+    async def mark_daily_brief_sent(self, user_id: int, sent_date_dhaka: Any) -> bool:
+        ap = self.store.advisor_profiles.get(int(user_id))
+        if not ap or ap.get("daily_brief_last_sent_date") == sent_date_dhaka:
+            return False
+        ap["daily_brief_last_sent_date"] = sent_date_dhaka
+        ap["updated_at"] = datetime.now(timezone.utc)
+        return True
+
+    async def prune_expired_advisor_data(self, *, now_utc: datetime | None = None) -> int:
+        now_dt = now_utc or datetime.now(timezone.utc)
+        before = len(self.store.advisor_session_messages)
+        self.store.advisor_session_messages = [m for m in self.store.advisor_session_messages if m["session_expires_at"] > now_dt]
+        for uid in [k for k, (exp, _) in self.store.advisor_context.items() if exp <= now_dt]:
+            self.store.advisor_context.pop(uid, None)
+        for tk in [k for k, v in self.store.advisor_pending_actions.items() if v["expires_at"] <= now_dt or v["consumed"]]:
+            self.store.advisor_pending_actions.pop(tk, None)
+        return max(0, before - len(self.store.advisor_session_messages))
 
 
 # ------------------------------------------------------------------

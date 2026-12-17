@@ -876,8 +876,8 @@ async def test_repair_existing_broken_1day_ended_rwa_earn_row_in_place_no_duplic
 
 
 def test_version_bump_v1160_and_single_schema_sql_defi_kind() -> None:
-    assert BOT_VERSION == "2.1.7"
-    assert HealthState().build_payload()["version"] == "2.1.7"
+    assert BOT_VERSION == "2.2.0"
+    assert HealthState().build_payload()["version"] == "2.2.0"
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
     assert "Schema Version : 2.1.0" in raw_sql[:400]
     assert raw_sql.count("'defi_equal_share_update'") == 2
@@ -1790,8 +1790,8 @@ async def test_v1210_fallback_precedence_live_wins_manual_locked_wins_and_confli
 
 
 def test_e_version_bump_1180_and_single_schema_sql() -> None:
-    assert BOT_VERSION == "2.1.7"
-    assert HealthState().build_payload()["version"] == "2.1.7"
+    assert BOT_VERSION == "2.2.0"
+    assert HealthState().build_payload()["version"] == "2.2.0"
     sql_files = list((REPO_ROOT / "db").glob("*.sql"))
     assert len(sql_files) == 1 and sql_files[0].name == "schema.sql"
     raw_sql = sql_files[0].read_text(encoding="utf-8")
@@ -2237,8 +2237,8 @@ async def test_web3_booster_pre_tge_separation_migration_and_pending_review() ->
 
 
 def test_version_bump_v1170_and_single_schema_sql_booster_and_pre_tge() -> None:
-    assert BOT_VERSION == "2.1.7"
-    assert HealthState().build_payload()["version"] == "2.1.7"
+    assert BOT_VERSION == "2.2.0"
+    assert HealthState().build_payload()["version"] == "2.2.0"
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
     assert "Schema Version : 2.1.0" in raw_sql[:400]
     assert raw_sql.count("'pre_tge'") >= 3

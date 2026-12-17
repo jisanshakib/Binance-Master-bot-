@@ -120,6 +120,7 @@ async def _build_fixture_env() -> tuple[
     FakeContext,
 ]:
     db = InMemoryDatabase()
+    db.store.feature_flags["bme_advisor"] = False
     await db.ensure_owner(OWNER_ID)
     await db.add_admin(OWNER_ID, ADMIN_ID, "staff_admin")
     await db.upsert_user(OWNER_ID, "owner_boss")
@@ -255,8 +256,8 @@ async def _seed_all_event_types(db: InMemoryDatabase) -> dict[str, dict[str, Any
 # 1. Exact 10-Feature Catalog, Schema v2.0.3 & Template Lock Verification
 # =====================================================================
 def test_v203_catalog_schema_and_locked_templates() -> None:
-    assert BOT_VERSION == "2.1.7"
-    assert len(CONTROLLED_FEATURES) == 24
+    assert BOT_VERSION == "2.2.0"
+    assert len(CONTROLLED_FEATURES) == 25
     assert CONTROLLED_FEATURE_KEYS == (
         "spot_tournament",
         "web3_defi",
@@ -282,6 +283,7 @@ def test_v203_catalog_schema_and_locked_templates() -> None:
         "details_project",
         "details_backers",
         "details_unlocks",
+        "bme_advisor",
     )
 
     sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
@@ -294,7 +296,7 @@ def test_v203_catalog_schema_and_locked_templates() -> None:
     assert "feature-control-card" in html
     assert "feature-toggle-sheet" in html
     assert "/api/webapp/admin/features/toggle" in html
-    assert "BME WebApp v2.1.7" in html
+    assert "BME WebApp v2.2.0" in html
 
     # Verify locked BN & EN templates for ALL 10 features
     for key in CONTROLLED_FEATURE_KEYS:

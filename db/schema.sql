@@ -1191,3 +1191,157 @@ CREATE INDEX IF NOT EXISTS idx_subscriptions_updated_at
 
 CREATE INDEX IF NOT EXISTS idx_users_last_seen_desc
     ON public.users (last_seen_at DESC);
+
+-- ============================================================================
+-- BME ADVISOR v2.2.0 SCHEMA ADDITIONS (IDEMPOTENT & SAFE TO RE-RUN)
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS public.advisor_profiles (
+    user_id                BIGINT PRIMARY KEY,
+    budget_usdt            NUMERIC(18, 4),
+    alpha_points           INTEGER,
+    alpha_points_stated_at TIMESTAMPTZ,
+    preferred_category     TEXT,
+    risk_style             TEXT CHECK (risk_style IS NULL OR risk_style IN ('safe', 'balanced', 'aggressive')),
+    beginner_mode          BOOLEAN NOT NULL DEFAULT false,
+    daily_brief_opt_in     BOOLEAN NOT NULL DEFAULT false,
+    daily_brief_last_sent_date DATE,
+    created_at             TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at             TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS public.advisor_daily_usage (
+    user_id          BIGINT NOT NULL,
+    usage_date_dhaka DATE NOT NULL,
+    question_count   INTEGER NOT NULL DEFAULT 0,
+    premium_at_count BOOLEAN NOT NULL DEFAULT false,
+    limit_applied    INTEGER NOT NULL DEFAULT 3,
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (user_id, usage_date_dhaka)
+);
+
+CREATE INDEX IF NOT EXISTS idx_advisor_daily_usage_date
+    ON public.advisor_daily_usage (usage_date_dhaka);
+
+CREATE TABLE IF NOT EXISTS public.advisor_context (
+    user_id      BIGINT PRIMARY KEY,
+    context_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    expires_at   TIMESTAMPTZ NOT NULL,
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_advisor_context_expires
+    ON public.advisor_context (expires_at);
+
+CREATE TABLE IF NOT EXISTS public.advisor_session_messages (
+    id              BIGSERIAL PRIMARY KEY,
+    user_id         BIGINT NOT NULL,
+    session_id      TEXT NOT NULL,
+    role            TEXT NOT NULL CHECK (role IN ('user', 'advisor')),
+    text            TEXT NOT NULL,
+    answer_payload  JSONB,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    session_expires_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_advisor_session_msgs_user_session
+    ON public.advisor_session_messages (user_id, session_id, id);
+CREATE INDEX IF NOT EXISTS idx_advisor_session_msgs_expires
+    ON public.advisor_session_messages (session_expires_at);
+
+CREATE TABLE IF NOT EXISTS public.advisor_pending_actions (
+    token       TEXT PRIMARY KEY,
+    user_id     BIGINT NOT NULL,
+    surface     TEXT NOT NULL CHECK (surface IN ('bot', 'web')),
+    pending_kind TEXT NOT NULL CHECK (pending_kind IN ('clarification', 'confirmation')),
+    intent      TEXT NOT NULL,
+    parameters  JSONB NOT NULL DEFAULT '{}'::jsonb,
+    options_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    consumed    BOOLEAN NOT NULL DEFAULT false,
+    expires_at  TIMESTAMPTZ NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_advisor_pending_user_expires
+    ON public.advisor_pending_actions (user_id, expires_at);
+
+CREATE TABLE IF NOT EXISTS public.advisor_watches (
+    id                       BIGSERIAL PRIMARY KEY,
+    user_id                  BIGINT NOT NULL,
+    event_id                 UUID NOT NULL REFERENCES public.events(id) ON DELETE CASCADE,
+    created_reward_usdt      NUMERIC(18, 6),
+    last_alerted_reward_usdt NUMERIC(18, 6),
+    trigger_state            JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at               TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (user_id, event_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_advisor_watches_event
+    ON public.advisor_watches (event_id);
+
+CREATE TABLE IF NOT EXISTS public.advisor_my_events (
+    id                   BIGSERIAL PRIMARY KEY,
+    user_id              BIGINT NOT NULL,
+    event_id             UUID NOT NULL REFERENCES public.events(id) ON DELETE CASCADE,
+    joined_note          TEXT,
+    claim_reminders_sent JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (user_id, event_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_advisor_my_events_event
+    ON public.advisor_my_events (event_id);
+
+CREATE TABLE IF NOT EXISTS public.advisor_action_log (
+    id            BIGSERIAL PRIMARY KEY,
+    actor_user_id BIGINT NOT NULL,
+    actor_role    TEXT NOT NULL CHECK (actor_role IN ('public', 'user', 'admin', 'owner')),
+    action        TEXT NOT NULL,
+    target        TEXT,
+    parameters    JSONB NOT NULL DEFAULT '{}'::jsonb,
+    before_value  TEXT,
+    after_value   TEXT,
+    surface       TEXT NOT NULL CHECK (surface IN ('bot', 'web', 'panel')),
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_advisor_action_log_created
+    ON public.advisor_action_log (created_at DESC);
+
+CREATE TABLE IF NOT EXISTS public.advisor_settings (
+    id                    SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+    advisor_enabled       BOOLEAN NOT NULL DEFAULT true,
+    daily_brief_hour_dhaka INTEGER NOT NULL DEFAULT 9 CHECK (daily_brief_hour_dhaka >= 0 AND daily_brief_hour_dhaka <= 23),
+    free_daily_limit      INTEGER NOT NULL DEFAULT 3 CHECK (free_daily_limit >= 0 AND free_daily_limit <= 1000),
+    premium_daily_limit   INTEGER NOT NULL DEFAULT 50 CHECK (premium_daily_limit >= 0 AND premium_daily_limit <= 1000),
+    updated_by            BIGINT,
+    updated_at            TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+INSERT INTO public.advisor_settings (id, advisor_enabled, daily_brief_hour_dhaka, free_daily_limit, premium_daily_limit)
+VALUES (1, true, 9, 3, 50)
+ON CONFLICT (id) DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS public.advisor_trending_counts (
+    question_type   TEXT NOT NULL,
+    language_bucket TEXT NOT NULL CHECK (language_bucket IN ('bn', 'en')),
+    day_dhaka       DATE NOT NULL,
+    answer_count    INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (question_type, language_bucket, day_dhaka)
+);
+
+CREATE INDEX IF NOT EXISTS idx_advisor_trending_day
+    ON public.advisor_trending_counts (day_dhaka DESC);
+
+CREATE TABLE IF NOT EXISTS public.advisor_recommended_pins (
+    question_type TEXT PRIMARY KEY,
+    pinned        BOOLEAN NOT NULL DEFAULT false,
+    hidden        BOOLEAN NOT NULL DEFAULT false,
+    sort_order    INTEGER,
+    updated_by    BIGINT,
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+INSERT INTO public.feature_flags (feature, is_free)
+VALUES ('bme_advisor', true)
+ON CONFLICT (feature) DO NOTHING;
