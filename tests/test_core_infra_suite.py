@@ -1272,7 +1272,7 @@ async def test_optimizations_cache_lru_http_bypass_cache_health_and_schema_v1101
     assert hs.build_payload()["status"] == "ok"
 
     # 4. Version bump 1.10.1 + clean single db/schema.sql (no duplicate is_visible ALTERs + new hot indexes)
-    assert BOT_VERSION == "2.1.4"
+    assert BOT_VERSION == "2.1.5"
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
     assert "2.1.0" in raw_sql[:400]
     is_vis_alters = re.findall(
@@ -1584,8 +1584,8 @@ async def test_enforce_rate_limit_bn_en_single_notice_admin_exempt_owner_alert_p
 
 def test_rate_limiter_bounded_memory_and_schema_v110() -> None:
     """Verify idle eviction + hard cap keep both _buckets and _penalties strictly bounded, and db/schema.sql v1.10.0 is idempotent."""
-    assert BOT_VERSION == "2.1.4"
-    assert HealthState().build_payload()["version"] == "2.1.4"
+    assert BOT_VERSION == "2.1.5"
+    assert HealthState().build_payload()["version"] == "2.1.5"
 
     rl = RateLimiter(max_actions=20, window_seconds=60.0, max_tracked_users=40)
     t0 = datetime(2026, 12, 14, 10, 0, 0, tzinfo=timezone.utc)
@@ -2158,8 +2158,8 @@ def _strip_sql_comments(sql: str) -> str:
 
 def test_single_schema_sql_contains_all_tables_columns_constraints_indexes_and_header() -> None:
     """Audit code vs db/schema.sql: every required table, column, component, and unique/dedupe index is present."""
-    assert BOT_VERSION == "2.1.4"
-    assert HealthState().build_payload()["version"] == "2.1.4"
+    assert BOT_VERSION == "2.1.5"
+    assert HealthState().build_payload()["version"] == "2.1.5"
     assert SCHEMA_PATH.exists()
 
     raw_sql = SCHEMA_PATH.read_text(encoding="utf-8")
@@ -2501,18 +2501,33 @@ class _FakeApp:
 
 
 def test_ptb_defaults_wiring_backoff_cap_http_status_and_version_1112() -> None:
-    # Exact PTB defaults (no custom connect/read/write/pool overrides!)
-    default_req = HTTPXRequest()
+    # v2.1.5 (R1): Explicit HTTPXRequest timeouts & pool sizes replace PTB 5s defaults
+    from bot.config import (
+        TELEGRAM_CONNECTION_POOL_SIZE,
+        TELEGRAM_CONNECT_TIMEOUT,
+        TELEGRAM_GET_UPDATES_READ_TIMEOUT,
+        TELEGRAM_POOL_TIMEOUT,
+        TELEGRAM_READ_TIMEOUT,
+        TELEGRAM_WRITE_TIMEOUT,
+    )
+
     settings = Settings(
         bot_token=FAKE_TOKEN,
         owner_telegram_id=_5_OWNER_ID,
         database_url=FAKE_DB_URL,
     )
     app = build_application(settings)
-    api_req = app.bot._request[0]
-    upd_req = app.bot._request[1]
-    assert api_req._client_kwargs["timeout"] == default_req._client_kwargs["timeout"]
-    assert upd_req._client_kwargs["timeout"] == default_req._client_kwargs["timeout"]
+    # In python-telegram-bot ExtBot, _request is (get_updates_request, api_request)
+    upd_req = app.bot._request[0]
+    api_req = app.bot._request[1]
+    api_to = api_req._client_kwargs["timeout"]
+    upd_to = upd_req._client_kwargs["timeout"]
+    assert api_to.connect == TELEGRAM_CONNECT_TIMEOUT == 8.0
+    assert api_to.read == TELEGRAM_READ_TIMEOUT == 10.0
+    assert api_to.write == TELEGRAM_WRITE_TIMEOUT == 10.0
+    assert api_to.pool == TELEGRAM_POOL_TIMEOUT == 5.0
+    assert upd_to.read == TELEGRAM_GET_UPDATES_READ_TIMEOUT == 20.0
+    assert api_req._client_kwargs["limits"].max_connections == TELEGRAM_CONNECTION_POOL_SIZE
     assert "health_server" in app.bot_data and "health_state" in app.bot_data
     assert app.bot_data["health_state"].bot_polling is False
 
@@ -2537,9 +2552,9 @@ def test_ptb_defaults_wiring_backoff_cap_http_status_and_version_1112() -> None:
     assert FAKE_TOKEN not in safe
     assert "api.telegram.org" not in safe
 
-    # Version 1.11.2
-    assert BOT_VERSION == "2.1.4"
-    assert HealthState().build_payload()["version"] == "2.1.4"
+    # Version 2.1.5
+    assert BOT_VERSION == "2.1.5"
+    assert HealthState().build_payload()["version"] == "2.1.5"
     assert "Schema Version : 2.1.0" in (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")[:400]
 
 
@@ -3606,8 +3621,8 @@ async def test_home_calculator_rejects_stale_ended_event_during_volume_input() -
 
 def test_schema_sql_includes_v150_performance_indexes_and_version() -> None:
     """Verify v1.5.0 version bump and the 3 new idempotent indexes in db/schema.sql."""
-    assert BOT_VERSION == "2.1.4"
-    assert HealthState().build_payload()["version"] == "2.1.4"
+    assert BOT_VERSION == "2.1.5"
+    assert HealthState().build_payload()["version"] == "2.1.5"
 
     sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
     for idx_name in (

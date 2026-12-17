@@ -580,14 +580,14 @@ async def test_webapp_strict_no_cache_on_auth_payment_and_admin_endpoints():
 
 
 def test_v207_version_schema_and_ui_artifacts():
-    assert BOT_VERSION == "2.1.4"
+    assert BOT_VERSION == "2.1.5"
     sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
     assert "Schema Version : 2.1.0" in sql[:400]
     assert "cancelled_by" in sql and "cancelled_at" in sql and "cancel_reason" in sql
     assert "idx_channel_apps_user_active" in sql
 
     html = (REPO_ROOT / "bot" / "webapp_static" / "index.html").read_text(encoding="utf-8")
-    assert "BME WebApp v2.1.4" in html
+    assert "BME WebApp v2.1.5" in html
     assert 'id="cancel-sub-sheet"' in html
     assert "openCancelSubSheet(" in html
     assert "confirmCancelSubSheet()" in html
@@ -603,3 +603,48 @@ def test_v207_version_schema_and_ui_artifacts():
     )
     assert "আনলিমিটেড" in bn_t and "@my_chan" in bn_t
     assert "Unlimited" in en_t and "@my_chan" in en_t
+
+
+@pytest.mark.asyncio
+async def test_v215_t15_webapp_cache_headers_auth_nonstale_wallet_privacy():
+    """T15: WebApp static assets versioned/cacheable, API non-stale auth & zero owner wallet leak, browser restriction intact."""
+    db = InMemoryDatabase()
+    await db.ensure_owner(OWNER_ID)
+    await db.upsert_user(OWNER_ID, "owner_bme")
+    await db.upsert_user(USER_EN, "u_en")
+    await db.set_premium_setting("receiving_wallet_bsc", "0x1111222233334444555566667777888899990000")
+    bot = FakeBot()
+    cache = BotCache()
+    sub = SubscriptionService(db=db, premium_enabled=True, bot=bot, owner_telegram_id=OWNER_ID, cache=cache)
+    await sub.grant_subscription(USER_EN, days=15, actor_id=OWNER_ID, actor_role="owner")
+    pv = PaymentVerifyService(db=db, subscription_service=sub, bsc_rpc_url="")
+    router = WebAppRouter(
+        db=db,
+        bot_token=BOT_TOKEN,
+        owner_telegram_id=OWNER_ID,
+        subscription_service=sub,
+        payment_verifier=pv,
+    )
+
+    # Static assets cacheable & v2.1.5 versioned
+    st, reason, content_type, body_html, h_html = await router.handle("GET", "/webapp", "", {}, b"")
+    assert st == 200 and reason == "OK" and "text/html" in content_type
+    assert f"bme_logo.png?v={BOT_VERSION}".encode() in body_html
+    assert "2.1.5" in (h_html.get("ETag") or "")
+
+    # Browser restriction unchanged for non-Telegram requests
+    user_hdr = {"x-telegram-init-data": _make_init(USER_EN, "u_en")}
+    st_me, _, _, body_me, hdr_me = await router.handle("GET", "/api/me", "", user_hdr, b"")
+    assert st_me == 200 and "no-store" in (hdr_me.get("Cache-Control") or "").lower()
+    me_json = json.loads(body_me.decode())
+    assert me_json["subscription"]["active"] is True
+    assert "0x1111222233334444555566667777888899990000" not in body_me.decode()
+
+    # Immediate non-stale auth revocation on /api/me after cancel
+    await sub.cancel_subscription(USER_EN, actor_id=OWNER_ID, actor_role="owner", reason="t15_revoke")
+    st_me2, _, _, body_me2, _ = await router.handle("GET", "/api/me", "", user_hdr, b"")
+    assert st_me2 == 200
+    assert json.loads(body_me2.decode())["subscription"]["active"] is False
+    # Non-owner blocked from owner admin summary
+    st_adm, _, _, _, _ = await router.handle("GET", "/api/webapp/admin/overview", "", user_hdr, b"")
+    assert st_adm == 403

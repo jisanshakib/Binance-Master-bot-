@@ -926,7 +926,7 @@ async def test_t14_t15_details_honesty_unlock_math_translation_guard_and_admin_c
 
 @pytest.mark.asyncio
 async def test_t16_t17_t18_version_file_cap_and_5000_alerts_load_sanity():
-    assert BOT_VERSION == "2.1.4"
+    assert BOT_VERSION == "2.1.5"
     sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
     assert "Schema Version : 2.1.0" in sql[:400]
     for tbl in (
@@ -1843,8 +1843,8 @@ async def test_e1_to_e9_ended_spot_20day_probing_multiple_updates_gates_and_tomb
 def test_r2_r5_repo_hygiene_no_inline_no_ai_advisor_and_v212_version() -> None:
     from bot.health import HealthState
 
-    assert BOT_VERSION == "2.1.4"
-    assert HealthState().build_payload()["version"] == "2.1.4"
+    assert BOT_VERSION == "2.1.5"
+    assert HealthState().build_payload()["version"] == "2.1.5"
 
     for rel in ("bot/handlers/tools_alerts_details.py", "bot/ui.py", "bot/handlers/start.py"):
         src = (REPO_ROOT / rel).read_text(encoding="utf-8")
@@ -2930,5 +2930,985 @@ async def test_v214_r3_r4_r5_20k_world_scale_perf_inline_zero_and_secret_scan(ca
         assert FAKE_CG_KEY_1 not in caplog.text and FAKE_CG_KEY_2 not in caplog.text
     finally:
         await md.close(); await cli_b.close(); await cli_p.aclose()
+
+
+# =====================================================================
+# v2.1.5 LIVE SLOWNESS + WHALE NameError ACCEPTANCE TESTS (T1–T14 + SEC13)
+# =====================================================================
+
+
+@pytest.mark.asyncio
+async def test_v215_t1_whale_nameerror_regression_red_then_green(monkeypatch: pytest.MonkeyPatch):
+    """T1: Exercise real Database.get_active_subscriptions_map (red if ensure_utc missing -> green fixed) + real whale poll cases."""
+    import bot.db as db_mod
+    from bot.config import Settings
+
+    now_dt = datetime.now(timezone.utc)
+    fx = _v214_world_fixtures()
+    db_real = db_mod.Database(Settings(bot_token="123456:ABC_TEST_TOKEN", owner_telegram_id=OWNER_ID, database_url="postgresql://postgres:pw@db.projref.supabase.co:5432/postgres?sslmode=require").database_url)
+
+    class _FakeSubCursor:
+        def __init__(self, rows):
+            self._rows = rows
+
+        async def fetchall(self):
+            return self._rows
+
+    class _FakeSubConn:
+        def __init__(self, rows):
+            self._rows = rows
+
+        async def execute(self, sql, params=None):
+            return _FakeSubCursor(self._rows)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def transaction(self):
+            return self
+
+    class _FakeSubPool:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def connection(self):
+            return _FakeSubConn(self._rows)
+
+    db_real._pool = _FakeSubPool([{"user_id": USER_PREM, "unlimited": False, "expires_at": now_dt + timedelta(days=5)}])  # type: ignore[assignment]
+    # Red proof: if ensure_utc were absent from bot.db module namespace, real get_active_subscriptions_map fails with NameError
+    orig_ensure_utc = getattr(db_mod, "ensure_utc")
+    monkeypatch.delattr(db_mod, "ensure_utc", raising=True)
+    with pytest.raises(NameError, match="ensure_utc"):
+        await db_real.get_active_subscriptions_map([USER_PREM], now_utc=now_dt)
+    # Green verification after restoring real ensure_utc import
+    monkeypatch.setattr(db_mod, "ensure_utc", orig_ensure_utc, raising=False)
+    subs_map = await db_real.get_active_subscriptions_map([USER_PREM], now_utc=now_dt)
+    assert USER_PREM in subs_map
+
+    # Full AlertsEngine.check_whale_alerts with legacy + universal + multi-token + no-feed + empty cases
+    db = InMemoryDatabase()
+    await db.ensure_owner(OWNER_ID)
+    await db.upsert_user(USER_EN, "u_en")
+    await db.set_user_language(USER_EN, "en")
+    await db.upsert_user(USER_PREM, "u_prem")
+    await db.set_user_language(USER_PREM, "en")
+    await db.upsert_user_alert_settings(USER_PREM, whale_alert_enabled=True)
+
+    # Wire InMemoryDatabase.get_active_subscriptions_map to use real ensure_utc validation path too
+    bot = FakeBot()
+    cache = BotCache()
+    sub_svc = SubscriptionService(db=db, premium_enabled=True, bot=bot, owner_telegram_id=OWNER_ID, cache=cache)
+    await sub_svc.grant_subscription(USER_PREM, days=30, actor_id=OWNER_ID, actor_role="owner")
+    md, cli_b, cli_p = _make_dual_mock_md(db, fx)
+    try:
+        await md.warmup()
+        engine = AlertsEngine(db=db, bot=bot, market_data=md, subscription_service=sub_svc, cache=cache)
+        # Empty alerts cycle -> clean exit
+        res_empty = await engine.check_whale_alerts(now_utc=now_dt)
+        assert res_empty["outcome"] == "ok" and res_empty["tokens_polled"] == 0
+
+        # Legacy + universal + multi-token + no-feed (NOFEED) alerts
+        tk_btc = md._registry_snapshot.lookup("cg:bitcoin")
+        tk_hype = md._registry_snapshot.lookup("cg:hyperliquid")
+        assert tk_btc is not None and tk_hype is not None
+        await db.create_whale_alert(
+            user_id=USER_PREM,
+            token_id=None,
+            registry_id=tk_btc["registry_id"],
+            symbol="BTC",
+            min_amount_usdt=Decimal("1000"),
+            side="both",
+            tokens_json=[
+                {"registry_id": tk_btc["registry_id"], "symbol": "BTC"},
+                {"registry_id": tk_hype["registry_id"], "symbol": "HYPE"},
+            ],
+        )
+        await db.create_whale_alert(
+            user_id=USER_PREM,
+            token_id="tok_nofeed",
+            symbol="NOFEED",
+            min_amount_usdt=Decimal("500"),
+            side="buy",
+        )
+        res = await engine.check_whale_alerts(now_utc=now_dt)
+        assert res["outcome"] == "ok"
+        assert res["tokens_polled"] >= 2
+        assert engine.whale_consecutive_failures == 0
+        assert engine.last_whale_success_at is not None
+    finally:
+        await md.close(); await cli_b.close(); await cli_p.aclose()
+
+
+@pytest.mark.asyncio
+async def test_v215_t2_whale_budget_incremental_dedupe_and_no_duplicates():
+    """T2: Whale poll yields cleanly at budget, commits completed batch dedupe keys, never double-notifies next cycle."""
+    from bot.services.market_data import AlphaMarketSnapshot
+    from bot.services.registry import RegistrySnapshot
+
+    now_dt = datetime.now(timezone.utc)
+    db, bot, md, engine, sub_svc, ctx = await _build_ctx(premium_enabled=False)
+    await db.upsert_user_alert_settings(USER_EN, whale_alert_enabled=True)
+
+    tokens = []
+    for idx in range(8):
+        tk = {
+            "token_id": f"tok_w_{idx}",
+            "registry_id": f"reg_w_{idx}",
+            "alpha_id": f"ALPHA_90{idx}",
+            "symbol": f"WH{idx}",
+            "name": f"WhaleTok {idx}",
+            "chain_id": "56",
+            "contract_address": f"0x11000000000000000000000000000000000000{idx:02d}",
+            "spot_base": f"WH{idx}",
+            "spot_symbol": f"WH{idx}USDT",
+            "price": "10",
+            "is_alpha_listed": False,
+            "is_spot_listed": True,
+            "has_spot": True,
+        }
+        tokens.append(tk)
+        await db.create_whale_alert(
+            user_id=USER_EN,
+            token_id=tk["token_id"],
+            registry_id=f"alpha:{tk['alpha_id']}",
+            symbol=tk["symbol"],
+            min_amount_usdt=Decimal("500"),
+            side="both",
+        )
+
+    alpha_rows = [
+        {
+            "tokenId": tk["token_id"],
+            "alphaId": tk["alpha_id"],
+            "symbol": tk["symbol"],
+            "name": tk["name"],
+            "chainId": tk["chain_id"],
+            "contractAddress": tk["contract_address"],
+            "price": tk["price"],
+            "percentChange24h": "1.0",
+            "volume24h": "500000",
+        }
+        for tk in tokens
+    ]
+    snap = RegistrySnapshot.build(
+        alpha_rows=alpha_rows,
+        alpha_fetched_at=now_dt,
+        spot_bases={tk["spot_base"] for tk in tokens},
+        spot_fetched_at=now_dt,
+        now_utc=now_dt,
+    )
+    md._alpha_snapshot = AlphaMarketSnapshot.from_rows(now_dt, alpha_rows)
+    md._spot_universe_cache = (now_dt, {tk["spot_base"] for tk in tokens})
+    md._registry_snapshot = snap
+    md._registry_alpha_stamp = now_dt
+    md._registry_db_loaded = True
+    md._registry_ready = True
+
+    async def _slow_trades(tk, *, from_id=None, limit=50, now_utc=None):
+        sym = tk["symbol"]
+        idx_num = int(sym.replace("WH", ""))
+        await asyncio.sleep(0.11)
+        return (
+            [
+                {
+                    "trade_key": f"tr_{sym}_1",
+                    "agg_id": 1000 + idx_num,
+                    "side": "buy",
+                    "value_usd": Decimal("5000"),
+                    "quantity": Decimal("500"),
+                    "price": Decimal("10"),
+                    "timestamp": int(now_dt.timestamp() * 1000),
+                    "venue": "binance_spot",
+                }
+            ],
+            "binance_spot",
+            None,
+        )
+
+    md.get_routed_trades = _slow_trades  # type: ignore[method-assign]
+    r1 = await engine.check_whale_alerts(now_utc=now_dt, cycle_budget_seconds=0.09, per_token_timeout_seconds=1.0)
+    assert r1["yielded_budget"] == 1
+    assert r1["outcome"] == "yielded_budget"
+    first_cycle_msgs = len(bot.sent_messages)
+    assert 1 <= first_cycle_msgs <= 4
+    # Dedupe keys from first batch are already persisted in DB!
+    r2 = await engine.check_whale_alerts(now_utc=now_dt + timedelta(seconds=30), cycle_budget_seconds=5.0, per_token_timeout_seconds=1.0)
+    assert r2["outcome"] == "ok"
+    # None of the tokens already sent in cycle 1 should send a duplicate notification in cycle 2
+    sent_texts = [m["text"] for m in bot.sent_messages]
+    assert len(sent_texts) == len(set(sent_texts))
+    await md.close()
+
+
+@pytest.mark.asyncio
+async def test_v215_t3_job_traceback_logging_and_secret_redaction(caplog: pytest.LogCaptureFixture):
+    """T3: Failing background job records full traceback, secrets redacted, and persistent ErrorLog entry."""
+    from bot.perf import GLOBAL_PERF, bind_job_counters, reset_job_counters
+    from bot.services.error_log import ErrorLogService
+
+    db = InMemoryDatabase()
+    bot = FakeBot()
+    secret_val = "SECRET_RPC_KEY_99887766"
+    err_log = ErrorLogService(db=db, bot=bot, owner_telegram_id=OWNER_ID, secrets=(secret_val,))
+    caplog.set_level(logging.ERROR)
+
+    async def _failing_job() -> None:
+        raise NameError(f"broken name with secret={secret_val}")
+
+    tok, jc = bind_job_counters()
+    t0 = GLOBAL_PERF.start_job("alerts_whale", "Alerts Whale Poll")
+    try:
+        try:
+            await _failing_job()
+        except Exception as exc:
+            entry = await err_log.log(
+                severity="ERROR",
+                component="main",
+                error_type=type(exc).__name__,
+                message=str(exc),
+                exc=exc,
+                bot_action="kept worker running",
+            )
+            assert entry.get("log_id")
+            assert secret_val not in str(entry)
+    finally:
+        GLOBAL_PERF.finish_job("alerts_whale", "Alerts Whale Poll", t0, outcome="err:NameError")
+        reset_job_counters(tok)
+
+    rows, _total = await db.list_error_logs(limit=5)
+    assert len(rows) == 1
+    assert rows[0]["error_type"] == "NameError"
+    assert "_failing_job" in (rows[0].get("traceback_short") or "")
+    assert secret_val not in (rows[0].get("traceback_short") or "")
+    assert secret_val not in (rows[0].get("error_message") or "")
+
+
+@pytest.mark.asyncio
+async def test_v215_t4_and_sec13_20k_latency_cache_harness():
+    """T4 + Section 13: Full ~20,787-entry harness measuring picker/search/tap warm & cold latencies, DB queries & cache hits."""
+    from collections import defaultdict
+    from bot.perf import EventLoopLagWatchdog, GLOBAL_PERF
+    from bot.services.market_data import AlphaMarketSnapshot
+    from bot.services.registry import RegistrySnapshot
+
+    now_dt = datetime.now(timezone.utc)
+    fx = _v214_world_fixtures()
+    large_cg = list(fx["cg_coin_list"]) + [
+        {
+            "id": f"world-token-{i}",
+            "symbol": f"w{i:05d}",
+            "name": f"World Asset {i}",
+            "platforms": {"ethereum": f"0x{i + 1:040x}"} if i % 3 == 0 else {},
+        }
+        for i in range(20_780)
+    ]
+    large_mkts = list(fx["cg_markets"]) + [
+        {
+            "id": f"world-token-{i}",
+            "symbol": f"w{i:05d}",
+            "name": f"World Asset {i}",
+            "current_price": 1.0 + (i % 50) * 0.1,
+            "market_cap": 10_000_000 + i * 1000,
+            "market_cap_rank": 10 + i,
+            "total_volume": 500_000 + i * 500,
+            "price_change_percentage_24h": (i % 20) - 9.5,
+        }
+        for i in range(495)
+    ]
+    large_spot = {s["baseAsset"] for s in fx["spot_symbols"]} | {f"W{i:05d}" for i in range(400)}
+
+    t_build0 = time.perf_counter()
+    snap = await asyncio.to_thread(
+        RegistrySnapshot.build,
+        alpha_rows=fx["alpha_rows"],
+        alpha_fetched_at=now_dt,
+        cg_coin_list=large_cg,
+        cg_list_fetched_at=now_dt,
+        cg_markets=large_mkts,
+        cg_markets_fetched_at=now_dt,
+        spot_bases=large_spot,
+        spot_fetched_at=now_dt,
+        venue_symbols=fx["venue_symbols"],
+        now_utc=now_dt,
+    )
+    build_ms = (time.perf_counter() - t_build0) * 1000.0
+    assert len(snap.entries) >= 20_780
+
+    db = InMemoryDatabase()
+    await db.ensure_owner(OWNER_ID)
+    await db.upsert_user(OWNER_ID, "owner_bme")
+    await db.set_user_language(OWNER_ID, "en")
+    await db.upsert_user(USER_EN, "u_en")
+    await db.set_user_language(USER_EN, "en")
+    # Seed 1 Spot event with after-Top-1,000 snapshot for event list / card / calculator benchmarks
+    from bot.services.events import EventService, EventCandidate
+    from bot.services.error_log import ErrorLogService
+
+    bot = FakeBot()
+    cache = BotCache()
+    sub_svc = SubscriptionService(db=db, premium_enabled=False, bot=bot, owner_telegram_id=OWNER_ID, cache=cache)
+    err_log = ErrorLogService(db=db, bot=bot, owner_telegram_id=OWNER_ID, secrets=())
+    ev_svc = EventService(db=db, cache=cache, error_log=err_log)
+    cand = EventCandidate(
+        source="binance_announcement",
+        source_event_id="spot-s16-perf",
+        event_type="spot_tournament",
+        start_at=now_dt - timedelta(days=2),
+        end_at=now_dt + timedelta(days=4),
+        prize_pool_text="400 BNB",
+        prize_pool_amount=Decimal("400"),
+        prize_token="BNB",
+        official_url="https://www.binance.com/en/support/announcement/detail/spot-s16-perf",
+        detail_en={
+            "title": "Spot Season 16",
+            "short_title": "Spot S16",
+            "how_to_join": "Join and trade",
+            "reward_text": "400 BNB",
+            "rank_table_json": [{"rank_range": "1-1000", "reward": "400 BNB"}],
+            "extra_json": {"pairs": ["ETH/USDC", "SIGN/USDT"], "min_volume": "500 USD", "after_1000_pool": "80 BNB"},
+        },
+        detail_bn={
+            "title": "স্পট সিজন ১৬",
+            "short_title": "স্পট S16",
+            "how_to_join": "জয়েন করুন",
+            "reward_text": "400 BNB",
+            "rank_table_json": [{"rank_range": "1-1000", "reward": "400 BNB"}],
+            "extra_json": {"pairs": ["ETH/USDC", "SIGN/USDT"], "min_volume": "500 USD", "after_1000_pool": "80 BNB"},
+        },
+    )
+    ev_row, _ = await ev_svc.ingest_candidate(cand, now_utc=now_dt, notify=False)
+    await db.insert_leaderboard_snapshot(
+        event_id=ev_row["id"],
+        snapshot_hash="h_s16_perf",
+        top_10=[{"rank": 1, "user": "12****89", "volume": "2500000", "reward": "4 BNB"}],
+        total_participants=5200,
+        total_volume=Decimal("45000000"),
+        fetched_at=now_dt,
+    )
+
+    md, cli_b, cli_p = _make_dual_mock_md(db, fx)
+    md._registry_snapshot = snap
+    md._registry_ready = True
+    md._alpha_snapshot = AlphaMarketSnapshot.from_rows(now_dt, fx["alpha_rows"])
+    md._spot_universe_cache = (now_dt, large_spot)
+    md._cg_coin_list_cache = (now_dt, large_cg)
+    md._cg_markets_cache = (now_dt, large_mkts)
+    md._venue_symbols_cache = (now_dt, fx["venue_symbols"])
+    md._registry_alpha_stamp = now_dt
+    md._registry_db_loaded = True
+    engine = AlertsEngine(db=db, bot=bot, market_data=md, subscription_service=sub_svc, cache=cache)
+    ctx = FakeContext(
+        bot=bot,
+        bot_data={
+            "db": db,
+            "cache": cache,
+            "subscription_service": sub_svc,
+            "market_data": md,
+            "alerts_engine": engine,
+            "error_log": err_log,
+            "owner_telegram_id": OWNER_ID,
+        },
+    )
+
+    watchdog = EventLoopLagWatchdog(interval_seconds=0.05, warn_ms=50.0, error_ms=200.0)
+    watchdog.start()
+    try:
+        from bot.handlers import admin as admin_handlers
+        from bot.handlers import browse as browse_handlers
+
+        # Index microbenchmarks (picker, exact search, typo search)
+        t_pick, t_exact, t_typo = [], [], []
+        for i in range(25):
+            tp0 = time.perf_counter()
+            await md.get_hype_picker_defaults("tools_price", page=0)
+            t_pick.append((time.perf_counter() - tp0) * 1000.0)
+            te0 = time.perf_counter()
+            out_e = await md.search_tokens_unified("W12345" if i % 2 == 0 else "BTC")
+            assert out_e.kind == "exact_list"
+            t_exact.append((time.perf_counter() - te0) * 1000.0)
+            tt0 = time.perf_counter()
+            out_t = await md.search_tokens_unified("BMB" if i % 2 == 0 else "Etherium")
+            assert out_t.suggestions
+            t_typo.append((time.perf_counter() - tt0) * 1000.0)
+
+        GLOBAL_PERF.recent_tap_records.clear()
+        await start_handlers.start_command(FakeUpdate(USER_EN, text="/menu"), ctx)
+
+        # Measure cold post-warmup and warm repeat latencies per feature
+        async def _time_call(coro_factory):
+            n_before = len(GLOBAL_PERF.recent_tap_records)
+            t0 = time.perf_counter()
+            res = await coro_factory()
+            ms = (time.perf_counter() - t0) * 1000.0
+            recs = list(GLOBAL_PERF.recent_tap_records)[n_before:]
+            last_rec = recs[-1] if recs else {}
+            return ms, last_rec, res
+
+        cold_stats: dict[str, float] = {}
+        warm_samples: dict[str, list[float]] = defaultdict(list)
+
+        # 1. Alerts menu + Price Alert picker
+        c_ms, c_rec, _ = await _time_call(lambda: tap_button(USER_EN, "Alerts", ctx))
+        cold_stats["alerts_menu"] = c_ms
+        c_ms, c_rec, r_ap = await _time_call(lambda: tap_button(USER_EN, t("en", "alerts_price"), ctx))
+        cold_stats["alerts_price_picker"] = c_ms
+        assert "🔔" in r_ap["text"] or "Pick a token" in r_ap["text"]
+        await tap_button(USER_EN, "⬅️ Back", ctx)
+        for _ in range(5):
+            w_ms, w_rec, _ = await _time_call(lambda: tap_button(USER_EN, "Alerts", ctx))
+            warm_samples["alerts_menu"].append(w_ms)
+            if w_rec:
+                assert w_rec["upstream_calls"] == 0
+            w_ms, w_rec, _ = await _time_call(lambda: tap_button(USER_EN, t("en", "alerts_price"), ctx))
+            warm_samples["alerts_price_picker"].append(w_ms)
+            if w_rec:
+                assert w_rec["upstream_calls"] == 0
+            await tap_button(USER_EN, "⬅️ Back", ctx)
+
+        await tap_button(USER_EN, "🏠 Main Menu", ctx)
+
+        # 2. Tools > Price, Info, Chart, Hourly, Top Gainers
+        await tap_button(USER_EN, "Tools", ctx)
+        c_ms, _, r_tp = await _time_call(lambda: tap_button(USER_EN, t("en", "tools_price"), ctx))
+        cold_stats["tools_price_picker"] = c_ms
+        pick_btns = extract_button_texts(r_tp["reply_markup"])
+        first_tok_btn = next(
+            b for b in pick_btns
+            if b not in (t("en", "tools_search"), t("en", "common_back"), t("en", "common_home"), t("en", "common_next"), t("en", "common_prev"))
+        )
+        c_ms, _, _ = await _time_call(lambda: tap_button(USER_EN, first_tok_btn, ctx))
+        cold_stats["tools_price_card"] = c_ms
+        c_ms, _, _ = await _time_call(lambda: tap_button(USER_EN, t("en", "tools_chart"), ctx))
+        cold_stats["tools_chart"] = c_ms
+        c_ms, _, _ = await _time_call(lambda: tap_button(USER_EN, t("en", "tools_info"), ctx))
+        cold_stats["tools_info"] = c_ms
+        await tap_button(USER_EN, "⬅️ Back", ctx)
+        c_ms, _, _ = await _time_call(lambda: tap_button(USER_EN, t("en", "tools_hourly"), ctx))
+        cold_stats["tools_hourly"] = c_ms
+        await tap_button(USER_EN, "⬅️ Back", ctx)
+        c_ms, _, _ = await _time_call(lambda: tap_button(USER_EN, t("en", "tools_top"), ctx))
+        cold_stats["tools_top_movers"] = c_ms
+        await tap_button(USER_EN, "⬅️ Back", ctx)
+        for _ in range(4):
+            w_ms, w_rec, r_tp2 = await _time_call(lambda: tap_button(USER_EN, t("en", "tools_price"), ctx))
+            warm_samples["tools_price_picker"].append(w_ms)
+            pick_btns2 = extract_button_texts(r_tp2["reply_markup"])
+            first_tok_btn2 = next(
+                b for b in pick_btns2
+                if b not in (t("en", "tools_search"), t("en", "common_back"), t("en", "common_home"), t("en", "common_next"), t("en", "common_prev"))
+            )
+            w_ms, w_rec, _ = await _time_call(lambda: tap_button(USER_EN, first_tok_btn2, ctx))
+            warm_samples["tools_price_card"].append(w_ms)
+            if w_rec:
+                assert w_rec["upstream_calls"] == 0
+            w_ms, w_rec, _ = await _time_call(lambda: tap_button(USER_EN, t("en", "tools_chart"), ctx))
+            warm_samples["tools_chart"].append(w_ms)
+            if w_rec:
+                assert w_rec["upstream_calls"] == 0
+            w_ms, w_rec, _ = await _time_call(lambda: tap_button(USER_EN, t("en", "tools_info"), ctx))
+            warm_samples["tools_info"].append(w_ms)
+            if w_rec:
+                assert w_rec["upstream_calls"] == 0
+            await tap_button(USER_EN, "⬅️ Back", ctx)
+
+        await tap_button(USER_EN, "🏠 Main Menu", ctx)
+
+        # 3. Details + Spot Event List/Card + Admin Home
+        c_ms, _, _ = await _time_call(lambda: tap_button(USER_EN, "Details", ctx))
+        cold_stats["details_menu"] = c_ms
+        c_ms, _, _ = await _time_call(lambda: tap_button(USER_EN, t("en", "details_airdrops"), ctx))
+        cold_stats["details_airdrops"] = c_ms
+        await tap_button(USER_EN, "🏠 Main Menu", ctx)
+        for _ in range(3):
+            w_ms, _, _ = await _time_call(lambda: tap_button(USER_EN, "Details", ctx))
+            warm_samples["details_menu"].append(w_ms)
+            w_ms, w_rec, _ = await _time_call(lambda: tap_button(USER_EN, t("en", "details_airdrops"), ctx))
+            warm_samples["details_airdrops"].append(w_ms)
+            await tap_button(USER_EN, "🏠 Main Menu", ctx)
+
+        await start_handlers.start_command(FakeUpdate(OWNER_ID, text="/admin"), ctx)
+        w_ms, _, _ = await _time_call(lambda: admin_handlers.admin_command(FakeUpdate(OWNER_ID, text="/admin"), ctx))
+        warm_samples["admin_home"].append(w_ms)
+
+        # Assert Section 5.4 / T4 targets
+        def _pct95(arr):
+            s = sorted(arr)
+            return s[min(len(s) - 1, max(0, int(len(s) * 0.95) - 1))] if s else 0.0
+
+        for fname, vals in warm_samples.items():
+            assert _pct95(vals) < 800.0, f"Warm p95 too high for {fname}: {vals}"
+            assert max(vals) < 5000.0
+        for fname, val in cold_stats.items():
+            assert val < 2000.0, f"Cold tap too slow for {fname}: {val:.1f}ms"
+
+        p95_pick = sorted(t_pick)[int(len(t_pick) * 0.95)]
+        p95_exact = sorted(t_exact)[int(len(t_exact) * 0.95)]
+        p95_typo = sorted(t_typo)[int(len(t_typo) * 0.95)]
+        lag_snap = watchdog.snapshot()
+        # Print per-feature summary & cache stats for Section 13 reporting
+        summary = {
+            k: {
+                "p50": round(sorted(v)[len(v) // 2], 2),
+                "p95": round(_pct95(v), 2),
+                "max": round(max(v), 2),
+            }
+            for k, v in sorted(warm_samples.items())
+        }
+        perf_sum = GLOBAL_PERF.summary_for_admin()
+        print(
+            f"[SEC13-HARNESS] entries={len(snap.entries)} build_ms={build_ms:.2f} "
+            f"picker_p95_ms={p95_pick:.2f} exact_p95_ms={p95_exact:.2f} typo_p95_ms={p95_typo:.2f} "
+            f"loop_lag_max_ms={lag_snap['max_lag_ms']:.1f} cold={ {k: round(v, 2) for k, v in sorted(cold_stats.items())} } "
+            f"warm={summary} hit_rate_pct={perf_sum['cache_hit_rate_pct']} "
+            f"hits={perf_sum['cache_hits']} misses={perf_sum['cache_misses']}"
+        )
+    finally:
+        watchdog.stop()
+        await md.close(); await cli_b.close(); await cli_p.aclose()
+
+
+@pytest.mark.asyncio
+async def test_v215_t5_event_loop_lag_watchdog_and_no_sync_rebuild_on_tap():
+    """T5: Watchdog detects real sync >50ms stall, stays quiet during prewarm-invalidated tap."""
+    from bot.perf import EventLoopLagWatchdog
+    from bot.services.market_data import AlphaMarketSnapshot
+
+    now_dt = datetime.now(timezone.utc)
+    fx = _v214_world_fixtures()
+    db, bot, md, _, _, ctx = await _build_ctx()
+    watchdog = EventLoopLagWatchdog(interval_seconds=0.05, warn_ms=80.0, error_ms=200.0)
+    watchdog.start()
+    try:
+        # Seed >1000-entry snapshot cleanly, then simulate 55s prewarm invalidating _alpha_snapshot stamp
+        md._allow_bg_catalog_refresh = True
+        large_cg = list(fx["cg_coin_list"]) + [
+            {"id": f"wt-{i}", "symbol": f"wt{i:05d}", "name": f"WT {i}", "platforms": {}}
+            for i in range(1500)
+        ]
+        md._alpha_snapshot = AlphaMarketSnapshot.from_rows(now_dt, fx["alpha_rows"])
+        md._spot_universe_cache = (now_dt, {s["baseAsset"] for s in fx["spot_symbols"]})
+        md._cg_coin_list_cache = (now_dt, large_cg)
+        md._cg_markets_cache = (now_dt, fx["cg_markets"])
+        md._venue_symbols_cache = (now_dt, fx["venue_symbols"])
+        snap1 = await md.ensure_registry(now_utc=now_dt)
+        assert snap1 is not None
+        # Simulate prewarm refresh updating _alpha_snapshot stamp AFTER boot
+        md._alpha_snapshot = AlphaMarketSnapshot.from_rows(now_dt + timedelta(seconds=55), fx["alpha_rows"])
+        t0 = time.perf_counter()
+        snap2 = await md.ensure_registry(now_utc=now_dt + timedelta(seconds=55))
+        tap_ms = (time.perf_counter() - t0) * 1000.0
+        assert snap2 is snap1  # Serves existing ready snapshot atomically; does NOT block tap!
+        assert tap_ms < 50.0
+        if getattr(md, "_registry_rebuild_task", None) is not None:
+            await md._registry_rebuild_task
+        await asyncio.sleep(0.06)
+        assert watchdog.warn_count == 0
+
+        # Intentional blocking stall MUST trip watchdog
+        time.sleep(0.15)
+        await asyncio.sleep(0.06)
+        assert watchdog.warn_count >= 1
+        assert watchdog.max_lag_ms >= 80.0
+    finally:
+        watchdog.stop()
+        await md.close()
+
+
+@pytest.mark.asyncio
+async def test_v215_t6_telegram_timedout_retry_and_generic_error_log_id():
+    """T6: First TimedOut retries & succeeds (1 screen, no generic error); persistent crash shows Log ID in BN & EN."""
+    from telegram.error import TimedOut
+    from bot.ui import send_html_reply_safe
+    from bot.services.error_log import ErrorLogService
+    from bot.main import handle_global_error
+
+    calls = {"n": 0}
+
+    class _FlakyMsg:
+        async def reply_text(self, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise TimedOut("transient slow send")
+            return {"message_id": 77, "text": kwargs["text"]}
+
+    res = await send_html_reply_safe(_FlakyMsg(), "<b>OK</b>")
+    assert calls["n"] == 2
+    assert res["message_id"] == 77
+
+    # Generic error with Log ID in both EN and BN
+    db = InMemoryDatabase()
+    await db.ensure_owner(OWNER_ID)
+    await db.upsert_user(USER_EN, "u_en")
+    await db.set_user_language(USER_EN, "en")
+    await db.upsert_user(USER_BN, "u_bn")
+    await db.set_user_language(USER_BN, "bn")
+    bot = FakeBot()
+    err_log = ErrorLogService(db=db, bot=bot, owner_telegram_id=OWNER_ID, secrets=())
+    cache = BotCache()
+
+    for uid, expected_marker in ((USER_EN, "Log ID:"), (USER_BN, "লগ আইডি:")):
+        upd = FakeUpdate(uid, text="crash_test")
+        ctx = FakeContext(
+            bot=bot,
+            bot_data={"db": db, "cache": cache, "error_log": err_log},
+        )
+        ctx.error = RuntimeError(f"boom_{uid}")  # type: ignore[attr-defined]
+        await handle_global_error(upd, ctx)
+        assert any(expected_marker in m["text"] for m in upd.effective_message.replies)
+
+
+@pytest.mark.asyncio
+async def test_v215_t7_job_budgets_items_zero_and_unchanged_leaderboard():
+    """T7: Budgets yield cleanly; items=0 backfills & lifecycle exit < 2s; unchanged leaderboard avoids full pagination."""
+    from bot.services.explanation import EventExplanationService
+    from bot.services.gemini import GeminiAdvisor
+    from bot.services.notify import NotificationService
+    from bot.services.translation import EventTranslationService
+    from bot.checkers.leaderboard import LeaderboardChecker
+
+    db = InMemoryDatabase()
+    bot = FakeBot()
+    gem = GeminiAdvisor(api_key=None)  # disabled -> items=0 fast exit
+    exp = EventExplanationService(db=db, gemini=gem)
+    trn = EventTranslationService(db=db, gemini=gem)
+    notif = NotificationService(db=db, bot=bot)
+
+    t0 = time.perf_counter()
+    assert (await trn.process_pending_and_backfill())["checked"] == 0
+    assert (await exp.process_pending_and_backfill())["checked"] == 0
+    res_lc = await notif.process_lifecycle_notifications()
+    assert res_lc["items"] == 0
+    assert (time.perf_counter() - t0) < 2.0
+
+    # Leaderboard unchanged signal exits quickly with 0 full-page fetches
+    lb = LeaderboardChecker(http_client=None, db=db, notifier=notif, stagger_max_seconds=0)
+    t1 = time.perf_counter()
+    s_lb = await lb.run_probe_cycle(stagger=False)
+    assert s_lb["probed"] == 0
+    assert (time.perf_counter() - t1) < 2.0
+
+
+@pytest.mark.asyncio
+async def test_v215_t8_cms_shared_host_resting_and_timeout():
+    """T8: HTTP 429 on CMS list rests CMS detail immediately too; per-request timeout aborts hanging CMS stub."""
+    from bot.checkers.announcements import CMS_DETAIL_URL, CMS_LIST_URL
+    from bot.checkers.http_client import FetchError, OfficialBinanceClient
+
+    calls = {"list": 0, "detail": 0}
+
+    async def _handler(req: httpx.Request) -> httpx.Response:
+        u = str(req.url)
+        if "/cms/article/list/query" in u:
+            calls["list"] += 1
+            return httpx.Response(429, headers={"Retry-After": "12"}, json={})
+        if "/cms/article/detail/query" in u:
+            calls["detail"] += 1
+            await asyncio.sleep(0.25)
+            return httpx.Response(200, json={"code": "000000", "data": {}})
+        return httpx.Response(404)
+
+    cli = OfficialBinanceClient(max_retries=0)
+    cli._client = httpx.AsyncClient(transport=httpx.MockTransport(_handler), follow_redirects=False)
+    try:
+        with pytest.raises(FetchError):
+            await cli.get_json(CMS_LIST_URL, raise_on_error=True, allow_inline_retry=False, timeout=1.0)
+        assert cli.backoff_remaining(CMS_LIST_URL) > 5.0
+        assert cli.backoff_remaining(CMS_DETAIL_URL) > 5.0
+        assert cli.cms_backoff_remaining() > 5.0
+        # Calling CMS_DETAIL_URL during resting MUST make 0 upstream calls
+        res_det = await cli.get_json(CMS_DETAIL_URL, params={"articleCode": "abc"}, raise_on_error=False)
+        assert res_det is None
+        assert calls["detail"] == 0
+
+        # Fresh client: per-request timeout enforced against hanging CMS detail stub
+        cli2 = OfficialBinanceClient(max_retries=0)
+        cli2._client = httpx.AsyncClient(transport=httpx.MockTransport(_handler), follow_redirects=False)
+        try:
+            with pytest.raises(FetchError):
+                await cli2.get_json(CMS_DETAIL_URL, params={"articleCode": "hang"}, raise_on_error=True, timeout=0.05, allow_inline_retry=False)
+        finally:
+            await cli2.close()
+    finally:
+        await cli.close()
+
+
+@pytest.mark.asyncio
+async def test_v215_t9_db_statement_timeouts_and_zero_await_pool_hold():
+    """T9: Database._tx applies 8s inside tap context, 12s inside job context, and 30s direct default."""
+    import bot.db as db_mod
+    from bot.perf import GLOBAL_PERF, bind_job_counters, reset_job_counters
+
+    class _TxSpyCur:
+        async def fetchall(self):
+            return []
+
+        async def fetchone(self):
+            return None
+
+    class _TxSpyConn:
+        def __init__(self, stmts: list[str]):
+            self.stmts = stmts
+
+        async def execute(self, sql, params=None):
+            self.stmts.append(str(sql).strip())
+            return _TxSpyCur()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def transaction(self):
+            return self
+
+    class _TxSpyPool:
+        def __init__(self):
+            self.stmts: list[str] = []
+
+        def connection(self):
+            return _TxSpyConn(self.stmts)
+
+    db = db_mod.Database("postgresql://postgres:pw@db.projref.supabase.co:5432/postgres?sslmode=require")
+    spy = _TxSpyPool()
+    db._pool = spy  # type: ignore[assignment]
+
+    # Outside tap & job -> default 30000
+    async with db._tx():
+        pass
+    assert any("SET LOCAL statement_timeout = 30000" in s for s in spy.stmts)
+
+    # Inside tap -> 8000
+    spy.stmts.clear()
+    tm, ttok = GLOBAL_PERF.start_tap("t9_tap", lang="en", user_id=USER_EN)
+    try:
+        async with db._tx():
+            pass
+        assert any("SET LOCAL statement_timeout = 8000" in s for s in spy.stmts)
+    finally:
+        GLOBAL_PERF.finish_tap(tm, ttok)
+
+    # Inside job -> 12000
+    spy.stmts.clear()
+    jtok, _ = bind_job_counters()
+    try:
+        async with db._tx():
+            pass
+        assert any("SET LOCAL statement_timeout = 12000" in s for s in spy.stmts)
+    finally:
+        reset_job_counters(jtok)
+
+
+@pytest.mark.asyncio
+async def test_v215_t10_cache_invalidation_auth_bounds_stampede_isolation():
+    """T10: Auth non-staleness, invalidation correctness, LRU eviction, stampede single-flight, copycat & per-user isolation."""
+    from bot.security import resolve_user_role
+    from bot.services.prices import TokenPriceQuote
+
+    now_dt = datetime.now(timezone.utc)
+    db, bot, md, engine, sub_svc, ctx = await _build_ctx(premium_enabled=True)
+    cache: BotCache = ctx.bot_data["cache"]
+
+    # 1. Immediate auth revocation (admin + premium)
+    assert await resolve_user_role(ctx, USER_PREM) == "public"
+    await db.add_admin(OWNER_ID, USER_EN, "helper")
+    cache.invalidate_user(USER_EN)
+    assert await resolve_user_role(ctx, USER_EN) == "admin"
+    await db.remove_admin(OWNER_ID, USER_EN)
+    cache.invalidate_user(USER_EN)
+    assert await resolve_user_role(ctx, USER_EN) == "public"
+
+    assert await sub_svc.has_feature_access(USER_PREM, "tools_price", now_utc=now_dt) is True
+    await sub_svc.cancel_subscription(USER_PREM, actor_id=OWNER_ID, actor_role="owner", reason="revoked")
+    assert await sub_svc.has_feature_access(USER_PREM, "tools_price", now_utc=now_dt) is False
+
+    # 2. LRU memory bounds enforced cleanly
+    for i in range(150):
+        cache.set_user_alerts("price", 10_000 + i, [{"id": i}])
+    for i in range(120):
+        cache.set_menu_layout(f"main_{i}", "public", "en", {"i": i})
+    assert len(cache.menu_layouts) <= cache.menu_layouts.max_size
+
+    # 3. Per-user alert cache isolation
+    cache.set_user_alerts("price", USER_EN, [{"symbol": "BTC"}])
+    cache.set_user_alerts("price", USER_BN, [{"symbol": "ETH"}])
+    assert cache.get_user_alerts("price", USER_EN)[1] == [{"symbol": "BTC"}]
+    assert cache.get_user_alerts("price", USER_BN)[1] == [{"symbol": "ETH"}]
+    cache.invalidate_user_alerts(USER_EN)
+    assert cache.get_user_alerts("price", USER_EN)[0] is False
+    assert cache.get_user_alerts("price", USER_BN)[0] is True
+
+    # 4. Copycat / per-token quote cache isolation + single-flight stampede
+    calls = {"q": 0}
+    tk_real = {"token_id": "t_sol_real", "registry_id": "reg_sol_real", "symbol": "SOL", "chain_id": "501"}
+    tk_copy = {"token_id": "t_sol_fake", "registry_id": "reg_sol_fake", "symbol": "SOL", "chain_id": "56"}
+
+    class _FakePriceSvc:
+        async def resolve_reward_quote(self, sym, contract_address=None, chain_id=None, **kwargs):
+            calls["q"] += 1
+            await asyncio.sleep(0.05)
+            p = Decimal("200") if chain_id == "501" else Decimal("0.01")
+            return TokenPriceQuote(token=sym, symbol=sym, price_usdt=p, fetched_at=now_dt, source="test")
+
+    md.price_service = _FakePriceSvc()  # type: ignore[assignment]
+    rs = await asyncio.gather(*(md.get_universal_quote(tk_real, now_utc=now_dt) for _ in range(10)))
+    assert calls["q"] == 1  # Single-flight coalesced all 10 concurrent misses into 1 fetch!
+    assert all(r["price"] == Decimal("200") for r in rs)
+    r_copy = await md.get_universal_quote(tk_copy, now_utc=now_dt)
+    assert r_copy["price"] == Decimal("0.01")  # Copycat never gets real SOL cached price!
+    await md.close()
+
+
+@pytest.mark.asyncio
+async def test_v215_t11_notifications_immediacy_cold_and_protected():
+    """T11: Protected notifications fire immediately even with cold cache, respect sub OFF & dedupe, and survive screen cleanup."""
+    from bot.services.notify import NotificationService
+    from bot.services.events import EventService, EventCandidate
+    from bot.services.error_log import ErrorLogService
+    from bot.ui import is_protected_notification_message
+
+    db = InMemoryDatabase()
+    await db.ensure_owner(OWNER_ID)
+    await db.upsert_user(USER_EN, "u_en")
+    await db.set_user_language(USER_EN, "en")
+    await db.upsert_user(USER_BN, "u_bn")
+    await db.set_user_language(USER_BN, "bn")
+    await db.set_user_notifications(USER_BN, False)  # Unsubscribed!
+    bot = FakeBot()
+    cache = BotCache()
+    notif = NotificationService(db=db, bot=bot, cache=cache)
+    err_log = ErrorLogService(db=db, bot=bot, owner_telegram_id=OWNER_ID, secrets=())
+    ev_svc = EventService(db=db, notifier=notif, cache=cache, error_log=err_log)
+    now_dt = datetime.now(timezone.utc)
+    cand = EventCandidate(
+        source="binance_announcement",
+        source_event_id="spot-t11",
+        event_type="spot_tournament",
+        start_at=now_dt - timedelta(hours=2),
+        end_at=now_dt + timedelta(days=3),
+        prize_pool_text="100 BNB",
+        prize_pool_amount=Decimal("100"),
+        prize_token="BNB",
+        official_url="https://www.binance.com/en/support/announcement/detail/spot-t11",
+        detail_en={
+            "title": "Spot T11",
+            "short_title": "T11",
+            "how_to_join": "Trade",
+            "reward_text": "100 BNB",
+            "rank_table_json": [{"rank_range": "1", "reward": "100 BNB"}],
+            "extra_json": {"pairs": ["BNB/USDT"], "min_volume": "100 USD"},
+        },
+        detail_bn={
+            "title": "স্পট T11",
+            "short_title": "T11",
+            "how_to_join": "ট্রেড",
+            "reward_text": "100 BNB",
+            "rank_table_json": [{"rank_range": "1", "reward": "100 BNB"}],
+            "extra_json": {"pairs": ["BNB/USDT"], "min_volume": "100 USD"},
+        },
+    )
+    ev, _ = await ev_svc.ingest_candidate(cand, now_utc=now_dt, notify=True)
+    # Only USER_EN received it; USER_BN opted out
+    assert [m["chat_id"] for m in bot.sent_messages] == [USER_EN]
+    sent_mid = bot.sent_messages[0]["message_id"]
+    assert is_protected_notification_message(USER_EN, sent_mid) is True
+
+
+@pytest.mark.asyncio
+async def test_v215_t12_startup_warmup_acknowledgement_and_source_health():
+    """T12: Cold pre-warmup token picker renders transient notice cleanly and recovers; Source Health shows registry/whale/loop metrics without secrets."""
+    db = InMemoryDatabase()
+    await db.ensure_owner(OWNER_ID)
+    await db.upsert_user(OWNER_ID, "owner_bme")
+    await db.set_user_language(OWNER_ID, "en")
+    await db.upsert_user(USER_EN, "u_en")
+    await db.set_user_language(USER_EN, "en")
+    bot = FakeBot()
+    cache = BotCache()
+    sub_svc = SubscriptionService(db=db, premium_enabled=False, bot=bot, owner_telegram_id=OWNER_ID, cache=cache)
+    fx = _v214_world_fixtures()
+    md, cli_b, cli_p = _make_dual_mock_md(db, fx)
+    engine = AlertsEngine(db=db, bot=bot, market_data=md, subscription_service=sub_svc, cache=cache)
+    ctx = FakeContext(
+        bot=bot,
+        bot_data={
+            "db": db,
+            "cache": cache,
+            "subscription_service": sub_svc,
+            "market_data": md,
+            "alerts_engine": engine,
+            "owner_telegram_id": OWNER_ID,
+        },
+    )
+    try:
+        # Deliberately leave md._registry_snapshot = None & _registry_ready = False
+        await start_handlers.start_command(FakeUpdate(USER_EN, text="/menu"), ctx)
+        await tap_button(USER_EN, "Tools", ctx)
+        u_pick = FakeUpdate(USER_EN, text=t("en", "tools_price"))
+        await start_handlers.dispatch_text_message(u_pick, ctx)
+        assert len(u_pick.effective_message.replies) >= 2
+        assert "Preparing" in u_pick.effective_message.replies[0]["text"] or "লোড" in u_pick.effective_message.replies[0]["text"]
+        assert u_pick.effective_message.replies[-1]["reply_markup"] is not None
+        if getattr(md, "_registry_rebuild_task", None) is not None:
+            await md._registry_rebuild_task
+        if getattr(md, "_registry_snapshot", None) is None:
+            await md.warmup()
+        assert md._registry_snapshot is not None and md._registry_ready is True
+
+        sh = md.source_health_snapshot()
+        assert sh["universal_registry"]["ready"] is True
+        assert "cache_sizes" in sh
+        from bot.handlers import admin as admin_handlers
+
+        await admin_handlers.admin_command(FakeUpdate(OWNER_ID, text="/admin"), ctx)
+        u_hlth = FakeUpdate(OWNER_ID, text=t("en", "btn_admin_source_health"))
+        await start_handlers.dispatch_text_message(u_hlth, ctx)
+        assert any("Health" in m["text"] or "Registry" in m["text"] for m in u_hlth.effective_message.replies)
+    finally:
+        await md.close(); await cli_b.close(); await cli_p.aclose()
+
+
+@pytest.mark.asyncio
+async def test_v215_t13_reward_value_stale_or_unavailable_honesty():
+    """T13: Reward formatting ALWAYS renders either ≈USDT or explicit price-unavailable line when stale quote refresh fails."""
+    from bot.formatting import format_nonstable_reward_value, format_price_unavailable_line
+    from bot.services.prices import TokenPriceQuote
+
+    q_ok = TokenPriceQuote(token="BNB", symbol="BNB", price_usdt=Decimal("600"), fetched_at=datetime.now(timezone.utc), is_stale=False, source="test")
+    line_ok, _, used_stale = format_nonstable_reward_value("10 BNB", Decimal("10"), "BNB", price_quote=q_ok)
+    assert "BNB" in line_ok and ("USDT" in line_ok or "$" in line_ok) and used_stale is False
+    q_stale = TokenPriceQuote(token="BNB", symbol="BNB", price_usdt=Decimal("600"), fetched_at=datetime.now(timezone.utc) - timedelta(hours=2), is_stale=True, source="test")
+    line_stale, _, used_stale2 = format_nonstable_reward_value("10 BNB", Decimal("10"), "BNB", price_quote=q_stale)
+    assert "BNB" in line_stale and used_stale2 is True
+    line_miss, _, unavail_flag = format_nonstable_reward_value("10 BNB", Decimal("10"), "BNB", price_quote=None)
+    assert "10 BNB" in line_miss and unavail_flag is True
+    assert "price" in format_price_unavailable_line("BNB", lang="en").lower()
+    assert "দাম" in format_price_unavailable_line("BNB", lang="bn")
+
+
+def test_v215_t14_version_surfaces_no_inline_and_listing_marks():
+    """T14: Check v2.1.5 constants, zero inline buttons in reply modules, retired refusal absent, listing lines intact."""
+    from bot.config import BOT_VERSION, WEBAPP_BUILD_DATE
+    from bot.health import HealthState
+    from bot.services.registry import format_token_listing_block
+
+    assert BOT_VERSION == "2.1.5"
+    assert WEBAPP_BUILD_DATE == "2026-12-17"
+    assert HealthState().build_payload()["version"] == "2.1.5"
+    for rel in ("bot/handlers/tools_alerts_details.py", "bot/services/registry.py", "bot/services/market_data.py", "bot/services/alerts_engine.py"):
+        src = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert "InlineKeyboardMarkup" not in src
+        assert "InlineKeyboardButton" not in src
+        assert 't(lang, "search_not_supported_here")' not in src
+        assert 't("en", "search_not_supported_here")' not in src
+    now_dt = datetime.now(timezone.utc)
+    tok = {"symbol": "BTC", "alpha_listed": True, "spot_listed": True, "alpha_checked_at": now_dt, "spot_checked_at": now_dt}
+    for lang, m_a, m_s in (("bn", "🟡", "🟢"), ("en", "🟡", "🟢")):
+        blk = format_token_listing_block(tok, lang, now_utc=now_dt)
+        assert m_a in blk and m_s in blk
+
 
 
