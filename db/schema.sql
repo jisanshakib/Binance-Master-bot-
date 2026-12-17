@@ -1178,3 +1178,16 @@ CREATE INDEX IF NOT EXISTS idx_spike_alerts_registry
 CREATE INDEX IF NOT EXISTS idx_details_curated_registry
     ON public.details_curated (registry_id, kind, published)
     WHERE registry_id IS NOT NULL;
+
+-- ============================================================================
+-- v2.1.6 PERFORMANCE INDEXES (IDEMPOTENT & SAFE TO RE-RUN)
+-- ============================================================================
+CREATE INDEX IF NOT EXISTS idx_payments_verified_desc
+    ON public.payments (verified_at DESC)
+    WHERE status = 'verified';
+
+CREATE INDEX IF NOT EXISTS idx_subscriptions_updated_at
+    ON public.subscriptions (updated_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_users_last_seen_desc
+    ON public.users (last_seen_at DESC);

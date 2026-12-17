@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import uuid
 from dataclasses import dataclass, field
@@ -151,6 +152,7 @@ class InMemoryStore:
         self.alert_deliveries: dict[str, dict[str, Any]] = {}
         self.details_curated: dict[str, dict[str, Any]] = {}
         self.provider_key_health: dict[int, dict[str, Any]] = {}
+        self.admin_cache_epoch: int = 0
 
 
 class InMemoryDatabase:
@@ -158,6 +160,10 @@ class InMemoryDatabase:
 
     def __init__(self, store: InMemoryStore | None = None) -> None:
         self.store = store or InMemoryStore()
+
+    @property
+    def _admin_cache_epoch(self) -> int:
+        return self.store.admin_cache_epoch
 
     async def upsert_user(
         self,
@@ -299,6 +305,7 @@ class InMemoryDatabase:
             "appointed_by": owner_id,
             "appointed_at": datetime.now(timezone.utc),
         }
+        self.store.admin_cache_epoch += 1
 
     async def get_admin(self, user_id: int) -> dict[str, Any] | None:
         a = self.store.admins.get(user_id)
@@ -332,6 +339,7 @@ class InMemoryDatabase:
             "appointed_at": datetime.now(timezone.utc),
         }
         self.store.admins[target_user_id] = row
+        self.store.admin_cache_epoch += 1
         return copy.deepcopy(row)
 
     async def remove_admin(self, actor_id: int, target_user_id: int) -> bool:
@@ -343,6 +351,7 @@ class InMemoryDatabase:
         if target["role"] == "owner":
             raise PermissionError("Cannot remove the owner.")
         del self.store.admins[target_user_id]
+        self.store.admin_cache_epoch += 1
         return True
 
     # Categories & Subcategories
@@ -3074,6 +3083,25 @@ class InMemoryDatabase:
     async def list_provider_key_health(self) -> list[dict[str, Any]]:
         return [copy.deepcopy(v) for _, v in sorted(self.store.provider_key_health.items())]
 
+    def touch_user_last_seen_async(self, user_id: int, *, debounce_seconds: float = 60.0) -> None:
+        _ = (user_id, debounce_seconds)
+
+    async def flush_last_seen_updates(self, *, max_batch: int = 500) -> int:
+        _ = max_batch
+        return 0
+
+    async def get_admin_source_health_bundle(self, *, now_utc: datetime | None = None) -> dict[str, Any]:
+        checkers = await self.list_checker_states()
+        err_summary = await self.get_error_logs_summary(now_utc=now_utc)
+        alerts_stats = await self.get_alerts_overview_stats(now_utc=now_utc)
+        cg_keys = await self.list_provider_key_health()
+        return {
+            "checkers": checkers,
+            "error_summary": err_summary,
+            "alerts_stats": alerts_stats,
+            "cg_keys": cg_keys,
+        }
+
 
 # ------------------------------------------------------------------
 # Lightweight Fake Telegram Harness for Handler & Broadcast Testing
@@ -3301,6 +3329,9 @@ async def tap_button(
     edits_before = len(getattr(ctx.bot, "edited_messages", []))
     upd = FakeUpdate(user_id=user_id, username=username, text=label)
     await start_handlers.dispatch_text_message(upd, ctx)
+    # Yield a few ready-queue ticks so 0ms FakeBot cleanup tasks settle without blocking real delays
+    for _ in range(4):
+        await asyncio.sleep(0)
     if upd.effective_message.replies:
         return upd.effective_message.replies[-1]
     edits_after = getattr(ctx.bot, "edited_messages", [])

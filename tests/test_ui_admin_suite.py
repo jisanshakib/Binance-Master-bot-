@@ -1023,8 +1023,8 @@ async def test_public_typed_label_and_demoted_admin_strictly_blocked() -> None:
 
 def test_schema_sql_category_visibility_idempotent_and_version_bumped() -> None:
     """Verify db/schema.sql has idempotent categories.is_visible + notifications_log.suppressed without resetting visibility on upsert."""
-    assert BOT_VERSION == "2.1.5"
-    assert HealthState().build_payload()["version"] == "2.1.5"
+    assert BOT_VERSION == "2.1.6"
+    assert HealthState().build_payload()["version"] == "2.1.6"
 
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
     assert "Schema Version : 2.1.0" in raw_sql
@@ -1740,6 +1740,8 @@ async def test_9_10_11_12_user_msg_delete_protected_notifs_48h_failure_calculato
         await start_handlers.dispatch_text_message(u_step, ctx)
         bot_mids.append(u_step.effective_message.replies[-1]["message_id"])
 
+    from bot.ui import drain_background_deletes
+    await drain_background_deletes(ctx)
     deleted_ids = {mid for cid, mid in bot.deleted_messages if cid == PUBLIC_ID}
     assert set(user_mids).issubset(deleted_ids)  # ALL 6 user messages deleted!
     assert set(bot_mids[:-1]).issubset(deleted_ids)  # ALL 5 prior bot screens deleted!
@@ -1751,6 +1753,7 @@ async def test_9_10_11_12_user_msg_delete_protected_notifs_48h_failure_calculato
     cache.invalidate_session(PUBLIC_ID)
     u_prot = FakeUpdate(PUBLIC_ID, username="clean_user", text="/menu")
     await start_handlers.menu_command(u_prot, ctx)
+    await drain_background_deletes(ctx)
     assert notif_mid not in {mid for _, mid in bot.deleted_messages}
 
     # Test 11: Delete failure (>=48h user message & API error) -> navigation works, logged at INFO, zero crash!
@@ -1772,6 +1775,7 @@ async def test_9_10_11_12_user_msg_delete_protected_notifs_48h_failure_calculato
         lang="en",
         now_utc=_2_NOW_REF,
     )
+    await drain_background_deletes(ctx)
     assert old_um_id not in {mid for _, mid in bot.deleted_messages}
     assert any(">=48h" in r.getMessage() and r.levelno == logging.INFO for r in caplog.records)
 
@@ -1788,6 +1792,8 @@ async def test_9_10_11_12_user_msg_delete_protected_notifs_48h_failure_calculato
         lang="en",
         now_utc=_2_NOW_REF,
     )
+    from bot.ui import drain_background_deletes
+    await drain_background_deletes(ctx)
     assert sent_ok is not None
     assert any("Skipped user_nav delete" in r.getMessage() and r.levelno == logging.INFO for r in caplog.records)
 
@@ -1813,6 +1819,8 @@ async def test_9_10_11_12_user_msg_delete_protected_notifs_48h_failure_calculato
     u_good_vol = FakeUpdate(PUBLIC_ID, username="clean_user", text="10000")
     good_vol_mid = u_good_vol.effective_message.message_id
     await start_handlers.dispatch_text_message(u_good_vol, ctx)
+    from bot.ui import drain_background_deletes
+    await drain_background_deletes(ctx)
     result_bot_mid = u_good_vol.effective_message.replies[-1]["message_id"]
     assert (PUBLIC_ID, good_vol_mid) in bot.deleted_messages
 
@@ -1834,8 +1842,8 @@ async def test_9_10_11_12_user_msg_delete_protected_notifs_48h_failure_calculato
     assert bot.deleted_messages == []
 
     # Version 1.21.0 & single db/schema.sql check
-    assert BOT_VERSION == "2.1.5"
-    assert HealthState().build_payload()["version"] == "2.1.5"
+    assert BOT_VERSION == "2.1.6"
+    assert HealthState().build_payload()["version"] == "2.1.6"
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
     assert "Schema Version : 2.1.0" in raw_sql[:400]
     assert "'pending_review'" in raw_sql
@@ -2453,6 +2461,8 @@ async def test_single_screen_navigation_bn_en_calculator_admin_wizard_and_edit_i
         lang="bn",
         prefer_edit=True,
     )
+    from bot.ui import drain_background_deletes
+    await drain_background_deletes(ctx)
     assert len(u_fb.effective_message.replies) == 1
     assert (uid, cur_mid) in bot.deleted_messages
 
@@ -2513,6 +2523,8 @@ async def test_single_screen_navigation_bn_en_calculator_admin_wizard_and_edit_i
 
 @pytest.mark.asyncio
 async def test_notifications_preserved_48h_limit_silent_and_already_deleted_ignored() -> None:
+    from bot.ui import drain_background_deletes
+
     db = InMemoryDatabase()
     cache = BotCache()
     bot = FakeBot()
@@ -2576,6 +2588,7 @@ async def test_notifications_preserved_48h_limit_silent_and_already_deleted_igno
 
     u_own2 = FakeUpdate(_3_OWNER_ID, username="owner", text="/admin")
     await admin_handlers.admin_command(u_own2, ctx)
+    await drain_background_deletes(ctx)
     assert (_3_OWNER_ID, own_s1) in bot.deleted_messages
     all_deleted = {mid for _, mid in bot.deleted_messages}
     assert all_deleted.isdisjoint(all_notif_ids)
@@ -2594,6 +2607,7 @@ async def test_notifications_preserved_48h_limit_silent_and_already_deleted_igno
         now_utc=t_old,
     )
     old_mid = sent_old.message_id
+    await drain_background_deletes(ctx)
     assert (uid, s2_mid) in bot.deleted_messages
 
     bot.deleted_messages.clear()
@@ -2626,6 +2640,7 @@ async def test_notifications_preserved_48h_limit_silent_and_already_deleted_igno
         lang="en",
         now_utc=_3_NOW_REF,
     )
+    await drain_background_deletes(ctx)
     assert (uid, sent_now.message_id) in bot.deleted_messages
 
     # Already-deleted (MessageToDeleteNotFound) & undeletable errors are ignored silently without crashing
@@ -2665,6 +2680,8 @@ async def test_notifications_preserved_48h_limit_silent_and_already_deleted_igno
 
 @pytest.mark.asyncio
 async def test_restart_persistence_rapid_taps_zero_orphans_and_rate_limit_cleanup() -> None:
+    from bot.ui import drain_background_deletes
+
     shared_store = InMemoryStore()
     db_before = InMemoryDatabase(shared_store)
     bot = FakeBot()
@@ -2690,6 +2707,7 @@ async def test_restart_persistence_rapid_taps_zero_orphans_and_rate_limit_cleanu
 
     u2 = FakeUpdate(uid, username="charlie", text="/start")
     await start_handlers.start_command(u2, ctx2)
+    await drain_background_deletes(ctx2)
     post_restart_mid = u2.effective_message.replies[-1]["message_id"]
     assert (uid, pre_restart_mid) in bot.deleted_messages
     assert post_restart_mid != pre_restart_mid
@@ -2712,6 +2730,7 @@ async def test_restart_persistence_rapid_taps_zero_orphans_and_rate_limit_cleanu
         rapid_sent_ids.append(msg.message_id)
 
     await asyncio.gather(*(_rapid_tap(i) for i in range(10)))
+    await drain_background_deletes(ctx2)
     assert len(rapid_sent_ids) == 10
     final_sess = await db_after.get_user_session(uid)
     assert final_sess is not None
@@ -2739,6 +2758,7 @@ async def test_restart_persistence_rapid_taps_zero_orphans_and_rate_limit_cleanu
     # Now (5 min later, pause already expired!) next navigation deletes BOTH old screen AND pause notice!
     u_after = FakeUpdate(uid, username="charlie", text="/menu")
     await start_handlers.menu_command(u_after, ctx_rl)
+    await drain_background_deletes(ctx_rl)
     after_deleted = {mid for cid, mid in bot.deleted_messages if cid == uid}
     assert final_mid in after_deleted
     assert pause_notice_mid in after_deleted
@@ -2750,8 +2770,8 @@ async def test_restart_persistence_rapid_taps_zero_orphans_and_rate_limit_cleanu
 
 
 def test_version_1110_and_single_schema_sql_retention_and_screen_columns() -> None:
-    assert BOT_VERSION == "2.1.5"
-    assert HealthState().build_payload()["version"] == "2.1.5"
+    assert BOT_VERSION == "2.1.6"
+    assert HealthState().build_payload()["version"] == "2.1.6"
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
     assert "Schema Version : 2.1.0" in raw_sql[:400]
     assert "CREATE TABLE IF NOT EXISTS public.event_retention_tombstones" in raw_sql
@@ -3241,7 +3261,7 @@ async def test_health_degraded_db_still_returns_http_200() -> None:
             assert resp.status_code == 200
             body = resp.json()
             assert body["status"] == "degraded"
-            assert body["database"] == "error"
+            assert body["database"] == "degraded_network"
     finally:
         await server.stop()
 
@@ -3654,8 +3674,8 @@ async def test_v1190_running_to_ended_kept_visible_20_days_then_cleared_and_tomb
 
 
 def test_v1190_version_and_single_schema_sql() -> None:
-    assert BOT_VERSION == "2.1.5"
-    assert HealthState().build_payload()["version"] == "2.1.5"
+    assert BOT_VERSION == "2.1.6"
+    assert HealthState().build_payload()["version"] == "2.1.6"
     sql_files = list((REPO_ROOT / "db").glob("*.sql"))
     assert len(sql_files) == 1 and sql_files[0].name == "schema.sql"
     raw_sql = sql_files[0].read_text(encoding="utf-8")

@@ -580,14 +580,14 @@ async def test_webapp_strict_no_cache_on_auth_payment_and_admin_endpoints():
 
 
 def test_v207_version_schema_and_ui_artifacts():
-    assert BOT_VERSION == "2.1.5"
+    assert BOT_VERSION == "2.1.6"
     sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
     assert "Schema Version : 2.1.0" in sql[:400]
     assert "cancelled_by" in sql and "cancelled_at" in sql and "cancel_reason" in sql
     assert "idx_channel_apps_user_active" in sql
 
     html = (REPO_ROOT / "bot" / "webapp_static" / "index.html").read_text(encoding="utf-8")
-    assert "BME WebApp v2.1.5" in html
+    assert "BME WebApp v2.1.6" in html
     assert 'id="cancel-sub-sheet"' in html
     assert "openCancelSubSheet(" in html
     assert "confirmCancelSubSheet()" in html
@@ -630,7 +630,7 @@ async def test_v215_t15_webapp_cache_headers_auth_nonstale_wallet_privacy():
     st, reason, content_type, body_html, h_html = await router.handle("GET", "/webapp", "", {}, b"")
     assert st == 200 and reason == "OK" and "text/html" in content_type
     assert f"bme_logo.png?v={BOT_VERSION}".encode() in body_html
-    assert "2.1.5" in (h_html.get("ETag") or "")
+    assert "2.1.6" in (h_html.get("ETag") or "")
 
     # Browser restriction unchanged for non-Telegram requests
     user_hdr = {"x-telegram-init-data": _make_init(USER_EN, "u_en")}

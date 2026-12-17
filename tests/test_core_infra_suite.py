@@ -1272,7 +1272,7 @@ async def test_optimizations_cache_lru_http_bypass_cache_health_and_schema_v1101
     assert hs.build_payload()["status"] == "ok"
 
     # 4. Version bump 1.10.1 + clean single db/schema.sql (no duplicate is_visible ALTERs + new hot indexes)
-    assert BOT_VERSION == "2.1.5"
+    assert BOT_VERSION == "2.1.6"
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
     assert "2.1.0" in raw_sql[:400]
     is_vis_alters = re.findall(
@@ -1584,8 +1584,8 @@ async def test_enforce_rate_limit_bn_en_single_notice_admin_exempt_owner_alert_p
 
 def test_rate_limiter_bounded_memory_and_schema_v110() -> None:
     """Verify idle eviction + hard cap keep both _buckets and _penalties strictly bounded, and db/schema.sql v1.10.0 is idempotent."""
-    assert BOT_VERSION == "2.1.5"
-    assert HealthState().build_payload()["version"] == "2.1.5"
+    assert BOT_VERSION == "2.1.6"
+    assert HealthState().build_payload()["version"] == "2.1.6"
 
     rl = RateLimiter(max_actions=20, window_seconds=60.0, max_tracked_users=40)
     t0 = datetime(2026, 12, 14, 10, 0, 0, tzinfo=timezone.utc)
@@ -2158,8 +2158,8 @@ def _strip_sql_comments(sql: str) -> str:
 
 def test_single_schema_sql_contains_all_tables_columns_constraints_indexes_and_header() -> None:
     """Audit code vs db/schema.sql: every required table, column, component, and unique/dedupe index is present."""
-    assert BOT_VERSION == "2.1.5"
-    assert HealthState().build_payload()["version"] == "2.1.5"
+    assert BOT_VERSION == "2.1.6"
+    assert HealthState().build_payload()["version"] == "2.1.6"
     assert SCHEMA_PATH.exists()
 
     raw_sql = SCHEMA_PATH.read_text(encoding="utf-8")
@@ -2295,7 +2295,7 @@ async def test_startup_verification_warns_clearly_on_missing_column_and_constrai
 
     cursors = (
         [_FakeCur(), _FakeCur({"ok": 1})]
-        + [_FakeCur({"reg": t}) for t in REQUIRED_TABLES]
+        + [_FakeCur(many=[{"t": t, "reg": t} for t in REQUIRED_TABLES])]
         + [_FakeCur(many=col_rows), _FakeCur({"def": old_constraint_def})]
     )
 
@@ -2553,8 +2553,8 @@ def test_ptb_defaults_wiring_backoff_cap_http_status_and_version_1112() -> None:
     assert "api.telegram.org" not in safe
 
     # Version 2.1.5
-    assert BOT_VERSION == "2.1.5"
-    assert HealthState().build_payload()["version"] == "2.1.5"
+    assert BOT_VERSION == "2.1.6"
+    assert HealthState().build_payload()["version"] == "2.1.6"
     assert "Schema Version : 2.1.0" in (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")[:400]
 
 
@@ -2758,6 +2758,8 @@ async def test_single_screen_enabled_kill_switch_on_and_off(monkeypatch: pytest.
         button_map={"B": {"action": "main"}},
         lang="en",
     )
+    from bot.ui import drain_background_deletes
+    await drain_background_deletes(ctx_on)
     assert (uid, m4.message_id) in bot.deleted_messages
     sess_on = await db.get_user_session(uid)
     assert sess_on is not None and sess_on["screen_message_id"] == m5.message_id
@@ -3013,7 +3015,7 @@ def test_psycopg_pool_kwargs_disable_prepared_statements_and_enable_checkout_che
     assert pool_kwargs["min_size"] == 1
     assert pool_kwargs["max_size"] == 5
     assert pool_kwargs["kwargs"]["prepare_threshold"] is None
-    assert pool_kwargs["check"] is AsyncConnectionPool.check_connection
+    assert pool_kwargs["check"] is Database.check_connection_if_stale
     assert pool_kwargs["open"] is False
 
 
@@ -3048,7 +3050,7 @@ async def test_unreachable_db_open_raises_secret_free_error_and_health_reports_d
     assert url not in err_msg
     payload = hs.build_payload()
     assert payload["status"] == "degraded"
-    assert payload["database"] == "error"
+    assert payload["database"].startswith("degraded_")
 
 
 class _SpyCursor:
@@ -3181,10 +3183,10 @@ async def test_multi_statement_methods_use_single_checkout_and_single_transactio
     assert await db.clear_error_logs(_6_OWNER_ID) == 1
     assert pool5.checkouts == 1
 
-    # 6. verify_connection_and_schema: SELECT 1 + all required tables in 1 checkout, 1 tx
+    # 6. verify_connection_and_schema: SELECT 1 + all required tables (UNNEST) in 1 checkout, 1 tx
     pool6 = _SpyPool(
         [_SpyCursor(), _SpyCursor({"ok": 1})]
-        + [_SpyCursor({"reg": t}) for t in REQUIRED_TABLES]
+        + [_SpyCursor(rows=[{"t": t, "reg": t} for t in REQUIRED_TABLES])]
     )
     db._pool = pool6  # type: ignore[assignment]
     await db.verify_connection_and_schema()
@@ -3621,8 +3623,8 @@ async def test_home_calculator_rejects_stale_ended_event_during_volume_input() -
 
 def test_schema_sql_includes_v150_performance_indexes_and_version() -> None:
     """Verify v1.5.0 version bump and the 3 new idempotent indexes in db/schema.sql."""
-    assert BOT_VERSION == "2.1.5"
-    assert HealthState().build_payload()["version"] == "2.1.5"
+    assert BOT_VERSION == "2.1.6"
+    assert HealthState().build_payload()["version"] == "2.1.6"
 
     sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
     for idx_name in (

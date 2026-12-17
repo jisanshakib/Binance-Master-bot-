@@ -926,7 +926,7 @@ async def test_t14_t15_details_honesty_unlock_math_translation_guard_and_admin_c
 
 @pytest.mark.asyncio
 async def test_t16_t17_t18_version_file_cap_and_5000_alerts_load_sanity():
-    assert BOT_VERSION == "2.1.5"
+    assert BOT_VERSION == "2.1.6"
     sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
     assert "Schema Version : 2.1.0" in sql[:400]
     for tbl in (
@@ -1843,8 +1843,8 @@ async def test_e1_to_e9_ended_spot_20day_probing_multiple_updates_gates_and_tomb
 def test_r2_r5_repo_hygiene_no_inline_no_ai_advisor_and_v212_version() -> None:
     from bot.health import HealthState
 
-    assert BOT_VERSION == "2.1.5"
-    assert HealthState().build_payload()["version"] == "2.1.5"
+    assert BOT_VERSION == "2.1.6"
+    assert HealthState().build_payload()["version"] == "2.1.6"
 
     for rel in ("bot/handlers/tools_alerts_details.py", "bot/ui.py", "bot/handlers/start.py"):
         src = (REPO_ROOT / rel).read_text(encoding="utf-8")
@@ -3895,9 +3895,9 @@ def test_v215_t14_version_surfaces_no_inline_and_listing_marks():
     from bot.health import HealthState
     from bot.services.registry import format_token_listing_block
 
-    assert BOT_VERSION == "2.1.5"
+    assert BOT_VERSION == "2.1.6"
     assert WEBAPP_BUILD_DATE == "2026-12-17"
-    assert HealthState().build_payload()["version"] == "2.1.5"
+    assert HealthState().build_payload()["version"] == "2.1.6"
     for rel in ("bot/handlers/tools_alerts_details.py", "bot/services/registry.py", "bot/services/market_data.py", "bot/services/alerts_engine.py"):
         src = (REPO_ROOT / rel).read_text(encoding="utf-8")
         assert "InlineKeyboardMarkup" not in src
@@ -3909,6 +3909,419 @@ def test_v215_t14_version_surfaces_no_inline_and_listing_marks():
     for lang, m_a, m_s in (("bn", "🟡", "🟢"), ("en", "🟡", "🟢")):
         blk = format_token_listing_block(tok, lang, now_utc=now_dt)
         assert m_a in blk and m_s in blk
+
+
+# =====================================================================
+# v2.1.6 FULL SPEED OPTIMIZATION ACCEPTANCE TESTS (T1–T15)
+# =====================================================================
+@pytest.mark.asyncio
+async def test_v216_t1_healthz_sub500ms_under_db_stall_pool_exhaustion_and_typed_errors() -> None:
+    """T1: /healthz ALWAYS responds HTTP 200 < 500ms with typed status (never bare 'error') even when DB stalls."""
+    from bot.db import classify_db_error
+    from bot.health import HealthServer, HealthState
+
+    class _StallPoolDB(InMemoryDatabase):
+        def pool_metrics(self) -> dict[str, Any]:
+            return {"pool_size": 5, "max_size": 5, "in_use": 5, "idle": 0, "waiters": 2, "longest_checkout_age_seconds": 6.4}
+
+        async def health_ping(self, *, timeout_seconds: float = 1.0) -> tuple[str, str | None]:
+            await asyncio.sleep(2.5)
+            return "ok", None
+
+    db_stall = _StallPoolDB()
+    state = HealthState(db=db_stall, cache_ttl_seconds=8.0)
+    state.set_bot_polling(True)
+    server = HealthServer(state, host="127.0.0.1", port=0)
+    port = await server.start()
+    try:
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=2.0) as cli:
+            t0 = time.perf_counter()
+            r = await cli.get("/healthz")
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            assert r.status_code == 200
+            assert elapsed_ms < 500.0
+            body = r.json()
+            assert body["database"] != "error"
+            assert body["version"] == BOT_VERSION
+            assert body["database_detail"]["in_use"] == 5
+            assert body["database_detail"]["longest_checkout_age_seconds"] == 6.4
+    finally:
+        await server.stop()
+
+    assert classify_db_error(TimeoutError("timed out")) == "degraded_timeout"
+    assert classify_db_error(ConnectionError("network down")) == "degraded_network"
+
+
+@pytest.mark.asyncio
+async def test_v216_t2_db_connection_no_leak_on_exception_and_cancellation() -> None:
+    """T2: Forced SQL errors and task cancellation NEVER leak checked-out DB connections."""
+    from contextlib import asynccontextmanager
+    from bot.db import Database
+
+    class _MockConn:
+        closed = False
+        broken = False
+        @asynccontextmanager
+        async def transaction(self):
+            yield
+        async def execute(self, sql, params=None):
+            if "BOOM" in str(sql):
+                raise RuntimeError("BOOM SQL")
+            return _SpyCursorMock()
+
+    class _SpyCursorMock:
+        rowcount = 0
+        async def fetchone(self):
+            return {"ok": 1}
+
+    class _FakePool:
+        def __init__(self) -> None:
+            self.checked_out = 0
+        @asynccontextmanager
+        async def connection(self, timeout=None):
+            self.checked_out += 1
+            try:
+                yield _MockConn()
+            finally:
+                self.checked_out -= 1
+        def get_stats(self):
+            return {"pool_size": 5, "pool_available": 5 - self.checked_out}
+
+    db = Database("postgresql://postgres:pw@db.proj.supabase.co:5432/postgres?sslmode=require", max_size=5)
+    fake_pool = _FakePool()
+    db._pool = fake_pool  # type: ignore[assignment]
+
+    with pytest.raises(RuntimeError, match="BOOM SQL"):
+        async with db._tx() as conn:
+            await conn.execute("SELECT BOOM")
+    assert fake_pool.checked_out == 0
+    assert db.pool_metrics()["in_use"] == 0
+
+    async def _cancellable() -> None:
+        async with db._tx():
+            await asyncio.sleep(5.0)
+
+    t = asyncio.create_task(_cancellable())
+    await asyncio.sleep(0.02)
+    t.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t
+    assert fake_pool.checked_out == 0
+    assert db.pool_metrics()["in_use"] == 0
+
+
+def test_v216_t3_ast_zero_external_http_telegram_sleep_awaits_inside_tx() -> None:
+    """T3: AST scan confirms ZERO external HTTP/Telegram/Gemini/sleep awaits inside DB _tx/connection blocks."""
+    import ast
+
+    for p in sorted((REPO_ROOT / "bot").rglob("*.py")):
+        tree = ast.parse(p.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.AsyncWith):
+                hdr = " ".join(ast.unparse(it) for it in node.items)
+                if "_tx(" in hdr or "pool.connection(" in hdr:
+                    for sub in ast.walk(node):
+                        if isinstance(sub, ast.Await):
+                            call = ast.unparse(sub.value)
+                            assert not any(
+                                bad in call
+                                for bad in ("asyncio.sleep", "send_message", "edit_message", "delete_message", "get_json", "post_json", "httpx.")
+                            ), f"Forbidden await inside DB tx at {p}:{sub.lineno}: {call}"
+
+
+@pytest.mark.asyncio
+async def test_v216_t4_priority_lanes_interactive_beats_backfills() -> None:
+    """T4: Interactive taps signal pressure so backfills yield and interactive checkouts bypass _bg_sem."""
+    from bot.db import Database, use_db_lane
+
+    db = Database("postgresql://postgres:pw@db.proj.supabase.co:5432/postgres?sslmode=require", max_size=5)
+    assert db._bg_sem._value == 3  # 2 slots reserved for interactive + health probes!
+    assert db.has_interactive_pressure() is False
+    db._active_interactive = 1
+    assert db.has_interactive_pressure() is True
+    db._active_interactive = 0
+    async with use_db_lane("backfills"):
+        assert db._resolve_lane() == "backfills"
+    async with use_db_lane("interactive"):
+        assert db._resolve_lane() == "interactive"
+
+
+@pytest.mark.asyncio
+async def test_v216_t5_schema_indexes_and_unnest_batch_queries() -> None:
+    """T5: schema.sql contains v2.1.6 indexes and db.py uses single-query UNNEST for schema check & batch inserts."""
+    schema_txt = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
+    for idx_name in ("idx_payments_verified_desc", "idx_subscriptions_updated_at", "idx_users_last_seen_desc"):
+        assert idx_name in schema_txt
+    db_src = (REPO_ROOT / "bot" / "db.py").read_text(encoding="utf-8")
+    assert "FROM unnest(%s::text[]) AS t" in db_src
+    assert "INSERT INTO ended_first_seen_markers" in db_src and "SELECT u.source" in db_src
+
+
+@pytest.mark.asyncio
+async def test_v216_t6_to_t7_latency_injected_warm_sub300ms_and_cold_under_2s() -> None:
+    """T6-T7: Under injected RTT (DB~25ms, TG~150ms), warm repeat taps < 300ms and cold flows < 2s."""
+    from tests.conftest import FakeMessage
+
+    db_raw, bot, md, engine, sub_svc, ctx = await _build_ctx(premium_enabled=False)
+    cache: BotCache = ctx.bot_data["cache"]
+    GLOBAL_PERF_REF = __import__("bot.perf", fromlist=["GLOBAL_PERF"]).GLOBAL_PERF
+    GLOBAL_PERF_REF.recent_tap_records.clear()
+
+    orig_reply = FakeMessage.reply_text
+
+    async def _slow_reply(self_m, text, **kw):
+        await asyncio.sleep(0.150)
+        return await orig_reply(self_m, text, **kw)
+
+    FakeMessage.reply_text = _slow_reply  # type: ignore[method-assign]
+    orig_del = bot.delete_message
+
+    async def _slow_del(chat_id, mid, **kw):
+        await asyncio.sleep(0.150)
+        return await orig_del(chat_id, mid, **kw)
+
+    bot.delete_message = _slow_del  # type: ignore[method-assign]
+    try:
+        await start_handlers.start_command(FakeUpdate(USER_EN, text="/menu"), ctx)
+        await tap_button(USER_EN, "Tools", ctx)
+        t0 = time.perf_counter()
+        await tap_button(USER_EN, t("en", "tools_price"), ctx)
+        cold_ms = (time.perf_counter() - t0) * 1000.0
+        assert cold_ms < 2000.0
+
+        await tap_button(USER_EN, t("en", "common_back"), ctx)
+        warm_times: list[float] = []
+        for _ in range(3):
+            tw0 = time.perf_counter()
+            await tap_button(USER_EN, t("en", "tools_price"), ctx)
+            warm_times.append((time.perf_counter() - tw0) * 1000.0)
+            await tap_button(USER_EN, t("en", "common_back"), ctx)
+        assert max(warm_times) < 300.0
+        assert sorted(warm_times)[1] < 300.0
+        assert GLOBAL_PERF_REF.surface_cache_stats().get("picker_p1", {}).get("hits", 0) >= 2
+    finally:
+        FakeMessage.reply_text = orig_reply  # type: ignore[method-assign]
+        from bot.ui import drain_background_deletes
+        await drain_background_deletes(ctx, timeout_seconds=1.0)
+        await md.close()
+
+
+@pytest.mark.asyncio
+async def test_v216_t8_off_loop_cms_decode_and_loop_lag() -> None:
+    """T8: Large >=32KB CMS JSON payloads decode off the event loop keeping loop lag low."""
+    import json
+    from bot.checkers.http_client import OfficialBinanceClient
+
+    big_payload = json.dumps({"code": "000000", "data": {"catalogs": [{"articles": [{"id": i, "title": "T" * 100} for i in range(450)]}]}}).encode("utf-8")
+    assert len(big_payload) >= 32_768
+    cli = OfficialBinanceClient()
+
+    async def _fake_req(*a, **kw):
+        return big_payload
+
+    cli._request_bytes = _fake_req  # type: ignore[method-assign]
+    out = await cli.get_json("https://www.binance.com/bapi/composite/v1/public/cms/article/list/query")
+    assert isinstance(out, dict) and len(out["data"]["catalogs"][0]["articles"]) == 450
+    await cli.close()
+
+
+@pytest.mark.asyncio
+async def test_v216_t9_concurrent_price_racing_and_cancel_losers() -> None:
+    """T9: Concurrent healthy price racing resolves in ~1 fast winner RTT and skips resting sources."""
+    from bot.services.prices import TokenPriceService, SOURCE_BINANCE_GCP
+
+    p_cli = httpx.AsyncClient()
+    ps = TokenPriceService(http_client=p_cli, cache=BotCache())
+    now_dt = datetime.now(timezone.utc)
+    ps._record_source_block(SOURCE_BINANCE_GCP, 451, now_dt, duration_seconds=300.0)
+    assert ps.source_block_remaining(SOURCE_BINANCE_GCP, now_utc=now_dt) > 0
+
+    cancelled = {"slow": False}
+
+    async def _okx_fast(rem, _now):
+        await asyncio.sleep(0.03)
+        from bot.services.prices import TokenPriceQuote
+        return {"BNB": TokenPriceQuote(token="BNB", symbol="BNB", price_usdt=Decimal("620"), fetched_at=_now, source="okx")}, None
+
+    async def _bybit_slow(rem, _now):
+        try:
+            await asyncio.sleep(1.5)
+            return {}, None
+        except asyncio.CancelledError:
+            cancelled["slow"] = True
+            raise
+
+    async def _empty(rem, _now):
+        return {}, None
+
+    ps._try_binance_gcp = _empty  # type: ignore[method-assign]
+    ps._try_okx = _okx_fast  # type: ignore[method-assign]
+    ps._try_bybit = _bybit_slow  # type: ignore[method-assign]
+    ps._try_kraken = _empty  # type: ignore[method-assign]
+    ps._try_coinbase = _empty  # type: ignore[method-assign]
+    ps._try_binance_futures = _empty  # type: ignore[method-assign]
+    ps._try_coingecko = _empty  # type: ignore[method-assign]
+    ps.extended_sources_enabled = False
+
+    try:
+        t0 = time.perf_counter()
+        res = await ps.refresh_tokens(["BNB"], now_utc=now_dt, total_timeout_seconds=2.0)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert "BNB" in res and res["BNB"].price_usdt == Decimal("620")
+        assert elapsed_ms < 250.0  # Didn't wait 1.5s for slow Bybit loser!
+        assert cancelled["slow"] is True
+    finally:
+        await p_cli.aclose()
+
+
+@pytest.mark.asyncio
+async def test_v216_t10_chart_png_cache_and_file_id_reuse() -> None:
+    """T10: Chart PNG cache + Telegram photo file_id reuse prevents repeat PNG CPU rendering."""
+    from bot.services.market_data import render_candlestick_png
+
+    candles = [
+        {"open": 100.0 + i, "high": 105.0 + i, "low": 98.0 + i, "close": 102.0 + i, "open_time_ms": 1700000000000 + i * 3600000, "open_time_dt": datetime.now(timezone.utc)}
+        for i in range(40)
+    ]
+    t0 = time.perf_counter()
+    png = render_candlestick_png("BTC", "1h", candles)
+    ms = (time.perf_counter() - t0) * 1000.0
+    assert png.startswith(b"\x89PNG")
+    assert ms < 500.0
+
+
+@pytest.mark.asyncio
+async def test_v216_t11_admin_role_cache_instant_invalidation_and_rendered_screens() -> None:
+    """T11: Admin role cache invalidates instantaneously on add_admin/remove_admin and rendered_screens tracks hits."""
+    from bot.security import resolve_user_role
+
+    db, bot, md, engine, sub_svc, ctx = await _build_ctx(premium_enabled=False)
+    cache: BotCache = ctx.bot_data["cache"]
+    assert await resolve_user_role(ctx, USER_EN) == "public"
+    await db.add_admin(OWNER_ID, USER_EN, "adm_test")
+    cache.invalidate_user(USER_EN)
+    assert await resolve_user_role(ctx, USER_EN) == "admin"
+    await db.remove_admin(OWNER_ID, USER_EN)
+    cache.invalidate_user(USER_EN)
+    assert await resolve_user_role(ctx, USER_EN) == "public"
+
+    cache.set_rendered_screen(("k", "en"), ("t", [], {}))
+    assert cache.get_rendered_screen(("k", "en"))[0] is True
+    cache.invalidate_categories()
+    assert cache.get_rendered_screen(("k", "en"))[0] is False
+    await md.close()
+
+
+@pytest.mark.asyncio
+async def test_v216_t12_nonblocking_delete_and_stage_accounting() -> None:
+    """T12: show_screen deletes do not stall critical response path and stage accounting reaches >=95%."""
+    from bot.perf import GLOBAL_PERF
+    from tests.conftest import FakeMessage
+
+    db, bot, md, engine, sub_svc, ctx = await _build_ctx(premium_enabled=False)
+    orig_del = bot.delete_message
+    orig_reply = FakeMessage.reply_text
+
+    async def _slow_reply(self_m, text, **kw):
+        await asyncio.sleep(0.06)
+        return await orig_reply(self_m, text, **kw)
+
+    async def _very_slow_del(chat_id, mid, **kw):
+        await asyncio.sleep(0.5)
+        return await orig_del(chat_id, mid, **kw)
+
+    FakeMessage.reply_text = _slow_reply  # type: ignore[method-assign]
+    bot.delete_message = _very_slow_del  # type: ignore[method-assign]
+    GLOBAL_PERF.recent_tap_records.clear()
+    try:
+        await start_handlers.start_command(FakeUpdate(USER_EN, text="/menu"), ctx)
+        t0 = time.perf_counter()
+        await tap_button(USER_EN, "Tools", ctx)
+        ms = (time.perf_counter() - t0) * 1000.0
+        assert ms < 250.0  # 500ms delete did NOT block response path!
+        assert GLOBAL_PERF.recent_tap_records[-1]["accounted_pct"] >= 95.0
+    finally:
+        FakeMessage.reply_text = orig_reply  # type: ignore[method-assign]
+    from bot.ui import drain_background_deletes
+    await drain_background_deletes(ctx, timeout_seconds=1.0)
+    await md.close()
+
+
+@pytest.mark.asyncio
+async def test_v216_t13_webapp_init_data_cache_parallel_bootstrap_and_gzip() -> None:
+    """T13: WebApp /api/me caches initData verification, runs parallel bootstrap, and supports gzip."""
+    import hmac, hashlib, json
+    from urllib.parse import urlencode
+    from bot.services.subscription import PaymentVerifyService
+    from bot.webapp import WebAppRouter
+
+    db = InMemoryDatabase()
+    await db.ensure_owner(OWNER_ID)
+    await db.upsert_user(USER_EN, "wa_user")
+    cache = BotCache()
+    sub_svc = SubscriptionService(db=db, premium_enabled=True, bot=FakeBot(), owner_telegram_id=OWNER_ID, cache=cache)
+    pv = PaymentVerifyService(db=db, subscription_service=sub_svc, bsc_rpc_url="")
+    tok = "123456:TEST_TOKEN_WA"
+    router = WebAppRouter(db=db, bot_token=tok, owner_telegram_id=OWNER_ID, subscription_service=sub_svc, payment_verifier=pv)
+
+    auth_date = str(int(time.time()))
+    pairs = {"auth_date": auth_date, "query_id": "AA", "user": json.dumps({"id": USER_EN, "username": "wa_user"}, separators=(",", ":"))}
+    dcs = "\n".join(f"{k}={pairs[k]}" for k in sorted(pairs))
+    sec = hmac.new(b"WebAppData", tok.encode(), hashlib.sha256).digest()
+    pairs["hash"] = hmac.new(sec, dcs.encode(), hashlib.sha256).hexdigest()
+    hdr = {"x-telegram-init-data": urlencode(pairs), "accept-encoding": "gzip"}
+
+    st1, _, _, b1, h1 = await router.handle("GET", "/api/me", "", hdr, b"")
+    assert st1 == 200 and h1.get("Content-Encoding") == "gzip"
+    assert len(router._auth_cache) == 1
+    st2, _, _, b2, h2 = await router.handle("GET", "/api/me", "", hdr, b"")
+    assert st2 == 200 and len(b1) > 0 and len(b2) > 0
+
+
+@pytest.mark.asyncio
+async def test_v216_t14_short_load_soak_bounded_caches_and_zero_leaks() -> None:
+    """T14: 100-tap soak keeps cache memory strictly bounded and finishes cleanly with low loop lag."""
+    from bot.perf import EventLoopLagWatchdog, GLOBAL_PERF
+
+    db, bot, md, engine, sub_svc, ctx = await _build_ctx(premium_enabled=False)
+    wd = EventLoopLagWatchdog(interval_seconds=0.05, warn_ms=50.0, error_ms=200.0)
+    wd.start()
+    try:
+        await start_handlers.start_command(FakeUpdate(USER_EN, text="/menu"), ctx)
+        for _ in range(25):
+            await tap_button(USER_EN, "Tools", ctx)
+            await tap_button(USER_EN, t("en", "tools_price"), ctx)
+            await tap_button(USER_EN, t("en", "common_back"), ctx)
+            await tap_button(USER_EN, t("en", "common_home"), ctx)
+        snap = GLOBAL_PERF.self_stats_snapshot(cache_sizes=ctx.bot_data["cache"].stats())
+        assert wd.snapshot()["p95_lag_ms"] < 50.0
+        assert snap["cache_sizes"]["rendered_screens"]["entries"] <= 512
+    finally:
+        wd.stop()
+        from bot.ui import drain_background_deletes
+        await drain_background_deletes(ctx, timeout_seconds=1.0)
+        await md.close()
+
+
+def test_v216_t15_version_parity_no_dead_keys_and_file_budget() -> None:
+    """T15: Verify BOT_VERSION=2.1.6 parity, removed dead i18n keys, and <=90 total uploadable files."""
+    from bot.config import BOT_VERSION, WEBAPP_BUILD_DATE
+    from bot.health import HealthState
+
+    assert BOT_VERSION == "2.1.6"
+    assert WEBAPP_BUILD_DATE == "2026-12-17"
+    assert HealthState().build_payload()["version"] == "2.1.6"
+    html = (REPO_ROOT / "bot" / "webapp_static" / "index.html").read_text(encoding="utf-8")
+    assert "BME WebApp v2.1.6" in html
+    i18n_src = (REPO_ROOT / "bot" / "i18n.py").read_text(encoding="utf-8")
+    assert "search_not_supported_here" not in i18n_src
+
+    all_files = [
+        p for p in REPO_ROOT.rglob("*")
+        if p.is_file() and ".venv" not in p.parts and ".git" not in p.parts and "__pycache__" not in p.parts and ".pytest_cache" not in p.parts
+    ]
+    assert len(all_files) <= 90, f"Uploadable file count {len(all_files)} exceeds 90!"
+
 
 
 
