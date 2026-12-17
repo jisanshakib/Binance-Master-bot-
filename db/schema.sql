@@ -423,7 +423,7 @@ ALTER TABLE public.error_logs
         component IN (
             'announcements', 'alpha', 'web3', 'booster', 'leaderboard', 'onchain',
             'notify', 'telegram', 'db', 'admin', 'wizard', 'cache',
-            'health', 'gemini', 'main'
+            'health', 'gemini', 'advisor', 'main'
         )
     );
 
@@ -1237,12 +1237,17 @@ CREATE TABLE IF NOT EXISTS public.advisor_session_messages (
     id              BIGSERIAL PRIMARY KEY,
     user_id         BIGINT NOT NULL,
     session_id      TEXT NOT NULL,
-    role            TEXT NOT NULL CHECK (role IN ('user', 'advisor')),
+    role            TEXT NOT NULL CHECK (role IN ('user', 'advisor', 'assistant')),
     text            TEXT NOT NULL,
     answer_payload  JSONB,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     session_expires_at TIMESTAMPTZ NOT NULL
 );
+
+ALTER TABLE public.advisor_session_messages
+    DROP CONSTRAINT IF EXISTS advisor_session_messages_role_check;
+ALTER TABLE public.advisor_session_messages
+    ADD CONSTRAINT advisor_session_messages_role_check CHECK (role IN ('user', 'advisor', 'assistant'));
 
 CREATE INDEX IF NOT EXISTS idx_advisor_session_msgs_user_session
     ON public.advisor_session_messages (user_id, session_id, id);
@@ -1252,8 +1257,8 @@ CREATE INDEX IF NOT EXISTS idx_advisor_session_msgs_expires
 CREATE TABLE IF NOT EXISTS public.advisor_pending_actions (
     token       TEXT PRIMARY KEY,
     user_id     BIGINT NOT NULL,
-    surface     TEXT NOT NULL CHECK (surface IN ('bot', 'web')),
-    pending_kind TEXT NOT NULL CHECK (pending_kind IN ('clarification', 'confirmation')),
+    surface     TEXT NOT NULL CHECK (surface IN ('bot', 'web', 'webapp')),
+    pending_kind TEXT NOT NULL CHECK (pending_kind IN ('clarification', 'confirmation', 'clarify', 'confirm')),
     intent      TEXT NOT NULL,
     parameters  JSONB NOT NULL DEFAULT '{}'::jsonb,
     options_json JSONB NOT NULL DEFAULT '[]'::jsonb,
@@ -1261,6 +1266,16 @@ CREATE TABLE IF NOT EXISTS public.advisor_pending_actions (
     expires_at  TIMESTAMPTZ NOT NULL,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+ALTER TABLE public.advisor_pending_actions
+    DROP CONSTRAINT IF EXISTS advisor_pending_actions_surface_check;
+ALTER TABLE public.advisor_pending_actions
+    ADD CONSTRAINT advisor_pending_actions_surface_check CHECK (surface IN ('bot', 'web', 'webapp'));
+
+ALTER TABLE public.advisor_pending_actions
+    DROP CONSTRAINT IF EXISTS advisor_pending_actions_pending_kind_check;
+ALTER TABLE public.advisor_pending_actions
+    ADD CONSTRAINT advisor_pending_actions_pending_kind_check CHECK (pending_kind IN ('clarification', 'confirmation', 'clarify', 'confirm'));
 
 CREATE INDEX IF NOT EXISTS idx_advisor_pending_user_expires
     ON public.advisor_pending_actions (user_id, expires_at);
@@ -1301,9 +1316,14 @@ CREATE TABLE IF NOT EXISTS public.advisor_action_log (
     parameters    JSONB NOT NULL DEFAULT '{}'::jsonb,
     before_value  TEXT,
     after_value   TEXT,
-    surface       TEXT NOT NULL CHECK (surface IN ('bot', 'web', 'panel')),
+    surface       TEXT NOT NULL CHECK (surface IN ('bot', 'web', 'webapp', 'panel')),
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+ALTER TABLE public.advisor_action_log
+    DROP CONSTRAINT IF EXISTS advisor_action_log_surface_check;
+ALTER TABLE public.advisor_action_log
+    ADD CONSTRAINT advisor_action_log_surface_check CHECK (surface IN ('bot', 'web', 'webapp', 'panel'));
 
 CREATE INDEX IF NOT EXISTS idx_advisor_action_log_created
     ON public.advisor_action_log (created_at DESC);

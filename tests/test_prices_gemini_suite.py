@@ -755,8 +755,8 @@ async def test_error_logs_component_constraint_audit_migration_and_fallback_mapp
         "'leaderboard'::text, 'onchain'::text, 'notify'::text, 'telegram'::text, 'db'::text, "
         "'admin'::text, 'wizard'::text, 'cache'::text, 'health'::text, 'main'::text])))"
     )
-    assert check_error_log_constraint_components(old_def, VALID_COMPONENTS) == ["gemini"]
-    new_def = old_def.replace("'main'::text", "'gemini'::text, 'main'::text")
+    assert check_error_log_constraint_components(old_def, VALID_COMPONENTS) == ["booster", "gemini", "advisor"]
+    new_def = old_def.replace("'main'::text", "'booster'::text, 'gemini'::text, 'advisor'::text, 'main'::text")
     assert check_error_log_constraint_components(new_def, VALID_COMPONENTS) == []
 
     # Fallback path 1: unknown component maps to 'main' with [component=...] preserved

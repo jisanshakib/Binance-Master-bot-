@@ -251,7 +251,7 @@ async def _setup_base():
 
 
 def test_t01_t05_config_version_and_feature_registry(monkeypatch) -> None:
-    assert BOT_VERSION == "2.2.0"
+    assert BOT_VERSION == "2.2.1"
     assert WEBAPP_BUILD_DATE == "2026-12-17"
     assert "bme_advisor" in CONTROLLED_FEATURE_MAP
     assert "bme_advisor" in DEFAULT_FREE_FEATURE_KEYS
@@ -523,7 +523,7 @@ async def test_t71_t77_webapp_admin_api_health_static_js_and_budget() -> None:
     hs.set_gemini(gemini)
     hs.set_advisor(eng)
     payload = hs.build_payload()
-    assert payload["version"] == "2.2.0"
+    assert payload["version"] == "2.2.1"
     assert payload["gemini"]["keys_configured"] == 2
     assert payload["advisor_gemini_keys_configured"] == 2
 
@@ -542,7 +542,7 @@ async def test_t71_t77_webapp_admin_api_health_static_js_and_budget() -> None:
 
     # Static WebApp HTML checks: locked UI elements, zero voice mic icon, VisualViewport & close beacon
     html = (REPO_ROOT / "bot" / "webapp_static" / "index.html").read_text(encoding="utf-8")
-    assert "BME WebApp v2.2.0" in html
+    assert "BME WebApp v2.2.1" in html
     assert "BME Advisor · Online" in html
     assert "visualViewport" in html
     assert "closeAdvisorSessionBeacon" in html
@@ -554,3 +554,273 @@ async def test_t71_t77_webapp_admin_api_health_static_js_and_budget() -> None:
         if p.is_file() and ".venv" not in p.parts and ".git" not in p.parts and "__pycache__" not in p.parts and ".pytest_cache" not in p.parts
     ]
     assert len(all_files) <= 90, f"Too many uploadable files: {len(all_files)}"
+
+
+# ===========================================================================
+# Section 9 (v2.2.1): Individual Acceptance Tests 34-47 (Item F + Startup/WebApp)
+# ===========================================================================
+
+import re as _v221_re
+import subprocess as _v221_sub
+import sys as _v221_sys
+import tempfile as _v221_tmp
+
+
+@pytest.mark.asyncio
+async def test_v221_34_advisor_db_normalizes_legacy_check_violations() -> None:
+    from bot.db import Database
+
+    class CheckViolation(Exception):
+        pass
+
+    executed_roles: list[str] = []
+
+    class _MockConn:
+        async def execute(self, sql: str, params: tuple[Any, ...]) -> None:
+            if "INSERT INTO advisor_session_messages" in sql:
+                role_val = params[2]
+                executed_roles.append(role_val)
+                if role_val == "assistant":
+                    raise CheckViolation('violates check constraint "advisor_session_messages_role_check"')
+
+    class _Ctx:
+        async def __aenter__(self) -> _MockConn:
+            return _MockConn()
+
+        async def __aexit__(self, *_a: Any) -> bool:
+            return False
+
+    db = Database("postgres://postgres:pw@db.test.supabase.co:5432/postgres?sslmode=require")
+    db._tx = lambda **_kw: _Ctx()  # type: ignore[method-assign]
+    await db.append_advisor_session_message(1001, "sess-1", "assistant", "hello")
+    assert "advisor" in executed_roles
+
+
+def test_v221_35_advisor_schema_sql_contains_v221_constraints() -> None:
+    sql_txt = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
+    for name in (
+        "error_logs_component_check",
+        "advisor_session_messages_role_check",
+        "advisor_pending_actions_surface_check",
+        "advisor_pending_actions_pending_kind_check",
+        "advisor_action_log_surface_check",
+    ):
+        assert name in sql_txt, f"Missing constraint {name} in db/schema.sql"
+
+
+@pytest.mark.asyncio
+async def test_v221_36_db_verify_schema_includes_advisor_tables() -> None:
+    from bot.db import ADVISOR_TABLES
+    from bot.health import HealthState
+
+    assert {"advisor_settings", "advisor_session_messages", "advisor_pending_actions", "advisor_action_log"} <= set(ADVISOR_TABLES)
+    db = InMemoryDatabase()
+    db.missing_tables = ["advisor_session_messages"]
+    db.missing_columns = ["advisor_settings.enable_advisor"]
+    hs = HealthState(db=db, version=BOT_VERSION)
+    payload = hs.build_payload()
+    assert payload["database_detail"]["missing_tables"] == ["advisor_session_messages"]
+    assert payload["database_detail"]["missing_columns"] == ["advisor_settings.enable_advisor"]
+
+
+def test_v221_37_advisor_extract_volume_ignores_list_prefix_2_in_q2() -> None:
+    from bot.services.advisor_engine import _extract_volume_usd
+
+    assert _extract_volume_usd("2. 1,000 volume-এ কত reward পাবো?") == Decimal("1000")
+    assert _extract_volume_usd("2) How much reward for 1,000 volume?") == Decimal("1000")
+    assert _extract_volume_usd("1. 5,000 volume Spot-এ") == Decimal("5000")
+
+
+@pytest.mark.asyncio
+async def test_v221_38_advisor_recommended_q1_q2_q3_skip_gemini_and_reply_fast() -> None:
+    db, _, sub, md, _, eng, _, _ = await _setup_base()
+    await db.set_user_language(PREM_USER, "bn")
+    prompts = [
+        "এখন কোন Spot Tournament চলছে?",
+        "2. 1,000 volume-এ কত reward পাবো?",
+        "আমার alert গুলো দেখাও",
+    ]
+    import time as _t
+    t_start = _t.monotonic()
+    for p in prompts:
+        res = await eng.process_message(user_id=PREM_USER, text=p, surface="webapp", is_recommended=True)
+        assert res.ok and res.body_text.strip()
+        if "1,000" in p:
+            assert "1,000" in f"{res.title} {res.body_text}"
+            assert "$2 " not in res.body_text and "$2)" not in res.body_text
+    assert (_t.monotonic() - t_start) < 0.8
+
+
+@pytest.mark.asyncio
+async def test_v221_39_advisor_gemini_slow_or_timeout_falls_back_gracefully() -> None:
+    import asyncio as _a
+
+    db, _, sub, md, _, _, _, _ = await _setup_base()
+
+    class _SlowGemini:
+        keys = ["k"]
+        last_key_index = 0
+
+        async def advisor_reply(self, *_a_args: Any, **_kw: Any) -> dict[str, Any]:
+            await _a.sleep(5.0)
+            return {"ok": True, "text": "never"}
+
+    eng = AdvisorEngine(db=db, gemini=_SlowGemini(), market_data=md, subscription_service=sub, owner_telegram_id=OWNER_ID)
+    await db.set_user_language(PREM_USER, "en")
+    res = await eng.process_message(user_id=PREM_USER, text="compare current tournaments please", surface="bot")
+    assert res.ok and res.body_text.strip()
+
+
+@pytest.mark.asyncio
+async def test_v221_40_advisor_analytics_survives_string_jsonb_and_slow_price() -> None:
+    import asyncio as _a
+    from bot.services.advisor_analytics import build_advisor_snapshot
+
+    now_ref = datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc)
+
+    class _StringJsonbDb(InMemoryDatabase):
+        async def list_published_non_ended_events_with_both_details(self) -> list[dict[str, Any]]:
+            return [
+                {
+                    "id": "ev-str-1",
+                    "event_type": "spot_tournament",
+                    "status": "running",
+                    "start_at": now_ref - timedelta(days=1),
+                    "end_at": now_ref + timedelta(days=5),
+                    "prize_pool_text": "100 BNB",
+                    "prize_pool_amount": Decimal("100"),
+                    "prize_token": "BNB",
+                    "official_url": "https://www.binance.com/en/support/announcement/detail/s1",
+                    "detail_en": {"title": "Spot String Jsonb", "extra_json": json.dumps({"pairs": ["BNB/USDT"], "min_volume": "500 USD"}), "rank_table_json": json.dumps([])},
+                    "detail_bn": {"title": "স্পট স্ট্রিং", "extra_json": "{}", "rank_table_json": "[]"},
+                }
+            ]
+
+    class _SlowPriceMD:
+        async def get_price(self, _sym: str) -> Any:
+            await _a.sleep(3.5)
+            return None
+
+    snap = await build_advisor_snapshot(db=_StringJsonbDb(), market_data=_SlowPriceMD(), now_utc=now_ref)
+    assert len(snap.events) == 1
+    assert snap.events[0].title_en == "Spot String Jsonb"
+
+
+@pytest.mark.asyncio
+async def test_v221_41_webapp_advisor_routes_never_emit_raw_500_internal_error() -> None:
+    db, _, sub, md, _, eng, _, _ = await _setup_base()
+
+    class _CrashEng:
+        async def is_premium_user(self, *_a: Any, **_kw: Any) -> bool:
+            return True
+
+        async def process_message(self, **_kw: Any) -> Any:
+            raise RuntimeError("boom db")
+
+        async def get_history(self, *_a: Any, **_kw: Any) -> list[dict[str, Any]]:
+            raise RuntimeError("boom hist")
+
+    router = WebAppRouter(
+        db=db, bot_token=BOT_TOKEN, owner_telegram_id=OWNER_ID,
+        subscription_service=sub, payment_verifier=None, advisor_engine=_CrashEng(), market_data=md,
+    )
+    hdr = {"x-telegram-init-data": _make_init_data(FREE_USER, "crash_u")}
+    st, _, _, body, _ = await router.handle(
+        "POST", "/api/webapp/advisor/message", "", hdr, json.dumps({"text": "hello"}).encode()
+    )
+    parsed = json.loads(body)
+    assert st == 500
+    assert parsed.get("error") != "internal_error"
+    assert parsed.get("body_text") or parsed.get("text") or parsed.get("message")
+
+
+@pytest.mark.asyncio
+async def test_v221_42_webapp_advisor_logs_error_on_crash_without_secret_leak() -> None:
+    from bot.services.error_log import ErrorLogService
+
+    db, _, sub, md, _, _, _, _ = await _setup_base()
+    err_log = ErrorLogService(db=db, bot=FakeBot(), owner_telegram_id=OWNER_ID, secrets=(BOT_TOKEN,))
+
+    class _CrashEng:
+        error_log = err_log
+
+        async def confirm_pending_action(self, **_kw: Any) -> Any:
+            raise RuntimeError(f"failed with token {BOT_TOKEN}")
+
+    router = WebAppRouter(
+        db=db, bot_token=BOT_TOKEN, owner_telegram_id=OWNER_ID,
+        subscription_service=sub, payment_verifier=None, advisor_engine=_CrashEng(), market_data=md,
+    )
+    hdr = {"x-telegram-init-data": _make_init_data(FREE_USER, "leak_u")}
+    st, _, _, body, _ = await router.handle("POST", "/api/webapp/advisor/confirm", "", hdr, json.dumps({}).encode())
+    assert st == 500
+    assert BOT_TOKEN not in body.decode("utf-8")
+
+
+@pytest.mark.asyncio
+async def test_v221_43_bot_advisor_handler_logs_metrics_and_recovers_on_exception() -> None:
+    from bot.cache import BotCache
+    from bot.handlers.advisor import handle_advisor_text_input
+
+    db, bot, sub, md, _, _, _, _ = await _setup_base()
+    await db.upsert_user(FREE_USER, "bot_rec")
+    await db.set_user_language(FREE_USER, "en")
+
+    class _ExplodeEng(AdvisorEngine):
+        async def process_message(self, **_kw: Any) -> Any:
+            raise RuntimeError("explode")
+
+    expl_eng = _ExplodeEng(db=db, gemini=None, market_data=md, subscription_service=sub, owner_telegram_id=OWNER_ID)
+    ctx = FakeContext(bot, {"db": db, "cache": BotCache(), "advisor_engine": expl_eng, "subscription_service": sub})
+    upd = FakeUpdate(FREE_USER, text="help")
+    await handle_advisor_text_input(upd, ctx, {})
+    assert upd.effective_message.replies
+    assert "Advisor" in upd.effective_message.replies[-1]["text"] or "ব্যর্থ" in upd.effective_message.replies[-1]["text"] or "problem" in upd.effective_message.replies[-1]["text"].lower() or "sorry" in upd.effective_message.replies[-1]["text"].lower()
+
+
+def test_v221_44_webapp_html_composer_focus_gated_inset_and_error_retry() -> None:
+    html = (REPO_ROOT / "bot" / "webapp_static" / "index.html").read_text(encoding="utf-8")
+    assert "AbortController" in html
+    assert "16000" in html
+    assert "retryAdvisorMessage" in html
+    assert "--adv-kb-inset" in html
+    assert 'adv-kb-inset", "0px"' in html or "adv-kb-inset\", \"0px\"" in html
+
+
+def test_v221_45_webapp_html_js_syntax_valid_with_node_c() -> None:
+    html = (REPO_ROOT / "bot" / "webapp_static" / "index.html").read_text(encoding="utf-8")
+    scripts = _v221_re.findall(r"<script[^>]*>(.*?)</script>", html, flags=_v221_re.S | _v221_re.I)
+    assert scripts
+    js_all = "\n;\n".join(s for s in scripts if s.strip())
+    with _v221_tmp.NamedTemporaryFile("w", suffix=".js", encoding="utf-8", delete=False) as tf:
+        tf.write(js_all)
+        tmp_path = Path(tf.name)
+    try:
+        proc = _v221_sub.run(["node", "-c", str(tmp_path)], capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, f"node -c failed: {proc.stderr}"
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+@pytest.mark.asyncio
+async def test_v221_46_startup_error_component_advisor_registered_in_validator() -> None:
+    from bot.services.error_log import ErrorLogService, VALID_COMPONENTS
+
+    assert "advisor" in VALID_COMPONENTS
+    db = InMemoryDatabase()
+    err = ErrorLogService(db=db, bot=FakeBot(), owner_telegram_id=OWNER_ID, secrets=())
+    await err.log(severity="ERROR", component="advisor", error_type="RuntimeError", message="advisor test failure")
+    assert any(e["component"] == "advisor" for e in db.store.error_logs)
+
+
+def test_v221_47_repo_file_budget_and_version_check() -> None:
+    from collections import Counter
+
+    assert BOT_VERSION == "2.2.1"
+    all_files = [
+        p for p in REPO_ROOT.rglob("*")
+        if p.is_file() and ".venv" not in p.parts and ".git" not in p.parts and "__pycache__" not in p.parts and ".pytest_cache" not in p.parts
+    ]
+    assert len(all_files) <= 90
+    folder_counts = Counter(p.parent for p in all_files)
+    assert max(folder_counts.values()) <= 100

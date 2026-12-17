@@ -7,8 +7,8 @@ ALTER TABLE public.error_logs
 ALTER TABLE public.error_logs
     ADD CONSTRAINT error_logs_component_check CHECK (
         component IN (
-            'announcements', 'alpha', 'web3', 'leaderboard', 'onchain',
+            'announcements', 'alpha', 'web3', 'booster', 'leaderboard', 'onchain',
             'notify', 'telegram', 'db', 'admin', 'wizard', 'cache',
-            'health', 'gemini', 'main'
+            'health', 'gemini', 'advisor', 'main'
         )
     );

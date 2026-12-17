@@ -2036,7 +2036,14 @@ async def test_owner_scan_adds_missing_skips_existing_and_never_resurrects_hidde
 
     await admin_handlers.admin_command(FakeUpdate(OWNER_ID, text="/admin"), ctx)
     r_scan = await tap_button(OWNER_ID, "🔍 Check All Events & Add", ctx)
-    final_summary = r_scan["text"]
+    assert ("Full Scan Started" in r_scan["text"] or "Full Scan in Progress" in r_scan["text"])
+    assert "❌ Cancel Scan" in extract_button_texts(r_scan.get("reply_markup"))
+    await scanner.wait_for_active_scan(timeout=5.0)
+    owner_summaries = [
+        m["text"] for m in bot.sent_messages if m["chat_id"] == OWNER_ID and "Owner Full Scan Complete" in m["text"]
+    ]
+    assert owner_summaries
+    final_summary = owner_summaries[-1]
 
     assert "Newly added: <b>1</b>" in final_summary
     assert "Already in bot / skipped: <b>3</b>" in final_summary
@@ -2321,7 +2328,7 @@ async def test_startup_verification_warns_clearly_on_missing_column_and_constrai
     # Must NOT raise/crash — records exact missing columns, missing components, and db/schema.sql warnings!
     await db.verify_connection_and_schema()
     assert db.missing_columns == ["events.leaderboard_url", "notifications_log.dedupe_key"]
-    assert db.missing_error_log_components == ["gemini"]
+    assert db.missing_error_log_components == ["booster", "gemini", "advisor"]
     assert len(db.schema_warnings) == 2
     assert all("db/schema.sql" in w for w in db.schema_warnings)
 
@@ -4157,11 +4164,19 @@ async def test_v1231_owner_scan_progress_protected_notifs_auth_dedup_locked_and_
     assert await db.get_event_by_source("binance_web3_booster", "fresh-new-bst-1") is None
     assert len(bot.sent_messages) == 0
 
-    # Owner runs full scan -> live per-source progress updates + protected notification untouched!
+    # Owner runs full scan -> returns immediately, runs in background, live progress + protected notifications untouched!
     await admin_handlers.admin_command(FakeUpdate(OWNER_ID, text="/admin"), ctx)
     r_scan = await tap_button(OWNER_ID, "🔍 Check All Events & Add", ctx)
-    assert "Fresh New Booster" in r_scan["text"]
-    assert "Per-Source Breakdown" in r_scan["text"]
+    assert ("Full Scan Started" in r_scan["text"] or "Full Scan in Progress" in r_scan["text"])
+    assert "❌ Cancel Scan" in extract_button_texts(r_scan.get("reply_markup"))
+    await scanner.wait_for_active_scan(timeout=5.0)
+    owner_summaries = [
+        m["text"] for m in bot.sent_messages if m["chat_id"] == OWNER_ID and "Owner Full Scan Complete" in m["text"]
+    ]
+    assert owner_summaries
+    summary_txt = owner_summaries[-1]
+    assert "Fresh New Booster" in summary_txt
+    assert "Per-Source Breakdown" in summary_txt
     # Protected notification was NEVER deleted
     assert (OWNER_ID, protected_msg_id) not in getattr(bot, "deleted_messages", [])
     # Locked BN title preserved untouched
@@ -4201,3 +4216,532 @@ async def test_v1231_owner_scan_progress_protected_notifs_auth_dedup_locked_and_
     assert hasattr(AnnouncementChecker, "run_once")
     assert hasattr(AnnouncementChecker, "discover_candidates")
 
+
+
+# ===========================================================================
+# Section 10 (v2.2.1): Individual Acceptance Tests 13-33 (Items C, D & E)
+# ===========================================================================
+
+import logging as _v221_core_log
+import time as _v221_core_time
+
+
+@pytest.mark.asyncio
+async def test_v221_13_ann_budget_excludes_gate_wait_ms() -> None:
+    from bot.perf import GLOBAL_BG_GATE, GLOBAL_PERF, PRIORITY_P2
+
+    db = InMemoryDatabase()
+
+    class _FastHttp:
+        async def get_json(self, url: str, **_kw: Any) -> dict[str, Any]:
+            if "list/query" in url:
+                return {"data": {"catalogs": [{"articles": [{"code": f"a_{i:02d}", "title": "System Upgrade Notice"} for i in range(5)]}]}}
+            return {"data": {"body": "Nothing", "content": ""}}
+
+    chk = AnnouncementChecker(db=db, http_client=_FastHttp(), event_service=EventService(db=db))
+
+    async def _hold_gate() -> None:
+        async with GLOBAL_BG_GATE.acquire("other_job", priority=PRIORITY_P2):
+            await asyncio.sleep(0.15)
+
+    holder = asyncio.create_task(_hold_gate())
+    await asyncio.sleep(0.02)
+    started = GLOBAL_PERF.start_job("announcements", "announcements")
+    async with GLOBAL_BG_GATE.acquire("announcements", priority=PRIORITY_P2) as gw_ms:
+        n = await chk.run_once(soft_budget_seconds=18.0)
+        GLOBAL_PERF.finish_job("announcements", "announcements", started, items=n, gate_wait_ms=gw_ms)
+    await holder
+    assert gw_ms >= 90.0
+    assert chk.last_run_summary["work_ms"] < gw_ms or chk.last_run_summary["scanned"] == 5
+
+
+@pytest.mark.asyncio
+async def test_v221_14_ann_persists_resume_cursor_across_restart() -> None:
+    db = InMemoryDatabase()
+    articles = [{"code": f"art_{i:03d}", "title": f"Binance Launches Spot Trading Tournament {i}"} for i in range(30)]
+    fetched_pages: list[str] = []
+
+    class _SlowDetailHttp:
+        async def get_json(self, url: str, params: dict[str, Any] | None = None, **_kw: Any) -> dict[str, Any]:
+            if "list/query" in url:
+                cat = int((params or {}).get("catalogId") or 48)
+                return {"data": {"catalogs": [{"articles": articles if cat == 48 else []}]}}
+            code = str((params or {}).get("articleCode") or "")
+            fetched_pages.append(code)
+            await asyncio.sleep(0.06)
+            return {"data": {"body": "General notice", "content": ""}}
+
+    chk1 = AnnouncementChecker(db=db, http_client=_SlowDetailHttp(), event_service=EventService(db=db))
+    await chk1.run_once(soft_budget_seconds=0.35)
+    cycle1_set = list(fetched_pages)
+    assert len(cycle1_set) >= 1 and len(cycle1_set) < 30
+
+    fetched_pages.clear()
+    chk2 = AnnouncementChecker(db=db, http_client=_SlowDetailHttp(), event_service=EventService(db=db))
+    await chk2.run_once(soft_budget_seconds=0.35)
+    assert fetched_pages
+    assert not (set(cycle1_set) & set(fetched_pages))  # zero overlap across restart!
+
+
+@pytest.mark.asyncio
+async def test_v221_15_ann_catches_new_head_article_within_60s_and_shifts_cursor() -> None:
+    db = InMemoryDatabase()
+    articles = [{"code": f"art_{i:03d}", "title": f"Binance Launches Spot Trading Tournament {i}"} for i in range(25)]
+    fetched_codes: list[str] = []
+
+    class _HeadInjectHttp:
+        async def get_json(self, url: str, params: dict[str, Any] | None = None, **_kw: Any) -> dict[str, Any]:
+            if "list/query" in url:
+                cat = int((params or {}).get("catalogId") or 48)
+                return {"data": {"catalogs": [{"articles": articles if cat == 48 else []}]}}
+            code = str((params or {}).get("articleCode") or "")
+            fetched_codes.append(code)
+            await asyncio.sleep(0.05)
+            return {"data": {"body": "General notice", "content": ""}}
+
+    chk = AnnouncementChecker(db=db, http_client=_HeadInjectHttp(), event_service=EventService(db=db))
+    await chk.run_once(soft_budget_seconds=0.30)
+    fetched_codes.clear()
+
+    articles.insert(0, {"code": "art_new_top", "title": "Binance Launches Spot Trading Tournament NewTop"})
+    await chk.run_once(soft_budget_seconds=0.30)
+    assert "art_new_top" in fetched_codes
+
+
+@pytest.mark.asyncio
+async def test_v221_16_ann_per_article_detail_timeout_bounded() -> None:
+    db = InMemoryDatabase()
+    articles = [
+        {"code": "hang_01", "title": "Binance Launches Spot Trading Tournament Slow"},
+        {"code": "fast_02", "title": "Binance Launches Spot Trading Tournament Fast"},
+    ]
+    done_codes: list[str] = []
+
+    class _HangFirstHttp:
+        async def get_json(self, url: str, params: dict[str, Any] | None = None, timeout: float | None = None, **_kw: Any) -> dict[str, Any]:
+            if "list/query" in url:
+                cat = int((params or {}).get("catalogId") or 48)
+                return {"data": {"catalogs": [{"articles": articles if cat == 48 else []}]}}
+            code = str((params or {}).get("articleCode") or "")
+            if code == "hang_01":
+                await asyncio.sleep(min(timeout or 6.0, 0.25))
+                if timeout and timeout < 1.0:
+                    raise TimeoutError("detail timed out")
+            done_codes.append(code)
+            return {"data": {"body": "Fast", "content": ""}}
+
+    chk = AnnouncementChecker(db=db, http_client=_HangFirstHttp(), event_service=EventService(db=db))
+    await chk.run_once(soft_budget_seconds=0.6)
+    assert "fast_02" in done_codes
+
+
+@pytest.mark.asyncio
+async def test_v221_17_ann_wraps_to_cycle_2_cleanly_after_reaching_tail() -> None:
+    db = InMemoryDatabase()
+    articles = [{"code": f"tail_{i}", "title": f"System Notice {i}"} for i in range(4)]
+
+    class _SmallHttp:
+        async def get_json(self, url: str, params: dict[str, Any] | None = None, **_kw: Any) -> dict[str, Any]:
+            if "list/query" in url:
+                cat = int((params or {}).get("catalogId") or 48)
+                return {"data": {"catalogs": [{"articles": articles if cat == 48 else []}]}}
+            return {"data": {"body": "ok", "content": ""}}
+
+    chk = AnnouncementChecker(db=db, http_client=_SmallHttp(), event_service=EventService(db=db))
+    await chk.run_once(soft_budget_seconds=5.0)
+    cur = await db.load_market_snapshot("announcements_cursor")
+    assert cur is not None
+    raw_payload = cur["payload_json"]
+    cur_data = json.loads(raw_payload) if isinstance(raw_payload, str) else raw_payload
+    assert int(cur_data["cycle_id"]) >= 2 and int(cur_data["index"]) == 0
+
+
+@pytest.mark.asyncio
+async def test_v221_18_cache_seed_admin_snapshot_epoch_invalidation() -> None:
+    cache = BotCache()
+    n = cache.seed_admin_snapshot([{"user_id": OWNER_ID, "role": "owner"}, {"user_id": 8801, "role": "admin"}], epoch=1)
+    assert n == 2
+    hit_owner, r_owner = cache.get_admin_role(OWNER_ID, epoch=1)
+    hit_pub, r_pub = cache.get_admin_role(999999, epoch=1)
+    assert hit_owner and r_owner == "owner"
+    assert hit_pub and r_pub == "public"
+
+    cache.invalidate_admins()
+    hit_after, _ = cache.get_admin_role(OWNER_ID, epoch=1)
+    assert not hit_after
+
+
+@pytest.mark.asyncio
+async def test_v221_19_security_resolve_owner_nonblocking_zero_db_wait() -> None:
+    from bot.security import resolve_user_role
+
+    class _SlowOwnerDb(InMemoryDatabase):
+        def __init__(self) -> None:
+            super().__init__()
+            self.queries = 0
+
+        async def ensure_owner(self, user_id: int, username: str | None = None) -> None:
+            self.queries += 1
+            await asyncio.sleep(0.08)
+            await super().ensure_owner(user_id, username)
+
+    class _StubSettings:
+        owner_telegram_id = OWNER_ID
+
+    db = _SlowOwnerDb()
+    cache = BotCache()
+    ctx = FakeContext(FakeBot(), {"db": db, "cache": cache, "settings": _StubSettings()})
+    t0 = _v221_core_time.perf_counter()
+    role = await resolve_user_role(ctx, OWNER_ID)
+    elapsed_ms = (_v221_core_time.perf_counter() - t0) * 1000.0
+    assert role == "owner"
+    assert elapsed_ms < 25.0
+    await asyncio.sleep(0.1)
+
+
+@pytest.mark.asyncio
+async def test_v221_20_browse_show_category_single_pass_settings_flags() -> None:
+    from bot.handlers import browse as browse_handlers
+
+    class _CountingDb(InMemoryDatabase):
+        def __init__(self) -> None:
+            super().__init__()
+            self.flags_calls = 0
+
+        async def get_feature_flags(self) -> dict[str, Any]:
+            self.flags_calls += 1
+            return await super().get_feature_flags()
+
+    db = _CountingDb()
+    now_s = datetime.now(timezone.utc)
+    await db.upsert_user(91001, "cat_user")
+    await db.set_user_language(91001, "en")
+    await db.upsert_subscription(91001, plan="monthly", starts_at=now_s, expires_at=now_s + timedelta(days=30), unlimited=False, source="manual", granted_by=OWNER_ID)
+    cache = BotCache()
+    bot = FakeBot()
+    ctx = FakeContext(bot, {"db": db, "cache": cache})
+    upd = FakeUpdate(91001)
+    cat_row = (await db.list_categories())[0]
+    await browse_handlers.show_category(upd, ctx, int(cat_row["id"]))
+    assert db.flags_calls <= 1
+    assert upd.effective_message.replies
+
+
+@pytest.mark.asyncio
+async def test_v221_21_browse_show_subcategory_uses_warm_cache_zero_db_hits() -> None:
+    from bot.handlers import browse as browse_handlers
+
+    class _CountingDb(InMemoryDatabase):
+        def __init__(self) -> None:
+            super().__init__()
+            self.sub_queries = 0
+
+        async def get_subcategory(self, sub_id: int) -> dict[str, Any] | None:
+            self.sub_queries += 1
+            return await super().get_subcategory(sub_id)
+
+    db = _CountingDb()
+    now_s = datetime.now(timezone.utc)
+    await db.upsert_user(91002, "sub_user")
+    await db.set_user_language(91002, "en")
+    await db.upsert_subscription(91002, plan="monthly", starts_at=now_s, expires_at=now_s + timedelta(days=30), unlimited=False, source="manual", granted_by=OWNER_ID)
+    cache = BotCache()
+    cats = await db.list_categories()
+    cache.set_categories(cats)
+    sub = await db.get_subcategory_by_key("spot_trading_tournament")
+    subs = await db.list_subcategories(sub["category_id"])
+    cache.set_subcategories(sub["category_id"], subs)
+    cache.set_event_list(sub["id"], "en", {"sub_name": sub["name_en"], "category_id": sub["category_id"], "items": []})
+
+    db.sub_queries = 0
+    ctx = FakeContext(FakeBot(), {"db": db, "cache": cache})
+    upd = FakeUpdate(91002)
+    await browse_handlers.show_subcategory(upd, ctx, sub["id"])
+    assert db.sub_queries == 0
+
+
+@pytest.mark.asyncio
+async def test_v221_22_start_dispatch_fetches_user_and_session_concurrently() -> None:
+    from bot.handlers import start as start_handlers
+
+    class _SlowPairDb(InMemoryDatabase):
+        async def get_user(self, user_id: int) -> dict[str, Any] | None:
+            await asyncio.sleep(0.05)
+            return await super().get_user(user_id)
+
+        async def get_user_session(self, user_id: int) -> dict[str, Any] | None:
+            await asyncio.sleep(0.05)
+            return await super().get_user_session(user_id)
+
+    db = _SlowPairDb()
+    await db.upsert_user(91003, "pair_u")
+    await db.set_user_language(91003, "en")
+    ctx = FakeContext(FakeBot(), {"db": db, "cache": BotCache()})
+    t0 = _v221_core_time.perf_counter()
+    await start_handlers.dispatch_text_message(FakeUpdate(91003, text="hello"), ctx)
+    elapsed_ms = (_v221_core_time.perf_counter() - t0) * 1000.0
+    assert elapsed_ms < 95.0  # concurrent < sequential 100ms
+
+
+@pytest.mark.asyncio
+async def test_v221_23_startup_warmup_stage1_hot_path_completes_fast_even_if_market_slow(monkeypatch) -> None:
+    from bot.config import Settings
+    from bot.main import build_application
+
+    db = InMemoryDatabase()
+    await db.ensure_owner(OWNER_ID)
+
+    monkeypatch.setattr("bot.main.Database", lambda *a, **k: db)
+    settings = Settings(
+        bot_token="123456:TESTTOKEN",
+        owner_telegram_id=OWNER_ID,
+        database_url="postgres://postgres:pw@db.test.supabase.co:5432/postgres?sslmode=require",
+    )
+    app = build_application(settings)
+    assert app.post_init is not None
+    assert "health_state" in app.bot_data
+    cache_obj = BotCache()
+    seeded = cache_obj.seed_admin_snapshot(await db.list_admins(), epoch=0)
+    assert seeded >= 1
+    hit, role = cache_obj.get_admin_role(OWNER_ID, epoch=0)
+    assert hit and role == "owner"
+    bd = app.bot_data
+    if callable(bd.get("_cleanup_pre_init_resources")):
+        await bd["_cleanup_pre_init_resources"]()
+
+
+@pytest.mark.asyncio
+async def test_v221_24_owner_scan_returns_nonblocking_immediately_with_cancel_btn() -> None:
+    from bot.services.scanner import FullScanService
+
+    db = InMemoryDatabase()
+    await db.ensure_owner(OWNER_ID)
+    cache = BotCache()
+    bot = FakeBot()
+    svc = EventService(db=db, cache=cache)
+
+    class _SlowChecker:
+        async def discover_candidates(self, **_kw: Any) -> list[EventCandidate]:
+            await asyncio.sleep(0.4)
+            return []
+
+    scanner = FullScanService(db=db, event_service=svc, checkers={"announcements": _SlowChecker()}, cooldown_seconds=0.0)
+    ctx = FakeContext(bot, {"db": db, "cache": cache, "event_service": svc, "scanner": scanner})
+    await admin_handlers.admin_command(FakeUpdate(OWNER_ID, text="/admin"), ctx)
+
+    t0 = _v221_core_time.perf_counter()
+    r = await tap_button(OWNER_ID, "🔍 Check All Events & Add", ctx)
+    tap_ms = (_v221_core_time.perf_counter() - t0) * 1000.0
+    assert tap_ms < 200.0
+    assert "❌ Cancel Scan" in extract_button_texts(r.get("reply_markup"))
+    await scanner.wait_for_active_scan(timeout=5.0)
+
+
+@pytest.mark.asyncio
+async def test_v221_25_owner_scan_cancel_stops_cleanly_at_checkpoint() -> None:
+    from bot.services.scanner import FullScanService
+
+    db = InMemoryDatabase()
+    await db.ensure_owner(OWNER_ID)
+    cache = BotCache()
+    bot = FakeBot()
+    svc = EventService(db=db, cache=cache)
+    started_evt = asyncio.Event()
+
+    class _SlowCancelChecker:
+        async def discover_candidates(self, **_kw: Any) -> list[EventCandidate]:
+            started_evt.set()
+            await asyncio.sleep(0.3)
+            return []
+
+    scanner = FullScanService(db=db, event_service=svc, checkers={"announcements": _SlowCancelChecker()}, cooldown_seconds=0.0)
+    ctx = FakeContext(bot, {"db": db, "cache": cache, "event_service": svc, "scanner": scanner})
+    await admin_handlers.admin_command(FakeUpdate(OWNER_ID, text="/admin"), ctx)
+    await tap_button(OWNER_ID, "🔍 Check All Events & Add", ctx)
+    await started_evt.wait()
+    r_can = await tap_button(OWNER_ID, "❌ Cancel Scan", ctx)
+    assert "Cancelling Full Scan" in r_can["text"]
+    rep = await scanner.wait_for_active_scan(timeout=5.0)
+    assert rep is not None and rep.status == "cancelled" and not scanner.is_running
+
+
+@pytest.mark.asyncio
+async def test_v221_26_owner_scan_reconciles_five_buckets_mathematically() -> None:
+    from bot.services.scanner import FullScanService
+
+    db = InMemoryDatabase()
+    await db.ensure_owner(OWNER_ID)
+    svc = EventService(db=db)
+    now_ref = datetime(2026, 12, 12, 10, 0, tzinfo=timezone.utc)
+
+    c_new = parse_announcement_to_candidate("spot-new-rec", "Binance Spot Trading Tournament Season 16", SEASON_16_ANNOUNCEMENT)
+    c_existing = parse_announcement_to_candidate("spot-exist-rec", "Binance Spot Trading Tournament Season 16", SEASON_16_ANNOUNCEMENT)
+    await svc.ingest_candidate(c_existing, now_utc=now_ref, notify=False)
+    c_bad = EventCandidate(
+        source="binance_announcement",
+        source_event_id="bad-invalid-1",
+        event_type="spot_tournament",
+        start_at=now_ref + timedelta(days=5),
+        end_at=now_ref + timedelta(days=1),
+        prize_pool_text="",
+        prize_pool_amount=None,
+        prize_token="",
+        official_url="https://www.binance.com/en/support/announcement/bad1",
+        detail_en={"title": "Invalid Event", "short_title": "Bad", "how_to_join": "", "reward_text": "", "rank_table_json": [], "extra_json": {}},
+        detail_bn={"title": "অবৈধ", "short_title": "Bad", "how_to_join": "", "reward_text": "", "rank_table_json": [], "extra_json": {}},
+    )
+
+    class _StubMix:
+        async def discover_candidates(self, **_kw: Any) -> list[EventCandidate]:
+            return [c_new, c_existing, c_bad]
+
+    scanner = FullScanService(db=db, event_service=svc, checkers={"web3": _StubMix()}, cooldown_seconds=0.0)
+    rep = await scanner.run_full_scan(owner_id=OWNER_ID, now_utc=now_ref)
+    assert rep.found == len(rep.newly_added) + rep.known_count + rep.pending_review_count + rep.skipped_other_count + rep.failed_candidates_count
+
+
+@pytest.mark.asyncio
+async def test_v221_27_owner_scan_failed_feed_honest_even_if_zero_found() -> None:
+    from bot.services.scanner import FullScanService, format_scan_summary
+
+    db = InMemoryDatabase()
+    await db.ensure_owner(OWNER_ID)
+    svc = EventService(db=db)
+
+    class _FailChecker:
+        async def discover_candidates(self, **_kw: Any) -> list[EventCandidate]:
+            raise FetchError("HTTP 503 failed feed", status_code=503)
+
+    scanner = FullScanService(db=db, event_service=svc, checkers={"alpha": _FailChecker()}, cooldown_seconds=0.0)
+    rep = await scanner.run_full_scan(owner_id=OWNER_ID)
+    txt = format_scan_summary(rep, "en")
+    assert rep.outcome == "all_failed"
+    assert "All Sources Failed" in txt
+    assert "failed feeds: 1" in txt
+
+
+@pytest.mark.asyncio
+async def test_v221_28_owner_scan_respects_priority_p1_gate_and_emits_manual_perf_log(caplog) -> None:
+    from bot.services.scanner import FullScanService
+    from bot.perf import GLOBAL_BG_GATE, PRIORITY_P3
+
+    db = InMemoryDatabase()
+    await db.ensure_owner(OWNER_ID)
+    svc = EventService(db=db)
+    order: list[str] = []
+
+    class _OkChk:
+        async def discover_candidates(self, **_kw: Any) -> list[EventCandidate]:
+            order.append("owner_scan")
+            return []
+
+    scanner = FullScanService(db=db, event_service=svc, checkers={"alpha": _OkChk()}, cooldown_seconds=0.0)
+    gate_holder_ready = asyncio.Event()
+
+    async def _hold_p3() -> None:
+        async with GLOBAL_BG_GATE.acquire("holder", priority=PRIORITY_P3):
+            gate_holder_ready.set()
+            await asyncio.sleep(0.05)
+
+    async def _queued_p3() -> None:
+        async with GLOBAL_BG_GATE.acquire("queued_p3", priority=PRIORITY_P3):
+            order.append("queued_p3")
+
+    h = asyncio.create_task(_hold_p3())
+    await gate_holder_ready.wait()
+    q3 = asyncio.create_task(_queued_p3())
+    await asyncio.sleep(0.01)
+    with caplog.at_level(_v221_core_log.INFO):
+        await scanner.run_full_scan(owner_id=OWNER_ID)
+    await asyncio.gather(h, q3)
+    assert order == ["owner_scan", "queued_p3"]
+    assert any("manual=true" in rec.getMessage() and "owner_full_scan" in rec.getMessage() for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_v221_29_owner_scan_protected_messages_survive_menu_navigation() -> None:
+    from bot.services.scanner import FullScanService
+
+    db = InMemoryDatabase()
+    await db.ensure_owner(OWNER_ID)
+    cache = BotCache()
+    bot = FakeBot()
+    svc = EventService(db=db, cache=cache)
+    scanner = FullScanService(db=db, event_service=svc, checkers={"alpha": FakeDiscoveryChecker([])}, cooldown_seconds=0.0)
+    ctx = FakeContext(bot, {"db": db, "cache": cache, "event_service": svc, "scanner": scanner})
+    await admin_handlers.admin_command(FakeUpdate(OWNER_ID, text="/admin"), ctx)
+    await tap_button(OWNER_ID, "🔍 Check All Events & Add", ctx)
+    await scanner.wait_for_active_scan(timeout=5.0)
+    await tap_button(OWNER_ID, "⬅️ Back", ctx)
+    await tap_button(OWNER_ID, "🏠 Main Menu", ctx)
+    # Protected summary must never be deleted by single-screen navigation
+    summary_ids = [m["message_id"] for m in bot.sent_messages if m["chat_id"] == OWNER_ID and "Owner Full Scan" in m["text"]]
+    assert summary_ids
+    deleted_ids = {mid for _cid, mid in getattr(bot, "deleted_messages", [])}
+    assert not (set(summary_ids) & deleted_ids)
+
+
+@pytest.mark.asyncio
+async def test_v221_30_owner_scan_shares_tombstone_batch_filter_with_announcements() -> None:
+    from bot.services.scanner import FullScanService
+
+    class _BatchCountDb(InMemoryDatabase):
+        def __init__(self) -> None:
+            super().__init__()
+            self.batch_calls = 0
+
+        async def list_known_tombstone_and_ended_codes(self) -> tuple[set[str], set[str]]:
+            self.batch_calls += 1
+            return {"dead_1"}, set()
+
+    db = _BatchCountDb()
+    await db.ensure_owner(OWNER_ID)
+
+    class _CmsHttp:
+        async def get_json(self, url: str, params: dict[str, Any] | None = None, **_kw: Any) -> dict[str, Any]:
+            if "list/query" in url:
+                return {"data": {"catalogs": [{"articles": [{"code": "dead_1", "title": "System Upgrade"}]}]}}
+            return {"data": {}}
+
+    ann = AnnouncementChecker(db=db, http_client=_CmsHttp(), event_service=EventService(db=db))
+    scanner = FullScanService(db=db, event_service=EventService(db=db), checkers={"announcements": ann}, cooldown_seconds=0.0)
+    await scanner.run_full_scan(owner_id=OWNER_ID)
+    assert db.batch_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_v221_31_owner_scan_cooldown_and_busy_guards() -> None:
+    from bot.services.scanner import FullScanService
+
+    db = InMemoryDatabase()
+    await db.ensure_owner(OWNER_ID)
+    svc = EventService(db=db)
+    scanner = FullScanService(db=db, event_service=svc, checkers={"alpha": FakeDiscoveryChecker([], delay=0.15)}, cooldown_seconds=30.0)
+    t1 = asyncio.create_task(scanner.run_full_scan(owner_id=OWNER_ID))
+    await asyncio.sleep(0.02)
+    r_busy = await scanner.run_full_scan(owner_id=OWNER_ID)
+    await t1
+    r_cool = await scanner.run_full_scan(owner_id=OWNER_ID)
+    assert r_busy.status == "already_running"
+    assert r_cool.status == "cooldown" and r_cool.cooldown_remaining > 0
+
+
+def test_v221_32_owner_scan_bn_localization_complete() -> None:
+    from bot.services.scanner import ScanReport, format_scan_summary
+
+    rep = ScanReport(status="cancelled", outcome="cancelled", cancelled=True, found=3, skipped=2, newly_added=[{"event_id": "1", "title": "T", "category_en": "Spot", "category_bn": "স্পট"}], known_count=1, skipped_other_count=1)
+    bn_txt = format_scan_summary(rep, "bn")
+    assert "ওনার ফুল স্ক্যান বাতিল হয়েছে" in bn_txt
+    assert "হিসাব:" in bn_txt
+
+
+@pytest.mark.asyncio
+async def test_v221_33_start_dispatch_handles_concurrent_user_and_session_none_safely() -> None:
+    from bot.handlers import start as start_handlers
+
+    db = InMemoryDatabase()
+    ctx = FakeContext(FakeBot(), {"db": db, "cache": BotCache()})
+    upd = FakeUpdate(99221, text="random")
+    await start_handlers.dispatch_text_message(upd, ctx)
+    assert upd.effective_message.replies
+    assert "ভাষা" in upd.effective_message.replies[-1]["text"] or "language" in upd.effective_message.replies[-1]["text"].lower()

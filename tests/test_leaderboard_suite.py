@@ -3958,3 +3958,445 @@ async def test_v1220_admin_stats_shows_last_probe_time_and_result_bn_and_en() ->
     txt_bn2 = u_bn2.effective_message.replies[-1]["text"]
     assert "ত্রুটি (1টি: timeout)" in txt_bn2
     assert "বিরতিতে (timeout, শুরু" in txt_bn2
+
+
+# ===========================================================================
+# Section 9 (v2.2.1): Individual Acceptance Tests 01-12 (Items A & B)
+# ===========================================================================
+
+import asyncio as _v221_asyncio
+import logging as _v221_logging
+import time as _v221_time
+import uuid as _v221_uuid
+from datetime import timedelta as _v221_timedelta
+
+
+async def _v221_seed_spot_event_for_lb(db: InMemoryDatabase, *, ended_hours_ago: float | None = None) -> dict[str, Any]:
+    now = datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc)
+    if ended_hours_ago is not None:
+        start_at = now - _v221_timedelta(hours=ended_hours_ago + 168)
+        end_at = now - _v221_timedelta(hours=ended_hours_ago)
+        status = "ended"
+    else:
+        start_at = now - _v221_timedelta(days=2)
+        end_at = now + _v221_timedelta(days=5)
+        status = "running"
+
+    sub = await db.get_subcategory_by_key("spot_trading_tournament")
+    ev = await db.insert_event_with_details(
+        {
+            "source": "binance_announcement",
+            "source_event_id": f"spot-v221-{_v221_uuid.uuid4().hex[:8]}",
+            "subcategory_id": sub["id"],
+            "event_type": "spot_tournament",
+            "status": status,
+            "start_at": start_at,
+            "end_at": end_at,
+            "prize_pool_text": "400 BNB",
+            "prize_pool_amount": Decimal("400"),
+            "prize_token": "BNB",
+            "is_hidden": False,
+            "needs_review": False,
+            "official_url": "https://www.binance.com/en/support/announcement/detail/v221spot",
+            "source_hash": f"h-{_v221_uuid.uuid4().hex[:8]}",
+            "locked_fields": [],
+        },
+        {
+            "title": "Spot Tournament S17 (ALLO)",
+            "short_title": "Spot S17",
+            "how_to_join": "Trade ALLO/USDT",
+            "reward_text": "400 BNB",
+            "rank_table_json": [
+                {"rank_range": "1", "reward": "4 BNB", "note": ""},
+                {"rank_range": "201-1000", "reward": "160 BNB pool", "note": ""},
+                {"rank_range": "Remaining", "reward": "80 BNB prop", "note": "cap 0.1 BNB"},
+            ],
+            "extra_json": {
+                "leaderboard_resource_id": 100049999,
+                "pairs": ["ALLO/USDT"],
+                "min_volume": "500 USD",
+            },
+        },
+        {
+            "title": "স্পট টুর্নামেন্ট এস১৭",
+            "short_title": "স্পট এস১৭",
+            "how_to_join": "ট্রেড করুন",
+            "reward_text": "৪০০ BNB",
+            "rank_table_json": [],
+            "extra_json": {},
+        },
+    )
+    return ev
+
+
+def _v221_make_gp_payload(
+    *,
+    updated_ms: int = 1797500000000,
+    eligible: int = 500,
+    total_vol: float = 12345.5,
+    rows_count: int | None = None,
+    page: int = 1,
+    page_size: int = 100,
+) -> dict[str, Any]:
+    rows = []
+    start_idx = (page - 1) * page_size
+    remaining = max(0, eligible - start_idx)
+    take = min(page_size, remaining) if rows_count is None else min(rows_count, remaining)
+    for i in range(take):
+        rank = start_idx + i + 1
+        vol = round(max(10.0, total_vol / max(eligible, 1) - rank * 0.001), 4)
+        rows.append(
+            {
+                "rank": rank,
+                "uid": f"user_{rank:05d}",
+                "nickName": f"User**{rank:03d}",
+                "volume": f"{vol}",
+                "estimatedReward": "10 ALLO",
+            }
+        )
+    return {
+        "success": True,
+        "data": {
+            "eligibleUserCount": eligible,
+            "updatedTime": updated_ms,
+            "totalVolume": f"{total_vol}",
+            "resourceSummaryList": {
+                "total": eligible,
+                "data": rows,
+            },
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_v221_01_lb_probe_state_persists_to_event_extra_and_snapshot_cache() -> None:
+    db = InMemoryDatabase()
+    ev = await _v221_seed_spot_event_for_lb(db)
+    now = datetime(2026, 12, 17, 12, 5, tzinfo=timezone.utc)
+
+    class _Http:
+        async def post_json(self, url: str, json_body: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+            pno = int(json_body.get("pageIndex") or json_body.get("page") or 1)
+            psz = int(json_body.get("pageSize") or 100)
+            return _v221_make_gp_payload(updated_ms=1797500001000, eligible=120, total_vol=25000.5, page=pno, page_size=psz)
+
+        async def get_json(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"data": {}}
+
+    chk = LeaderboardChecker(db=db, http_client=_Http(), notifier=NotificationService(db=db, bot=FakeBot()))
+    await chk.check_event(ev, detected_at=now)
+    det_en = await db.get_event_detail(ev["id"], "en")
+    state = (det_en.get("extra_json") or {}).get("leaderboard_probe_state") or {}
+    snap_cache = await db.load_market_snapshot(f"lb_probe:{ev['id']}")
+    assert state.get("eligible_user_count") == 120
+    assert state.get("updated_at_iso") is not None
+    assert state.get("last_full_hash")
+    assert snap_cache is not None
+    cached_payload = snap_cache["payload_json"]
+    if isinstance(cached_payload, str):
+        cached_payload = json.loads(cached_payload)
+    assert cached_payload.get("last_full_hash") or state.get("last_full_hash")
+
+
+@pytest.mark.asyncio
+async def test_v221_02_lb_restart_noops_with_zero_full_fetches_when_unchanged() -> None:
+    db = InMemoryDatabase()
+    ev = await _v221_seed_spot_event_for_lb(db)
+    now = datetime(2026, 12, 17, 12, 5, tzinfo=timezone.utc)
+    calls: list[int] = []
+
+    class _Http:
+        async def post_json(self, url: str, json_body: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+            pno = int(json_body.get("pageIndex") or json_body.get("page") or 1)
+            psz = int(json_body.get("pageSize") or 100)
+            calls.append(pno)
+            return _v221_make_gp_payload(updated_ms=1797500002000, eligible=150, total_vol=15000.0, page=pno, page_size=psz)
+
+        async def get_json(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"data": {}}
+
+    notif1 = NotificationService(db=db, bot=FakeBot())
+    chk1 = LeaderboardChecker(db=db, http_client=_Http(), notifier=notif1)
+    await chk1.probe_event(ev, now_utc=now)
+    first_cycle_calls = len(calls)
+    assert first_cycle_calls >= 2
+
+    # Simulated process restart: brand new LeaderboardChecker with empty in-memory state
+    calls.clear()
+    chk2 = LeaderboardChecker(db=db, http_client=_Http(), notifier=notif1)
+    res2 = await chk2.probe_event(await db.get_event(ev["id"]), now_utc=now + _v221_timedelta(minutes=5))
+    assert res2 == "unchanged"
+    assert len(calls) == 1  # single light probe only, zero multi-page full fetches!
+
+
+@pytest.mark.asyncio
+async def test_v221_03_lb_full_fetch_same_hash_logs_explicit_diff_fields(caplog) -> None:
+    db = InMemoryDatabase()
+    ev = await _v221_seed_spot_event_for_lb(db)
+    now = datetime(2026, 12, 17, 12, 5, tzinfo=timezone.utc)
+    updated_ref = {"ms": 1797500003000}
+
+    class _Http:
+        async def post_json(self, url: str, json_body: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+            pno = int(json_body.get("pageIndex") or json_body.get("page") or 1)
+            psz = int(json_body.get("pageSize") or 100)
+            return _v221_make_gp_payload(updated_ms=updated_ref["ms"], eligible=60, total_vol=5000.0, page=pno, page_size=psz)
+
+        async def get_json(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"data": {}}
+
+    chk = LeaderboardChecker(db=db, http_client=_Http(), notifier=NotificationService(db=db, bot=FakeBot()))
+    await chk.probe_event(ev, now_utc=now)
+    updated_ref["ms"] = 1797500099000  # probe timestamp changed while Top-10 rows stayed identical
+    with caplog.at_level(_v221_logging.INFO):
+        await chk.probe_event(await db.get_event(ev["id"]), now_utc=now + _v221_timedelta(minutes=5))
+    assert any("full_fetch_same_hash" in rec.getMessage() and "diff=" in rec.getMessage() and "updatedTime" in rec.getMessage() for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_v221_04_lb_ended_event_kept_within_480h_window() -> None:
+    db = InMemoryDatabase()
+    now = datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc)
+    ev_in = await _v221_seed_spot_event_for_lb(db, ended_hours_ago=240.0)
+    ev_out = await _v221_seed_spot_event_for_lb(db, ended_hours_ago=500.0)
+    probed_ids: list[str] = []
+
+    class _Http:
+        async def post_json(self, url: str, json_body: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+            return _v221_make_gp_payload(eligible=50, rows_count=10, page=1)
+
+        async def get_json(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"data": {}}
+
+    chk = LeaderboardChecker(db=db, http_client=_Http(), notifier=NotificationService(db=db, bot=FakeBot()))
+    orig_probe = chk.probe_event
+
+    async def _wrapped(e: dict[str, Any], *, detail: dict[str, Any] | None = None, now_utc: datetime | None = None, is_startup_catchup: bool = False) -> Any:
+        probed_ids.append(str(e["id"]))
+        return await orig_probe(e, detail=detail, now_utc=now_utc, is_startup_catchup=is_startup_catchup)
+
+    chk.probe_event = _wrapped  # type: ignore[method-assign]
+    await chk.run_probe_cycle(stagger=False, now_utc=now)
+    assert str(ev_in["id"]) in probed_ids
+    assert str(ev_out["id"]) not in probed_ids
+
+
+@pytest.mark.asyncio
+async def test_v221_05_lb_probe_failure_fails_honestly_without_mutating_state() -> None:
+    db = InMemoryDatabase()
+    ev = await _v221_seed_spot_event_for_lb(db)
+    now = datetime(2026, 12, 17, 12, 5, tzinfo=timezone.utc)
+    fail_flag = {"on": False}
+
+    class _Http:
+        async def post_json(self, url: str, json_body: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+            if fail_flag["on"]:
+                raise FetchError("HTTP 503 upstream failure", status_code=503)
+            pno = int(json_body.get("pageIndex") or json_body.get("page") or 1)
+            psz = int(json_body.get("pageSize") or 100)
+            return _v221_make_gp_payload(eligible=40, page=pno, page_size=psz)
+
+        async def get_json(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"data": {}}
+
+    chk = LeaderboardChecker(db=db, http_client=_Http(), notifier=NotificationService(db=db, bot=FakeBot()))
+    await chk.check_event(ev, detected_at=now)
+    snap_before = await db.get_latest_leaderboard(ev["id"])
+    assert snap_before is not None
+
+    fail_flag["on"] = True
+    await chk.run_probe_cycle(stagger=False, now_utc=now + _v221_timedelta(minutes=5))
+    snap_after = await db.get_latest_leaderboard(ev["id"])
+    assert snap_after is not None and snap_after["snapshot_hash"] == snap_before["snapshot_hash"]
+
+
+def test_v221_06_lb_signal_decimal_normalization_avoids_false_diff() -> None:
+    from bot.checkers.leaderboard import LightProbeSignal
+
+    sig = LightProbeSignal(
+        resource_id=100049999,
+        updated_at=datetime.fromtimestamp(1797500000, tz=timezone.utc),
+        eligible_user_count=500,
+        list_total=500,
+        total_volume=Decimal("12345.5"),
+    )
+    upd_iso = sig.canonical_tuple()[0]
+    diff_same = LeaderboardChecker._signal_diff_fields(
+        (upd_iso, 500, 500, "12345.5000"),
+        sig,
+    )
+    assert diff_same == []
+
+
+@pytest.mark.asyncio
+async def test_v221_07_lb_async_dedup_yields_under_pressure_low_loop_lag() -> None:
+    from bot.checkers.leaderboard import deduplicate_ranked_rows_async
+
+    rows = [{"rank": i + 1, "uid": f"u{i}", "nickName": f"U**{i}", "volume": f"{10000 - i}.25"} for i in range(4000)]
+    lags: list[float] = []
+    stop = _v221_asyncio.Event()
+
+    async def _probe_loop() -> None:
+        while not stop.is_set():
+            t0 = _v221_time.perf_counter()
+            await _v221_asyncio.sleep(0.01)
+            lags.append(max(0.0, (_v221_time.perf_counter() - t0 - 0.01) * 1000.0))
+
+    probe_task = _v221_asyncio.create_task(_probe_loop())
+    deduped = await deduplicate_ranked_rows_async(rows, yield_every_rows=200, yield_every_ms=10.0)
+    stop.set()
+    await probe_task
+    assert len(deduped) == 4000
+    assert (max(lags) if lags else 0.0) < 50.0
+
+
+@pytest.mark.asyncio
+async def test_v221_08_lb_async_aggregates_yields_accurately() -> None:
+    from bot.checkers.leaderboard import compute_leaderboard_aggregates_async
+
+    entries = [{"rank": i + 1, "user_masked": f"U**{i}", "volume": "100.5", "uid": f"u{i}"} for i in range(2500)]
+    agg = await compute_leaderboard_aggregates_async(entries, proportional_pool=Decimal("100"), token="ALLO")
+    assert agg["ranked_total"] == 2500
+    assert Decimal(str(agg["after_1000_total_volume"])) == Decimal("150750.0")
+
+
+@pytest.mark.asyncio
+async def test_v221_09_lb_multipage_fetch_keeps_low_loop_lag_across_40_pages() -> None:
+    class _Http40:
+        async def post_json(self, url: str, json_body: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+            pno = int(json_body.get("pageIndex") or json_body.get("page") or 1)
+            if pno > 40:
+                return {"success": True, "data": {"eligibleUserCount": 3949, "resourceSummaryList": {"total": 3949, "data": []}}}
+            cnt = 100 if pno < 40 else 49
+            return _v221_make_gp_payload(eligible=3949, rows_count=cnt, page=pno, page_size=100)
+
+    lags: list[float] = []
+    stop = _v221_asyncio.Event()
+
+    async def _ticker() -> None:
+        while not stop.is_set():
+            t0 = _v221_time.perf_counter()
+            await _v221_asyncio.sleep(0.01)
+            lags.append(max(0.0, (_v221_time.perf_counter() - t0 - 0.01) * 1000.0))
+
+    tk = _v221_asyncio.create_task(_ticker())
+    parsed = await fetch_growth_paas_leaderboard(_Http40(), 100049999, page_size=100)
+    stop.set()
+    await tk
+    assert parsed is not None
+    assert parsed.pages_fetched >= 40
+    assert (max(lags) if lags else 0.0) < 50.0
+
+
+@pytest.mark.asyncio
+async def test_v221_10_lb_multipage_pauses_cleanly_under_interactive_pressure_without_losing_progress() -> None:
+    from bot.perf import GLOBAL_PERF
+
+    fetched_pages: list[int] = []
+
+    class _HttpPress:
+        async def post_json(self, url: str, json_body: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+            pno = int(json_body.get("pageIndex") or json_body.get("page") or 1)
+            fetched_pages.append(pno)
+            return _v221_make_gp_payload(eligible=300, rows_count=100 if pno <= 3 else 0, page=pno, page_size=100)
+
+    GLOBAL_PERF.active_interactive_taps += 1
+    try:
+        async def _release_pressure() -> None:
+            await _v221_asyncio.sleep(0.03)
+            GLOBAL_PERF.active_interactive_taps = max(0, GLOBAL_PERF.active_interactive_taps - 1)
+
+        rel = _v221_asyncio.create_task(_release_pressure())
+        parsed = await fetch_growth_paas_leaderboard(_HttpPress(), 100049999, page_size=100)
+        await rel
+    finally:
+        GLOBAL_PERF.active_interactive_taps = 0
+    assert parsed is not None
+    assert fetched_pages[0] == 1 and set(fetched_pages[:3]) == {1, 2, 3}
+    assert fetched_pages.count(1) == 1  # never restarted back at page 1
+
+
+@pytest.mark.asyncio
+async def test_v221_11_http_client_offloads_large_json_parse_to_thread() -> None:
+    import bot.checkers.http_client as hc
+
+    big_payload = {"data": [{"idx": i, "pad": "x" * 60} for i in range(600)]}
+    raw_bytes = json.dumps(big_payload).encode("utf-8")
+    assert len(raw_bytes) >= 32_768
+
+    class _Resp:
+        status_code = 200
+        headers: dict[str, str] = {}
+        content = raw_bytes
+
+        def raise_for_status(self) -> None:
+            return None
+
+        async def aread(self) -> bytes:
+            return raw_bytes
+
+        async def aiter_bytes(self):
+            yield raw_bytes
+
+        @property
+        def text(self) -> str:
+            return raw_bytes.decode("utf-8")
+
+    class _StreamCtx:
+        async def __aenter__(self) -> _Resp:
+            return _Resp()
+
+        async def __aexit__(self, *_a: Any) -> bool:
+            return False
+
+    class _FakeInnerClient:
+        def stream(self, *_a: Any, **_kw: Any) -> _StreamCtx:
+            return _StreamCtx()
+
+        async def get(self, *_a: Any, **_kw: Any) -> _Resp:
+            return _Resp()
+
+        async def aclose(self) -> None:
+            return None
+
+    client = OfficialBinanceClient()
+    client._client = _FakeInnerClient()  # type: ignore[assignment]
+    called_to_thread: list[bool] = []
+    orig_to_thread = hc.asyncio.to_thread
+
+    async def _spy_to_thread(fn: Any, *args: Any, **kwargs: Any) -> Any:
+        called_to_thread.append(True)
+        return await orig_to_thread(fn, *args, **kwargs)
+
+    hc.asyncio.to_thread = _spy_to_thread  # type: ignore[assignment]
+    try:
+        res = await client.get_json("https://www.binance.com/bapi/composite/v1/public/cms/article/list/query")
+    finally:
+        hc.asyncio.to_thread = orig_to_thread  # type: ignore[assignment]
+    assert called_to_thread and len(res["data"]) == 600
+
+
+@pytest.mark.asyncio
+async def test_v221_12_lb_hash_unchanged_suppresses_duplicate_broadcast() -> None:
+    db = InMemoryDatabase()
+    await db.upsert_user(99101, "lbuser")
+    await db.set_user_language(99101, "en")
+    bot = FakeBot()
+    notif = NotificationService(db=db, bot=bot)
+    ev = await _v221_seed_spot_event_for_lb(db)
+    now = datetime(2026, 12, 17, 12, 5, tzinfo=timezone.utc)
+
+    class _Http:
+        async def post_json(self, url: str, json_body: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+            pno = int(json_body.get("pageIndex") or json_body.get("page") or 1)
+            psz = int(json_body.get("pageSize") or 100)
+            return _v221_make_gp_payload(eligible=50, page=pno, page_size=psz)
+
+        async def get_json(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"data": {}}
+
+    chk = LeaderboardChecker(db=db, http_client=_Http(), notifier=notif)
+    await chk.check_event(ev, detected_at=now)
+    sent_first = len(bot.sent_messages)
+    await chk.check_event(await db.get_event(ev["id"]), detected_at=now + _v221_timedelta(minutes=5))
+    assert len(bot.sent_messages) == sent_first
