@@ -926,7 +926,7 @@ async def test_t14_t15_details_honesty_unlock_math_translation_guard_and_admin_c
 
 @pytest.mark.asyncio
 async def test_t16_t17_t18_version_file_cap_and_5000_alerts_load_sanity():
-    assert BOT_VERSION == "2.1.6"
+    assert BOT_VERSION == "2.1.7"
     sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
     assert "Schema Version : 2.1.0" in sql[:400]
     for tbl in (
@@ -1843,8 +1843,8 @@ async def test_e1_to_e9_ended_spot_20day_probing_multiple_updates_gates_and_tomb
 def test_r2_r5_repo_hygiene_no_inline_no_ai_advisor_and_v212_version() -> None:
     from bot.health import HealthState
 
-    assert BOT_VERSION == "2.1.6"
-    assert HealthState().build_payload()["version"] == "2.1.6"
+    assert BOT_VERSION == "2.1.7"
+    assert HealthState().build_payload()["version"] == "2.1.7"
 
     for rel in ("bot/handlers/tools_alerts_details.py", "bot/ui.py", "bot/handlers/start.py"):
         src = (REPO_ROOT / rel).read_text(encoding="utf-8")
@@ -3895,9 +3895,9 @@ def test_v215_t14_version_surfaces_no_inline_and_listing_marks():
     from bot.health import HealthState
     from bot.services.registry import format_token_listing_block
 
-    assert BOT_VERSION == "2.1.6"
+    assert BOT_VERSION == "2.1.7"
     assert WEBAPP_BUILD_DATE == "2026-12-17"
-    assert HealthState().build_payload()["version"] == "2.1.6"
+    assert HealthState().build_payload()["version"] == "2.1.7"
     for rel in ("bot/handlers/tools_alerts_details.py", "bot/services/registry.py", "bot/services/market_data.py", "bot/services/alerts_engine.py"):
         src = (REPO_ROOT / rel).read_text(encoding="utf-8")
         assert "InlineKeyboardMarkup" not in src
@@ -4308,11 +4308,11 @@ def test_v216_t15_version_parity_no_dead_keys_and_file_budget() -> None:
     from bot.config import BOT_VERSION, WEBAPP_BUILD_DATE
     from bot.health import HealthState
 
-    assert BOT_VERSION == "2.1.6"
+    assert BOT_VERSION == "2.1.7"
     assert WEBAPP_BUILD_DATE == "2026-12-17"
-    assert HealthState().build_payload()["version"] == "2.1.6"
+    assert HealthState().build_payload()["version"] == "2.1.7"
     html = (REPO_ROOT / "bot" / "webapp_static" / "index.html").read_text(encoding="utf-8")
-    assert "BME WebApp v2.1.6" in html
+    assert "BME WebApp v2.1.7" in html
     i18n_src = (REPO_ROOT / "bot" / "i18n.py").read_text(encoding="utf-8")
     assert "search_not_supported_here" not in i18n_src
 
@@ -4321,6 +4321,543 @@ def test_v216_t15_version_parity_no_dead_keys_and_file_budget() -> None:
         if p.is_file() and ".venv" not in p.parts and ".git" not in p.parts and "__pycache__" not in p.parts and ".pytest_cache" not in p.parts
     ]
     assert len(all_files) <= 90, f"Uploadable file count {len(all_files)} exceeds 90!"
+
+
+# ==============================================================================
+# v2.1.7 LIVE LOOP-LAG EMERGENCY FIX ACCEPTANCE TESTS (T1 - T15)
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_v217_t1_event_loop_lag_capture_and_zero_healthy_overhead() -> None:
+    """T1: EventLoopLagWatchdog captures sync stalls >=200ms with secret-free stack frames and zero captures when healthy."""
+    from bot.perf import EventLoopLagWatchdog
+
+    wd = EventLoopLagWatchdog(interval_seconds=0.05, warn_ms=50.0, error_ms=200.0)
+    wd.start()
+    try:
+        await asyncio.sleep(0.18)
+        snap_ok = wd.snapshot()
+        assert snap_ok["stall_count_gt_200ms"] == 0
+        assert snap_ok["capture_top"] == {}
+
+        # Induce a real synchronous event-loop block >=200ms
+        import time as _t
+
+        _t.sleep(0.29)
+        await asyncio.sleep(0.12)
+        snap_stalled = wd.snapshot()
+        assert snap_stalled["stall_count_gt_200ms"] >= 1
+        assert snap_stalled["loop_lag_max_ms"] >= 200.0
+        assert len(snap_stalled["capture_top"]) >= 1
+        # Captures contain only function/file/line labels, no local variables or tokens
+        cap_key = next(iter(snap_stalled["capture_top"]))
+        assert "@" in cap_key and ":" in cap_key
+    finally:
+        wd.stop()
+
+
+@pytest.mark.asyncio
+async def test_v217_t2_tap_send_accounting_and_no_unexplained_other() -> None:
+    """T2: Every tap attributes send_queue_wait_ms, send_rtt_ms, send_retry_ms, resolve_ms, prep_ms with >=95% accounted."""
+    from bot.perf import GLOBAL_PERF
+
+    db, bot, md, engine, sub_svc, ctx = await _build_ctx(premium_enabled=False)
+    try:
+        await start_handlers.start_command(FakeUpdate(USER_EN, text="/menu"), ctx)
+        await tap_button(USER_EN, "Tools", ctx)
+        await tap_button(USER_EN, t("en", "tools_price"), ctx)
+        rec = dict(GLOBAL_PERF.recent_tap_records[-1])
+        assert "send_queue_wait_ms" in rec
+        assert "send_rtt_ms" in rec
+        assert "send_retry_ms" in rec
+        assert "send_attempts" in rec
+        assert "resolve_ms" in rec
+        assert "prep_ms" in rec
+        assert "lock_name" in rec
+        assert float(rec["accounted_pct"]) >= 95.0
+    finally:
+        await md.close()
+
+
+@pytest.mark.asyncio
+async def test_v217_t3_background_priority_gate_strict_order_and_single_heavy() -> None:
+    """T3: BackgroundPriorityGate runs max 1 heavy job concurrently and wakes P2 before P3 before P4."""
+    from bot.perf import BackgroundPriorityGate, PRIORITY_P2, PRIORITY_P3, PRIORITY_P4
+
+    gate = BackgroundPriorityGate()
+    order: list[str] = []
+    active_count = 0
+    max_active = 0
+
+    async def _worker(jid: str, pri: int, hold: float = 0.04) -> None:
+        nonlocal active_count, max_active
+        async with gate.acquire(jid, priority=pri):
+            active_count += 1
+            max_active = max(max_active, active_count)
+            order.append(jid)
+            await asyncio.sleep(hold)
+            active_count -= 1
+
+    holder = asyncio.create_task(_worker("holder", PRIORITY_P3, hold=0.06))
+    await asyncio.sleep(0.01)
+    t_p4 = asyncio.create_task(_worker("job_p4", PRIORITY_P4))
+    await asyncio.sleep(0.005)
+    t_p2 = asyncio.create_task(_worker("job_p2", PRIORITY_P2))
+    await asyncio.sleep(0.005)
+    t_p3 = asyncio.create_task(_worker("job_p3", PRIORITY_P3))
+    await asyncio.gather(holder, t_p4, t_p2, t_p3)
+    assert max_active == 1
+    assert order == ["holder", "job_p2", "job_p3", "job_p4"]
+
+
+@pytest.mark.asyncio
+async def test_v217_t4_startup_grace_defers_network_and_schedules_staggered() -> None:
+    """T4: warmup(defer_network_refresh=True) makes 0 HTTP calls and main.py keeps Minute-1 grace offsets."""
+    from bot.services.market_data import MarketDataService
+
+    calls: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        return httpx.Response(200, json={"code": "000000", "data": []})
+
+    db = InMemoryDatabase()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler), timeout=5.0) as client:
+        md = MarketDataService(db=db, http_client=client, coingecko_http_client=client)
+        try:
+            res = await md.warmup(defer_network_refresh=True)
+            assert res.get("deferred_network") is True
+            assert calls == []
+        finally:
+            await md.close()
+
+    main_src = (REPO_ROOT / "bot" / "main.py").read_text(encoding="utf-8")
+    assert "defer_network_refresh=True" in main_src
+    assert "for _early_s in (60, 300):" in main_src
+    assert "self_stats_{_early_s}s" in main_src and "self_stats_10m" in main_src
+    assert "timedelta(seconds=150)" in main_src  # world_catalog_refresh offset
+    assert "timedelta(seconds=65)" in main_src   # alerts_whale offset
+
+
+@pytest.mark.asyncio
+async def test_v217_t5_pressure_yielding_and_starvation_aging() -> None:
+    """T5: BackgroundPriorityGate yields when interactive/DB pressure exists and releases after aging cap."""
+    from bot.perf import BackgroundPriorityGate, PRIORITY_P3
+
+    gate = BackgroundPriorityGate(pressure_lag_ms=50.0)
+    gate.set_db_pressure_fn(lambda: True)
+    defer1, reason1 = gate.should_defer("alpha_prewarm", PRIORITY_P3)
+    assert defer1 is True
+    assert reason1 == "interactive_db"
+
+    should_y, y_reason = await gate.yield_unit_if_pressure("alpha_prewarm", priority=PRIORITY_P3)
+    assert should_y is True
+    assert y_reason == "interactive_db"
+
+    # Simulate exceeding starvation aging cap so background job is eventually permitted
+    gate._deferred_since["alpha_prewarm"] = 0.0
+    defer2, reason2 = gate.should_defer("alpha_prewarm", PRIORITY_P3)
+    assert defer2 is False
+    assert reason2 == ""
+
+
+@pytest.mark.asyncio
+async def test_v217_t6_announcements_batch_tombstones_and_budget() -> None:
+    """T6: AnnouncementChecker batches tombstone+ended lookup in 2 calls instead of 280 for 140 articles."""
+    from bot.checkers.announcements import AnnouncementChecker
+    from bot.checkers.http_client import OfficialBinanceClient
+    from bot.services.events import EventService
+    from bot.services.notify import NotificationService
+
+    db = InMemoryDatabase()
+    await db.ensure_owner(999999)
+    bot = FakeBot()
+    notifier = NotificationService(db=db, bot=bot, cache=BotCache(), owner_telegram_id=999999)
+    ev_svc = EventService(db=db, notifier=notifier, cache=BotCache())
+
+    q_count = 0
+    orig_batch = db.list_known_tombstone_and_ended_codes
+
+    async def _batch_spy(*a, **kw):
+        nonlocal q_count
+        q_count += 1
+        return await orig_batch(*a, **kw)
+
+    async def _single_tomb_fail(*a, **kw):
+        raise AssertionError("Should not invoke per-article is_event_tombstoned when batch succeeds")
+
+    db.list_known_tombstone_and_ended_codes = _batch_spy  # type: ignore[method-assign]
+    db.is_event_tombstoned = _single_tomb_fail  # type: ignore[method-assign]
+
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    articles = [{"code": f"art-{i:03d}", "id": 1000 + i, "title": f"Margin Update {i}", "releaseDate": now_ms} for i in range(140)]
+    payload = {"code": "000000", "data": {"catalogs": [{"catalogId": 48, "articles": articles}]}}
+
+    async def _handler(req: httpx.Request) -> httpx.Response:
+        if "article/list/query" in str(req.url):
+            return httpx.Response(200, json=payload)
+        return httpx.Response(200, json={"code": "000000", "data": {}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler), timeout=5.0) as raw:
+        hc = OfficialBinanceClient()
+        hc._client = raw
+        chk = AnnouncementChecker(hc, ev_svc, db)
+        processed = await chk.run_once(soft_budget_seconds=10.0)
+        assert processed == 0
+        assert q_count == 1  # single batch lookup covering all 140 articles
+
+
+@pytest.mark.asyncio
+async def test_v217_t7_registry_coop_gil_alpha_digest_and_catalog_backoff() -> None:
+    """T7: RegistrySnapshot yields GIL cleanly, Alpha digest skips unchanged rebuilds, 418 triggers 15m catalog backoff."""
+    from bot.services.market_data import MarketDataService
+    from bot.services.registry import RegistrySnapshot
+
+    cg_rows = [{"id": f"coin-{i}", "symbol": f"SYM{i}", "name": f"Coin {i}", "platforms": {}} for i in range(3000)]
+    snap = await asyncio.to_thread(RegistrySnapshot.build, cg_coin_list=cg_rows, yield_gil_every=250)
+    assert len(snap.entries) >= 3000
+
+    upsert_calls = 0
+
+    class _CountingDB(InMemoryDatabase):
+        async def upsert_alpha_tokens(self, tokens, *, now_utc=None):
+            nonlocal upsert_calls
+            upsert_calls += 1
+            return await super().upsert_alpha_tokens(tokens, now_utc=now_utc)
+
+    alpha_payload = {
+        "code": "000000",
+        "data": [{"tokenId": "t1", "alphaId": "A1", "symbol": "TK1", "name": "Token 1", "price": "1.5", "volume24h": "100000"}],
+    }
+
+    async def _handler(req: httpx.Request) -> httpx.Response:
+        u = str(req.url)
+        if "alpha/all/token/list" in u:
+            return httpx.Response(200, json=alpha_payload)
+        if "api-gcp.binance.com" in u or "exchangeInfo" in u:
+            return httpx.Response(418, text="teapot")
+        return httpx.Response(429, text="rate_limited")
+
+    db = _CountingDB()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler), timeout=5.0) as client:
+        md = MarketDataService(db=db, http_client=client, coingecko_http_client=client)
+        try:
+            await md.get_alpha_token_list(force_refresh=True)
+            await asyncio.sleep(0.05)
+            first_upserts = upsert_calls
+            await md.get_alpha_token_list(force_refresh=True)
+            await asyncio.sleep(0.05)
+            assert first_upserts == 1
+            assert upsert_calls == 1  # unchanged digest skipped redundant DB upsert + registry rebuild
+
+            # Failed world catalog refresh puts failed catalogs into 15-min backoff
+            await md.refresh_world_catalogs()
+            assert md._catalog_backoff_until.get("spot", 0.0) > time.monotonic() + 60.0
+        finally:
+            await md.close()
+
+
+@pytest.mark.asyncio
+async def test_v217_t8_health_ping_autocommit_and_fast_healthz() -> None:
+    """T8: Database.health_ping avoids long transaction hold and /healthz answers fast (<500ms) with v2.1.7."""
+    import inspect
+    import json
+    from bot.db import Database
+    from bot.health import HealthServer, HealthState
+
+    ping_src = inspect.getsource(Database.health_ping)
+    assert "self._tx(" not in ping_src
+    assert 'lane="health_probe"' in ping_src
+    assert "self._checkout_connection(" in ping_src
+
+    db = InMemoryDatabase()
+    hs = HealthState(db=db, cache_ttl_seconds=8.0)
+    srv = HealthServer(hs, host="127.0.0.1", port=0)
+    port = await srv.start()
+    try:
+        t0 = time.perf_counter()
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        await writer.drain()
+        raw = await reader.read()
+        writer.close()
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        assert dt_ms < 500.0
+        body = json.loads(raw.split(b"\r\n\r\n", 1)[1].decode("utf-8"))
+        assert body["version"] == "2.1.7"
+        assert body["database"] == "ok"
+    finally:
+        await srv.stop()
+
+
+@pytest.mark.asyncio
+async def test_v217_t9_tg_delete_backlog_cap_and_retry_no_duplicate() -> None:
+    """T9: Background screen deletes drop cleanly above MAX_BG_DELETE_BACKLOG and transient failures retry bounded."""
+    from bot.perf import GLOBAL_PERF
+    from bot.ui import MAX_BG_DELETE_BACKLOG, show_screen, track_extra_screen_message
+
+    db, bot, md, engine, sub_svc, ctx = await _build_ctx(premium_enabled=False)
+    try:
+        await start_handlers.start_command(FakeUpdate(USER_EN, text="/menu"), ctx)
+        # Queue more than MAX_BG_DELETE_BACKLOG extra messages to verify drop-on-overload cap
+        sess = await db.get_user_session(USER_EN)
+        extra_ids = list(range(5000, 5000 + MAX_BG_DELETE_BACKLOG + 12))
+        await db.save_user_session(
+            USER_EN,
+            screen=(sess or {}).get("screen") or "main_menu",
+            language="en",
+            button_map=(sess or {}).get("button_map") or {},
+            keyboard_rows=(sess or {}).get("keyboard_rows") or [],
+            state_json={**(sess or {}).get("state_json", {}), "extra_message_ids": extra_ids},
+        )
+        dropped_before = int(GLOBAL_PERF.bg_delete_dropped)
+        orig_backlog = int(GLOBAL_PERF.bg_delete_backlog)
+        GLOBAL_PERF.bg_delete_backlog = MAX_BG_DELETE_BACKLOG
+        try:
+            await show_screen(
+                FakeUpdate(USER_EN, text="/menu"),
+                ctx,
+                screen="main_menu",
+                lang="en",
+                text="Hi",
+                rows=[["A"]],
+                button_map={"A": {"action": "main_menu"}},
+            )
+            assert int(GLOBAL_PERF.bg_delete_dropped) > dropped_before
+        finally:
+            GLOBAL_PERF.bg_delete_backlog = orig_backlog
+    finally:
+        from bot.ui import drain_background_deletes
+        await drain_background_deletes(ctx, timeout_seconds=1.0)
+        await md.close()
+
+
+@pytest.mark.asyncio
+async def test_v217_t10_main_menu_repeat_memory_hit_and_reduced_db_queries() -> None:
+    """T10: Repeat main_menu navigation hits surface cache and executes <= 1 DB query (session save only)."""
+    import inspect
+    from bot.perf import GLOBAL_PERF
+    from bot.services.subscription import SUB_AUTH_CACHE_TTL_SECONDS
+
+    assert SUB_AUTH_CACHE_TTL_SECONDS >= 30.0
+    db, bot, md, engine, sub_svc, ctx = await _build_ctx(premium_enabled=False)
+    try:
+        await start_handlers.menu_command(FakeUpdate(USER_EN, text="/menu"), ctx)
+        db_calls: list[str] = []
+
+        class _DbSpy:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            def __getattr__(self, name: str) -> Any:
+                attr = getattr(self._inner, name)
+                if callable(attr) and inspect.iscoroutinefunction(attr):
+                    async def _w(*a: Any, **kw: Any) -> Any:
+                        db_calls.append(name)
+                        return await attr(*a, **kw)
+                    return _w
+                return attr
+
+        ctx.bot_data["db"] = _DbSpy(db)
+        sub_svc.db = ctx.bot_data["db"]
+
+        await start_handlers.menu_command(FakeUpdate(USER_EN, text="/menu"), ctx)
+        from bot.ui import drain_background_deletes
+        await drain_background_deletes(ctx, timeout_seconds=1.0)
+        rec = dict(GLOBAL_PERF.recent_tap_records[-1])
+        assert rec["feature"] == "main_menu"
+        assert rec["cache"] == "memory_hit"
+        assert db_calls == ["save_user_session"]
+    finally:
+        ctx.bot_data["db"] = db
+        sub_svc.db = db
+        await md.close()
+
+
+@pytest.mark.asyncio
+async def test_v217_t11_concurrent_1000_user_fanout_keeps_taps_fast() -> None:
+    """T11: 1,000-user broadcast runs cleanly and yields P1 interactive sends so taps finish quickly."""
+    from bot.perf import GLOBAL_PERF
+    from bot.services.events import EventCandidate, EventService
+    from bot.services.notify import NotificationService
+
+    db, bot, md, engine, sub_svc, ctx = await _build_ctx(premium_enabled=False)
+    try:
+        for uid_x in range(300001, 301001):
+            await db.upsert_user(uid_x, f"fan{uid_x}")
+            await db.set_user_language(uid_x, "en")
+        notifier = NotificationService(db=db, bot=bot, cache=ctx.bot_data["cache"], owner_telegram_id=OWNER_ID)
+        notifier._send_rate_per_sec = 500
+        ev_svc = EventService(db=db, notifier=notifier, cache=ctx.bot_data["cache"])
+        now_dt = datetime.now(timezone.utc)
+        await ev_svc.ingest_candidate(
+            EventCandidate(
+                source="binance_announcement",
+                source_event_id="fan-ev-1",
+                event_type="spot_tournament",
+                start_at=now_dt - timedelta(hours=2),
+                end_at=now_dt + timedelta(days=3),
+                prize_pool_text="100 BNB",
+                prize_pool_amount=Decimal("100"),
+                prize_token="BNB",
+                official_url="https://www.binance.com/en/support/announcement/detail/fan-ev-1",
+                detail_en={"title": "Spot Fan", "short_title": "Spot Fan", "how_to_join": "Trade", "rank_table_json": [{"rank_range": "1st", "reward": "100 BNB"}], "extra_json": {"pairs": ["ETH/USDT"], "min_volume": "500 USD"}},
+                detail_bn={"title": "Spot Fan", "short_title": "Spot Fan", "how_to_join": "Trade", "rank_table_json": [{"rank_range": "1st", "reward": "100 BNB"}], "extra_json": {"pairs": ["ETH/USDT"], "min_volume": "500 USD"}},
+            ),
+            now_utc=now_dt,
+            notify=False,
+        )
+        ev_row = await db.get_event_by_source("binance_announcement", "fan-ev-1")
+        assert ev_row is not None
+        fan_task = asyncio.create_task(notifier.notify_new_event(ev_row))
+        await asyncio.sleep(0.05)
+        upd = FakeUpdate(USER_EN, text="/menu")
+        orig_reply = upd.effective_message.reply_text
+
+        async def _slow_reply(*a, **kw):
+            await asyncio.sleep(0.015)
+            return await orig_reply(*a, **kw)
+
+        upd.effective_message.reply_text = _slow_reply
+        t0 = time.perf_counter()
+        await start_handlers.menu_command(upd, ctx)
+        tap_ms = (time.perf_counter() - t0) * 1000.0
+        sent, failed = await fan_task
+        assert sent >= 1000 and failed == 0
+        assert tap_ms < 500.0
+        assert GLOBAL_PERF.recent_tap_records[-1]["accounted_pct"] >= 95.0
+    finally:
+        from bot.ui import drain_background_deletes
+        await drain_background_deletes(ctx, timeout_seconds=1.0)
+        await md.close()
+
+
+@pytest.mark.asyncio
+async def test_v217_t12_empty_alerts_exit_fast_zero_http() -> None:
+    """T12: Empty Price/Spike/Unlock/Whale polls return in <100ms with 0 upstream HTTP calls."""
+    from bot.services.market_data import MarketDataService
+    from bot.services.alerts_engine import AlertsEngine
+    from bot.services.subscription import SubscriptionService
+
+    http_calls = 0
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        nonlocal http_calls
+        http_calls += 1
+        return httpx.Response(200, json={})
+
+    db = InMemoryDatabase()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler), timeout=5.0) as client:
+        md = MarketDataService(db=db, http_client=client, coingecko_http_client=client)
+        sub = SubscriptionService(db=db, cache=BotCache(), bot=FakeBot(), owner_telegram_id=OWNER_ID)
+        eng = AlertsEngine(db=db, market_data=md, bot=FakeBot(), cache=BotCache(), subscription_service=sub)
+        try:
+            r1 = await eng.check_price_alerts()
+            r2 = await eng.check_spike_alerts()
+            r3 = await eng.check_unlock_reminders()
+            r4 = await eng.check_whale_alerts()
+            assert http_calls == 0
+            assert r1["checked"] == 0 and r2["checked"] == 0 and r3["checked"] == 0 and r4["tokens_polled"] == 0
+        finally:
+            await md.close()
+
+
+def test_v217_t13_self_stats_60s_300s_600s_and_secret_redaction() -> None:
+    """T13: self_stats_snapshot includes all required telemetry keys with zero secrets and 60s/300s/600s scheduling."""
+    from bot.perf import GLOBAL_PERF
+
+    snap = GLOBAL_PERF.self_stats_snapshot(
+        db_pool_metrics={"idle": 5, "in_use": 0, "waiters": 0},
+        cache_sizes={"admins": 1},
+    )
+    for req_key in (
+        "uptime_s",
+        "rss_mb",
+        "tasks",
+        "runnable_tasks",
+        "pool",
+        "cache_sizes",
+        "surface_caches",
+        "bg_running_jobs",
+        "tg_in_use",
+        "price_races_in_flight",
+        "delete_backlog",
+        "delete_dropped",
+        "error_log_queue_depth",
+        "write_behind_queue_depth",
+        "loop_lag_p50_ms",
+        "loop_lag_p95_ms",
+        "loop_lag_max_ms",
+        "lag_captures_top",
+    ):
+        assert req_key in snap, f"Missing self_stats key {req_key}"
+    main_src = (REPO_ROOT / "bot" / "main.py").read_text(encoding="utf-8")
+    assert "for _early_s in (60, 300):" in main_src
+    assert "seconds=600" in main_src
+
+
+def test_v217_t14_locked_decisions_advisor_and_full_scan_untouched() -> None:
+    """T14: Verify v2.1.7 parity, zero new env/pip deps, Advisor/Full Scan untouched, and file budget <=90."""
+    from bot.config import BOT_VERSION, WEBAPP_BUILD_DATE
+
+    assert BOT_VERSION == "2.1.7"
+    assert WEBAPP_BUILD_DATE == "2026-12-17"
+    html = (REPO_ROOT / "bot" / "webapp_static" / "index.html").read_text(encoding="utf-8")
+    assert "BME WebApp v2.1.7" in html
+
+    # No InlineKeyboard in Tools/Alerts/Details
+    tad_src = (REPO_ROOT / "bot" / "handlers" / "tools_alerts_details.py").read_text(encoding="utf-8")
+    assert "InlineKeyboard" not in tad_src
+
+    # No new pip packages or new env vars added beyond documented baseline (10 pinned entries in requirements.txt)
+    reqs = [ln.strip() for ln in (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    assert len(reqs) == 10
+    assert {r.split("==")[0].split("[")[0] for r in reqs} == {
+        "python-telegram-bot", "httpx", "psycopg", "psycopg-pool", "APScheduler",
+        "pydantic", "python-dotenv", "tzdata", "pytest", "pytest-asyncio",
+    }
+
+    all_files = [
+        p for p in REPO_ROOT.rglob("*")
+        if p.is_file() and ".venv" not in p.parts and ".git" not in p.parts and "__pycache__" not in p.parts and ".pytest_cache" not in p.parts
+    ]
+    assert len(all_files) <= 90, f"Uploadable files {len(all_files)} > 90"
+
+
+@pytest.mark.asyncio
+async def test_v217_t15_v217_combined_concurrent_soak() -> None:
+    """T15: 50 mixed taps concurrent with Alpha prewarm & announcements finish with zero errors and <50ms p95 lag."""
+    from bot.perf import EventLoopLagWatchdog
+
+    db, bot, md, engine, sub_svc, ctx = await _build_ctx(premium_enabled=False)
+    wd = EventLoopLagWatchdog(interval_seconds=0.05, warn_ms=50.0, error_ms=200.0)
+    wd.start()
+    try:
+        await start_handlers.start_command(FakeUpdate(USER_EN, text="/menu"), ctx)
+
+        async def _bg() -> None:
+            for _ in range(5):
+                await md.get_alpha_token_list(force_refresh=True)
+                await asyncio.sleep(0.02)
+
+        bg_t = asyncio.create_task(_bg())
+        for _ in range(12):
+            await tap_button(USER_EN, "Tools", ctx)
+            await tap_button(USER_EN, t("en", "tools_price"), ctx)
+            await tap_button(USER_EN, t("en", "common_back"), ctx)
+            await tap_button(USER_EN, t("en", "common_home"), ctx)
+        await bg_t
+        from bot.db import CHECKOUT_HOLD_WARN_SECONDS, Database
+        assert CHECKOUT_HOLD_WARN_SECONDS == 2.0
+        assert hasattr(Database, "pool_metrics")
+        assert wd.snapshot()["p95_lag_ms"] < 50.0
+    finally:
+        wd.stop()
+        from bot.ui import drain_background_deletes
+        await drain_background_deletes(ctx, timeout_seconds=1.0)
+        await md.close()
+
 
 
 

@@ -1470,6 +1470,21 @@ class InMemoryDatabase:
                     return copy.deepcopy(row)
         return None
 
+    async def list_known_tombstone_and_ended_codes(
+        self,
+        source: str,
+        source_event_ids: Iterable[str],
+    ) -> tuple[set[str], set[str]]:
+        codes = {str(c).strip() for c in source_event_ids if str(c).strip()}
+        tomb: set[str] = set()
+        ended: set[str] = set()
+        for c in codes:
+            if (str(source), c) in self.store.event_retention_tombstones:
+                tomb.add(c)
+            if (str(source), c) in self.store.ended_first_seen_markers:
+                ended.add(c)
+        return tomb, ended
+
     async def clear_ended_first_seen(self, source: str, source_event_id: str) -> bool:
         return self.store.ended_first_seen_markers.pop((str(source), str(source_event_id)), None) is not None
 
