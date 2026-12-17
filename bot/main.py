@@ -29,6 +29,7 @@ from bot.checkers.leaderboard import LeaderboardChecker
 from bot.checkers.onchain import OnChainChecker, RpcPool
 from bot.config import (
     BOT_VERSION,
+    CONCURRENT_UPDATES_WORKER_LIMIT,
     Settings,
     TELEGRAM_BOOTSTRAP_BACKOFF_CAP_SECONDS,
     TELEGRAM_BOOTSTRAP_BACKOFF_JITTER_RATIO,
@@ -52,7 +53,16 @@ from bot.handlers.settings import register_settings_handlers
 from bot.handlers.start import register_fallback_handler, register_start_handlers
 from bot.health import HealthServer, HealthState, get_health_port
 from bot.i18n import normalize_lang, t
-from bot.perf import GLOBAL_LAG_WATCHDOG, GLOBAL_PERF, bind_job_counters, reset_job_counters
+from bot.perf import (
+    GLOBAL_BG_GATE,
+    GLOBAL_LAG_WATCHDOG,
+    GLOBAL_PERF,
+    PRIORITY_P2,
+    PRIORITY_P3,
+    PRIORITY_P4,
+    bind_job_counters,
+    reset_job_counters,
+)
 from bot.security import RateLimiter
 from bot.services.error_log import ErrorLogService
 from bot.services.events import EventService
@@ -283,27 +293,58 @@ def build_application(
             items = max(items, len(res.data))
         return items, db_q, up_c, deliv, outcome
 
-    async def _bounded(coro_fn: Any, *, job_id: str = "checker", job_name: str = "Background Checker") -> Any:
+    async def _bounded(
+        coro_fn: Any,
+        *,
+        job_id: str = "checker",
+        job_name: str = "Background Checker",
+        priority: int = PRIORITY_P2,
+        lane: str = "checkers",
+        budget_seconds: float = 25.0,
+    ) -> Any:
         from bot.db import use_db_lane
 
+        GLOBAL_BG_GATE.set_db_pressure_fn(getattr(db, "has_interactive_pressure", None))
         t_sem0 = time.monotonic()
         token_jc, jc = bind_job_counters()
         outcome = "ok"
-        sem_wait_ms = 0.0
+        gate_wait_ms = 0.0
         res: Any = None
         t0: float | None = None
         wait_reason: str | None = None
         stage_timings: dict[str, float] = {}
         try:
-            async with checker_sem:
-                sem_wait_ms = max(0.0, (time.monotonic() - t_sem0) * 1000.0)
-                if sem_wait_ms > 50.0:
-                    wait_reason = "semaphore"
-                    stage_timings["sem_wait"] = round(sem_wait_ms, 1)
-                t0 = GLOBAL_PERF.start_job(job_id, job_name)
-                async with use_db_lane("checkers"):
-                    res = await coro_fn()
+            defer, p_reason = GLOBAL_BG_GATE.should_defer(job_id, priority)
+            if defer and priority >= PRIORITY_P3:
+                t0 = GLOBAL_PERF.start_job(job_id, job_name, stage="deferred")
+                wait_reason = p_reason
+                res = {"outcome": "yielded_pressure", "items": 0}
                 return res
+            async with GLOBAL_BG_GATE.acquire(job_id, priority=priority) as g_wait_ms:
+                gate_wait_ms = g_wait_ms
+                if gate_wait_ms > 50.0:
+                    wait_reason = "bg_gate"
+                    stage_timings["gate_wait"] = round(gate_wait_ms, 1)
+                t0 = GLOBAL_PERF.start_job(job_id, job_name)
+                async with use_db_lane(lane, owner=job_id):
+                    if budget_seconds > 0:
+                        try:
+                            res = await asyncio.wait_for(coro_fn(), timeout=float(budget_seconds))
+                        except asyncio.TimeoutError:
+                            outcome = "yielded_budget"
+                            wait_reason = wait_reason or "wall_budget"
+                            logger.warning(
+                                "Background job %s stopped cleanly at %.1fs wall budget",
+                                job_id,
+                                float(budget_seconds),
+                            )
+                            res = {"outcome": "yielded_budget"}
+                    else:
+                        res = await coro_fn()
+                return res
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
         except Exception as exc:
             outcome = f"err:{type(exc).__name__}"
             logger.exception("Background job %s failed (%s): %s", job_id, type(exc).__name__, exc)
@@ -312,6 +353,8 @@ def build_application(
             if t0 is None:
                 t0 = t_sem0
             items, db_q, up_c, deliv, res_out = _extract_job_telemetry(res, jc)
+            if isinstance(res, dict) and isinstance(res.get("stage_timings"), dict):
+                stage_timings.update(res["stage_timings"])
             final_outcome = res_out if outcome == "ok" else outcome
             GLOBAL_PERF.finish_job(
                 job_id,
@@ -322,7 +365,8 @@ def build_application(
                 db_queries=db_q,
                 upstream_calls=up_c,
                 deliveries=deliv,
-                wait_reason=wait_reason or ("zero_work" if items == 0 and (time.monotonic() - t0) > 1.5 else None),
+                wait_reason=wait_reason or ("zero_work" if items == 0 and (time.monotonic() - t0) > 2.0 else None),
+                gate_wait_ms=gate_wait_ms,
                 stage_timings=stage_timings or None,
             )
             reset_job_counters(token_jc)
@@ -330,28 +374,35 @@ def build_application(
     async def _bounded_gemini(coro_fn: Any, *, job_id: str = "gemini", job_name: str = "Gemini Backfill") -> Any:
         from bot.db import use_db_lane
 
+        GLOBAL_BG_GATE.set_db_pressure_fn(getattr(db, "has_interactive_pressure", None))
         t_sem0 = time.monotonic()
         token_jc, jc = bind_job_counters()
         outcome = "ok"
+        gate_wait_ms = 0.0
         res: Any = None
         t0: float | None = None
         wait_reason: str | None = None
         stage_timings: dict[str, float] = {}
         try:
-            if hasattr(db, "has_interactive_pressure") and db.has_interactive_pressure():
-                t0 = GLOBAL_PERF.start_job(job_id, job_name)
-                wait_reason = "interactive_pressure"
+            defer, p_reason = GLOBAL_BG_GATE.should_defer(job_id, PRIORITY_P4)
+            if defer or (hasattr(db, "has_interactive_pressure") and db.has_interactive_pressure()):
+                t0 = GLOBAL_PERF.start_job(job_id, job_name, stage="deferred")
+                wait_reason = p_reason or "interactive_pressure"
                 res = {"outcome": "yielded_pressure", "items": 0}
                 return res
-            async with gemini_sem:
-                sem_wait_ms = max(0.0, (time.monotonic() - t_sem0) * 1000.0)
-                if sem_wait_ms > 50.0:
-                    wait_reason = "semaphore"
-                    stage_timings["sem_wait"] = round(sem_wait_ms, 1)
-                t0 = GLOBAL_PERF.start_job(job_id, job_name)
-                async with use_db_lane("backfills"):
-                    res = await coro_fn()
+            async with GLOBAL_BG_GATE.acquire(job_id, priority=PRIORITY_P4) as g_wait_ms:
+                gate_wait_ms = g_wait_ms
+                if gate_wait_ms > 50.0:
+                    wait_reason = "bg_gate"
+                    stage_timings["gate_wait"] = round(gate_wait_ms, 1)
+                async with gemini_sem:
+                    t0 = GLOBAL_PERF.start_job(job_id, job_name)
+                    async with use_db_lane("backfills", owner=job_id):
+                        res = await asyncio.wait_for(coro_fn(), timeout=20.0)
                 return res
+        except asyncio.TimeoutError:
+            outcome = "yielded_budget"
+            return {"outcome": "yielded_budget"}
         except Exception as exc:
             outcome = f"err:{type(exc).__name__}"
             logger.exception("Gemini job %s failed (%s): %s", job_id, type(exc).__name__, exc)
@@ -371,12 +422,31 @@ def build_application(
                 upstream_calls=up_c,
                 deliveries=deliv,
                 wait_reason=wait_reason,
+                gate_wait_ms=gate_wait_ms,
                 stage_timings=stage_timings or None,
             )
             reset_job_counters(token_jc)
 
-    def _run_perf_job(job_id: str, job_name: str, coro_fn: Any) -> Any:
+    def _run_perf_job(
+        job_id: str,
+        job_name: str,
+        coro_fn: Any,
+        *,
+        priority: int = PRIORITY_P3,
+        lane: str = "checkers",
+        budget_seconds: float = 20.0,
+        gated: bool = True,
+    ) -> Any:
         async def _runner() -> Any:
+            if gated:
+                return await _bounded(
+                    coro_fn,
+                    job_id=job_id,
+                    job_name=job_name,
+                    priority=priority,
+                    lane=lane,
+                    budget_seconds=budget_seconds,
+                )
             t0 = GLOBAL_PERF.start_job(job_id, job_name)
             token_jc, jc = bind_job_counters()
             outcome = "ok"
@@ -685,28 +755,54 @@ def build_application(
             snap = GLOBAL_PERF.self_stats_snapshot(
                 db_pool_metrics=db.pool_metrics() if hasattr(db, "pool_metrics") else None,
                 cache_sizes=cache.stats() if hasattr(cache, "stats") else None,
+                executor_stats={
+                    "reg_workers": getattr(getattr(market_data, "_build_executor", None), "_max_workers", 1),
+                    "png_workers": getattr(getattr(market_data, "_png_executor", None), "_max_workers", 2),
+                    "bg_gate_active": GLOBAL_BG_GATE.active_job_id or "-",
+                    "bg_gate_waiting": GLOBAL_BG_GATE.waiting_count,
+                },
             )
             logger.info(
-                "self_stats uptime=%ds rss=%.1fMB tasks=%d loop_lag_p95=%.1fms pool=%s surface_caches=%s",
+                "self_stats uptime=%ds rss=%.1fMB tasks=%d runnable=%d "
+                "loop_lag_p50=%.1fms p95=%.1fms max=%.1fms "
+                "bg_running=%s tg_in_use=%s price_races=%d del_backlog=%d del_drop=%d "
+                "err_q=%d wb_q=%d pool=%s surface_caches=%s captures=%s",
                 snap["uptime_s"],
                 snap["rss_mb"],
                 snap["tasks"],
+                snap["runnable_tasks"],
+                snap["loop_lag_p50_ms"],
                 snap["loop_lag_p95_ms"],
+                snap["loop_lag_max_ms"],
+                snap["bg_running_jobs"],
+                snap["tg_in_use"],
+                snap["price_races_in_flight"],
+                snap["delete_backlog"],
+                snap["delete_dropped"],
+                snap["error_log_queue_depth"],
+                snap["write_behind_queue_depth"],
                 snap["pool"],
                 snap["surface_caches"],
+                snap["lag_captures_top"],
             )
 
-        # Schedule background polling jobs with staggered next_run_time offsets so jobs
-        # NEVER fire in one synchronous burst at second 0 (§1B, §9, v2.1.5).
+        # Tap-first priority schedule + startup grace window (§6.1-6.7, v2.1.7):
+        # Minute 1 stays free for owner/public taps; heavy jobs serialize behind GLOBAL_BG_GATE.
         boot_dt = datetime.now(timezone.utc)
         scheduler.add_job(
             _bounded,
             "interval",
             args=[ann_checker.run_once],
-            kwargs={"job_id": "announcements", "job_name": "Binance Announcements"},
+            kwargs={
+                "job_id": "announcements",
+                "job_name": "Binance Announcements",
+                "priority": PRIORITY_P2,
+                "lane": "checkers",
+                "budget_seconds": 22.0,
+            },
             seconds=settings.announcement_poll_seconds,
-            next_run_time=boot_dt + timedelta(seconds=22),
-            jitter=5,
+            next_run_time=boot_dt + timedelta(seconds=12),
+            jitter=8,
             id="announcements",
             name="Binance Announcements",
             max_instances=1,
@@ -716,22 +812,33 @@ def build_application(
             _bounded,
             "interval",
             args=[booster_checker.run_once],
-            kwargs={"job_id": "booster_live", "job_name": "Booster Live Poll"},
+            kwargs={
+                "job_id": "booster_live",
+                "job_name": "Booster Live Poll",
+                "priority": PRIORITY_P2,
+                "lane": "checkers",
+                "budget_seconds": 20.0,
+            },
             seconds=DEFAULT_BOOSTER_POLL_SECONDS,
-            next_run_time=boot_dt + timedelta(seconds=70),
-            jitter=15,
+            next_run_time=boot_dt + timedelta(seconds=125),
+            jitter=20,
             id="booster_live",
             name="Booster Live Poll",
             max_instances=1,
             coalesce=True,
         )
-        # Independent 5-minute leaderboard probe on its OWN isolated scheduler
-        # (never wrapped in checker_sem; coalesce=False; small misfire_grace_time=30s)
+        # Independent 5-minute leaderboard light probe (isolated scheduler; never gated by heavy jobs)
         leaderboard_scheduler.add_job(
-            _run_perf_job("leaderboard_probe", "Leaderboard 5m Probe", lb_checker.run_probe_cycle),
+            _run_perf_job(
+                "leaderboard_probe",
+                "Leaderboard 5m Probe",
+                lb_checker.run_probe_cycle,
+                gated=False,
+            ),
             "interval",
             seconds=settings.leaderboard_probe_seconds,
             next_run_time=boot_dt + timedelta(seconds=45),
+            jitter=8,
             id="leaderboard_probe",
             name="Leaderboard 5m Probe",
             max_instances=1,
@@ -745,45 +852,56 @@ def build_application(
                 else None
             )
         )
-        # Independent background token price refresh job (240s < 300s TTL so healthy cached
-        # quotes stay continuously fresh for 5-min leaderboard notifications without blocking)
         scheduler.add_job(
-            _run_perf_job("price_refresh", "Spot Price Cache Refresh", lb_checker.refresh_active_token_prices),
+            _run_perf_job(
+                "price_refresh",
+                "Spot Price Cache Refresh",
+                lb_checker.refresh_active_token_prices,
+                priority=PRIORITY_P3,
+                lane="checkers",
+                budget_seconds=12.0,
+            ),
             "interval",
             seconds=240,
-            next_run_time=boot_dt + timedelta(seconds=95),
-            jitter=10,
+            next_run_time=boot_dt + timedelta(seconds=110),
+            jitter=15,
             id="price_refresh",
             name="Spot Price Cache Refresh",
             max_instances=1,
             coalesce=True,
         )
-        # Lightweight Binance Alpha L1 prewarm (55s < 60s TTL; zero CoinGecko calls!)
+        # Lightweight Binance Alpha L1 prewarm (75s with jitter avoids 60s LCM lockstep collisions)
         scheduler.add_job(
             _run_perf_job(
                 "alpha_market_prewarm",
                 "Alpha Market L1 Prewarm",
                 lambda: market_data.get_alpha_token_list(force_refresh=True),
+                priority=PRIORITY_P3,
+                lane="checkers",
+                budget_seconds=12.0,
             ),
             "interval",
-            seconds=55,
-            next_run_time=boot_dt + timedelta(seconds=38),
-            jitter=4,
+            seconds=75,
+            next_run_time=boot_dt + timedelta(seconds=95),
+            jitter=12,
             id="alpha_market_prewarm",
             name="Alpha Market L1 Prewarm",
             max_instances=1,
             coalesce=True,
         )
-        # Periodic world catalog refresh (CoinGecko list/markets, Binance Spot exchangeInfo, CEX symbol lists)
+        # Periodic world catalog refresh (after startup grace; backed-off 418s never spin)
         scheduler.add_job(
             _run_perf_job(
                 "world_catalog_refresh",
                 "World Token Registry Refresh",
                 market_data.refresh_world_catalogs,
+                priority=PRIORITY_P3,
+                lane="checkers",
+                budget_seconds=30.0,
             ),
             "interval",
             minutes=60,
-            next_run_time=boot_dt + timedelta(seconds=210),
+            next_run_time=boot_dt + timedelta(seconds=150),
             jitter=30,
             id="world_catalog_refresh",
             name="World Token Registry Refresh",
@@ -794,9 +912,15 @@ def build_application(
             _bounded,
             "interval",
             args=[onchain_checker.run_once],
-            kwargs={"job_id": "onchain", "job_name": "DeFi On-Chain Scanner"},
+            kwargs={
+                "job_id": "onchain",
+                "job_name": "DeFi On-Chain Scanner",
+                "priority": PRIORITY_P2,
+                "lane": "checkers",
+                "budget_seconds": 25.0,
+            },
             seconds=settings.defi_onchain_poll_seconds,
-            next_run_time=boot_dt + timedelta(seconds=120),
+            next_run_time=boot_dt + timedelta(seconds=180),
             jitter=30,
             id="onchain",
             name="DeFi On-Chain Scanner",
@@ -804,33 +928,51 @@ def build_application(
             coalesce=True,
         )
         scheduler.add_job(
-            _run_perf_job("lifecycle", "Event Lifecycle Notifications", notifier.process_lifecycle_notifications),
+            _run_perf_job(
+                "lifecycle",
+                "Event Lifecycle Notifications",
+                notifier.process_lifecycle_notifications,
+                priority=PRIORITY_P3,
+                lane="checkers",
+                budget_seconds=8.0,
+            ),
             "interval",
             seconds=60,
-            next_run_time=boot_dt + timedelta(seconds=30),
+            next_run_time=boot_dt + timedelta(seconds=50),
+            jitter=8,
             id="lifecycle",
             name="Event Lifecycle Notifications",
             max_instances=1,
             coalesce=True,
         )
-        async def _run_price_spike_unlock_alerts() -> None:
-            t0 = GLOBAL_PERF.start_job("alerts_price_spike_unlock", "Alerts Price/Spike/Unlock")
-            token_jc, jc = bind_job_counters()
+        async def _run_price_spike_unlock_alerts() -> dict[str, Any]:
             outcome = "ok"
             total_items = 0
             total_fired = 0
+            stage_timings: dict[str, float] = {}
             try:
+                t_p = time.monotonic()
                 r1 = await alerts_engine.check_price_alerts()
+                stage_timings["price"] = round((time.monotonic() - t_p) * 1000.0, 1)
+                t_s = time.monotonic()
                 r2 = await alerts_engine.check_spike_alerts()
+                stage_timings["spike"] = round((time.monotonic() - t_s) * 1000.0, 1)
+                t_u = time.monotonic()
                 r3 = await alerts_engine.check_unlock_reminders()
+                stage_timings["unlock"] = round((time.monotonic() - t_u) * 1000.0, 1)
                 for r in (r1, r2, r3):
                     if isinstance(r, dict):
                         total_items += int(r.get("checked", 0) or 0)
                         total_fired += int(r.get("fired", 0) or 0)
-                        if r.get("outcome") == "yielded_budget" or r.get("yielded_budget"):
-                            outcome = "yielded_budget"
+                        if r.get("outcome") in ("yielded_budget", "yielded_pressure") or r.get("yielded_budget"):
+                            outcome = str(r.get("outcome") or "yielded_budget")
+                return {
+                    "checked": total_items,
+                    "fired": total_fired,
+                    "outcome": outcome,
+                    "stage_timings": stage_timings,
+                }
             except Exception as exc:  # noqa: BLE001
-                outcome = f"err:{type(exc).__name__}"
                 logger.exception("Alerts engine 60s cycle failed (%s): %s", type(exc).__name__, exc)
                 if error_log is not None:
                     try:
@@ -844,30 +986,13 @@ def build_application(
                         )
                     except Exception:
                         pass
-            finally:
-                GLOBAL_PERF.finish_job(
-                    "alerts_price_spike_unlock",
-                    "Alerts Price/Spike/Unlock",
-                    t0,
-                    outcome=outcome,
-                    items=max(total_items, int(jc.get("items", 0) or 0)),
-                    db_queries=int(jc.get("db_queries", 0) or 0),
-                    upstream_calls=int(jc.get("upstream_calls", 0) or 0),
-                    deliveries=max(total_fired, int(jc.get("deliveries", 0) or 0)),
-                )
-                reset_job_counters(token_jc)
+                raise
 
-        async def _run_whale_alerts() -> None:
-            t0 = GLOBAL_PERF.start_job("alerts_whale", "Alerts Whale Poll")
-            token_jc, jc = bind_job_counters()
-            outcome = "ok"
-            res_w: dict[str, Any] = {}
+        async def _run_whale_alerts() -> dict[str, Any]:
             try:
                 res_w = await alerts_engine.check_whale_alerts() or {}
-                if res_w.get("outcome"):
-                    outcome = str(res_w["outcome"])
+                return res_w
             except Exception as exc:  # noqa: BLE001
-                outcome = f"err:{type(exc).__name__}"
                 logger.exception(
                     "Whale alerts cycle failed (stage=%s): %s",
                     getattr(alerts_engine, "last_whale_stage", "unknown"),
@@ -885,36 +1010,39 @@ def build_application(
                         )
                     except Exception:
                         pass
-            finally:
-                GLOBAL_PERF.finish_job(
-                    "alerts_whale",
-                    "Alerts Whale Poll",
-                    t0,
-                    outcome=outcome,
-                    items=max(int(res_w.get("tokens_polled", 0) or 0), int(jc.get("items", 0) or 0)),
-                    db_queries=int(jc.get("db_queries", 0) or 0),
-                    upstream_calls=int(jc.get("upstream_calls", 0) or 0),
-                    deliveries=max(int(res_w.get("fired", 0) or 0), int(jc.get("deliveries", 0) or 0)),
-                )
-                reset_job_counters(token_jc)
+                raise
 
         scheduler.add_job(
-            _run_price_spike_unlock_alerts,
+            _run_perf_job(
+                "alerts_price_spike_unlock",
+                "Alerts Price/Spike/Unlock",
+                _run_price_spike_unlock_alerts,
+                priority=PRIORITY_P3,
+                lane="checkers",
+                budget_seconds=15.0,
+            ),
             "interval",
             seconds=settings.alerts_poll_seconds,
-            next_run_time=boot_dt + timedelta(seconds=15),
-            jitter=5,
+            next_run_time=boot_dt + timedelta(seconds=80),
+            jitter=7,
             id="alerts_price_spike_unlock",
             name="Alerts Price/Spike/Unlock",
             max_instances=1,
             coalesce=True,
         )
         scheduler.add_job(
-            _run_whale_alerts,
+            _run_perf_job(
+                "alerts_whale",
+                "Alerts Whale Poll",
+                _run_whale_alerts,
+                priority=PRIORITY_P2,
+                lane="checkers",
+                budget_seconds=15.0,
+            ),
             "interval",
             seconds=settings.whale_poll_seconds,
-            next_run_time=boot_dt + timedelta(seconds=5),
-            jitter=3,
+            next_run_time=boot_dt + timedelta(seconds=65),
+            jitter=5,
             id="alerts_whale",
             name="Alerts Whale Poll",
             max_instances=1,
@@ -1045,6 +1173,15 @@ def build_application(
             max_instances=1,
             coalesce=True,
         )
+        # Early 60s and 300s danger-window self_stats snapshots (§4.6)
+        for _early_s in (60, 300):
+            scheduler.add_job(
+                log_self_stats,
+                "date",
+                run_date=boot_dt + timedelta(seconds=_early_s),
+                id=f"self_stats_{_early_s}s",
+                name=f"Early Worker Self-Stats ({_early_s}s)",
+            )
 
         async def _flush_write_behind() -> dict[str, Any]:
             n_ls = await db.flush_last_seen_updates() if hasattr(db, "flush_last_seen_updates") else 0
@@ -1052,11 +1189,18 @@ def build_application(
             return {"items": int(n_ls) + int(n_el)}
 
         scheduler.add_job(
-            _run_perf_job("write_behind_flush", "Write-Behind Queue Flush", _flush_write_behind),
+            _run_perf_job(
+                "write_behind_flush",
+                "Write-Behind Queue Flush",
+                _flush_write_behind,
+                priority=PRIORITY_P4,
+                lane="backfills",
+                budget_seconds=10.0,
+            ),
             "interval",
             seconds=60,
-            next_run_time=boot_dt + timedelta(seconds=55),
-            jitter=5,
+            next_run_time=boot_dt + timedelta(seconds=75),
+            jitter=10,
             id="write_behind_flush",
             name="Write-Behind Queue Flush",
             max_instances=1,
@@ -1066,22 +1210,30 @@ def build_application(
         leaderboard_scheduler.start()
         GLOBAL_LAG_WATCHDOG.start()
 
-        async def _staggered_startup(delay_seconds: float, fn: Any, *, gemini_job: bool = False) -> None:
+        async def _staggered_startup(
+            delay_seconds: float,
+            fn: Any,
+            *,
+            gemini_job: bool = False,
+            job_id: str = "startup",
+            priority: int = PRIORITY_P3,
+            budget_seconds: float = 20.0,
+        ) -> None:
             if delay_seconds > 0:
                 await asyncio.sleep(delay_seconds)
             if gemini_job:
-                await _bounded_gemini(fn)
+                await _bounded_gemini(fn, job_id=job_id, job_name=job_id)
             else:
-                await _bounded(fn)
+                await _bounded(fn, job_id=job_id, job_name=job_id, priority=priority, budget_seconds=budget_seconds)
 
         async def _independent_lb_startup(delay_seconds: float) -> None:
             if delay_seconds > 0:
                 await asyncio.sleep(delay_seconds)
             await lb_checker.run_startup_catchup_probe()
 
-        # Warm Alpha Market + Universal Registry L1/L2 cache + token prices + menu locks immediately on boot
+        # Startup L2-only hydration + small menu preload (network catalog refreshes deferred past grace!)
         async def _warmup_and_migrate() -> None:
-            await market_data.warmup()
+            await market_data.warmup(defer_network_refresh=True)
             try:
                 await subscription_service.get_global_flags()
                 if hasattr(db, "list_categories"):
@@ -1095,19 +1247,15 @@ def build_application(
                     logger.debug("Legacy alert identity migration skipped: %s", type(mig_exc).__name__)
 
         app.bot_data["startup_alpha_warmup_task"] = _attach_task_logger(
-            asyncio.create_task(_staggered_startup(0.5, _warmup_and_migrate)),
+            asyncio.create_task(_staggered_startup(1.5, _warmup_and_migrate, job_id="startup_warmup", priority=PRIORITY_P3)),
             "startup_alpha_warmup",
         )
-        app.bot_data["startup_price_warmup_task"] = _attach_task_logger(
-            asyncio.create_task(lb_checker.refresh_active_token_prices()),
-            "startup_price_warmup",
-        )
-        # Startup catch-up runs independently of checker_sem so changed snapshots notify immediately
+        # Startup catch-up runs independently of heavy gate so changed snapshots notify immediately
         app.bot_data["startup_probe_task"] = _attach_task_logger(
-            asyncio.create_task(_independent_lb_startup(1.5)),
+            asyncio.create_task(_independent_lb_startup(3.0)),
             "startup_probe",
         )
-        # In-place repair for broken DeFi rows + Booster/Pre-TGE separation + Rule 7 ended-first-seen cleanup (silent, zero duplicates)
+        # In-place repair deferred past minute-0 interactive window
         async def _startup_repairs() -> None:
             await event_service.migrate_booster_and_pre_tge_rows()
             await event_service.cleanup_ended_first_seen_rows()
@@ -1115,12 +1263,8 @@ def build_application(
             await explanation_service.purge_stale_auto_guides()
 
         app.bot_data["startup_defi_repair_task"] = _attach_task_logger(
-            asyncio.create_task(_staggered_startup(2.5, _startup_repairs)),
+            asyncio.create_task(_staggered_startup(35.0, _startup_repairs, job_id="startup_repairs", priority=PRIORITY_P3)),
             "startup_defi_repair",
-        )
-        app.bot_data["startup_lifecycle_catchup_task"] = _attach_task_logger(
-            asyncio.create_task(_staggered_startup(4.0, notifier.process_lifecycle_notifications)),
-            "startup_lifecycle_catchup",
         )
         if getattr(db, "missing_columns", None):
             await error_log.log(
@@ -1147,13 +1291,13 @@ def build_application(
         if gemini.enabled:
             app.bot_data["startup_bn_translation_backfill_task"] = _attach_task_logger(
                 asyncio.create_task(
-                    _staggered_startup(10.0, translation_service.process_pending_and_backfill, gemini_job=True)
+                    _staggered_startup(210.0, translation_service.process_pending_and_backfill, gemini_job=True, job_id="startup_bn_backfill")
                 ),
                 "startup_bn_translation_backfill",
             )
             app.bot_data["startup_guide_backfill_task"] = _attach_task_logger(
                 asyncio.create_task(
-                    _staggered_startup(20.0, explanation_service.process_pending_and_backfill, gemini_job=True)
+                    _staggered_startup(240.0, explanation_service.process_pending_and_backfill, gemini_job=True, job_id="startup_guide_backfill")
                 ),
                 "startup_guide_backfill",
             )
@@ -1285,7 +1429,7 @@ def build_application(
         .token(settings.bot_token)
         .request(api_request)
         .get_updates_request(get_updates_request)
-        .concurrent_updates(32)
+        .concurrent_updates(CONCURRENT_UPDATES_WORKER_LIMIT)
         .post_init(post_init)
         .post_shutdown(post_shutdown)
         .build()

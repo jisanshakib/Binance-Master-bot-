@@ -403,11 +403,24 @@ class AlertsEngine:
 
             owner_id = int(getattr(self.subs, "owner_telegram_id", 0) or 0)
             admin_ids: set[int] = {owner_id} if owner_id else set()
-            if hasattr(self.db, "list_admins"):
+            cached_adm_ids: list[int] | None = None
+            adm_cache_key = ("admin_ids_set", int(getattr(self.db, "_admin_cache_epoch", 0) or 0))
+            if self.cache is not None and hasattr(self.cache, "admins"):
+                hit_a, val_a = self.cache.admins.get(adm_cache_key)
+                if hit_a and isinstance(val_a, (list, set, tuple)):
+                    cached_adm_ids = [int(x) for x in val_a]
+            if cached_adm_ids is not None:
+                admin_ids.update(cached_adm_ids)
+            elif hasattr(self.db, "list_admins"):
                 try:
+                    fetched_ids: list[int] = []
                     for adm in await self.db.list_admins():
                         if adm.get("role") in ("owner", "admin"):
-                            admin_ids.add(int(adm["user_id"]))
+                            uid_a = int(adm["user_id"])
+                            admin_ids.add(uid_a)
+                            fetched_ids.append(uid_a)
+                    if self.cache is not None and hasattr(self.cache, "admins"):
+                        self.cache.admins.set(adm_cache_key, fetched_ids)
                 except Exception:  # noqa: BLE001
                     pass
 
@@ -726,6 +739,7 @@ class AlertsEngine:
         self.last_whale_run_at = now_dt
         self.last_whale_stage = "check_kill"
         GLOBAL_PERF.set_job_stage("alerts_whale", "check_kill")
+        stage_ms: dict[str, float] = {}
         try:
             if await self._is_alerts_killed():
                 self.watched_whale_tokens_count = 0
@@ -736,13 +750,15 @@ class AlertsEngine:
 
             self.last_whale_stage = "load_alerts"
             GLOBAL_PERF.set_job_stage("alerts_whale", "load_alerts")
+            t_st = time.monotonic()
             all_alerts = await self.db.list_whale_alerts(enabled_only=True)
+            stage_ms["load_alerts"] = round((time.monotonic() - t_st) * 1000.0, 1)
             if not all_alerts:
                 self.watched_whale_tokens_count = 0
                 self.last_whale_success_at = now_dt
                 self.last_whale_error = None
                 self.whale_consecutive_failures = 0
-                return {"tokens_polled": 0, "fired": 0, "yielded_budget": 0, "outcome": "ok"}
+                return {"tokens_polled": 0, "fired": 0, "yielded_budget": 0, "outcome": "ok", "stage_timings": stage_ms}
 
             all_uids = {int(al["user_id"]) for al in all_alerts}
             if hasattr(self.db, "get_user_alert_settings_map"):
@@ -752,8 +768,10 @@ class AlertsEngine:
 
             self.last_whale_stage = "resolve_tokens"
             GLOBAL_PERF.set_job_stage("alerts_whale", "resolve_tokens")
+            t_rt = time.monotonic()
             list_res = await self.market.get_alpha_token_list(now_utc=now_dt)
             reg_snap = await self.market.ensure_registry(now_utc=now_dt)
+            stage_ms["resolve_tokens"] = round((time.monotonic() - t_rt) * 1000.0, 1)
             tokens_by_id = {
                 str(tk.get("token_id") or tk.get("tokenId") or ""): tk
                 for tk in (list_res.data or [])
@@ -799,9 +817,14 @@ class AlertsEngine:
                 self.whale_consecutive_failures = 0
                 return {"tokens_polled": 0, "fired": 0, "yielded_budget": 0, "outcome": "ok"}
 
+            if cycle_budget_seconds > 0 and (time.monotonic() - started_m) >= float(cycle_budget_seconds):
+                return {"tokens_polled": 0, "fired": 0, "yielded_budget": 1, "outcome": "yielded_budget", "stage_timings": stage_ms}
+
             self.last_whale_stage = "resolve_access"
             GLOBAL_PERF.set_job_stage("alerts_whale", "resolve_access")
+            t_ra = time.monotonic()
             user_rows, access_map = await self._batch_access_map(active_uids, "alerts_whale", now_utc=now_dt)
+            stage_ms["resolve_access"] = round((time.monotonic() - t_ra) * 1000.0, 1)
             eligible_token_items: list[tuple[str, dict[str, Any], list[dict[str, Any]]]] = []
             for tid, (tk, t_alerts) in active_by_token.items():
                 allowed_alerts = [al for al in t_alerts if access_map.get(int(al["user_id"]), False)]
@@ -834,6 +857,13 @@ class AlertsEngine:
             total_tokens = len(eligible_token_items)
 
             for batch_start in range(0, total_tokens, batch_size):
+                from bot.perf import GLOBAL_BG_GATE, PRIORITY_P2
+
+                if batch_start > 0:
+                    should_y, _ = await GLOBAL_BG_GATE.yield_unit_if_pressure("alerts_whale", priority=PRIORITY_P2)
+                    if should_y:
+                        yielded_budget = True
+                        break
                 if cycle_budget_seconds > 0 and (time.monotonic() - started_m) >= float(cycle_budget_seconds):
                     yielded_budget = True
                     logger.info(

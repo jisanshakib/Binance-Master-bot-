@@ -787,50 +787,50 @@ async def show_main_menu(
     prefix_note: str | None = None,
     *,
     show_pitch_if_unsubscribed: bool = False,
+    role: str | None = None,
 ) -> None:
     db = context.bot_data["db"]
     cache = context.bot_data.get("cache")
     user_id = update.effective_user.id
-    if lang is None:
-        user = await get_cached_user(context, user_id)
-        if not user or not user.get("language"):
-            await show_language_choice(update, context)
+    with GLOBAL_PERF.measure_tap_span("resolve_ms"):
+        if lang is None:
+            user = await get_cached_user(context, user_id)
+            if not user or not user.get("language"):
+                await show_language_choice(update, context)
+                return
+            lang = user["language"]
+
+        norm = normalize_lang(lang)
+        eff_role = role if role is not None else await resolve_user_role(context, user_id, update=update)
+        if await is_non_premium_locked(context, user_id, role=eff_role):
+            await show_nonpremium_menu(
+                update,
+                context,
+                norm,
+                prefix_note=prefix_note,
+                show_benefits_prompt=show_pitch_if_unsubscribed,
+                is_gate_denial=False,
+            )
             return
-        lang = user["language"]
 
-    norm = normalize_lang(lang)
-    role = await resolve_user_role(context, user_id, update=update)
-    if await is_non_premium_locked(context, user_id, role=role):
-        await show_nonpremium_menu(
-            update,
-            context,
-            norm,
-            prefix_note=prefix_note,
-            show_benefits_prompt=show_pitch_if_unsubscribed,
-            is_gate_denial=False,
-        )
-        return
-
-    rows, bmap = await build_main_menu_layout(db, norm, cache=cache)
-    has_visible_cats = any(v.get("action") == "cat" for v in bmap.values())
-    if not prefix_note and cache is not None and hasattr(cache, "get_rendered_screen"):
-        rk = ("main_menu", norm, has_visible_cats, len(bmap))
-        hit_r, r_val = cache.get_rendered_screen(rk)
-        if hit_r and isinstance(r_val, str):
-            from bot.perf import GLOBAL_PERF
-
-            GLOBAL_PERF.record_surface_cache("main_menu", hit=True)
-            body = r_val
+        rows, bmap = await build_main_menu_layout(db, norm, cache=cache)
+        has_visible_cats = any(v.get("action") == "cat" for v in bmap.values())
+        if not prefix_note and cache is not None and hasattr(cache, "get_rendered_screen"):
+            rk = ("main_menu", norm, has_visible_cats, len(bmap))
+            hit_r, r_val = cache.get_rendered_screen(rk)
+            if hit_r and isinstance(r_val, str):
+                GLOBAL_PERF.record_surface_cache("main_menu", hit=True)
+                GLOBAL_PERF.record_cache("memory_hit", namespace="main_menu")
+                body = r_val
+            else:
+                GLOBAL_PERF.record_surface_cache("main_menu", hit=False)
+                GLOBAL_PERF.record_cache("cold_miss", namespace="main_menu")
+                body = t(norm, "main_menu_title") if has_visible_cats else t(norm, "main_menu_all_hidden")
+                cache.set_rendered_screen(rk, body)
         else:
-            from bot.perf import GLOBAL_PERF
-
-            GLOBAL_PERF.record_surface_cache("main_menu", hit=False)
             body = t(norm, "main_menu_title") if has_visible_cats else t(norm, "main_menu_all_hidden")
-            cache.set_rendered_screen(rk, body)
-    else:
-        body = t(norm, "main_menu_title") if has_visible_cats else t(norm, "main_menu_all_hidden")
-        if prefix_note:
-            body = f"{prefix_note}\n\n{body}"
+            if prefix_note:
+                body = f"{prefix_note}\n\n{body}"
     await show_screen(
         update,
         context,
@@ -893,25 +893,36 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 async def menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.effective_user or not update.effective_message:
         return
-    if not await enforce_rate_limit(update, context):
-        return
-    db = context.bot_data["db"]
-    cache = context.bot_data.get("cache")
     tg_user = update.effective_user
-    user = await get_cached_user(context, tg_user.id)
-    if user is None:
-        user = await db.upsert_user(
-            tg_user.id,
-            tg_user.username,
-            first_name=getattr(tg_user, "first_name", None),
-            last_name=getattr(tg_user, "last_name", None),
-        )
-        if cache is not None:
-            cache.set_user(tg_user.id, user)
-    if not user.get("language"):
-        await show_language_choice(update, context)
-        return
-    await show_role_home(update, context, lang=user["language"], show_pitch_if_unsubscribed=True)
+    tm, tok = GLOBAL_PERF.start_tap("main_menu", user_id=tg_user.id)
+    try:
+        with GLOBAL_PERF.measure_tap_span("rate_limit_ms"):
+            if not await enforce_rate_limit(update, context):
+                tm.outcome = "rate_limited"
+                return
+        db = context.bot_data["db"]
+        cache = context.bot_data.get("cache")
+        with GLOBAL_PERF.measure_tap_span("prep_ms"):
+            user = await get_cached_user(context, tg_user.id)
+            if user is None:
+                user = await db.upsert_user(
+                    tg_user.id,
+                    tg_user.username,
+                    first_name=getattr(tg_user, "first_name", None),
+                    last_name=getattr(tg_user, "last_name", None),
+                )
+                if cache is not None:
+                    cache.set_user(tg_user.id, user)
+        if not user.get("language"):
+            await show_language_choice(update, context)
+            return
+        tm.lang = normalize_lang(user["language"])
+        await show_role_home(update, context, lang=user["language"], show_pitch_if_unsubscribed=True)
+    except Exception:
+        tm.outcome = "error"
+        raise
+    finally:
+        GLOBAL_PERF.finish_tap(tm, tok)
 
 
 async def handle_set_language(
@@ -933,8 +944,6 @@ async def dispatch_text_message(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
     """Central Reply-Keyboard router: exact per-user screen lookup; free text -> Main Menu."""
-    if not await enforce_rate_limit(update, context):
-        return
     if not update.effective_user or not update.effective_message:
         return
 
@@ -946,23 +955,27 @@ async def dispatch_text_message(
 
     tm, tok = GLOBAL_PERF.start_tap("dispatch_text", user_id=user_id)
     try:
-        t_prep0 = time.monotonic()
-        user = await get_cached_user(context, user_id)
-        if user is None:
-            user = await db.upsert_user(
-                user_id,
-                tg_user.username,
-                first_name=getattr(tg_user, "first_name", None),
-                last_name=getattr(tg_user, "last_name", None),
-            )
-            if cache is not None:
-                cache.set_user(user_id, user)
+        with GLOBAL_PERF.measure_tap_span("rate_limit_ms"):
+            if not await enforce_rate_limit(update, context):
+                tm.outcome = "rate_limited"
+                return
 
-        if user and user.get("language"):
-            tm.lang = normalize_lang(user["language"])
+        with GLOBAL_PERF.measure_tap_span("prep_ms"):
+            user = await get_cached_user(context, user_id)
+            if user is None:
+                user = await db.upsert_user(
+                    user_id,
+                    tg_user.username,
+                    first_name=getattr(tg_user, "first_name", None),
+                    last_name=getattr(tg_user, "last_name", None),
+                )
+                if cache is not None:
+                    cache.set_user(user_id, user)
 
-        session = await load_user_session(db, user_id, cache=cache)
-        tm.prep_ms += max(0.0, (time.monotonic() - t_prep0) * 1000.0)
+            if user and user.get("language"):
+                tm.lang = normalize_lang(user["language"])
+
+            session = await load_user_session(db, user_id, cache=cache)
 
         # 1. Exact button label match on THAT user's CURRENT screen ONLY
         if session is not None:
@@ -986,7 +999,8 @@ async def dispatch_text_message(
                         break
             if isinstance(action_obj, dict) and action_obj.get("action"):
                 tm.feature = str(action_obj.get("feature") or action_obj.get("action"))
-                await _execute_mapped_action(update, context, session, action_obj)
+                with GLOBAL_PERF.measure_tap_span("resolve_ms"):
+                    await _execute_mapped_action(update, context, session, action_obj)
                 return
 
             # 2. Explicit free-text input screen for active admin wizard/edit/appoint/curated flows
@@ -994,78 +1008,83 @@ async def dispatch_text_message(
                 tm.feature = str(session.get("screen"))
                 from bot.handlers import admin as admin_handlers
 
-                await admin_handlers.handle_admin_text_input(update, context, session)
+                with GLOBAL_PERF.measure_tap_span("resolve_ms"):
+                    await admin_handlers.handle_admin_text_input(update, context, session)
                 return
 
             # 2a. Explicit free-text input screen for Tools/Alerts flows (Search, Price/Whale/Spike thresholds)
             if session.get("screen") in TAD_INPUT_SCREENS:
                 tm.feature = str(session.get("screen"))
-                role_check = await resolve_user_role(context, user_id, update=update)
-                if role_check in ("owner", "admin"):
-                    from bot.handlers import admin as admin_handlers
+                with GLOBAL_PERF.measure_tap_span("resolve_ms"):
+                    role_check = await resolve_user_role(context, user_id, update=update)
+                    if role_check in ("owner", "admin"):
+                        from bot.handlers import admin as admin_handlers
 
-                    await admin_handlers.show_admin_menu(update, context)
-                    return
-                from bot.handlers import tools_alerts_details as tad_handlers
+                        await admin_handlers.show_admin_menu(update, context)
+                        return
+                    from bot.handlers import tools_alerts_details as tad_handlers
 
-                await tad_handlers.handle_tad_text_input(update, context, session)
+                    await tad_handlers.handle_tad_text_input(update, context, session)
                 return
 
             # 2b. Explicit numeric input screen for Spot Reward / Alpha Effective Volume Calculators (public only!)
             if session.get("screen") in USER_TEXT_INPUT_SCREENS:
                 tm.feature = str(session.get("screen"))
-                role_check = await resolve_user_role(context, user_id, update=update)
-                if role_check in ("owner", "admin"):
-                    from bot.handlers import admin as admin_handlers
+                with GLOBAL_PERF.measure_tap_span("resolve_ms"):
+                    role_check = await resolve_user_role(context, user_id, update=update)
+                    if role_check in ("owner", "admin"):
+                        from bot.handlers import admin as admin_handlers
 
-                    await admin_handlers.show_admin_menu(update, context)
-                    return
-                if not await check_premium_access_or_prompt(update, context, "calculators", role=role_check):
-                    return
-                from bot.handlers import browse as browse_handlers
+                        await admin_handlers.show_admin_menu(update, context)
+                        return
+                    if not await check_premium_access_or_prompt(update, context, "calculators", role=role_check):
+                        return
+                    from bot.handlers import browse as browse_handlers
 
-                if session.get("screen") == "alpha_calc_vol":
-                    await browse_handlers.handle_alpha_volume_input(update, context, session)
-                else:
-                    await browse_handlers.handle_spot_calculator_input(update, context, session)
+                    if session.get("screen") == "alpha_calc_vol":
+                        await browse_handlers.handle_alpha_volume_input(update, context, session)
+                    else:
+                        await browse_handlers.handle_spot_calculator_input(update, context, session)
                 return
 
         # 3. No match -> free text or stale button from an old screen (NO typed search!)
         # Log at INFO level only — never flood error_logs with normal free-text messages
         tm.feature = "stale_or_unmapped"
         tm.outcome = "stale_rejected"
-        role = await resolve_user_role(context, user_id, update=update)
-        logger.info(
-            "Unmapped text / stale button on screen=%s (role=%s); returning role home",
-            session.get("screen") if session else "none",
-            role,
-        )
-        if not user.get("language"):
-            await show_language_choice(update, context)
-            return
-        lang = normalize_lang(user["language"])
-        if role in ("owner", "admin"):
-            from bot.handlers import admin as admin_handlers
-
-            await admin_handlers.show_admin_menu(
-                update, context, prefix_note=t(lang, "admin_text_fallback_note")
+        with GLOBAL_PERF.measure_tap_span("resolve_ms"):
+            role = await resolve_user_role(context, user_id, update=update)
+            logger.info(
+                "Unmapped text / stale button on screen=%s (role=%s); returning role home",
+                session.get("screen") if session else "none",
+                role,
             )
-            return
-        if await is_non_premium_locked(context, user_id, role=role):
-            await show_nonpremium_menu(
+            if not user.get("language"):
+                await show_language_choice(update, context)
+                return
+            lang = normalize_lang(user["language"])
+            if role in ("owner", "admin"):
+                from bot.handlers import admin as admin_handlers
+
+                await admin_handlers.show_admin_menu(
+                    update, context, prefix_note=t(lang, "admin_text_fallback_note")
+                )
+                return
+            if await is_non_premium_locked(context, user_id, role=role):
+                await show_nonpremium_menu(
+                    update,
+                    context,
+                    lang,
+                    show_benefits_prompt=True,
+                    is_gate_denial=True,
+                )
+                return
+            await show_main_menu(
                 update,
                 context,
-                lang,
-                show_benefits_prompt=True,
-                is_gate_denial=True,
+                lang=lang,
+                prefix_note=t(lang, "text_fallback_note"),
+                role=role,
             )
-            return
-        await show_main_menu(
-            update,
-            context,
-            lang=lang,
-            prefix_note=t(lang, "text_fallback_note"),
-        )
     except Exception:
         tm.outcome = "error"
         raise
@@ -1129,7 +1148,7 @@ async def _execute_mapped_action(
         await show_profile(update, context)
         return
     if act == "main_menu":
-        await show_main_menu(update, context)
+        await show_main_menu(update, context, role=role)
         return
     if act == "cat":
         cat_id = int(action_obj["category_id"])

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import math
 import re
@@ -713,10 +714,14 @@ class UpstreamHttpClient:
             if sc != 200:
                 return UpstreamResult(ok=False, status_code=sc, error_class="bad_payload")
 
-            if max_bytes is not None and len(resp.content or b"") > int(max_bytes):
+            raw_bytes = resp.content or b""
+            if max_bytes is not None and len(raw_bytes) > int(max_bytes):
                 return UpstreamResult(ok=False, status_code=sc, error_class="bad_payload")
             try:
-                parsed = resp.json()
+                if len(raw_bytes) >= 32_768:
+                    parsed = await asyncio.to_thread(lambda: json.loads(raw_bytes.decode("utf-8")))
+                else:
+                    parsed = resp.json()
             except ValueError:
                 return UpstreamResult(ok=False, status_code=sc, error_class="bad_payload")
             return UpstreamResult(ok=True, status_code=200, data=parsed)
@@ -1545,12 +1550,16 @@ class MarketDataService:
         self._registry_lock = asyncio.Lock()
         self._registry_snapshot: RegistrySnapshot | None = None
         self._registry_alpha_stamp: datetime | None = None
+        self._registry_alpha_digest: str | None = None
+        self._last_alpha_digest: str | None = None
+        self._last_alpha_db_upsert_mono: float = 0.0
         self._registry_db_loaded: bool = False
         self._registry_ready: bool = False
         self.last_registry_build_ms: float = 0.0
         self._allow_bg_catalog_refresh: bool = False
         self._registry_refresh_task: asyncio.Task[Any] | None = None
         self._registry_rebuild_task: asyncio.Task[Any] | None = None
+        self._catalog_backoff_until: dict[str, float] = {}
         self._cg_coin_list_cache: tuple[datetime, list[dict[str, Any]]] | None = None
         self._cg_markets_cache: tuple[datetime, list[dict[str, Any]]] | None = None
         self._spot_universe_cache: tuple[datetime, set[str]] | None = None
@@ -1786,8 +1795,8 @@ class MarketDataService:
 
         self._alpha_refresh_task = self._track_bg_task(_bg(), name="alpha_swr_refresh")
 
-    async def warmup(self) -> dict[str, Any]:
-        """Startup / background prewarm: L2 DB -> off-loop L1 RAM build -> upstream refresh."""
+    async def warmup(self, *, defer_network_refresh: bool = False) -> dict[str, Any]:
+        """Startup / background prewarm: L2 DB -> off-loop L1 RAM build -> optional upstream refresh."""
         now_dt = datetime.now(timezone.utc)
         self._allow_bg_catalog_refresh = True
         if self._alpha_snapshot is None and self.db is not None and hasattr(self.db, "list_alpha_tokens"):
@@ -1801,7 +1810,21 @@ class MarketDataService:
                 logger.debug("Alpha L2 DB prewarm skipped: %s", type(exc).__name__)
         await self.load_registry_from_db()
         # Build immediate off-loop snapshot from persisted L2 catalogs BEFORE network calls so taps are fast at t=0
-        await self._rebuild_registry_snapshot_async(now_utc=now_dt)
+        snap = await self._rebuild_registry_snapshot_async(now_utc=now_dt)
+        if defer_network_refresh:
+            # Defer CoinGecko/10-CEX/Alpha network refreshes past startup grace window so taps at t=0-90s have 0 contention
+            res = (
+                CachedFetchResult(data=list(self._alpha_snapshot.rows), fetched_at=self._alpha_snapshot.fetched_at, stale=False)
+                if self._alpha_snapshot is not None
+                else CachedFetchResult(data=[], fetched_at=now_dt, stale=True)
+            )
+            return {
+                "count": len(res.data or []),
+                "registry_count": len(snap.entries) if snap else 0,
+                "build_ms": round(self.last_registry_build_ms, 1),
+                "stale": res.stale,
+                "deferred_network": True,
+            }
         res = await self.get_alpha_token_list(force_refresh=True)
         try:
             snap = await self.ensure_registry(force_catalog_refresh=True, now_utc=now_dt)
@@ -1946,6 +1969,7 @@ class MarketDataService:
         self.last_registry_build_ms = max(0.0, (time.monotonic() - t_b0) * 1000.0)
         self._registry_snapshot = snap
         self._registry_alpha_stamp = alpha_fetched_at
+        self._registry_alpha_digest = self._last_alpha_digest
         self._registry_ready = True
         self._global_movers_cache = None
         return snap
@@ -2002,6 +2026,7 @@ class MarketDataService:
         self.last_registry_build_ms = max(0.0, (time.monotonic() - t_b0) * 1000.0)
         self._registry_snapshot = snap
         self._registry_alpha_stamp = alpha_fetched_at
+        self._registry_alpha_digest = self._last_alpha_digest
         self._registry_ready = True
         self._global_movers_cache = None
         return snap
@@ -2291,37 +2316,49 @@ class MarketDataService:
 
     async def refresh_world_catalogs(self, *, now_utc: datetime | None = None) -> RegistrySnapshot:
         now_dt = ensure_utc(now_utc) if now_utc else datetime.now(timezone.utc)
+        now_m = time.monotonic()
         self._allow_bg_catalog_refresh = True
         async with self._registry_lock:
-            tasks: list[Any] = []
-            if (
+            tasks: list[tuple[str, Any]] = []
+            if now_m >= self._catalog_backoff_until.get("spot", 0.0) and (
                 self._spot_universe_cache is None
                 or (now_dt - self._spot_universe_cache[0]).total_seconds() >= BINANCE_SPOT_UNIVERSE_TTL_SECONDS
             ):
-                tasks.append(self._refresh_spot_universe(now_dt))
-            if (
+                tasks.append(("spot", self._refresh_spot_universe(now_dt)))
+            if now_m >= self._catalog_backoff_until.get("cg_markets", 0.0) and (
                 self._cg_markets_cache is None
                 or (now_dt - self._cg_markets_cache[0]).total_seconds() >= CG_MARKETS_TTL_SECONDS
             ):
-                tasks.append(self._refresh_cg_markets(now_dt))
-            if (
+                tasks.append(("cg_markets", self._refresh_cg_markets(now_dt)))
+            if now_m >= self._catalog_backoff_until.get("cg_list", 0.0) and (
                 self._cg_coin_list_cache is None
                 or (now_dt - self._cg_coin_list_cache[0]).total_seconds() >= CG_COIN_LIST_TTL_SECONDS
             ):
-                tasks.append(self._refresh_cg_coin_list(now_dt))
-            if (
+                tasks.append(("cg_list", self._refresh_cg_coin_list(now_dt)))
+            if now_m >= self._catalog_backoff_until.get("venues", 0.0) and (
                 self._venue_symbols_cache is None
                 or (now_dt - self._venue_symbols_cache[0]).total_seconds() >= CEX_UNIVERSE_TTL_SECONDS
             ):
-                tasks.append(self._refresh_venue_symbols(now_dt))
+                tasks.append(("venues", self._refresh_venue_symbols(now_dt)))
+            changed_any = False
             if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
-            return await self._rebuild_registry_snapshot_async(now_utc=now_dt)
+                results = await asyncio.gather(*(coro for _, coro in tasks), return_exceptions=True)
+                for (ckey, _), res_ok in zip(tasks, results):
+                    if res_ok is True:
+                        self._catalog_backoff_until.pop(ckey, None)
+                        changed_any = True
+                    else:
+                        # Cooldown failed/418 catalog for 15 minutes so ensure_registry never spins in a rebuild storm
+                        self._catalog_backoff_until[ckey] = time.monotonic() + 900.0
+            if changed_any or self._registry_snapshot is None:
+                return await self._rebuild_registry_snapshot_async(now_utc=now_dt)
+            return self._registry_snapshot
 
     async def ensure_registry(
         self, *, force_catalog_refresh: bool = False, now_utc: datetime | None = None
     ) -> RegistrySnapshot:
         now_dt = ensure_utc(now_utc) if now_utc else datetime.now(timezone.utc)
+        now_m = time.monotonic()
         if not self._registry_db_loaded:
             await self.load_registry_from_db()
         if force_catalog_refresh:
@@ -2330,8 +2367,10 @@ class MarketDataService:
         alpha_stamp = self._alpha_snapshot.fetched_at if self._alpha_snapshot is not None else None
         if self._registry_snapshot is None:
             await self._rebuild_registry_snapshot_async(now_utc=now_dt)
-        elif self._registry_alpha_stamp != alpha_stamp:
-            # NEVER block user taps rebuilding a 20k+ registry synchronously on the event loop!
+        elif self._registry_alpha_digest != self._last_alpha_digest and (
+            self._last_alpha_digest is not None or self._registry_alpha_stamp != alpha_stamp
+        ):
+            # Only rebuild if Alpha membership/prices actually changed (never burn CPU on identical 55s prewarms)
             total_est = (
                 len(self._cg_coin_list_cache[1]) if self._cg_coin_list_cache is not None else 0
             ) + (len(self._alpha_snapshot.rows) if self._alpha_snapshot is not None else 0)
@@ -2340,20 +2379,39 @@ class MarketDataService:
             elif self._allow_bg_catalog_refresh:
                 self._schedule_registry_rebuild()
             else:
-                # Off-loop async rebuild without holding event loop (or only once when needed)
                 await self._rebuild_registry_snapshot_async(now_utc=now_dt)
 
-        # Schedule non-blocking refresh ONLY when explicitly enabled by warmup/runtime and a catalog is stale/missing
+        # Schedule non-blocking refresh ONLY if needed AND that specific sub-catalog isn't cooling down (418/error)
         if self._allow_bg_catalog_refresh:
             need_bg = (
-                self._spot_universe_cache is None
-                or (now_dt - self._spot_universe_cache[0]).total_seconds() >= BINANCE_SPOT_UNIVERSE_TTL_SECONDS
-                or self._cg_markets_cache is None
-                or (now_dt - self._cg_markets_cache[0]).total_seconds() >= CG_MARKETS_TTL_SECONDS
-                or self._cg_coin_list_cache is None
-                or (now_dt - self._cg_coin_list_cache[0]).total_seconds() >= CG_COIN_LIST_TTL_SECONDS
-                or self._venue_symbols_cache is None
-                or (now_dt - self._venue_symbols_cache[0]).total_seconds() >= CEX_UNIVERSE_TTL_SECONDS
+                (
+                    now_m >= self._catalog_backoff_until.get("spot", 0.0)
+                    and (
+                        self._spot_universe_cache is None
+                        or (now_dt - self._spot_universe_cache[0]).total_seconds() >= BINANCE_SPOT_UNIVERSE_TTL_SECONDS
+                    )
+                )
+                or (
+                    now_m >= self._catalog_backoff_until.get("cg_markets", 0.0)
+                    and (
+                        self._cg_markets_cache is None
+                        or (now_dt - self._cg_markets_cache[0]).total_seconds() >= CG_MARKETS_TTL_SECONDS
+                    )
+                )
+                or (
+                    now_m >= self._catalog_backoff_until.get("cg_list", 0.0)
+                    and (
+                        self._cg_coin_list_cache is None
+                        or (now_dt - self._cg_coin_list_cache[0]).total_seconds() >= CG_COIN_LIST_TTL_SECONDS
+                    )
+                )
+                or (
+                    now_m >= self._catalog_backoff_until.get("venues", 0.0)
+                    and (
+                        self._venue_symbols_cache is None
+                        or (now_dt - self._venue_symbols_cache[0]).total_seconds() >= CEX_UNIVERSE_TTL_SECONDS
+                    )
+                )
             )
             if need_bg:
                 self._schedule_catalog_refresh()
@@ -2520,7 +2578,10 @@ class MarketDataService:
             if res.ok and isinstance(res.data, dict) and isinstance(res.data.get("data"), list):
                 t_parse0 = time.monotonic()
                 norm_rows: list[dict[str, Any]] = []
-                for item in res.data["data"]:
+                raw_items = res.data["data"]
+                for idx, item in enumerate(raw_items):
+                    if idx > 0 and idx % 200 == 0:
+                        await asyncio.sleep(0)
                     if isinstance(item, dict):
                         nr = self._normalize_alpha_token_row(item)
                         if nr is not None:
@@ -2531,11 +2592,22 @@ class MarketDataService:
                     self.binance_last_list_ok = now_dt
                     self.binance_token_count = len(norm_rows)
                     self._alpha_list_last_error = None
+                    # Digest structural membership + key movers so identical 55s prewarms skip 20.8k registry rebuilds!
+                    h_d = hashlib.sha256()
+                    for nr in norm_rows:
+                        h_d.update(
+                            f"{nr.get('token_id')}|{nr.get('symbol')}|{nr.get('offline')}|{nr.get('price')}|".encode("utf-8")
+                        )
+                    alpha_digest = h_d.hexdigest()
+                    digest_changed = alpha_digest != self._last_alpha_digest
+                    self._last_alpha_digest = alpha_digest
                     if (tm := get_current_tap()) is not None:
                         tm.parse_ms += max(0.0, (time.monotonic() - t_parse0) * 1000.0)
-                    # Persist L2 asynchronously and pre-sync registry off-loop so taps NEVER pay rebuild cost
-                    self._schedule_alpha_db_upsert(norm_rows, now_dt)
-                    if self._allow_bg_catalog_refresh:
+                    now_m_up = time.monotonic()
+                    if digest_changed or (now_m_up - self._last_alpha_db_upsert_mono) >= 600.0:
+                        self._last_alpha_db_upsert_mono = now_m_up
+                        self._schedule_alpha_db_upsert(norm_rows, now_dt)
+                    if self._allow_bg_catalog_refresh and (digest_changed or self._registry_snapshot is None):
                         self._schedule_registry_rebuild()
                     return CachedFetchResult(data=norm_rows, fetched_at=now_dt, stale=False)
                 err_cls = "bad_payload"

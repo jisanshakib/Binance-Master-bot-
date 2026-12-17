@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -505,8 +507,16 @@ class RegistrySnapshot:
         venue_symbols: dict[str, set[str] | frozenset[str]] | None = None,
         dex_tokens: dict[str, dict[str, Any]] | None = None,
         now_utc: datetime | None = None,
+        yield_gil_every: int = 250,
     ) -> "RegistrySnapshot":
         now_dt = _ensure_utc(now_utc)
+        off_main_thread = threading.current_thread() is not threading.main_thread()
+        gil_stride = max(0, int(yield_gil_every)) if off_main_thread else 0
+
+        def _maybe_yield_gil(counter: int, *, dense: bool = False) -> None:
+            stride = max(40, gil_stride // 4) if (dense and gil_stride) else gil_stride
+            if stride and counter > 0 and (counter % stride) == 0:
+                time.sleep(0.012 if dense else 0.008)
         alpha_fresh = (
             isinstance(alpha_fetched_at, datetime)
             and (now_dt - _ensure_utc(alpha_fetched_at)).total_seconds() <= ALPHA_LISTING_STALE_UNKNOWN_HOURS * 3600
@@ -606,9 +616,10 @@ class RegistrySnapshot:
             for ch_c, ca_v in contracts.items():
                 cg_by_chain_contract.setdefault((ch_c, ca_v.lower()), []).append(cid)
 
-        for cg in cg_coin_list or ():
+        for cg_i, cg in enumerate(cg_coin_list or ()):
             if isinstance(cg, dict):
                 _register_cg_entry(cg)
+            _maybe_yield_gil(cg_i)
         for cid, m_row in markets_by_cg_id.items():
             if cid not in cg_entries_by_id:
                 _register_cg_entry(m_row, m_row=m_row)
@@ -806,7 +817,8 @@ class RegistrySnapshot:
                     syms_present.setdefault(base_u, []).append(syn)
 
         # Step 3: Assign Spot listing status & Anti-copycat / Ambiguous guards (Section 5.3 + 7.4)
-        for sym_u, grp in syms_present.items():
+        for sym_i, (sym_u, grp) in enumerate(syms_present.items()):
+            _maybe_yield_gil(sym_i)
             grp_len = len(grp)
             is_major_sym = sym_u in CANONICAL_MAJORS_CG_IDS
             for e in grp:
@@ -877,9 +889,15 @@ class RegistrySnapshot:
             rk = int(item["market_cap_rank"]) if item.get("market_cap_rank") else 999999
             return (is_dead, -mcap, -vol, canon_pri * 1000000 + rk, str(item.get("symbol") or "").upper(), str(item.get("registry_id") or ""))
 
-        all_entries.sort(key=_entry_sort_key)
+        sort_decorated: list[tuple[tuple[int, Decimal, Decimal, int, str, str], int, dict[str, Any]]] = []
+        for s_idx, s_item in enumerate(all_entries):
+            _maybe_yield_gil(s_idx, dense=True)
+            sort_decorated.append((_entry_sort_key(s_item), s_idx, s_item))
+        sort_decorated.sort(key=lambda row: (row[0], row[1]))
+        all_entries = [row[2] for row in sort_decorated]
 
         for idx, e in enumerate(all_entries):
+            _maybe_yield_gil(idx, dense=True)
             pv, cv, vv, tv = _derive_token_venues(e, v_map)
             e["price_venues"] = pv
             e["candle_venues"] = cv
@@ -976,6 +994,13 @@ class RegistrySnapshot:
         gainers = tuple(x[3] for x in sorted(global_mover_cands, key=lambda item: (-item[0], -item[1], item[2]))[:50])
         losers = tuple(x[3] for x in sorted(global_mover_cands, key=lambda item: (item[0], -item[1], item[2]))[:50])
 
+        def _freeze_bucket_map(src: dict[str, list[Any]]) -> dict[str, tuple[Any, ...]]:
+            out: dict[str, tuple[Any, ...]] = {}
+            for bi, (bk, bv) in enumerate(src.items()):
+                _maybe_yield_gil(bi)
+                out[bk] = tuple(bv)
+            return out
+
         return cls(
             built_at=now_dt,
             alpha_fetched_at=alpha_fetched_at,
@@ -990,13 +1015,13 @@ class RegistrySnapshot:
             by_alpha_id=by_aid,
             by_coingecko_id=by_cg,
             by_spot_base=by_spot,
-            by_contract_lower={k: tuple(v) for k, v in by_contract.items()},
-            by_symbol_exact={k: tuple(v) for k, v in by_sym.items()},
-            by_name_exact={k: tuple(v) for k, v in by_name.items()},
-            sym_prefix_3={k: tuple(v) for k, v in pref3.items()},
+            by_contract_lower=_freeze_bucket_map(by_contract),
+            by_symbol_exact=_freeze_bucket_map(by_sym),
+            by_name_exact=_freeze_bucket_map(by_name),
+            sym_prefix_3=_freeze_bucket_map(pref3),
             fuzzy_top=tuple(top_fuzzy_indices),
-            fuzzy_sym_1del={k: tuple(v) for k, v in sym_1del_buckets.items()},
-            fuzzy_name_sound_bucket={k: tuple(v) for k, v in name_sound_buckets.items()},
+            fuzzy_sym_1del=_freeze_bucket_map(sym_1del_buckets),
+            fuzzy_name_sound_bucket=_freeze_bucket_map(name_sound_buckets),
             fuzzy_entries=tuple(fuzzy_entries_list),
             known_symbols_upper=frozenset(known_syms),
             hype_universal_defaults=hype_list,

@@ -179,12 +179,14 @@ async def show_subcategory(
             from bot.perf import GLOBAL_PERF
 
             GLOBAL_PERF.record_surface_cache("event_list", hit=True)
+            GLOBAL_PERF.record_cache("memory_hit", namespace="event_list")
             cached_bundle = val
 
     if cached_bundle is None:
         from bot.perf import GLOBAL_PERF
 
         GLOBAL_PERF.record_surface_cache("event_list", hit=False)
+        GLOBAL_PERF.record_cache("cold_miss", namespace="event_list")
         sub = await db.get_subcategory(subcat_id)
         if not sub:
             await show_main_menu(update, context, lang=lang)

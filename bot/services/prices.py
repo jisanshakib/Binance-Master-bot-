@@ -1603,6 +1603,33 @@ class TokenPriceService:
         reference_prices: dict[str, Decimal] | None = None,
     ) -> dict[str, TokenPriceQuote]:
         """Refresh USDT prices across all verified sources, skipping resting/blocked hosts immediately."""
+        from bot.perf import GLOBAL_PERF
+
+        GLOBAL_PERF.price_races_in_flight += 1
+        try:
+            return await self._refresh_tokens_locked(
+                tokens,
+                force=force,
+                recheck_unlisted=recheck_unlisted,
+                now_utc=now_utc,
+                total_timeout_seconds=total_timeout_seconds,
+                per_source_timeout_seconds=per_source_timeout_seconds,
+                reference_prices=reference_prices,
+            )
+        finally:
+            GLOBAL_PERF.price_races_in_flight = max(0, GLOBAL_PERF.price_races_in_flight - 1)
+
+    async def _refresh_tokens_locked(
+        self,
+        tokens: Iterable[str | None],
+        *,
+        force: bool = False,
+        recheck_unlisted: bool | Iterable[str] = False,
+        now_utc: datetime | None = None,
+        total_timeout_seconds: float | None = None,
+        per_source_timeout_seconds: float | None = None,
+        reference_prices: dict[str, Decimal] | None = None,
+    ) -> dict[str, TokenPriceQuote]:
         async with self._refresh_lock:
             now = self._ensure_utc(now_utc)
             self._prune_memory(now)

@@ -38,21 +38,28 @@ from bot.perf import GLOBAL_LAG_WATCHDOG, GLOBAL_PERF, get_current_tap, is_in_ba
 
 INTERACTIVE_STATEMENT_TIMEOUT_MS = 8_000
 JOB_STATEMENT_TIMEOUT_MS = 12_000
-CHECKOUT_HOLD_WARN_SECONDS = 5.0
+CHECKOUT_HOLD_WARN_SECONDS = 2.0
 IDLE_CHECK_SKIP_SECONDS = 120.0
 
 VALID_DB_LANES = ("health_probe", "interactive", "notifications", "checkers", "backfills")
 _DB_LANE: contextvars.ContextVar[str] = contextvars.ContextVar("bme_db_lane", default="auto")
+_DB_OWNER: contextvars.ContextVar[str] = contextvars.ContextVar("bme_db_owner", default="")
 
 
 @asynccontextmanager
-async def use_db_lane(lane: str) -> AsyncIterator[None]:
-    """Bind priority DB checkout lane inside an async call tree."""
+async def use_db_lane(lane: str, *, owner: str | None = None) -> AsyncIterator[None]:
+    """Bind priority DB checkout lane (and optional owner label) inside an async call tree."""
     norm = lane if lane in VALID_DB_LANES else "interactive"
     tok = _DB_LANE.set(norm)
+    tok_own = _DB_OWNER.set(str(owner)) if owner else None
     try:
         yield
     finally:
+        if tok_own is not None:
+            try:
+                _DB_OWNER.reset(tok_own)
+            except ValueError:
+                pass
         try:
             _DB_LANE.reset(tok)
         except ValueError:
@@ -271,13 +278,14 @@ class Database:
         self._bg_sem = asyncio.Semaphore(bg_cap)
         self._backfill_sem = asyncio.Semaphore(1)
         self._waiters_by_lane: dict[str, int] = {k: 0 for k in VALID_DB_LANES}
-        self._active_checkouts: dict[int, tuple[float, str]] = {}
+        self._active_checkouts: dict[int, tuple[float, str, str]] = {}
         self._next_checkout_id: int = 0
         self._active_interactive: int = 0
         self._admin_cache_epoch: int = 0
         self._pending_last_seen: dict[int, datetime] = {}
         self._last_seen_flushed_at: dict[int, float] = {}
         self._last_snapshot_hashes: dict[str, str] = {}
+        self._last_hold_warn_mono: dict[str, float] = {}
 
     @staticmethod
     async def check_connection_if_stale(conn: Any) -> None:
@@ -434,7 +442,22 @@ class Database:
         if not self._active_checkouts:
             return 0.0
         now_m = time.monotonic()
-        return round(max((now_m - ts for ts, _ in self._active_checkouts.values()), default=0.0), 3)
+        return round(max((now_m - ts for ts, _, _ in self._active_checkouts.values()), default=0.0), 3)
+
+    def longest_checkout_owner(self) -> str:
+        if not self._active_checkouts:
+            return ""
+        oldest = min(self._active_checkouts.values(), key=lambda item: item[0])
+        return str(oldest[2] or oldest[1] or "")
+
+    def _resolve_owner(self, lane: str) -> str:
+        explicit = _DB_OWNER.get()
+        if explicit:
+            return explicit
+        tm = get_current_tap()
+        if tm is not None and tm.feature:
+            return f"tap:{tm.feature}"
+        return f"lane:{lane}"
 
     def pool_metrics(self) -> dict[str, Any]:
         stats: dict[str, Any] = {}
@@ -455,11 +478,19 @@ class Database:
             "waiters": sum(self._waiters_by_lane.values()),
             "waiters_by_lane": dict(self._waiters_by_lane),
             "longest_checkout_age_seconds": self.longest_checkout_age_seconds(),
+            "longest_checkout_owner": self.longest_checkout_owner() or None,
         }
 
     @asynccontextmanager
-    async def _checkout_connection(self, *, lane: str, timeout: float | None = None) -> AsyncIterator[Any]:
-        """Priority-laned pool checkout with hold-age tracking & leak-proof release."""
+    async def _checkout_connection(
+        self,
+        *,
+        lane: str,
+        owner: str | None = None,
+        timeout: float | None = None,
+    ) -> AsyncIterator[Any]:
+        """Priority-laned pool checkout with owner attribution, hold-age tracking & leak-proof release."""
+        eff_owner = str(owner or self._resolve_owner(lane))
         sem_ctx = None
         bf_ctx = None
         self._waiters_by_lane[lane] = self._waiters_by_lane.get(lane, 0) + 1
@@ -471,7 +502,6 @@ class Database:
         cid = 0
         try:
             if lane == "backfills":
-                # Yield politely if interactive taps are waiting/running
                 for _ in range(4):
                     if not (self._waiters_by_lane.get("interactive", 0) > 0 or self._active_interactive > 0):
                         break
@@ -479,6 +509,11 @@ class Database:
                 await self._backfill_sem.acquire()
                 bf_ctx = self._backfill_sem
             if lane in ("checkers", "backfills"):
+                # Yield politely to waiting/active P0 interactive taps before entering background pool gate
+                for _ in range(4):
+                    if not (self._waiters_by_lane.get("interactive", 0) > 0 or self._active_interactive > 0):
+                        break
+                    await asyncio.sleep(0.025)
                 await self._bg_sem.acquire()
                 sem_ctx = self._bg_sem
 
@@ -488,7 +523,7 @@ class Database:
             self._next_checkout_id += 1
             cid = self._next_checkout_id
             hold_started = time.monotonic()
-            self._active_checkouts[cid] = (hold_started, lane)
+            self._active_checkouts[cid] = (hold_started, lane, eff_owner)
             try:
                 yield conn, max(0.0, (hold_started - t_wait0) * 1000.0)
             finally:
@@ -496,14 +531,25 @@ class Database:
                 self._active_checkouts.pop(cid, None)
                 self._stamp_conn_used(conn)
                 if hold_s > CHECKOUT_HOLD_WARN_SECONDS:
-                    logger.warning(
-                        "DB connection held %.2fs (>%.1fs) by lane=%s",
-                        hold_s,
-                        CHECKOUT_HOLD_WARN_SECONDS,
-                        lane,
-                    )
+                    now_m = time.monotonic()
+                    last_w = self._last_hold_warn_mono.get(eff_owner, 0.0)
+                    if (now_m - last_w) >= 2.0:
+                        self._last_hold_warn_mono[eff_owner] = now_m
+                        import traceback as _tb
+
+                        stack_hint = " -> ".join(
+                            f"{fr.filename.rsplit('/', 1)[-1].rsplit('\\', 1)[-1]}:{fr.lineno}:{fr.name}"
+                            for fr in _tb.extract_stack(limit=6)[:-1]
+                        )
+                        logger.warning(
+                            "DB connection held %.2fs (>%.1fs) by owner=%s lane=%s stack=%s",
+                            hold_s,
+                            CHECKOUT_HOLD_WARN_SECONDS,
+                            eff_owner,
+                            lane,
+                            stack_hint,
+                        )
         except BaseException:
-            # Ensure waiter count decrements if acquire failed before entering checkout
             if cid == 0:
                 self._waiters_by_lane[lane] = max(0, self._waiters_by_lane.get(lane, 1) - 1)
             if conn_cm is not None and conn is not None:
@@ -523,7 +569,13 @@ class Database:
                 self._active_interactive = max(0, self._active_interactive - 1)
 
     @asynccontextmanager
-    async def _tx(self, *, timeout_ms: int | None = None, lane: str | None = None) -> AsyncIterator[Any]:
+    async def _tx(
+        self,
+        *,
+        timeout_ms: int | None = None,
+        lane: str | None = None,
+        owner: str | None = None,
+    ) -> AsyncIterator[Any]:
         """Check out one priority-laned connection and execute inside one explicit transaction."""
         eff_lane = lane if (lane in VALID_DB_LANES) else self._resolve_lane()
         eff_timeout = self._statement_timeout_ms
@@ -534,7 +586,7 @@ class Database:
         elif eff_lane in ("checkers", "backfills") or is_in_background_job():
             eff_timeout = min(eff_timeout, JOB_STATEMENT_TIMEOUT_MS)
 
-        async with self._checkout_connection(lane=eff_lane) as (conn, wait_ms):
+        async with self._checkout_connection(lane=eff_lane, owner=owner) as (conn, wait_ms):
             mconn = _MeasuredConn(conn)
             try:
                 async with conn.transaction():
@@ -550,20 +602,19 @@ class Database:
                 )
 
     async def health_ping(self, *, timeout_seconds: float = 1.0) -> tuple[str, str | None]:
-        """Fast isolated SELECT 1 probe for /healthz (never queues behind slow background jobs)."""
+        """Fast isolated SELECT 1 probe for /healthz (autocommit single-RTT, never stalls rollback)."""
         if self._pool is None:
             return "degraded_network", "RuntimeError: DB pool not open"
         cap = max(0.2, float(timeout_seconds))
-        stmt_ms = max(250, min(2000, int(cap * 1000)))
         try:
             async def _run() -> None:
-                async with self._checkout_connection(lane="health_probe", timeout=min(0.6, cap)) as (conn, _wait):
-                    async with conn.transaction():
-                        await conn.execute(f"SET LOCAL statement_timeout = {stmt_ms}")
-                        cur = await conn.execute("SELECT 1 AS ok")
-                        row = await cur.fetchone()
-                        if not row or row.get("ok") != 1:
-                            raise RuntimeError("SELECT 1 unexpected result")
+                async with self._checkout_connection(
+                    lane="health_probe", owner="health_probe", timeout=min(0.6, cap)
+                ) as (conn, _wait):
+                    cur = await conn.execute("SELECT 1 AS ok")
+                    row = await cur.fetchone()
+                    if not row or row.get("ok") != 1:
+                        raise RuntimeError("SELECT 1 unexpected result")
 
             await asyncio.wait_for(_run(), timeout=cap)
             return "ok", None
@@ -3120,6 +3171,51 @@ class Database:
                 return False
             raise
 
+    async def list_known_tombstone_and_ended_codes(
+        self,
+        source: str,
+        source_event_ids: Iterable[str],
+    ) -> tuple[set[str], set[str]]:
+        """Batch-fetch already-tombstoned and ended-first-seen source_event_ids in 2 SQL queries (replaces 2*N queries)."""
+        codes = sorted({str(c).strip() for c in source_event_ids if str(c).strip()})
+        if not codes:
+            return set(), set()
+        tomb: set[str] = set()
+        ended: set[str] = set()
+        try:
+            async with self._tx(owner="batch_tombstones") as conn:
+                cur = await conn.execute(
+                    """
+                    SELECT source_event_id FROM event_retention_tombstones
+                    WHERE source = %s AND source_event_id = ANY(%s)
+                    """,
+                    (str(source), codes),
+                )
+                for r in await cur.fetchall():
+                    tomb.add(str(r["source_event_id"]))
+        except Exception as exc:  # noqa: BLE001
+            if "event_retention_tombstones" in str(exc).lower() and "does not exist" in str(exc).lower():
+                self._record_missing_column("event_retention_tombstones", "source")
+            else:
+                raise
+        try:
+            async with self._tx(owner="batch_ended_seen") as conn:
+                cur = await conn.execute(
+                    """
+                    SELECT source_event_id FROM ended_first_seen_markers
+                    WHERE source = %s AND source_event_id = ANY(%s)
+                    """,
+                    (str(source), codes),
+                )
+                for r in await cur.fetchall():
+                    ended.add(str(r["source_event_id"]))
+        except Exception as exc:  # noqa: BLE001
+            if "ended_first_seen_markers" in str(exc).lower() and "does not exist" in str(exc).lower():
+                self._record_missing_column("ended_first_seen_markers", "source")
+            else:
+                raise
+        return tomb, ended
+
     async def get_ended_first_seen(
         self,
         source: str,
@@ -4998,14 +5094,17 @@ class Database:
         if len(self._last_seen_flushed_at) >= 10_000:
             self._last_seen_flushed_at.clear()
         self._last_seen_flushed_at[uid] = now_m
+        GLOBAL_PERF.write_behind_queue_depth = len(self._pending_last_seen)
 
     async def flush_last_seen_updates(self, *, max_batch: int = 500) -> int:
         """Flush buffered last_seen_at timestamps in one bulk UNNEST query (background lane)."""
         if not self._pending_last_seen:
+            GLOBAL_PERF.write_behind_queue_depth = 0
             return 0
         items = list(self._pending_last_seen.items())[:max_batch]
         for uid, _ in items:
             self._pending_last_seen.pop(uid, None)
+        GLOBAL_PERF.write_behind_queue_depth = len(self._pending_last_seen)
         uids = [int(u) for u, _ in items]
         tss = [dt for _, dt in items]
         try:

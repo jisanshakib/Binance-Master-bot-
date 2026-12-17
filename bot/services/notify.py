@@ -220,6 +220,14 @@ class NotificationService:
         if self.bot is None:
             logger.warning("Bot instance not attached; skipping send to user_id=%s", user_id)
             return False
+        from bot.perf import GLOBAL_PERF
+
+        # P1 notifications yield politely while an interactive P0 user reply is in flight (§9.2)
+        for _ in range(3):
+            if GLOBAL_PERF.tg_in_flight.get("interactive", 0) <= 0:
+                break
+            await asyncio.sleep(0.03)
+        GLOBAL_PERF.tg_enter("notification")
         try:
             sent_msg = await self.bot.send_message(
                 chat_id=user_id,
@@ -356,6 +364,8 @@ class NotificationService:
                 counters["other_err"] += 1
             logger.exception("Unexpected error sending to user_id=%s: %s", user_id, exc)
             return False
+        finally:
+            GLOBAL_PERF.tg_exit("notification")
 
     async def broadcast(
         self,
@@ -1619,8 +1629,10 @@ class NotificationService:
         self,
         now_utc: datetime | None = None,
         *,
-        budget_seconds: float = 8.0,
+        budget_seconds: float = 5.0,
     ) -> dict[str, Any]:
+        from bot.perf import GLOBAL_BG_GATE, PRIORITY_P3
+
         started_m = time.monotonic()
         now_dt = now_utc or datetime.now(timezone.utc)
         if now_dt.tzinfo is None:
@@ -1652,10 +1664,15 @@ class NotificationService:
                 sent_keys = set()
 
         yielded_budget = False
+        yielded_pressure = False
         processed_count = 0
         for idx, event in enumerate(events):
-            if idx > 0 and idx % 10 == 0:
-                await asyncio.sleep(0)
+            if idx > 0:
+                should_y, _ = await GLOBAL_BG_GATE.yield_unit_if_pressure("lifecycle", priority=PRIORITY_P3)
+                if should_y:
+                    yielded_pressure = True
+                    logger.info("Lifecycle tick yielded on pressure cleanly (%d/%d events)", idx, len(events))
+                    break
             if budget_seconds > 0 and (time.monotonic() - started_m) >= budget_seconds:
                 yielded_budget = True
                 logger.info(
@@ -1842,5 +1859,5 @@ class NotificationService:
                 logger.warning("Ended Booster claim alert query failed: %s", exc)
         return {
             "items": processed_count,
-            "outcome": "yielded_budget" if yielded_budget else "ok",
+            "outcome": "yielded_pressure" if yielded_pressure else ("yielded_budget" if yielded_budget else "ok"),
         }

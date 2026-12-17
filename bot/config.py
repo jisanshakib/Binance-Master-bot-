@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-BOT_VERSION = "2.1.6"
+BOT_VERSION = "2.1.7"
 WEBAPP_BUILD_DATE = "2026-12-17"
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_LEADERBOARD_PROBE_SECONDS = 300
@@ -26,7 +26,8 @@ TELEGRAM_WRITE_TIMEOUT = 10.0
 TELEGRAM_POOL_TIMEOUT = 5.0
 TELEGRAM_CONNECTION_POOL_SIZE = 32
 TELEGRAM_GET_UPDATES_READ_TIMEOUT = 20.0
-TELEGRAM_GET_UPDATES_POOL_SIZE = 8
+TELEGRAM_GET_UPDATES_POOL_SIZE = 4
+CONCURRENT_UPDATES_WORKER_LIMIT = 10
 
 # Telegram bootstrap retry backoff schedule (seconds) & prolonged failure threshold.
 TELEGRAM_BOOTSTRAP_BACKOFF_STEPS: tuple[float, ...] = (5.0, 15.0, 30.0, 60.0, 120.0)

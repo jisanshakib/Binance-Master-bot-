@@ -3255,12 +3255,16 @@ class AnnouncementChecker:
         return candidates
 
     async def run_once(
-        self, *, now_utc: datetime | None = None, soft_budget_seconds: float = 35.0
+        self, *, now_utc: datetime | None = None, soft_budget_seconds: float = 20.0
     ) -> int:
+        from bot.perf import GLOBAL_BG_GATE, PRIORITY_P2
+
         processed = 0
         t0 = time.monotonic()
         budget_deadline = (t0 + soft_budget_seconds) if soft_budget_seconds > 0 else None
-        list_deadline = (t0 + soft_budget_seconds * 0.5) if soft_budget_seconds > 0 else None
+        list_deadline = (t0 + soft_budget_seconds * 0.45) if soft_budget_seconds > 0 else None
+        gemini_checks_done = 0
+        max_gemini_checks_per_cycle = 3
         try:
             articles = await self.fetch_recent_articles(
                 raise_on_error=True,
@@ -3273,10 +3277,36 @@ class AnnouncementChecker:
                 record_job_items(len(articles))
             except Exception:
                 pass
+            # Batch-filter already tombstoned & ended-first-seen codes in 2 SQL queries (replaces ~280 per-article queries!)
+            batch_tomb_codes: set[str] | None = None
+            batch_ended_codes: set[str] | None = None
+            all_art_codes = [
+                str(art.get("code") or art.get("id") or "").strip()
+                for art in articles
+                if (art.get("code") or art.get("id"))
+            ]
+            if all_art_codes and self.db is not None and hasattr(self.db, "list_known_tombstone_and_ended_codes"):
+                try:
+                    batch_tomb_codes, batch_ended_codes = await self.db.list_known_tombstone_and_ended_codes(
+                        "binance_announcement", all_art_codes
+                    )
+                except Exception:  # noqa: BLE001
+                    batch_tomb_codes = None
+                    batch_ended_codes = None
+
             parsed_batch: list[EventCandidate] = []
             for idx, art in enumerate(articles):
-                if idx > 0 and idx % 20 == 0:
-                    await asyncio.sleep(0)
+                if idx > 0 and idx % 5 == 0:
+                    should_yield, _reason = await GLOBAL_BG_GATE.yield_unit_if_pressure(
+                        "announcements", priority=PRIORITY_P2
+                    )
+                    if should_yield:
+                        logger.info(
+                            "Announcement cycle yielded cleanly on interactive pressure at article %d/%d",
+                            idx,
+                            len(articles),
+                        )
+                        break
                 if budget_deadline is not None and time.monotonic() >= budget_deadline:
                     logger.info(
                         "Announcement cycle reached %.1fs soft budget at article %d/%d; resuming next cycle",
@@ -3297,23 +3327,33 @@ class AnnouncementChecker:
                 title = str(art.get("title") or "").strip()
                 if not code or not title:
                     continue
-                if await self._is_tombstoned(code):
-                    self._mark_seen(self._seen_non_event_codes, code)
-                    self._mark_seen(self._gemini_seen_codes, code)
-                    continue
-                if await self._has_ended_seen_marker(code):
-                    continue
+                if batch_tomb_codes is not None and batch_ended_codes is not None:
+                    if code in batch_tomb_codes:
+                        self._mark_seen(self._seen_non_event_codes, code)
+                        self._mark_seen(self._gemini_seen_codes, code)
+                        continue
+                    if code in batch_ended_codes:
+                        continue
+                else:
+                    if await self._is_tombstoned(code):
+                        self._mark_seen(self._seen_non_event_codes, code)
+                        self._mark_seen(self._gemini_seen_codes, code)
+                        continue
+                    if await self._has_ended_seen_marker(code):
+                        continue
                 # Quick pre-filter on title (also inspect body for body-disambiguated campaign titles)
                 pre_cls = classify_announcement(title, "")
                 needs_body = pre_cls is None and self._title_needs_body_inspection(title)
                 if pre_cls is None and not needs_body:
-                    # Optional guarded Gemini fallback ONLY for unseen, non-excluded ambiguous articles
+                    # Optional guarded Gemini fallback ONLY for unseen, non-excluded ambiguous articles (capped per cycle)
                     if (
-                        self.gemini is not None
+                        gemini_checks_done < max_gemini_checks_per_cycle
+                        and self.gemini is not None
                         and getattr(self.gemini, "enabled", False)
                         and code not in self._gemini_seen_codes
                         and not any(excl in title.lower() for excl in _NON_DEFI_TITLE_EXCLUSIONS)
                     ):
+                        gemini_checks_done += 1
                         try:
                             existing = await self.db.get_event_by_source("binance_announcement", code)
                             if existing is not None:

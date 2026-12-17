@@ -19,7 +19,7 @@ from telegram.error import BadRequest, Forbidden, NetworkError, TelegramError, T
 
 from bot.config import parse_bool_env
 from bot.formatting import strip_html_to_plain_text
-from bot.perf import get_current_tap
+from bot.perf import GLOBAL_LAG_WATCHDOG, GLOBAL_PERF, get_current_tap
 
 logger = logging.getLogger(__name__)
 TELEGRAM_MAX_MESSAGE_LEN = 4096
@@ -444,31 +444,69 @@ def _is_html_entity_error(exc: Exception) -> bool:
     return any(k in err_low for k in ("parse entities", "can't parse", "entity", "html"))
 
 
-TELEGRAM_SEND_RETRY_DELAYS: tuple[float, ...] = (0.35, 0.85)
+TELEGRAM_SEND_RETRY_DELAYS: tuple[float, ...] = (0.25, 0.60)
 TELEGRAM_DELETE_TIMEOUT_SECONDS = 2.0
+MAX_BG_DELETE_BACKLOG = 24
+_BG_DELETE_LOOP_STATES: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, Any]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_bg_delete_state(loop: asyncio.AbstractEventLoop | None = None) -> dict[str, Any]:
+    eff_loop = loop or asyncio.get_running_loop()
+    st = _BG_DELETE_LOOP_STATES.get(eff_loop)
+    if st is None:
+        st = {"sem": asyncio.Semaphore(2), "backlog": 0}
+        _BG_DELETE_LOOP_STATES[eff_loop] = st
+        GLOBAL_PERF.bg_delete_backlog = 0
+    return st
 
 
 async def _send_with_transient_retry(coro_factory: Any, *, component: str = "telegram") -> Any:
-    """Retry transient Telegram TimedOut / NetworkError up to 2 times with bounded backoff."""
+    """Retry transient Telegram TimedOut / NetworkError up to 2 times with bounded backoff & attribution."""
     attempts = 1 + len(TELEGRAM_SEND_RETRY_DELAYS)
-    for idx in range(attempts):
-        try:
-            return await coro_factory()
-        except (BadRequest, Forbidden):
-            raise
-        except (TimedOut, NetworkError) as exc:
-            if idx + 1 >= attempts:
+    tm = get_current_tap()
+    GLOBAL_PERF.tg_enter("interactive")
+    try:
+        for idx in range(attempts):
+            if tm is not None:
+                tm.send_attempts += 1
+            t_req0 = time.monotonic()
+            try:
+                res = await coro_factory()
+                req_ms = max(0.0, (time.monotonic() - t_req0) * 1000.0)
+                if tm is not None:
+                    if idx == 0:
+                        tm.send_rtt_ms += req_ms
+                    else:
+                        tm.send_retry_ms += req_ms
+                return res
+            except (BadRequest, Forbidden):
                 raise
-            delay = TELEGRAM_SEND_RETRY_DELAYS[idx]
-            logger.warning(
-                "Telegram %s during %s send (attempt %d/%d); retrying in %.2fs",
-                type(exc).__name__,
-                component,
-                idx + 1,
-                attempts,
-                delay,
-            )
-            await asyncio.sleep(delay)
+            except (TimedOut, NetworkError) as exc:
+                req_ms = max(0.0, (time.monotonic() - t_req0) * 1000.0)
+                if tm is not None:
+                    if idx == 0:
+                        tm.send_rtt_ms += req_ms
+                    else:
+                        tm.send_retry_ms += req_ms
+                if idx + 1 >= attempts:
+                    raise
+                delay = TELEGRAM_SEND_RETRY_DELAYS[idx]
+                logger.warning(
+                    "Telegram %s during %s send (attempt %d/%d); retrying in %.2fs",
+                    type(exc).__name__,
+                    component,
+                    idx + 1,
+                    attempts,
+                    delay,
+                )
+                t_slp0 = time.monotonic()
+                await asyncio.sleep(delay)
+                if tm is not None:
+                    tm.send_retry_ms += max(0.0, (time.monotonic() - t_slp0) * 1000.0)
+    finally:
+        GLOBAL_PERF.tg_exit("interactive")
 
 
 async def send_html_reply_safe(
@@ -811,7 +849,10 @@ async def show_screen(
     t_lock0 = time.monotonic()
     async with _get_user_screen_lock(user_id):
         if (tm := get_current_tap()) is not None:
-            tm.lock_wait_ms += max(0.0, (time.monotonic() - t_lock0) * 1000.0)
+            lw = max(0.0, (time.monotonic() - t_lock0) * 1000.0)
+            tm.lock_wait_ms += lw
+            if lw > 1.0 and not tm.lock_name:
+                tm.lock_name = "user_screen_lock"
         # Optional edit-in-place path (only possible when ReplyKeyboard does not change;
         # Telegram editMessageText cannot attach or modify ReplyKeyboardMarkup).
         if prefer_edit and not photo_bytes and not is_slash_cmd and not one_time and bot is not None and hasattr(bot, "edit_message_text"):
@@ -892,18 +933,19 @@ async def show_screen(
         new_mid = _extract_sent_message_id(sent_msg)
         new_sent_at = now_dt if new_mid is not None else None
 
-        session = await _save_session_with_screen_msg(
-            db,
-            user_id,
-            screen=screen,
-            language=lang,
-            button_map=button_map,
-            keyboard_rows=rows,
-            state_json=state_json or {},
-            ttl_seconds=ttl_seconds,
-            screen_message_id=new_mid,
-            screen_message_sent_at=new_sent_at,
-        )
+        with GLOBAL_PERF.measure_tap_span("prep_ms"):
+            session = await _save_session_with_screen_msg(
+                db,
+                user_id,
+                screen=screen,
+                language=lang,
+                button_map=button_map,
+                keyboard_rows=rows,
+                state_json=state_json or {},
+                ttl_seconds=ttl_seconds,
+                screen_message_id=new_mid,
+                screen_message_sent_at=new_sent_at,
+            )
 
         # Pop atomic previous-screen metadata returned by DB CTE (0 extra DB reads, restart-safe!)
         has_db_prev = (
@@ -962,33 +1004,55 @@ async def show_screen(
             )
         if del_coros:
             loop = asyncio.get_running_loop()
+            del_state = _get_bg_delete_state(loop)
+            # Cap & drop excess cosmetic deletes during backlog or severe loop stall so interactive sends NEVER wait
+            if (
+                del_state["backlog"] >= MAX_BG_DELETE_BACKLOG
+                or GLOBAL_PERF.bg_delete_backlog >= MAX_BG_DELETE_BACKLOG
+                or GLOBAL_LAG_WATCHDOG.last_lag_ms >= 500.0
+            ):
+                GLOBAL_PERF.bg_delete_dropped += len(del_coros)
+                for c in del_coros:
+                    try:
+                        c.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+            else:
+                del_state["backlog"] += 1
+                GLOBAL_PERF.bg_delete_backlog = del_state["backlog"]
+                del_sem: asyncio.Semaphore = del_state["sem"]
 
-            async def _bg_cleanup() -> None:
-                cur_task = asyncio.current_task()
-                timer = loop.call_later(TELEGRAM_DELETE_TIMEOUT_SECONDS, lambda: cur_task.cancel() if cur_task and not cur_task.done() else None)
+                async def _bg_cleanup() -> None:
+                    cur_task = asyncio.current_task()
+                    timer = loop.call_later(TELEGRAM_DELETE_TIMEOUT_SECONDS, lambda: cur_task.cancel() if cur_task and not cur_task.done() else None)
+                    GLOBAL_PERF.tg_enter("delete")
+                    try:
+                        async with del_sem:
+                            await asyncio.gather(*del_coros, return_exceptions=True)
+                    except asyncio.CancelledError:
+                        logger.debug(
+                            "Single-screen delete exceeded %.1fs cap for uid=%s (non-fatal)",
+                            TELEGRAM_DELETE_TIMEOUT_SECONDS,
+                            user_id,
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+                    finally:
+                        GLOBAL_PERF.tg_exit("delete")
+                        del_state["backlog"] = max(0, int(del_state["backlog"]) - 1)
+                        GLOBAL_PERF.bg_delete_backlog = del_state["backlog"]
+                        timer.cancel()
+
                 try:
-                    await asyncio.gather(*del_coros, return_exceptions=True)
-                except asyncio.CancelledError:
-                    logger.debug(
-                        "Single-screen delete exceeded %.1fs cap for uid=%s (non-fatal)",
-                        TELEGRAM_DELETE_TIMEOUT_SECONDS,
-                        user_id,
-                    )
-                except Exception:  # noqa: BLE001
-                    pass
-                finally:
-                    timer.cancel()
-
-            try:
-                task = loop.create_task(_bg_cleanup(), name=f"bme-del-{user_id}")
-                bd_map = getattr(context, "bot_data", None)
-                if isinstance(bd_map, dict):
-                    bg_set = bd_map.setdefault("_bg_delete_tasks", set())
-                    if isinstance(bg_set, set):
-                        bg_set.add(task)
-                        task.add_done_callback(bg_set.discard)
-            except RuntimeError:
-                await _bg_cleanup()
+                    task = loop.create_task(_bg_cleanup(), name=f"bme-del-{user_id}")
+                    bd_map = getattr(context, "bot_data", None)
+                    if isinstance(bd_map, dict):
+                        bg_set = bd_map.setdefault("_bg_delete_tasks", set())
+                        if isinstance(bg_set, set):
+                            bg_set.add(task)
+                            task.add_done_callback(bg_set.discard)
+                except RuntimeError:
+                    await _bg_cleanup()
 
         return sent_msg
 
@@ -1026,7 +1090,10 @@ async def send_transient_screen(
     t_lock0 = time.monotonic()
     async with _get_user_screen_lock(user_id):
         if (tm := get_current_tap()) is not None:
-            tm.lock_wait_ms += max(0.0, (time.monotonic() - t_lock0) * 1000.0)
+            lw = max(0.0, (time.monotonic() - t_lock0) * 1000.0)
+            tm.lock_wait_ms += lw
+            if lw > 1.0 and not tm.lock_name:
+                tm.lock_name = "user_screen_lock"
         prev_session = await _load_raw_user_session(db, user_id, cache)
         prev_mid, prev_sent_at, extra_msgs, _, _ = _extract_screen_tracking(prev_session)
 
@@ -1125,7 +1192,10 @@ async def track_extra_screen_message(
     t_lock0 = time.monotonic()
     async with _get_user_screen_lock(user_id):
         if (tm := get_current_tap()) is not None:
-            tm.lock_wait_ms += max(0.0, (time.monotonic() - t_lock0) * 1000.0)
+            lw = max(0.0, (time.monotonic() - t_lock0) * 1000.0)
+            tm.lock_wait_ms += lw
+            if lw > 1.0 and not tm.lock_name:
+                tm.lock_name = "user_screen_lock"
         prev_session = await _load_raw_user_session(db, user_id, cache)
         _, _, extra_msgs, _, _ = _extract_screen_tracking(prev_session)
         new_extras: list[dict[str, Any]] = [

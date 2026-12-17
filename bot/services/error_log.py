@@ -445,22 +445,34 @@ class ErrorLogService:
             }
         )
         try:
+            from bot.perf import GLOBAL_PERF
+
+            GLOBAL_PERF.error_log_queue_depth = len(self._bg_queue)
             loop = asyncio.get_running_loop()
             if self._flush_task is None or self._flush_task.done():
-                self._flush_task = loop.create_task(self.flush_background_queue())
+                self._flush_task = loop.create_task(self.flush_background_queue(), name="bme-errlog-flush")
         except RuntimeError:
             pass
 
     async def flush_background_queue(self, *, max_items: int = 32) -> int:
-        """Drain bounded background error-log queue cleanly."""
+        """Drain bounded background error-log queue cleanly on P4 backfill lane."""
+        from bot.db import use_db_lane
+        from bot.perf import GLOBAL_BG_GATE, GLOBAL_PERF
+
         flushed = 0
-        while self._bg_queue and flushed < max_items:
-            item = self._bg_queue.popleft()
-            try:
-                await self.log(**item)
-            except Exception:  # noqa: BLE001
-                pass
-            flushed += 1
+        async with use_db_lane("backfills", owner="error_log_flush"):
+            while self._bg_queue and flushed < max_items:
+                pressed, _ = GLOBAL_BG_GATE.is_under_pressure()
+                if pressed and len(self._bg_queue) < 128:
+                    break
+                item = self._bg_queue.popleft()
+                GLOBAL_PERF.error_log_queue_depth = len(self._bg_queue)
+                try:
+                    await self.log(**item)
+                except Exception:  # noqa: BLE001
+                    pass
+                flushed += 1
+        GLOBAL_PERF.error_log_queue_depth = len(self._bg_queue)
         return flushed
 
     def mark_db_unsupported_components(self, components: Iterable[str]) -> None:
