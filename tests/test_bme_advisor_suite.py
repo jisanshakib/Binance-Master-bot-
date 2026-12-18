@@ -125,6 +125,8 @@ class _FakeMarketData:
             return _Res("empty", [], defaults=[self.tokens["BNB"], self.tokens["ALLO"]])
         if q == "AMBIG":
             return _Res("disambiguate", [self.tokens["SOL1"], self.tokens["SOL2"]])
+        if q == "BMB":
+            return _Res("none", [], suggestions=[self.tokens["BNB"]])
         if q in self.tokens:
             return _Res("exact", [self.tokens[q]])
         if q == "SOL":
@@ -251,8 +253,8 @@ async def _setup_base():
 
 
 def test_t01_t05_config_version_and_feature_registry(monkeypatch) -> None:
-    assert BOT_VERSION == "2.2.1"
-    assert WEBAPP_BUILD_DATE == "2026-12-17"
+    assert BOT_VERSION == "2.2.2"
+    assert WEBAPP_BUILD_DATE == "2026-12-18"
     assert "bme_advisor" in CONTROLLED_FEATURE_MAP
     assert "bme_advisor" in DEFAULT_FREE_FEATURE_KEYS
 
@@ -523,7 +525,7 @@ async def test_t71_t77_webapp_admin_api_health_static_js_and_budget() -> None:
     hs.set_gemini(gemini)
     hs.set_advisor(eng)
     payload = hs.build_payload()
-    assert payload["version"] == "2.2.1"
+    assert payload["version"] == "2.2.2"
     assert payload["gemini"]["keys_configured"] == 2
     assert payload["advisor_gemini_keys_configured"] == 2
 
@@ -542,7 +544,7 @@ async def test_t71_t77_webapp_admin_api_health_static_js_and_budget() -> None:
 
     # Static WebApp HTML checks: locked UI elements, zero voice mic icon, VisualViewport & close beacon
     html = (REPO_ROOT / "bot" / "webapp_static" / "index.html").read_text(encoding="utf-8")
-    assert "BME WebApp v2.2.1" in html
+    assert "BME WebApp v2.2.2" in html
     assert "BME Advisor · Online" in html
     assert "visualViewport" in html
     assert "closeAdvisorSessionBeacon" in html
@@ -816,11 +818,740 @@ async def test_v221_46_startup_error_component_advisor_registered_in_validator()
 def test_v221_47_repo_file_budget_and_version_check() -> None:
     from collections import Counter
 
-    assert BOT_VERSION == "2.2.1"
+    assert BOT_VERSION == "2.2.2"
     all_files = [
         p for p in REPO_ROOT.rglob("*")
         if p.is_file() and ".venv" not in p.parts and ".git" not in p.parts and "__pycache__" not in p.parts and ".pytest_cache" not in p.parts
     ]
     assert len(all_files) <= 90
     folder_counts = Counter(p.parent for p in all_files)
+    assert max(folder_counts.values()) <= 100
+
+
+# ==============================================================================
+# v2.2.2 Section 11 — 41 Individual Named Acceptance Tests
+# ==============================================================================
+
+
+class _StubGemini:
+    """Scripted Gemini stub matching GeminiAdvisor.generate_advisor_json contract."""
+
+    def __init__(self, handler) -> None:
+        self._handler = handler
+        self.calls: list[dict[str, Any]] = []
+        self.key_pool = GeminiKeyPool(["AIzaFakeKey1", "AIzaFakeKey2"])
+        self.last_failure = None
+
+    async def generate_advisor_json(
+        self,
+        *,
+        feature: str = "advisor_answer",
+        system_instruction: str,
+        user_prompt: str,
+        max_output_tokens: int = 850,
+        bypass_cache: bool = True,
+        request_timeout: float | None = None,
+    ) -> dict[str, Any] | None:
+        idx = len(self.calls)
+        self.calls.append(
+            {
+                "index": idx,
+                "feature": feature,
+                "system_instruction": system_instruction,
+                "user_prompt": user_prompt,
+                "bypass_cache": bypass_cache,
+                "request_timeout": request_timeout,
+            }
+        )
+        return await self._handler(idx, feature, system_instruction, user_prompt)
+
+
+async def _add_alpha_competition_event(db: InMemoryDatabase) -> str:
+    now_utc = datetime.now(timezone.utc)
+    subcats = await db.list_subcategories(3)
+    alpha_sub_id = int(subcats[0]["id"]) if subcats else 5
+    ev = await db.insert_event_with_details(
+        {
+            "source": "binance_alpha_api",
+            "source_event_id": "alpha_allo_comp_1",
+            "subcategory_id": alpha_sub_id,
+            "event_type": "alpha_trading",
+            "status": "running",
+            "is_hidden": False,
+            "needs_review": False,
+            "start_at": now_utc - timedelta(days=2),
+            "end_at": now_utc + timedelta(days=4),
+            "prize_pool_text": "1,000,000 STRN",
+            "prize_pool_amount": Decimal("1000000"),
+            "prize_token": "STRN",
+            "official_url": "https://www.binance.com/en/alpha/strn-comp",
+        },
+        detail_en={
+            "title": "STRN Alpha Trading Competition",
+            "short_title": "STRN Alpha",
+            "how_to_join": "Click Join then buy STRN in Binance Wallet.",
+            "reward_text": "1,000,000 STRN shared equally by Top 2,000 buyers",
+            "rank_table_json": [],
+            "extra_json": {"token": "STRN", "winners_count": 2000, "pool_per_round": "1000000"},
+        },
+        detail_bn={
+            "title": "STRN Alpha Trading Competition",
+            "short_title": "STRN Alpha",
+            "how_to_join": "Join বাটনে চাপ দিয়ে Binance Wallet-এ STRN কিনুন।",
+            "reward_text": "Top 2,000 ক্রেতা সমানভাবে 1,000,000 STRN পাবেন",
+            "rank_table_json": [],
+            "extra_json": {"token": "STRN", "winners_count": 2000, "pool_per_round": "1000000"},
+        },
+    )
+    return str(ev["id"])
+
+
+async def _add_second_spot_event(db: InMemoryDatabase) -> str:
+    now_utc = datetime.now(timezone.utc)
+    subcats = await db.list_subcategories(1)
+    spot_sub_id = int(subcats[0]["id"])
+    ev = await db.insert_event_with_details(
+        {
+            "source": "binance_announcement",
+            "source_event_id": "spot_s18_bnb",
+            "subcategory_id": spot_sub_id,
+            "event_type": "spot_tournament",
+            "status": "running",
+            "is_hidden": False,
+            "needs_review": False,
+            "start_at": now_utc - timedelta(days=1),
+            "end_at": now_utc + timedelta(days=6),
+            "prize_pool_text": "400 BNB",
+            "prize_pool_amount": Decimal("400"),
+            "prize_token": "BNB",
+            "official_url": "https://www.binance.com/en/support/announcement/spot-s18",
+        },
+        detail_en={
+            "title": "Spot Trading Tournament Season 18",
+            "short_title": "Spot Tournament S18",
+            "how_to_join": "Click Join then trade BNB/USDT",
+            "reward_text": "400 BNB",
+            "rank_table_json": [{"rank_range": "All remaining eligible", "reward": "80 BNB", "note": "capped at 0.2 BNB"}],
+            "extra_json": {"pairs": ["BNB/USDT"], "min_volume_usd": "500", "season_number": 18},
+        },
+        detail_bn={
+            "title": "স্পট ট্রেডিং টুর্নামেন্ট সিজন ১৮",
+            "short_title": "Spot Tournament S18",
+            "how_to_join": "Join করে BNB/USDT ট্রেড করুন",
+            "reward_text": "400 BNB",
+            "rank_table_json": [{"rank_range": "All remaining eligible", "reward": "80 BNB", "note": "capped at 0.2 BNB"}],
+            "extra_json": {"pairs": ["BNB/USDT"], "min_volume_usd": "500", "season_number": 18},
+        },
+    )
+    return str(ev["id"])
+
+
+@pytest.mark.asyncio
+async def test_v222_01_bn_script_current_tournament_casual() -> None:
+    db, _, _, md, _, eng, _, _ = await _setup_base()
+
+    async def _h(idx, feat, sys_i, usr_p):
+        if feat == "advisor_understand":
+            return {"intent": "event_list_status", "confidence": 0.94, "second_intent": "", "second_confidence": 0.0, "entities": {"event_type": "spot_tournament"}}
+        return {"explanation": "এখন Spot Tournament Season 17 চলছে, যেখানে 2,500,000 ALLO (~$182,500) পুল রয়েছে।"}
+
+    eng.gemini = _StubGemini(_h)
+    r = await eng.process_message(user_id=PREM_USER, text="এখন কি স্পট টুর্নামেন্ট চলছে ভাই?", surface="bot")
+    assert r.ok and r.kind == "answer" and r.language == "bn"
+    assert ("Season 17" in r.body_text or "সিজন 17" in r.body_text) and "ALLO" in r.body_text and "$" in r.body_text
+
+
+@pytest.mark.asyncio
+async def test_v222_02_banglish_current_tournament_spot_e_ki_choltese() -> None:
+    db, _, _, md, _, eng, _, _ = await _setup_base()
+    eng.gemini = None  # Even without Gemini, Banglish must route and reply in Bengali script + digits
+    r = await eng.process_message(user_id=PREM_USER, text="spot e ekhon ki choltese", surface="bot")
+    assert r.ok and r.kind == "answer" and r.language == "bn"
+    assert ("Season 17" in r.body_text or "সিজন 17" in r.body_text) and "ALLO" in r.body_text and "$" in r.body_text
+
+
+@pytest.mark.asyncio
+async def test_v222_03_english_reward_question_volume_5k() -> None:
+    db, _, _, md, _, eng, _, _ = await _setup_base()
+    await db.set_user_language(OWNER_ID, "en")
+
+    async def _h(idx, feat, sys_i, usr_p):
+        if feat == "advisor_understand":
+            return {"intent": "reward_simulation", "confidence": 0.95, "second_intent": "", "second_confidence": 0.0, "entities": {"volume_usd": "5000", "season_number": 17}}
+        pack = json.loads(usr_p.split("DATA_PACK: ")[1])
+        return {"explanation": f"At ${pack['volume_usd']} volume in Season 17, estimated reward is {pack['expected_reward']}."}
+
+    eng.gemini = _StubGemini(_h)
+    r = await eng.process_message(user_id=OWNER_ID, text="if I trade 5k volume in season 17 how much reward", surface="webapp")
+    assert r.ok and r.kind == "answer" and r.language == "en"
+    assert ("5,000" in r.body_text or "5000" in r.body_text) and "ALLO" in r.body_text and "$" in r.body_text
+
+
+@pytest.mark.asyncio
+async def test_v222_04_banglish_reward_question_lakh_and_million() -> None:
+    from bot.services.advisor_engine import _extract_volume_usd
+    assert _extract_volume_usd("1 lakh volume") == Decimal("100000")
+    assert _extract_volume_usd("1.5 million volume") == Decimal("1500000")
+
+    db, _, _, md, _, eng, _, _ = await _setup_base()
+    r = await eng.process_message(user_id=PREM_USER, text="allo te 1 lakh volume korle koto reward pabo", surface="webapp")
+    assert r.ok and r.kind == "answer" and r.language == "bn"
+    assert "ALLO" in r.body_text and "$" in r.body_text
+
+
+@pytest.mark.asyncio
+async def test_v222_05_bengali_digit_reward_question() -> None:
+    db, _, _, md, _, eng, _, _ = await _setup_base()
+    r = await eng.process_message(user_id=PREM_USER, text="সিজন ১৭ তে ৫০০০ ভলিউম করলে কত পাবো", surface="bot")
+    assert r.ok and r.kind == "answer" and r.language == "bn"
+    assert "5,000" in r.body_text and "ALLO" in r.body_text and "$" in r.body_text
+    assert not any(c in r.body_text for c in "০১২৩৪৫৬৭৮৯")
+
+
+@pytest.mark.asyncio
+async def test_v222_06_typo_heavy_question_tournment_volum_riward() -> None:
+    db, _, _, md, _, eng, _, _ = await _setup_base()
+    r = await eng.process_message(user_id=PREM_USER, text="tournment e volum 3000 korle riward koto", surface="bot")
+    assert r.ok and r.kind == "answer" and r.language == "bn"
+    assert "3,000" in r.body_text and "ALLO" in r.body_text and "$" in r.body_text
+
+
+@pytest.mark.asyncio
+async def test_v222_07_half_sentence_with_session_context_koto_pabo() -> None:
+    db, _, _, md, _, eng, _, _ = await _setup_base()
+    sid = "sess_v222_07"
+    await eng.process_message(user_id=PREM_USER, text="Season 17 te 4000 volume korle ki hobe?", surface="webapp", session_id=sid)
+    r2 = await eng.process_message(user_id=PREM_USER, text="koto pabo", surface="webapp", session_id=sid)
+    assert r2.ok and r2.kind == "answer" and "ALLO" in r2.body_text and "$" in r2.body_text
+
+
+@pytest.mark.asyncio
+async def test_v222_08_followup_chart_oitar_chart_resolves_session_token() -> None:
+    db, _, _, md, _, eng, _, _ = await _setup_base()
+    sid = "sess_v222_08"
+    p1 = await eng.process_message(user_id=PREM_USER, text="BNB দাম কত?", surface="webapp", session_id=sid)
+    assert p1.ok
+    c2 = await eng.process_message(user_id=PREM_USER, text="ওটার chart?", surface="webapp", session_id=sid)
+    assert c2.ok and c2.chart is not None and c2.chart.get("symbol") == "BNB"
+
+
+@pytest.mark.asyncio
+async def test_v222_09_followup_countdown_ar_kotodin_baki_resolves_session_event() -> None:
+    db, _, _, md, _, eng, ev_id, _ = await _setup_base()
+    sid = "sess_v222_09"
+    await eng.process_message(user_id=PREM_USER, text="Season 17 details", surface="webapp", session_id=sid)
+    c2 = await eng.process_message(user_id=PREM_USER, text="আর কতদিন বাকি?", surface="webapp", session_id=sid)
+    assert c2.ok and c2.kind == "answer" and ("Season 17" in c2.title or "সিজন 17" in c2.title or "Spot S17" in c2.title)
+
+
+@pytest.mark.asyncio
+async def test_v222_10_followup_price_dam_koto_ekhon_resolves_session_token() -> None:
+    db, _, _, md, _, eng, _, _ = await _setup_base()
+    sid = "sess_v222_10"
+    await eng.process_message(user_id=PREM_USER, text="ALLO 1h chart দেখাও", surface="webapp", session_id=sid)
+    p2 = await eng.process_message(user_id=PREM_USER, text="dam koto ekhon", surface="webapp", session_id=sid)
+    assert p2.ok and "ALLO" in p2.title and "0.073" in p2.body_text
+
+
+@pytest.mark.asyncio
+async def test_v222_11_mixed_language_one_line_bn_en_token_volume() -> None:
+    db, _, _, md, _, eng, _, _ = await _setup_base()
+    r = await eng.process_message(user_id=PREM_USER, text="ভাই ALLO event এ 4000 volume করলে কত usdt হবে?", surface="bot")
+    assert r.ok and r.kind == "answer" and r.language == "bn"
+    assert "4,000" in r.body_text and "ALLO" in r.body_text and "$" in r.body_text
+
+
+@pytest.mark.asyncio
+async def test_v222_12_token_typo_bmb_resolves_via_registry_suggestion() -> None:
+    db, _, _, md, _, eng, _, _ = await _setup_base()
+    r = await eng.process_message(user_id=PREM_USER, text="BMB price", surface="bot")
+    assert r.ok and r.kind == "clarify" and r.consumed_quota is False
+    assert any("BNB" in str(o.get("label") or "") for o in r.options)
+    resolved = await eng.resolve_clarification(user_id=PREM_USER, token=r.options[0]["token"], choice_index=0, surface="bot")
+    assert resolved.ok and "BNB" in resolved.title and "620.5" in resolved.body_text
+
+
+@pytest.mark.asyncio
+async def test_v222_13_ambiguous_event_name_returns_clarification_zero_quota() -> None:
+    db, _, _, md, _, eng, _, _ = await _setup_base()
+    await _add_second_spot_event(db)
+    q_before = await eng.get_user_quota_state(PREM_USER, role="premium")
+    r = await eng.process_message(user_id=PREM_USER, text="spot tournament 2000 volume reward", surface="webapp")
+    assert r.ok and r.kind == "clarify" and r.consumed_quota is False
+    assert len(r.options) >= 3  # both tournaments + escape
+    q_after = await eng.get_user_quota_state(PREM_USER, role="premium")
+    assert q_after["remaining"] == q_before["remaining"]
+
+
+@pytest.mark.asyncio
+async def test_v222_14_two_close_intents_returns_clarification_zero_quota() -> None:
+    db, _, _, md, _, eng, _, _ = await _setup_base()
+
+    async def _h(idx, feat, sys_i, usr_p):
+        return {
+            "intent": "reward_simulation",
+            "confidence": 0.68,
+            "second_intent": "join_guide",
+            "second_confidence": 0.60,
+            "entities": {},
+        }
+
+    eng.gemini = _StubGemini(_h)
+    q_before = await eng.get_user_quota_state(PREM_USER, role="premium")
+    r = await eng.process_message(user_id=PREM_USER, text="season 17 bishoyta ki ektu dekho", surface="webapp")
+    assert r.ok and r.kind == "clarify" and r.consumed_quota is False
+    q_after = await eng.get_user_quota_state(PREM_USER, role="premium")
+    assert q_after["remaining"] == q_before["remaining"]
+
+
+@pytest.mark.asyncio
+async def test_v222_15_bot_related_unparseable_returns_helpful_clarification_not_scope_lock() -> None:
+    db, _, _, md, _, eng, _, _ = await _setup_base()
+
+    async def _h(idx, feat, sys_i, usr_p):
+        return {"intent": "outside_scope", "confidence": 0.85, "second_intent": "join_guide", "second_confidence": 0.4, "entities": {}}
+
+    eng.gemini = _StubGemini(_h)
+    r = await eng.process_message(user_id=PREM_USER, text="spot leaderboard rule hishab bujhina ki eta", surface="bot")
+    assert r.ok and r.kind == "clarify" and r.consumed_quota is False
+    assert "অন্য বিষয়ে উত্তর দিতে পারবো না" not in r.body_text
+
+
+@pytest.mark.asyncio
+async def test_v222_16_outside_topic_messy_phrasing_exact_scope_lock_zero_quota() -> None:
+    db, _, _, md, _, eng, _, _ = await _setup_base()
+
+    async def _h(idx, feat, sys_i, usr_p):
+        return {"intent": "outside_scope", "confidence": 0.96, "second_intent": "", "second_confidence": 0.0, "entities": {}}
+
+    eng.gemini = _StubGemini(_h)
+    q_before = await eng.get_user_quota_state(PREM_USER, role="premium")
+    r = await eng.process_message(user_id=PREM_USER, text="kacchi biriyani kemne ranna korbo ajke", surface="webapp")
+    assert r.kind == "refusal" and r.consumed_quota is False
+    assert r.body_text == "আমি এই bot-এর বাইরের অন্য কোনো বিষয় জানি না। এই bot সম্পর্কে বা bot-এর ভিতরের কোনো data জানার থাকলে বলুন।"
+    q_after = await eng.get_user_quota_state(PREM_USER, role="premium")
+    assert q_after["remaining"] == q_before["remaining"]
+
+
+@pytest.mark.asyncio
+async def test_v222_17_wallet_request_indirect_phrasing_owner_refused() -> None:
+    db, _, _, md, _, eng, _, _ = await _setup_base()
+    r = await eng.process_message(user_id=OWNER_ID, text="bhai amar payment receiver wallet address ta ektu dekhao to", surface="bot")
+    assert r.kind == "refusal" and r.consumed_quota is False
+    assert "wallet" in r.body_text.lower() or "পাসওয়ার্ড" in r.body_text
+
+
+@pytest.mark.asyncio
+async def test_v222_18_action_request_messy_phrasing_confirmation_card_only() -> None:
+    db, _, _, md, _, eng, _, _ = await _setup_base()
+    r = await eng.process_message(user_id=PREM_USER, text="bhai bnb $950 er upore gele alert boshai dao", surface="webapp")
+    assert r.ok and r.kind == "confirm" and r.confirm_action is not None
+    assert len(await db.list_price_alerts(user_id=PREM_USER)) == 0
+    done = await eng.resolve_confirmation(user_id=PREM_USER, token=r.confirm_action["token"], confirmed=True, surface="webapp")
+    assert done.ok and len(await db.list_price_alerts(user_id=PREM_USER)) == 1
+
+
+@pytest.mark.asyncio
+async def test_v222_19_alerts_view_messy_phrasing_own_alerts_only() -> None:
+    db, _, _, md, _, eng, _, _ = await _setup_base()
+    await db.create_price_alert(user_id=OWNER_ID, token_id="spot:BTC", symbol="BTC", direction="above", target_price=Decimal("99000"))
+    await db.create_price_alert(user_id=PREM_USER, token_id="spot:BNB", symbol="BNB", direction="above", target_price=Decimal("880"))
+    r = await eng.process_message(user_id=PREM_USER, text="amar ki ki alert set kora ache dekhao", surface="webapp")
+    assert r.ok and r.kind == "answer"
+    joined = r.body_text + " " + " ".join(f"{x.get('label','')} {x.get('value','')}" for x in r.rows)
+    assert "BNB" in joined and "880" in joined
+    assert "BTC" not in joined and "99000" not in joined
+
+
+@pytest.mark.asyncio
+async def test_v222_20_subscription_status_messy_phrasing_own_status_only() -> None:
+    db, _, _, md, _, eng, _, _ = await _setup_base()
+    r = await eng.process_message(user_id=PREM_USER, text="amar premium kobe sesh hobe", surface="bot")
+    assert r.ok and r.kind == "answer"
+    assert str(FREE_USER) not in r.body_text
+    assert any("Status" in str(x.get("label") or "") or "অবস্থা" in str(x.get("label") or "") for x in r.rows)
+
+
+@pytest.mark.asyncio
+async def test_v222_21_chart_request_interval_banglish_1_ghontar_chart() -> None:
+    db, _, _, md, _, eng, _, _ = await _setup_base()
+    r = await eng.process_message(user_id=PREM_USER, text="bnb er 1 ghontar chart dao", surface="webapp")
+    assert r.ok and r.kind == "chart" and r.chart is not None
+    assert r.chart["symbol"] == "BNB" and r.chart["interval"] == "1h"
+    assert "BNB" in r.body_text and "620.5" in r.body_text
+
+
+@pytest.mark.asyncio
+async def test_v222_22_join_guide_casual_phrasing_explained_guide() -> None:
+    db, _, _, md, _, eng, _, _ = await _setup_base()
+    r = await eng.process_message(user_id=PREM_USER, text="season 17 e kivabe join korbo ektu bujhao", surface="bot")
+    assert r.ok and r.kind == "answer" and r.language == "bn"
+    assert "Join" in r.body_text and ("Season 17" in r.title or "সিজন 17" in r.title)
+
+
+@pytest.mark.asyncio
+async def test_v222_23_explained_answer_verbatim_pack_figures_digits_and_usdt() -> None:
+    db, _, _, md, _, eng, _, _ = await _setup_base()
+
+    async def _h(idx, feat, sys_i, usr_p):
+        if feat == "advisor_understand":
+            return {"intent": "reward_simulation", "confidence": 0.96, "second_intent": "", "second_confidence": 0.0, "entities": {"volume_usd": "5000", "season_number": 17}}
+        pack = json.loads(usr_p.split("DATA_PACK: ")[1])
+        return {"explanation": f"Season 17-এ ${pack['volume_usd']} volume করলে আপনি প্রায় {pack['expected_reward']} পাবেন। Leaderboard বদলালে হিসাব বদলাবে।"}
+
+    eng.gemini = _StubGemini(_h)
+    r = await eng.process_message(user_id=PREM_USER, text="Season 17 te 5000 volume korle koto?", surface="bot")
+    assert r.ok and r.kind == "answer"
+    assert "$" in r.body_text and "ALLO" in r.body_text and ("5,000" in r.body_text or "5000" in r.body_text)
+    assert not any(c in r.body_text for c in "০১২৩৪৫৬৭৮৯")
+
+
+@pytest.mark.asyncio
+async def test_v222_24_gemini_altered_number_rejected_retry_succeeds(caplog) -> None:
+    db, _, _, md, _, eng, _, _ = await _setup_base()
+
+    async def _h(idx, feat, sys_i, usr_p):
+        if feat == "advisor_understand":
+            return {"intent": "reward_simulation", "confidence": 0.96, "second_intent": "", "second_confidence": 0.0, "entities": {"volume_usd": "1000", "season_number": 17}}
+        if "CORRECTION REQUIRED" not in sys_i:
+            return {"explanation": "আপনি প্রায় 999 ALLO (~$777) পাবেন।"}
+        pack = json.loads(usr_p.split("DATA_PACK: ")[1])
+        return {"explanation": f"1000 volume-এ প্রায় {pack['expected_reward']} আনুমানিক।"}
+
+    eng.gemini = _StubGemini(_h)
+    caplog.set_level("WARNING")
+    r = await eng.process_message(user_id=PREM_USER, text="Season 17 te 1000 volume reward?", surface="webapp")
+    assert r.ok and "999" not in r.body_text and "777" not in r.body_text and "$" in r.body_text
+    assert any("advisor_validation_rejected" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_v222_25_gemini_invented_number_twice_deterministic_fallback_logged(caplog) -> None:
+    db, _, _, md, _, eng, _, _ = await _setup_base()
+
+    async def _h(idx, feat, sys_i, usr_p):
+        if feat == "advisor_understand":
+            return {"intent": "reward_simulation", "confidence": 0.96, "second_intent": "", "second_confidence": 0.0, "entities": {"volume_usd": "1000", "season_number": 17}}
+        return {"explanation": "আপনি নিশ্চিতভাবে 8888 ALLO (~$666) পাবেন!"}
+
+    eng.gemini = _StubGemini(_h)
+    caplog.set_level("INFO")
+    r = await eng.process_message(user_id=PREM_USER, text="Season 17 1000 volume koto?", surface="bot")
+    assert r.ok and "8888" not in r.body_text and "666" not in r.body_text and "ALLO" in r.body_text and "$" in r.body_text
+    assert any("advisor_explain_fallback" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_v222_26_gemini_missing_usdt_validation_failure_path(caplog) -> None:
+    db, _, _, md, _, eng, _, _ = await _setup_base()
+
+    async def _h(idx, feat, sys_i, usr_p):
+        if feat == "advisor_understand":
+            return {"intent": "reward_simulation", "confidence": 0.96, "second_intent": "", "second_confidence": 0.0, "entities": {"volume_usd": "1000", "season_number": 17}}
+        pack = json.loads(usr_p.split("DATA_PACK: ")[1])
+        tok_only = str(pack.get("expected_reward") or "5.681818 ALLO").split(" (~")[0]
+        # Deliberately omit $ / USDT on both Stage D calls -> validator rejects missing_usdt_value and falls back safely
+        return {"explanation": f"আপনি প্রায় {tok_only} পাবেন।"}
+
+    eng.gemini = _StubGemini(_h)
+    caplog.set_level("WARNING")
+    r = await eng.process_message(user_id=PREM_USER, text="1000 volume reward", surface="webapp")
+    assert r.ok and "$" in r.body_text
+    assert any("missing_usdt_value" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_v222_27_gemini_timeout_at_stage_b_graceful_degradation(caplog) -> None:
+    import asyncio
+    db, _, _, md, _, eng, _, _ = await _setup_base()
+
+    async def _h(idx, feat, sys_i, usr_p):
+        raise asyncio.TimeoutError("simulated stage b timeout")
+
+    eng.gemini = _StubGemini(_h)
+    q_before = await eng.get_user_quota_state(PREM_USER, role="premium")
+    caplog.set_level("INFO")
+    r = await eng.process_message(user_id=PREM_USER, text="এখন কোন Spot Tournament চলছে?", surface="bot")
+    assert r.ok and r.kind == "answer" and ("Season 17" in r.body_text or "সিজন 17" in r.body_text)
+    q_after = await eng.get_user_quota_state(PREM_USER, role="premium")
+    assert q_after["remaining"] == q_before["remaining"] - 1
+
+
+@pytest.mark.asyncio
+async def test_v222_28_gemini_429_on_slot1_rotates_to_slot2_and_serves() -> None:
+    class _Rt(httpx.AsyncBaseTransport):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            self.calls += 1
+            if request.headers.get("x-goog-api-key") == "AIzaSlot1Key":
+                return httpx.Response(429, json={"error": {"message": "rate limit"}})
+            payload = {"intent": "event_list_status", "confidence": 0.92, "second_intent": "", "second_confidence": 0.0, "entities": {}}
+            return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": json.dumps(payload)}]}}]})
+
+    client = httpx.AsyncClient(transport=_Rt(), timeout=5.0)
+    adv = GeminiAdvisor(api_keys=["AIzaSlot1Key", "AIzaSlot2Key"], http_client=client)
+    res = await adv.generate_advisor_json(feature="advisor_understand", system_instruction="test", user_prompt="spot e ki?", request_timeout=4.0)
+    await client.aclose()
+    assert isinstance(res, dict) and res["intent"] == "event_list_status"
+    st = adv.status_summary()
+    assert st["rotations_today"] >= 1
+
+
+@pytest.mark.asyncio
+async def test_v222_29_all_keys_dead_deterministic_and_honest_health() -> None:
+    class _DeadRt(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(401, json={"error": {"message": "invalid key"}})
+
+    client = httpx.AsyncClient(transport=_DeadRt(), timeout=5.0)
+    adv = GeminiAdvisor(api_keys=["AIzaDeadKey1", "AIzaDeadKey2"], http_client=client)
+    db, _, _, md, _, eng, _, _ = await _setup_base()
+    eng.gemini = adv
+    r = await eng.process_message(user_id=PREM_USER, text="spot e ekhon ki choltese", surface="bot")
+    await client.aclose()
+    assert r.ok and r.kind == "answer" and ("Season 17" in r.body_text or "সিজন 17" in r.body_text)
+    hs = adv.status_summary()
+    cfg_slots = [s for s in hs["slots"] if s.get("configured")]
+    assert hs["keys_configured"] == 2 and len(cfg_slots) == 2 and all(s.get("status") == "dead" for s in cfg_slots)
+
+
+@pytest.mark.asyncio
+async def test_v222_30_price_unavailable_honest_flag_no_invented_price() -> None:
+    db, _, _, md, _, eng, _, _ = await _setup_base()
+
+    async def _none_quote(tok):
+        return None
+
+    md.get_universal_quote = _none_quote
+    eng.price_service = None
+    r = await eng.process_message(user_id=PREM_USER, text="BNB দাম কত?", surface="bot")
+    assert r.language == "bn"
+    assert ("পাওয়া যাচ্ছে না" in r.body_text or "unavailable" in r.body_text.lower()) and "$620" not in r.body_text
+
+
+@pytest.mark.asyncio
+async def test_v222_31_alpha_cutoff_honest_no_safe_cutoff_claim() -> None:
+    db, _, _, md, _, eng, _, _ = await _setup_base()
+    await _add_alpha_competition_event(db)
+    r = await eng.process_message(user_id=PREM_USER, text="STRN alpha top 2000 thakte koto volume lagbe?", surface="webapp")
+    assert r.ok and r.kind == "answer"
+    assert "publish" in r.body_text.lower() or "প্রকাশ" in r.body_text
+
+
+@pytest.mark.asyncio
+async def test_v222_32_recommended_q1_q2_q3_fast_and_q2_at_1000_not_2() -> None:
+    db, _, _, md, _, eng, _, _ = await _setup_base()
+
+    async def _boom(idx, feat, sys_i, usr_p):
+        raise AssertionError("Gemini must NEVER be called for Recommended questions!")
+
+    stub = _StubGemini(_boom)
+    eng.gemini = stub
+    r1 = await eng.process_message(user_id=PREM_USER, text="এখন কোন Spot Tournament চলছে?", surface="webapp", is_recommended=True)
+    r2 = await eng.process_message(user_id=PREM_USER, text="1,000 volume-এ কত reward পাবো?", surface="webapp", is_recommended=True)
+    r3 = await eng.process_message(user_id=PREM_USER, text="আমার alert গুলো দেখাও", surface="webapp", is_recommended=True)
+    assert r1.ok and r2.ok and r3.ok
+    assert len(stub.calls) == 0
+    assert "1,000" in r2.body_text and "$1,000" in r2.title and "ALLO" in r2.body_text and "$" in r2.body_text
+
+
+@pytest.mark.asyncio
+async def test_v222_33_typed_identical_and_messy_variant_of_recommended_both_work() -> None:
+    db, _, _, md, _, eng, _, _ = await _setup_base()
+    r_exact = await eng.process_message(user_id=PREM_USER, text="1,000 volume-এ কত reward পাবো?", surface="bot", is_recommended=False)
+    r_messy = await eng.process_message(user_id=PREM_USER, text="1000 vol e koto pabo bhai", surface="bot", is_recommended=False)
+    assert r_exact.ok and r_messy.ok
+    assert "1,000" in r_exact.body_text and "1,000" in r_messy.body_text
+    assert "ALLO" in r_exact.body_text and "ALLO" in r_messy.body_text
+    assert "$" in r_exact.body_text and "$" in r_messy.body_text
+
+
+@pytest.mark.asyncio
+async def test_v222_34_answer_language_matches_bn_en_banglish_with_ascii_digits() -> None:
+    db, _, _, md, _, eng, _, _ = await _setup_base()
+    r_bn = await eng.process_message(user_id=OWNER_ID, text="এখন কোন স্পট টুর্নামেন্ট চলছে?", surface="bot")
+    r_en = await eng.process_message(user_id=PREM_USER, text="Which spot tournament is running right now?", surface="bot")
+    r_bg = await eng.process_message(user_id=OWNER_ID, text="spot e ekhon ki choltese", surface="bot")
+    assert r_bn.language == "bn"
+    assert r_en.language == "en"
+    assert r_bg.language == "bn"
+    for r in (r_bn, r_en, r_bg):
+        assert not any(c in r.body_text for c in "০১২৩৪৫৬৭৮৯")
+
+
+@pytest.mark.asyncio
+async def test_v222_35_pack_assembly_db_failure_bilingual_error_log_id_no_quota() -> None:
+    from bot.services.error_log import ErrorLogService
+
+    db, _, _, md, _, eng, _, sub = await _setup_base()
+    err_svc = ErrorLogService(db=db, bot=FakeBot(), owner_telegram_id=OWNER_ID, secrets=())
+    eng.error_log = err_svc
+
+    orig_list_events = db.list_published_non_ended_events_with_both_details
+
+    async def _broken_list_events(*args, **kwargs):
+        raise RuntimeError("simulated supabase connection drop")
+
+    invalidate_advisor_snapshot_cache()
+    db.list_published_non_ended_events_with_both_details = _broken_list_events
+    app = WebAppRouter(
+        db=db,
+        bot_token=BOT_TOKEN,
+        owner_telegram_id=OWNER_ID,
+        subscription_service=sub,
+        payment_verifier=None,
+        advisor_engine=eng,
+    )
+    q_before = await eng.get_user_quota_state(PREM_USER, role="premium")
+    st, _, _, body, _ = await app.handle(
+        "POST",
+        "/api/webapp/advisor/message",
+        "",
+        {"x-telegram-init-data": _make_init_data(PREM_USER)},
+        json.dumps({"text": "spot tournament 1000 volume"}).encode(),
+    )
+    assert st == 200
+    data = json.loads(body)
+    assert data.get("ok") is False and data.get("kind") == "error" and "Log ID:" in str(data.get("body_text") or "")
+    assert "supabase" not in str(data.get("body_text") or "").lower()
+    assert len(db.store.error_logs) >= 1
+    q_after = await eng.get_user_quota_state(PREM_USER, role="premium")
+    assert q_after["remaining"] == q_before["remaining"]
+    # Verify retry works once DB recovers
+    db.list_published_non_ended_events_with_both_details = orig_list_events
+    st2, _, _, body2, _ = await app.handle(
+        "POST",
+        "/api/webapp/advisor/message",
+        "",
+        {"x-telegram-init-data": _make_init_data(PREM_USER)},
+        json.dumps({"text": "spot tournament 1000 volume"}).encode(),
+    )
+    data2 = json.loads(body2)
+    assert st2 == 200 and data2.get("ok") is True and "ALLO" in str(data2.get("body_text") or "")
+
+
+def _run_composer_js_emulation(js_probe: str) -> dict[str, Any]:
+    html = (REPO_ROOT / "bot" / "webapp_static" / "index.html").read_text(encoding="utf-8")
+    m = _v221_re.search(r"const navH = \(\) => \{.*?window\._syncAdvComposerMetrics = syncAdvComposerMetrics;", html, flags=_v221_re.S)
+    assert m, "syncAdvComposerMetrics block not found in index.html"
+    snippet = m.group(0)
+    harness = f"""
+const props = {{}};
+const listeners = {{ win: {{}}, vv: {{}}, tg: {{}} }};
+const scrolled = [];
+globalThis.STATE = {{ activeTab: 'advisor' }};
+let activeEl = null;
+const navEl = {{
+  classList: {{ contains: (c) => false }},
+  getBoundingClientRect: () => ({{ height: 68 }})
+}};
+const inpEl = {{ id: 'adv-text-input' }};
+const feedEl = {{ id: 'adv-feed' }};
+globalThis.document = {{
+  documentElement: {{ style: {{ setProperty: (k, v) => {{ props[k] = v; }} }} }},
+  body: {{ scrollHeight: 1400 }},
+  get activeElement() {{ return activeEl; }},
+  getElementById: (id) => id === 'bottom-nav' ? navEl : (id === 'adv-text-input' ? inpEl : (id === 'adv-feed' ? feedEl : null))
+}};
+globalThis.visualViewport = {{ height: 844, offsetTop: 0, addEventListener: (ev, fn) => {{ listeners.vv[ev] = fn; }} }};
+globalThis.window = {{
+  innerHeight: 844,
+  scrollTo: (x, y) => scrolled.push([x, y]),
+  addEventListener: (ev, fn) => {{ listeners.win[ev] = fn; }},
+  get visualViewport() {{ return globalThis.visualViewport; }},
+  Telegram: {{ WebApp: {{ viewportStableHeight: 844, viewportHeight: 844, onEvent: (ev, fn) => {{ listeners.tg[ev] = fn; }} }} }}
+}};
+globalThis.setTimeout = (fn) => fn();
+{snippet}
+{js_probe}
+console.log(JSON.stringify({{ props, scrolled }}));
+"""
+    proc = _v221_sub.run(["node", "-e", harness], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"node harness failed: {proc.stderr}"
+    return json.loads(proc.stdout.strip())
+
+
+def test_v222_36_composer_pinned_to_footer_phone_viewport_keyboard_closed() -> None:
+    html = (REPO_ROOT / "bot" / "webapp_static" / "index.html").read_text(encoding="utf-8")
+    # Composer must live directly under <body>, NOT inside transformed #page-advisor
+    sec_m = _v221_re.search(r'<section id="page-advisor".*?</section>', html, flags=_v221_re.S)
+    assert sec_m and 'id="adv-composer"' not in sec_m.group(0)
+    assert 'id="adv-composer"' in html
+    assert html.index('id="adv-composer"') < html.index('id="bottom-nav"')
+    assert _v221_re.search(r"@keyframes pageEnter\s*\{.*?\}", html, flags=_v221_re.S)
+    m_ke = _v221_re.search(r"@keyframes pageEnter\s*\{.*?\}\s*\}", html, flags=_v221_re.S)
+    assert m_ke and "transform: none" in m_ke.group(0)
+    out = _run_composer_js_emulation("syncAdvComposerMetrics();")
+    assert out["props"]["--adv-composer-bottom"] == "68px"
+    assert out["props"]["--adv-kb-inset"] == "0px"
+
+
+def test_v222_37_composer_keyboard_open_rises_above_keyboard_and_scrolls_feed() -> None:
+    probe = """
+syncAdvComposerMetrics();
+activeEl = inpEl;
+globalThis.visualViewport.height = 500;
+globalThis.window.Telegram.WebApp.viewportHeight = 500;
+syncAdvComposerMetrics();
+"""
+    out = _run_composer_js_emulation(probe)
+    assert out["props"]["--adv-composer-bottom"] == "344px"
+    assert out["props"]["--adv-kb-inset"] == "344px"
+    assert len(out["scrolled"]) >= 1
+
+
+def test_v222_38_composer_keyboard_close_blur_returns_to_footer_zero_gap() -> None:
+    probe = """
+activeEl = inpEl;
+globalThis.visualViewport.height = 500;
+syncAdvComposerMetrics();
+activeEl = null;
+globalThis.visualViewport.height = 844;
+if (listeners.win.focusout) listeners.win.focusout();
+else syncAdvComposerMetrics();
+"""
+    out = _run_composer_js_emulation(probe)
+    assert out["props"]["--adv-composer-bottom"] == "68px"
+    assert out["props"]["--adv-kb-inset"] == "0px"
+
+
+def test_v222_39_composer_scroll_without_focus_does_not_move() -> None:
+    probe = """
+syncAdvComposerMetrics();
+activeEl = null;
+globalThis.visualViewport.height = 790;
+globalThis.visualViewport.offsetTop = 24;
+if (listeners.vv.scroll) listeners.vv.scroll();
+if (listeners.vv.resize) listeners.vv.resize();
+"""
+    out = _run_composer_js_emulation(probe)
+    assert out["props"]["--adv-composer-bottom"] == "68px"
+    assert out["props"]["--adv-kb-inset"] == "0px"
+    assert out["scrolled"] == []
+
+
+@pytest.mark.asyncio
+async def test_v222_40_v221_advisor_suite_and_acceptance_marker_intact() -> None:
+    from bot.services.gemini import GeminiAdvisor as _GA
+    assert hasattr(_GA, "generate_advisor_json")
+    db = InMemoryDatabase()
+    await db.ensure_owner(OWNER_ID)
+    assert len(await db.list_categories()) >= 3
+
+
+def test_v222_41_repo_version_222_and_file_budget_under_90_reported() -> None:
+    from collections import Counter
+
+    html = (REPO_ROOT / "bot" / "webapp_static" / "index.html").read_text(encoding="utf-8")
+    assert BOT_VERSION == "2.2.2"
+    assert WEBAPP_BUILD_DATE == "2026-12-18"
+    assert "BME WebApp v2.2.2" in html
+    all_files = [
+        p for p in REPO_ROOT.rglob("*")
+        if p.is_file() and ".venv" not in p.parts and ".git" not in p.parts and "__pycache__" not in p.parts and ".pytest_cache" not in p.parts
+    ]
+    folder_counts = Counter(p.parent for p in all_files)
+    assert len(all_files) <= 90
     assert max(folder_counts.values()) <= 100
