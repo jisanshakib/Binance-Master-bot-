@@ -1081,6 +1081,16 @@ class InMemoryDatabase:
             key=lambda x: x["checker_name"],
         )
 
+    async def delete_retired_checker_states(
+        self, names: tuple[str, ...] | list[str] = ("alpha", "web3")
+    ) -> int:
+        removed = 0
+        for name in names or ():
+            if name in self.store.checker_state:
+                self.store.checker_state.pop(name, None)
+                removed += 1
+        return removed
+
     # Error Logs
     async def upsert_error_log(
         self,
@@ -3229,6 +3239,14 @@ class InMemoryDatabase:
     async def get_advisor_daily_usage(self, user_id: int, usage_date_dhaka: Any) -> int:
         row = self.store.advisor_daily_usage.get((int(user_id), usage_date_dhaka))
         return int(row["question_count"]) if row else 0
+
+    async def rollback_advisor_daily_usage(self, user_id: int, usage_date_dhaka: Any) -> int:
+        key = (int(user_id), usage_date_dhaka)
+        row = self.store.advisor_daily_usage.get(key)
+        if not row:
+            return 0
+        row["question_count"] = max(0, int(row["question_count"]) - 1)
+        return int(row["question_count"])
 
     async def atomic_increment_advisor_daily_usage(
         self, user_id: int, usage_date_dhaka: Any, *, limit: int, premium_at_count: bool

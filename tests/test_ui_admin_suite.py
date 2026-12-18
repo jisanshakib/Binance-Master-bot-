@@ -1023,8 +1023,8 @@ async def test_public_typed_label_and_demoted_admin_strictly_blocked() -> None:
 
 def test_schema_sql_category_visibility_idempotent_and_version_bumped() -> None:
     """Verify db/schema.sql has idempotent categories.is_visible + notifications_log.suppressed without resetting visibility on upsert."""
-    assert BOT_VERSION == "2.2.0"
-    assert HealthState().build_payload()["version"] == "2.2.0"
+    assert BOT_VERSION == "2.2.4"
+    assert HealthState().build_payload()["version"] == "2.2.4"
 
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
     assert "Schema Version : 2.1.0" in raw_sql
@@ -1842,8 +1842,8 @@ async def test_9_10_11_12_user_msg_delete_protected_notifs_48h_failure_calculato
     assert bot.deleted_messages == []
 
     # Version 1.21.0 & single db/schema.sql check
-    assert BOT_VERSION == "2.2.0"
-    assert HealthState().build_payload()["version"] == "2.2.0"
+    assert BOT_VERSION == "2.2.4"
+    assert HealthState().build_payload()["version"] == "2.2.4"
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
     assert "Schema Version : 2.1.0" in raw_sql[:400]
     assert "'pending_review'" in raw_sql
@@ -2316,8 +2316,8 @@ async def test_checkers_and_event_service_never_resurrect_tombstoned_or_over_20d
                 ]
             }
 
-    alpha_chk = AlphaChecker(_FakeAlphaWeb3Http(), svc, db)  # type: ignore[arg-type]
-    web3_chk = Web3Checker(_FakeAlphaWeb3Http(), svc, db)  # type: ignore[arg-type]
+    alpha_chk = AlphaChecker(_FakeAlphaWeb3Http(), svc, db, allow_retired_endpoint=True)  # type: ignore[arg-type]
+    web3_chk = Web3Checker(_FakeAlphaWeb3Http(), svc, db, allow_retired_defi_endpoint=True)  # type: ignore[arg-type]
     assert [c.source_event_id for c in await alpha_chk.discover_candidates(now_utc=_3_NOW_REF)] == ["alpha-live-1"]
     assert [c.source_event_id for c in await web3_chk.discover_defi_candidates(now_utc=_3_NOW_REF)] == ["defi-live-1"]
 
@@ -2697,13 +2697,14 @@ async def test_restart_persistence_rapid_taps_zero_orphans_and_rate_limit_cleanu
 
     # Simulate FULL WORKER RESTART (brand-new DB handle & empty BotCache, same Postgres store)
     # Also simulate 30h elapsed (>24h session TTL, still <48h Telegram delete window!)
-    shared_store.user_sessions[uid]["expires_at"] = _3_NOW_REF - timedelta(hours=6)
-    shared_store.user_sessions[uid]["screen_message_sent_at"] = _3_NOW_REF - timedelta(hours=30)
+    _ref_now = datetime.now(timezone.utc)
+    shared_store.user_sessions[uid]["expires_at"] = _ref_now - timedelta(hours=6)
+    shared_store.user_sessions[uid]["screen_message_sent_at"] = _ref_now - timedelta(hours=30)
     db_after = InMemoryDatabase(shared_store)
     ctx2 = FakeContext(bot, {"db": db_after, "cache": BotCache(), "rate_limiter": RateLimiter()})
 
     # Even prune_expired_sessions keeps the <48h session row intact so single-screen delete still works!
-    assert await db_after.prune_expired_sessions(now_utc=_3_NOW_REF) == 0
+    assert await db_after.prune_expired_sessions(now_utc=_ref_now) == 0
 
     u2 = FakeUpdate(uid, username="charlie", text="/start")
     await start_handlers.start_command(u2, ctx2)
@@ -2770,8 +2771,8 @@ async def test_restart_persistence_rapid_taps_zero_orphans_and_rate_limit_cleanu
 
 
 def test_version_1110_and_single_schema_sql_retention_and_screen_columns() -> None:
-    assert BOT_VERSION == "2.2.0"
-    assert HealthState().build_payload()["version"] == "2.2.0"
+    assert BOT_VERSION == "2.2.4"
+    assert HealthState().build_payload()["version"] == "2.2.4"
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
     assert "Schema Version : 2.1.0" in raw_sql[:400]
     assert "CREATE TABLE IF NOT EXISTS public.event_retention_tombstones" in raw_sql
@@ -3554,9 +3555,9 @@ async def test_v1190_ended_first_seen_skipped_zero_card_zero_notify_all_categori
 
     http = _FakeMultiHttp()
     ann = AnnouncementChecker(http, svc, db)
-    web3 = Web3Checker(http, svc, db)
+    web3 = Web3Checker(http, svc, db, allow_retired_defi_endpoint=True)
     booster = BoosterChecker(http, svc, db)
-    alpha = AlphaChecker(http, svc, db)
+    alpha = AlphaChecker(http, svc, db, allow_retired_endpoint=True)
 
     assert await ann.discover_candidates(now_utc=now_t) == []
     assert await web3.discover_defi_candidates(now_utc=now_t) == []
@@ -3674,8 +3675,8 @@ async def test_v1190_running_to_ended_kept_visible_20_days_then_cleared_and_tomb
 
 
 def test_v1190_version_and_single_schema_sql() -> None:
-    assert BOT_VERSION == "2.2.0"
-    assert HealthState().build_payload()["version"] == "2.2.0"
+    assert BOT_VERSION == "2.2.4"
+    assert HealthState().build_payload()["version"] == "2.2.4"
     sql_files = list((REPO_ROOT / "db").glob("*.sql"))
     assert len(sql_files) == 1 and sql_files[0].name == "schema.sql"
     raw_sql = sql_files[0].read_text(encoding="utf-8")

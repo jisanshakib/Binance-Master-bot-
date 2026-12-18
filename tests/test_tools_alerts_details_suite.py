@@ -926,7 +926,7 @@ async def test_t14_t15_details_honesty_unlock_math_translation_guard_and_admin_c
 
 @pytest.mark.asyncio
 async def test_t16_t17_t18_version_file_cap_and_5000_alerts_load_sanity():
-    assert BOT_VERSION == "2.2.0"
+    assert BOT_VERSION == "2.2.4"
     sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
     assert "Schema Version : 2.1.0" in sql[:400]
     for tbl in (
@@ -1843,8 +1843,8 @@ async def test_e1_to_e9_ended_spot_20day_probing_multiple_updates_gates_and_tomb
 def test_r2_r5_repo_hygiene_no_inline_no_ai_advisor_and_v212_version() -> None:
     from bot.health import HealthState
 
-    assert BOT_VERSION == "2.2.0"
-    assert HealthState().build_payload()["version"] == "2.2.0"
+    assert BOT_VERSION == "2.2.4"
+    assert HealthState().build_payload()["version"] == "2.2.4"
 
     for rel in ("bot/handlers/tools_alerts_details.py", "bot/ui.py", "bot/handlers/start.py"):
         src = (REPO_ROOT / rel).read_text(encoding="utf-8")
@@ -3895,9 +3895,9 @@ def test_v215_t14_version_surfaces_no_inline_and_listing_marks():
     from bot.health import HealthState
     from bot.services.registry import format_token_listing_block
 
-    assert BOT_VERSION == "2.2.0"
-    assert WEBAPP_BUILD_DATE == "2026-12-17"
-    assert HealthState().build_payload()["version"] == "2.2.0"
+    assert BOT_VERSION == "2.2.4"
+    assert WEBAPP_BUILD_DATE == "2026-12-18"
+    assert HealthState().build_payload()["version"] == "2.2.4"
     for rel in ("bot/handlers/tools_alerts_details.py", "bot/services/registry.py", "bot/services/market_data.py", "bot/services/alerts_engine.py"):
         src = (REPO_ROOT / rel).read_text(encoding="utf-8")
         assert "InlineKeyboardMarkup" not in src
@@ -4308,11 +4308,11 @@ def test_v216_t15_version_parity_no_dead_keys_and_file_budget() -> None:
     from bot.config import BOT_VERSION, WEBAPP_BUILD_DATE
     from bot.health import HealthState
 
-    assert BOT_VERSION == "2.2.0"
-    assert WEBAPP_BUILD_DATE == "2026-12-17"
-    assert HealthState().build_payload()["version"] == "2.2.0"
+    assert BOT_VERSION == "2.2.4"
+    assert WEBAPP_BUILD_DATE == "2026-12-18"
+    assert HealthState().build_payload()["version"] == "2.2.4"
     html = (REPO_ROOT / "bot" / "webapp_static" / "index.html").read_text(encoding="utf-8")
-    assert "BME WebApp v2.2.0" in html
+    assert "BME WebApp v2.2.4" in html
     i18n_src = (REPO_ROOT / "bot" / "i18n.py").read_text(encoding="utf-8")
     assert "search_not_supported_here" not in i18n_src
 
@@ -4585,7 +4585,7 @@ async def test_v217_t8_health_ping_autocommit_and_fast_healthz() -> None:
         dt_ms = (time.perf_counter() - t0) * 1000.0
         assert dt_ms < 500.0
         body = json.loads(raw.split(b"\r\n\r\n", 1)[1].decode("utf-8"))
-        assert body["version"] == "2.2.0"
+        assert body["version"] == "2.2.4"
         assert body["database"] == "ok"
     finally:
         await srv.stop()
@@ -4801,10 +4801,10 @@ def test_v217_t14_locked_decisions_advisor_and_full_scan_untouched() -> None:
     """T14: Verify v2.1.7 parity, zero new env/pip deps, Advisor/Full Scan untouched, and file budget <=90."""
     from bot.config import BOT_VERSION, WEBAPP_BUILD_DATE
 
-    assert BOT_VERSION == "2.2.0"
-    assert WEBAPP_BUILD_DATE == "2026-12-17"
+    assert BOT_VERSION == "2.2.4"
+    assert WEBAPP_BUILD_DATE == "2026-12-18"
     html = (REPO_ROOT / "bot" / "webapp_static" / "index.html").read_text(encoding="utf-8")
-    assert "BME WebApp v2.2.0" in html
+    assert "BME WebApp v2.2.4" in html
 
     # No InlineKeyboard in Tools/Alerts/Details
     tad_src = (REPO_ROOT / "bot" / "handlers" / "tools_alerts_details.py").read_text(encoding="utf-8")

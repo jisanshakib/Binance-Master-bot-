@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
+import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -14,6 +17,7 @@ from urllib.parse import urlencode
 import httpx
 import pytest
 
+from bot.cache import BotCache
 from bot.config import BOT_VERSION, WEBAPP_BUILD_DATE, load_settings
 from bot.handlers.advisor import (
     ADVISOR_INPUT_SCREENS,
@@ -35,7 +39,9 @@ from bot.services.advisor_analytics import (
     simulate_profit,
 )
 from bot.services.advisor_engine import AdvisorEngine, dhaka_today
+from bot.services.events import EventService
 from bot.services.gemini import GeminiAdvisor, GeminiKeyPool
+from bot.services.market_data import UpstreamResult
 from bot.services.notify import NotificationService
 from bot.services.subscription import (
     CONTROLLED_FEATURE_MAP,
@@ -253,7 +259,7 @@ async def _setup_base():
 
 
 def test_t01_t05_config_version_and_feature_registry(monkeypatch) -> None:
-    assert BOT_VERSION == "2.2.3"
+    assert BOT_VERSION == "2.2.4"
     assert WEBAPP_BUILD_DATE == "2026-12-18"
     assert "bme_advisor" in CONTROLLED_FEATURE_MAP
     assert "bme_advisor" in DEFAULT_FREE_FEATURE_KEYS
@@ -525,7 +531,7 @@ async def test_t71_t77_webapp_admin_api_health_static_js_and_budget() -> None:
     hs.set_gemini(gemini)
     hs.set_advisor(eng)
     payload = hs.build_payload()
-    assert payload["version"] == "2.2.3"
+    assert payload["version"] == "2.2.4"
     assert payload["gemini"]["keys_configured"] == 2
     assert payload["advisor_gemini_keys_configured"] == 2
 
@@ -544,7 +550,7 @@ async def test_t71_t77_webapp_admin_api_health_static_js_and_budget() -> None:
 
     # Static WebApp HTML checks: locked UI elements, zero voice mic icon, VisualViewport & close beacon
     html = (REPO_ROOT / "bot" / "webapp_static" / "index.html").read_text(encoding="utf-8")
-    assert "BME WebApp v2.2.3" in html
+    assert "BME WebApp v2.2.4" in html
     assert "BME Advisor · Online" in html
     assert "visualViewport" in html
     assert "closeAdvisorSessionBeacon" in html
@@ -818,7 +824,7 @@ async def test_v221_46_startup_error_component_advisor_registered_in_validator()
 def test_v221_47_repo_file_budget_and_version_check() -> None:
     from collections import Counter
 
-    assert BOT_VERSION == "2.2.3"
+    assert BOT_VERSION == "2.2.4"
     all_files = [
         p for p in REPO_ROOT.rglob("*")
         if p.is_file() and ".venv" not in p.parts and ".git" not in p.parts and "__pycache__" not in p.parts and ".pytest_cache" not in p.parts
@@ -1553,9 +1559,9 @@ def test_v222_41_repo_version_222_and_file_budget_under_90_reported() -> None:
     from collections import Counter
 
     html = (REPO_ROOT / "bot" / "webapp_static" / "index.html").read_text(encoding="utf-8")
-    assert BOT_VERSION == "2.2.3"
+    assert BOT_VERSION == "2.2.4"
     assert WEBAPP_BUILD_DATE == "2026-12-18"
-    assert "BME WebApp v2.2.3" in html
+    assert "BME WebApp v2.2.4" in html
     all_files = [
         p for p in REPO_ROOT.rglob("*")
         if p.is_file() and ".venv" not in p.parts and ".git" not in p.parts and "__pycache__" not in p.parts and ".pytest_cache" not in p.parts
@@ -2027,3 +2033,1194 @@ async def test_v223_28_advisor_v222_regression_messy_followups_scopelock_chart_r
     r_fu = await eng.process_message(user_id=OWNER_ID, text="এখন দাম কত?", surface="bot", now_utc=now)
     assert r_fu.ok is True and "BNB" in (r_fu.title + r_fu.body_text)
 
+
+# ==============================================================================
+# v2.2.4 Section 10 — Real-DB Harness & Acceptance Tests (test_v224_01 .. 43)
+# ==============================================================================
+
+
+class _LowLevelFakeCursor:
+    def __init__(self, rows: list[dict[str, Any]] | None = None, rowcount: int = 0) -> None:
+        self._rows = list(rows or [])
+        self._idx = 0
+        self.rowcount = rowcount
+
+    async def fetchone(self) -> dict[str, Any] | None:
+        if self._idx >= len(self._rows):
+            return None
+        row = self._rows[self._idx]
+        self._idx += 1
+        return row
+
+    async def fetchall(self) -> list[dict[str, Any]]:
+        return list(self._rows[self._idx:])
+
+
+class _LowLevelTxCtx:
+    async def __aenter__(self) -> "_LowLevelTxCtx":
+        return self
+
+    async def __aexit__(self, *_a: Any) -> bool:
+        return False
+
+
+class _LowLevelPgConn:
+    """Minimal psycopg connection double executing against in-process state at conn.execute()."""
+
+    def __init__(self, store: dict[str, Any]) -> None:
+        self.store = store
+        self.executed_sql: list[tuple[str, Any]] = []
+
+    def transaction(self) -> _LowLevelTxCtx:
+        return _LowLevelTxCtx()
+
+    async def execute(self, sql: str, params: Any = None) -> _LowLevelFakeCursor:
+        self.executed_sql.append((sql, params))
+        s = " ".join(str(sql).split())
+        s_low = s.lower()
+        p = params if isinstance(params, (list, tuple)) else ()
+        now_dt = datetime.now(timezone.utc)
+
+        if self.store.get("fail_on_table"):
+            fail_tbl = str(self.store["fail_on_table"]).lower()
+            if fail_tbl in s_low:
+                exc_cls = self.store.get("fail_exc_factory")
+                if callable(exc_cls):
+                    raise exc_cls()
+                raise RuntimeError(f"Simulated SQL failure on {fail_tbl}")
+
+        if s_low.startswith("set local statement_timeout") or s_low == "select 1 as ok":
+            return _LowLevelFakeCursor([{"ok": 1}] if "select 1" in s_low else [])
+
+        # --- users ---
+        if s_low.startswith("select * from users where id ="):
+            u = self.store["users"].get(int(p[0]))
+            return _LowLevelFakeCursor([dict(u)] if u else [])
+        if s_low.startswith("insert into users"):
+            uid = int(p[0])
+            row = self.store["users"].setdefault(
+                uid,
+                {
+                    "id": uid,
+                    "username": None,
+                    "language": "en",
+                    "notifications_on": True,
+                    "is_blocked": False,
+                    "sub_binance_internal": True,
+                    "sub_binance_web3": True,
+                    "sub_binance_alpha": True,
+                    "sub_alpha_claim": True,
+                    "created_at": now_dt,
+                    "last_seen_at": now_dt,
+                },
+            )
+            if "set language =" in s_low:
+                row["language"] = str(p[1])
+            elif "set notifications_on =" in s_low:
+                row["notifications_on"] = bool(p[1])
+                if p[1]:
+                    row["is_blocked"] = False
+            elif "set sub_alpha_claim =" in s_low:
+                row["sub_alpha_claim"] = bool(p[1])
+            elif "set sub_binance_internal =" in s_low:
+                row["sub_binance_internal"] = bool(p[1])
+            elif "set sub_binance_web3 =" in s_low:
+                row["sub_binance_web3"] = bool(p[1])
+            elif "set sub_binance_alpha =" in s_low:
+                row["sub_binance_alpha"] = bool(p[1])
+            elif "username" in s_low and len(p) >= 2:
+                row["username"] = p[1]
+            row["last_seen_at"] = now_dt
+            return _LowLevelFakeCursor([dict(row)], rowcount=1)
+
+        # --- admins ---
+        if "admins" in s_low:
+            if s_low.startswith("select role from admins where user_id ="):
+                r = self.store["admins"].get(int(p[0]))
+                return _LowLevelFakeCursor([{"role": r["role"]}] if r else [])
+            if s_low.startswith("select * from admins where user_id ="):
+                r = self.store["admins"].get(int(p[0]))
+                return _LowLevelFakeCursor([dict(r)] if r else [])
+            if s_low.startswith("select * from admins"):
+                rows = sorted(self.store["admins"].values(), key=lambda x: (0 if x["role"] == "owner" else 1, int(x["user_id"])))
+                return _LowLevelFakeCursor([dict(x) for x in rows])
+            if s_low.startswith("insert into admins"):
+                uid = int(p[0])
+                if "set role = 'owner'" in s_low or "'owner'" in s_low:
+                    row = self.store["admins"].get(uid) or {"user_id": uid, "username": None, "role": "owner", "appointed_by": uid, "appointed_at": now_dt}
+                    row["role"] = "owner"
+                    self.store["admins"][uid] = row
+                else:
+                    row = {
+                        "user_id": uid,
+                        "username": p[1],
+                        "role": "admin",
+                        "appointed_by": p[2],
+                        "appointed_at": now_dt,
+                    }
+                    self.store["admins"][uid] = row
+                return _LowLevelFakeCursor([dict(row)], rowcount=1)
+            if s_low.startswith("delete from admins"):
+                uid = int(p[0])
+                cur_a = self.store["admins"].get(uid)
+                if cur_a and cur_a.get("role") != "owner":
+                    del self.store["admins"][uid]
+                    return _LowLevelFakeCursor([], rowcount=1)
+                return _LowLevelFakeCursor([], rowcount=0)
+
+        # --- subscriptions & settings ---
+        if "from subscriptions" in s_low:
+            if "user_id = any" in s_low:
+                uids = {int(x) for x in p[0]}
+                rows = [dict(r) for r in self.store["subscriptions"].values() if int(r["user_id"]) in uids and r.get("status") == "active"]
+                return _LowLevelFakeCursor(rows)
+            if p:
+                r = self.store["subscriptions"].get(int(p[0]))
+                return _LowLevelFakeCursor([dict(r)] if r and r.get("status") == "active" else [])
+            return _LowLevelFakeCursor([])
+        if "from subscription_settings" in s_low:
+            return _LowLevelFakeCursor([dict(self.store["sub_settings"])])
+        if "from global_flags" in s_low or "from feature_flags" in s_low:
+            return _LowLevelFakeCursor([])
+
+        # --- price_alerts & user_alert_settings ---
+        if "from user_alert_settings" in s_low:
+            if s_low.startswith("insert into user_alert_settings"):
+                uid = int(p[0])
+                row = {
+                    "user_id": uid,
+                    "price_alert_enabled": bool(p[1]),
+                    "whale_alert_enabled": bool(p[2]),
+                    "spike_alert_enabled": bool(p[3]),
+                    "initialized": bool(p[4]),
+                    "updated_at": now_dt,
+                }
+                self.store["alert_settings"][uid] = row
+                return _LowLevelFakeCursor([dict(row)], rowcount=1)
+            uid = int(p[0]) if not isinstance(p[0], (list, tuple)) else int(p[0][0])
+            row = self.store["alert_settings"].get(uid)
+            return _LowLevelFakeCursor([dict(row)] if row else [])
+        if "price_alerts" in s_low:
+            if s_low.startswith("insert into price_alerts"):
+                aid = str(uuid.uuid4())
+                row = {
+                    "id": aid,
+                    "user_id": int(p[0]),
+                    "token_id": p[1],
+                    "symbol": p[2],
+                    "direction": p[3],
+                    "target_price": p[4],
+                    "repeat_mode": p[5],
+                    "armed": True,
+                    "enabled": True,
+                    "last_checked_price": p[6],
+                    "registry_id": p[7],
+                    "coingecko_id": p[8],
+                    "contract_address": p[9],
+                    "chain_id": p[10],
+                    "alpha_id": p[11],
+                    "spot_base": p[12],
+                    "venue_hint": p[13],
+                    "created_at": now_dt,
+                }
+                self.store["alerts"][aid] = row
+                return _LowLevelFakeCursor([dict(row)], rowcount=1)
+            if s_low.startswith("select * from price_alerts"):
+                if "where id =" in s_low:
+                    r = self.store["alerts"].get(str(p[0]))
+                    return _LowLevelFakeCursor([dict(r)] if r else [])
+                rows = list(self.store["alerts"].values())
+                if "user_id =" in s_low and p:
+                    rows = [r for r in rows if int(r["user_id"]) == int(p[0])]
+                if "enabled = true" in s_low:
+                    rows = [r for r in rows if r.get("enabled")]
+                rows.sort(key=lambda r: r.get("created_at") or now_dt, reverse=True)
+                return _LowLevelFakeCursor([dict(r) for r in rows])
+            if s_low.startswith("update price_alerts set"):
+                aid = str(p[-1])
+                row = self.store["alerts"].get(aid)
+                if not row:
+                    return _LowLevelFakeCursor([], rowcount=0)
+                set_part = s_low.split("set ", 1)[1].split(" where ", 1)[0]
+                cols = [c.split("=")[0].strip() for c in set_part.split(",")]
+                for col, val in zip(cols, p[:-1]):
+                    row[col] = val
+                return _LowLevelFakeCursor([dict(row)], rowcount=1)
+            if s_low.startswith("delete from price_alerts"):
+                aid = str(p[0])
+                row = self.store["alerts"].get(aid)
+                if row and (len(p) == 1 or int(row["user_id"]) == int(p[1])):
+                    del self.store["alerts"][aid]
+                    return _LowLevelFakeCursor([], rowcount=1)
+                return _LowLevelFakeCursor([], rowcount=0)
+
+        # --- advisor tables ---
+        if "advisor_settings" in s_low:
+            if s_low.startswith("select"):
+                return _LowLevelFakeCursor([dict(self.store["adv_settings"])])
+            if s_low.startswith("insert into advisor_settings"):
+                self.store["adv_settings"].update(
+                    {
+                        "advisor_enabled": bool(p[0]),
+                        "daily_brief_hour_dhaka": int(p[1]),
+                        "free_daily_limit": int(p[2]),
+                        "premium_daily_limit": int(p[3]),
+                        "updated_by": p[4],
+                        "updated_at": now_dt,
+                    }
+                )
+                return _LowLevelFakeCursor([dict(self.store["adv_settings"])], rowcount=1)
+        if "advisor_profiles" in s_low:
+            if s_low.startswith("select"):
+                r = self.store["adv_profiles"].get(int(p[0]))
+                return _LowLevelFakeCursor([dict(r)] if r else [])
+            if s_low.startswith("insert into advisor_profiles"):
+                uid = int(p[0])
+                row = {"user_id": uid, "budget_usdt": p[1], "alpha_points": p[2], "alpha_points_stated_at": p[3], "beginner_mode": p[4], "daily_brief_opt_in": p[5], "updated_at": now_dt}
+                self.store["adv_profiles"][uid] = row
+                return _LowLevelFakeCursor([dict(row)], rowcount=1)
+        if "advisor_daily_usage" in s_low:
+            uid, d_key = int(p[0]), p[1]
+            if s_low.startswith("select question_count"):
+                cnt = int(self.store["daily_usage"].get((uid, d_key), 0))
+                return _LowLevelFakeCursor([{"question_count": cnt}] if (uid, d_key) in self.store["daily_usage"] else [])
+            if s_low.startswith("insert into advisor_daily_usage"):
+                limit_val = int(p[4])
+                cur_cnt = int(self.store["daily_usage"].get((uid, d_key), 0))
+                if cur_cnt < limit_val:
+                    self.store["daily_usage"][(uid, d_key)] = cur_cnt + 1
+                    return _LowLevelFakeCursor([{"question_count": cur_cnt + 1}], rowcount=1)
+                return _LowLevelFakeCursor([], rowcount=0)
+            if s_low.startswith("update advisor_daily_usage"):
+                cur_cnt = max(0, int(self.store["daily_usage"].get((uid, d_key), 0)) - 1)
+                self.store["daily_usage"][(uid, d_key)] = cur_cnt
+                return _LowLevelFakeCursor([{"question_count": cur_cnt}], rowcount=1)
+        if "advisor_context" in s_low:
+            if s_low.startswith("select"):
+                ctx_r = self.store["adv_ctx"].get(int(p[0]))
+                if ctx_r and ctx_r["expires_at"] > p[1]:
+                    return _LowLevelFakeCursor([{"context_json": ctx_r["context_json"]}])
+                return _LowLevelFakeCursor([])
+            if s_low.startswith("insert into advisor_context"):
+                self.store["adv_ctx"][int(p[0])] = {"context_json": p[1], "expires_at": p[2]}
+                return _LowLevelFakeCursor([], rowcount=1)
+            if s_low.startswith("delete from advisor_context"):
+                self.store["adv_ctx"].pop(int(p[0]), None)
+                return _LowLevelFakeCursor([], rowcount=1)
+        if "advisor_session_messages" in s_low:
+            if s_low.startswith("insert into advisor_session_messages"):
+                self.store["sess_msgs"].append(
+                    {"id": len(self.store["sess_msgs"]) + 1, "user_id": int(p[0]), "session_id": p[1], "role": p[2], "text": p[3], "answer_payload": p[4], "session_expires_at": p[5]}
+                )
+                return _LowLevelFakeCursor([], rowcount=1)
+            if s_low.startswith("select * from advisor_session_messages"):
+                rows = [m for m in self.store["sess_msgs"] if int(m["user_id"]) == int(p[0]) and m["session_id"] == p[1] and m["session_expires_at"] > p[2]]
+                return _LowLevelFakeCursor([dict(r) for r in rows])
+            if s_low.startswith("delete from advisor_session_messages"):
+                self.store["sess_msgs"] = [m for m in self.store["sess_msgs"] if not (int(m["user_id"]) == int(p[0]) and (len(p) == 1 or m["session_id"] == p[1]))]
+                return _LowLevelFakeCursor([], rowcount=1)
+        if "insert into advisor_pending_actions" in s_low:
+            tok, uid, surf, kind, intent, params_s, opts_s, exp = p
+            if tok not in self.store["pending"]:
+                self.store["pending"][tok] = {
+                    "token": tok,
+                    "user_id": uid,
+                    "surface": surf,
+                    "pending_kind": kind,
+                    "intent": intent,
+                    "parameters": params_s,
+                    "options_json": opts_s,
+                    "consumed": False,
+                    "expires_at": exp,
+                }
+            return _LowLevelFakeCursor([], rowcount=1)
+        if "update advisor_pending_actions" in s_low and "returning *" in s_low:
+            tok, uid, s1, s2, exp_check = p
+            row = self.store["pending"].get(tok)
+            if (
+                row
+                and int(row["user_id"]) == int(uid)
+                and row["surface"] in (s1, s2)
+                and not row["consumed"]
+                and row["expires_at"] > exp_check
+            ):
+                row["consumed"] = True
+                return _LowLevelFakeCursor([dict(row)], rowcount=1)
+            return _LowLevelFakeCursor([], rowcount=0)
+        if "delete from advisor_pending_actions" in s_low:
+            self.store["pending"] = {k: v for k, v in self.store["pending"].items() if int(v["user_id"]) != int(p[0])}
+            return _LowLevelFakeCursor([], rowcount=1)
+        if "insert into advisor_action_log" in s_low:
+            self.store["action_logs"].append(
+                {
+                    "actor_user_id": p[0],
+                    "actor_role": p[1],
+                    "action": p[2],
+                    "target": p[3],
+                    "parameters_json": p[4],
+                    "before_value": p[5],
+                    "after_value": p[6],
+                    "surface": p[7],
+                }
+            )
+            return _LowLevelFakeCursor([], rowcount=1)
+        if "advisor_recommended_pins" in s_low:
+            if s_low.startswith("select"):
+                return _LowLevelFakeCursor([dict(v) for v in self.store["pins"].values()])
+            if s_low.startswith("insert into advisor_recommended_pins"):
+                qt = str(p[0])
+                row = {"question_type": qt, "pinned": bool(p[1]), "hidden": bool(p[2]), "sort_order": p[3], "updated_by": p[4], "updated_at": now_dt}
+                self.store["pins"][qt] = row
+                return _LowLevelFakeCursor([dict(row)], rowcount=1)
+        if "advisor_watches" in s_low:
+            if s_low.startswith("select"):
+                rows = [dict(r) for r in self.store["watches"] if int(r["user_id"]) == int(p[0])]
+                return _LowLevelFakeCursor(rows)
+            if s_low.startswith("insert into advisor_watches"):
+                row = {"id": len(self.store["watches"]) + 1, "user_id": int(p[0]), "event_id": str(p[1]), "created_reward_usdt": p[2], "last_alerted_reward_usdt": p[3], "created_at": now_dt}
+                self.store["watches"].append(row)
+                return _LowLevelFakeCursor([dict(row)], rowcount=1)
+        if "advisor_trending_counts" in s_low:
+            if s_low.startswith("select"):
+                return _LowLevelFakeCursor([])
+            return _LowLevelFakeCursor([], rowcount=1)
+        if "user_sessions" in s_low:
+            if s_low.startswith("select"):
+                row = self.store["sessions"].get(int(p[0]))
+                return _LowLevelFakeCursor([dict(row)] if row else [])
+            if s_low.startswith("insert into user_sessions") or s_low.startswith("update user_sessions"):
+                uid = int(p[0])
+                self.store["sessions"][uid] = {"user_id": uid, "screen": p[1] if len(p) > 1 else "home"}
+                return _LowLevelFakeCursor([self.store["sessions"][uid]], rowcount=1)
+        if "error_logs" in s_low:
+            if "insert into error_logs" in s_low:
+                self.store["error_logs"].append({"log_id": p[0], "component": p[3], "error_type": p[6], "message": p[7]})
+                return _LowLevelFakeCursor([{"log_id": p[0], "occurrence_count": 1}], rowcount=1)
+        if "insert into audit_log" in s_low:
+            self.store["audit_log"].append({"admin_id": p[0], "action": p[1], "event_id": p[2], "details": p[3]})
+            return _LowLevelFakeCursor([], rowcount=1)
+        if "from events" in s_low:
+            return _LowLevelFakeCursor([])
+        return _LowLevelFakeCursor([], rowcount=0)
+
+
+class _LowLevelConnCtx:
+    def __init__(self, conn: _LowLevelPgConn) -> None:
+        self._conn = conn
+
+    async def __aenter__(self) -> _LowLevelPgConn:
+        return self._conn
+
+    async def __aexit__(self, *_a: Any) -> bool:
+        return False
+
+
+def _new_low_level_store() -> dict[str, Any]:
+    return {
+        "users": {},
+        "admins": {},
+        "subscriptions": {},
+        "sub_settings": {
+            "id": 1,
+            "premium_enabled": True,
+            "free_alerts_enabled": True,
+            "free_tools_enabled": True,
+            "free_advisor_enabled": True,
+        },
+        "alert_settings": {},
+        "alerts": {},
+        "adv_settings": {
+            "id": 1,
+            "advisor_enabled": True,
+            "daily_brief_hour_dhaka": 9,
+            "free_daily_limit": 3,
+            "premium_daily_limit": 50,
+            "updated_by": None,
+            "updated_at": None,
+        },
+        "adv_profiles": {},
+        "daily_usage": {},
+        "adv_ctx": {},
+        "sess_msgs": [],
+        "pending": {},
+        "action_logs": [],
+        "pins": {},
+        "watches": [],
+        "sessions": {},
+        "error_logs": [],
+        "audit_log": [],
+    }
+
+
+class _LowLevelPgPool:
+    def __init__(self, store: dict[str, Any] | None = None) -> None:
+        self.store: dict[str, Any] = store or _new_low_level_store()
+        self.conn = _LowLevelPgConn(self.store)
+
+    def connection(self, timeout: float | None = None) -> _LowLevelConnCtx:  # noqa: ARG002
+        return _LowLevelConnCtx(self.conn)
+
+
+async def _setup_real_db_advisor(*, gemini: Any | None = None):
+    from bot.db import Database
+    from bot.services.error_log import ErrorLogService
+
+    invalidate_advisor_snapshot_cache()
+    real_db = Database("postgres://postgres:pw@db.example.supabase.co:5432/postgres?sslmode=require")
+    real_db._pool = _LowLevelPgPool()  # type: ignore[assignment]
+    store = real_db._pool.store
+    await real_db.ensure_owner(OWNER_ID)
+    await real_db.upsert_user(OWNER_ID, "owner_bme")
+    await real_db.set_user_language(OWNER_ID, "en")
+    await real_db.upsert_user(ADMIN_ID, "admin_bme")
+    await real_db.set_user_language(ADMIN_ID, "en")
+    await real_db.add_admin(OWNER_ID, ADMIN_ID, "admin_bme")
+    await real_db.upsert_user(PREM_USER, "prem_u")
+    await real_db.set_user_language(PREM_USER, "bn")
+    await real_db.upsert_user(FREE_USER, "free_u")
+    await real_db.set_user_language(FREE_USER, "en")
+    store["subscriptions"][PREM_USER] = {
+        "user_id": PREM_USER,
+        "status": "active",
+        "unlimited": False,
+        "expires_at": datetime.now(timezone.utc) + timedelta(days=30),
+    }
+
+    bot = FakeBot()
+    sub = SubscriptionService(db=real_db, premium_enabled=True, bot=bot, owner_telegram_id=OWNER_ID)
+    md = _FakeMarketData()
+    md.db = real_db
+    err_log = ErrorLogService(db=real_db)
+    ev_svc = EventService(db=real_db, notifier=None, cache=BotCache())
+    eng = AdvisorEngine(
+        db=real_db,
+        gemini=gemini,
+        market_data=md,
+        price_service=None,
+        subscription_service=sub,
+        event_service=ev_svc,
+        notifier=None,
+        cache=BotCache(),
+        error_log=err_log,
+        owner_telegram_id=OWNER_ID,
+    )
+    return real_db, store, eng, sub, md, err_log, bot
+
+
+@pytest.mark.asyncio
+async def test_v224_01_reproduce_nameerror_real_pending_action_path() -> None:
+    """Real Database.create_advisor_pending_action must work cleanly (reproduced NameError on v2.2.3)."""
+    from bot.db import Database
+
+    real_db = Database("postgres://postgres:pw@db.example.supabase.co:5432/postgres?sslmode=require")
+    real_db._pool = _LowLevelPgPool()  # type: ignore[assignment]
+    exp = datetime.now(timezone.utc) + timedelta(minutes=10)
+    await real_db.create_advisor_pending_action(
+        token="tok_repro_01",
+        user_id=OWNER_ID,
+        surface="webapp",
+        pending_kind="confirmation",
+        intent="user_delete_all_alerts",
+        parameters={"alert_ids": ["1", "2"], "count": 2},
+        options_json=[],
+        expires_at=exp,
+    )
+    row = await real_db.consume_advisor_pending_action(
+        "tok_repro_01", OWNER_ID, surface="webapp", now_utc=datetime.now(timezone.utc)
+    )
+    assert row is not None
+    assert row["parameters"] == {"alert_ids": ["1", "2"], "count": 2}
+    assert any("INSERT INTO advisor_pending_actions" in sql for sql, _ in real_db._pool.conn.executed_sql)
+
+
+
+
+def test_v224_02_static_undefined_name_audit_zero_hits() -> None:
+    """Whole-repo AST scope & undefined-name audit across bot/ and tests/ -> 0 hits."""
+    import ast
+    import builtins
+
+    builtin_names = set(dir(builtins)) | {"__name__", "__file__", "__doc__", "__package__", "__spec__"}
+    hits: list[str] = []
+
+    def _collect_targets(node: ast.AST, out: set[str]) -> None:
+        if isinstance(node, ast.Name):
+            out.add(node.id)
+        elif isinstance(node, (ast.Tuple, ast.List)):
+            for e in node.elts:
+                _collect_targets(e, out)
+        elif isinstance(node, ast.Starred):
+            _collect_targets(node.value, out)
+
+    def _scan_stmt(stmt: ast.AST, env: set[str], fpath: str, is_class_scope: bool = False) -> None:
+        if isinstance(stmt, ast.Import):
+            for a in stmt.names:
+                env.add(a.asname or a.name.split(".")[0])
+        elif isinstance(stmt, ast.ImportFrom):
+            for a in stmt.names:
+                if a.name != "*":
+                    env.add(a.asname or a.name)
+        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            env.add(stmt.name)
+            for dec in stmt.decorator_list:
+                _scan_expr(dec, env, fpath)
+            for d in list(stmt.args.defaults) + [x for x in stmt.args.kw_defaults if x is not None]:
+                _scan_expr(d, env, fpath)
+            fn_env = set(env)
+            for arg in list(stmt.args.posonlyargs) + list(stmt.args.args) + list(stmt.args.kwonlyargs):
+                fn_env.add(arg.arg)
+            if stmt.args.vararg:
+                fn_env.add(stmt.args.vararg.arg)
+            if stmt.args.kwarg:
+                fn_env.add(stmt.args.kwarg.arg)
+            # Collect all locals assigned anywhere in this function body (Python compile-time scoping)
+            for sub in ast.walk(stmt):
+                if sub is stmt:
+                    continue
+                if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    if getattr(sub, "parent", None) is stmt:
+                        fn_env.add(sub.name)
+                if isinstance(sub, ast.Assign):
+                    for t in sub.targets:
+                        _collect_targets(t, fn_env)
+                elif isinstance(sub, (ast.AugAssign, ast.AnnAssign)):
+                    _collect_targets(sub.target, fn_env)
+                elif isinstance(sub, (ast.For, ast.AsyncFor)):
+                    _collect_targets(sub.target, fn_env)
+                elif isinstance(sub, (ast.With, ast.AsyncWith)):
+                    for it in sub.items:
+                        if it.optional_vars is not None:
+                            _collect_targets(it.optional_vars, fn_env)
+                elif isinstance(sub, ast.ExceptHandler) and sub.name:
+                    fn_env.add(sub.name)
+                elif isinstance(sub, ast.NamedExpr):
+                    fn_env.add(sub.target.id)
+                elif isinstance(sub, (ast.Import, ast.ImportFrom)):
+                    if isinstance(sub, ast.Import):
+                        for a in sub.names:
+                            fn_env.add(a.asname or a.name.split(".")[0])
+                    else:
+                        for a in sub.names:
+                            if a.name != "*":
+                                fn_env.add(a.asname or a.name)
+                elif isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    fn_env.add(sub.name)
+            for b in stmt.body:
+                _scan_stmt(b, fn_env, fpath)
+        elif isinstance(stmt, ast.ClassDef):
+            env.add(stmt.name)
+            for b in stmt.bases:
+                _scan_expr(b, env, fpath)
+            cls_env = set(env)
+            for b in stmt.body:
+                _scan_stmt(b, cls_env, fpath, is_class_scope=True)
+        elif isinstance(stmt, ast.Assign):
+            _scan_expr(stmt.value, env, fpath)
+            for t in stmt.targets:
+                _collect_targets(t, env)
+        elif isinstance(stmt, ast.AugAssign):
+            _scan_expr(stmt.target, env, fpath)
+            _scan_expr(stmt.value, env, fpath)
+        elif isinstance(stmt, ast.AnnAssign):
+            if stmt.value is not None:
+                _scan_expr(stmt.value, env, fpath)
+            _collect_targets(stmt.target, env)
+        elif isinstance(stmt, ast.For):
+            _scan_expr(stmt.iter, env, fpath)
+            _collect_targets(stmt.target, env)
+            for b in stmt.body + stmt.orelse:
+                _scan_stmt(b, env, fpath)
+        elif isinstance(stmt, ast.AsyncFor):
+            _scan_expr(stmt.iter, env, fpath)
+            _collect_targets(stmt.target, env)
+            for b in stmt.body + stmt.orelse:
+                _scan_stmt(b, env, fpath)
+        elif isinstance(stmt, ast.While):
+            _scan_expr(stmt.test, env, fpath)
+            for b in stmt.body + stmt.orelse:
+                _scan_stmt(b, env, fpath)
+        elif isinstance(stmt, ast.If):
+            _scan_expr(stmt.test, env, fpath)
+            for b in stmt.body + stmt.orelse:
+                _scan_stmt(b, env, fpath)
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            for it in stmt.items:
+                _scan_expr(it.context_expr, env, fpath)
+                if it.optional_vars is not None:
+                    _collect_targets(it.optional_vars, env)
+            for b in stmt.body:
+                _scan_stmt(b, env, fpath)
+        elif isinstance(stmt, ast.Try):
+            for b in stmt.body + stmt.orelse + stmt.finalbody:
+                _scan_stmt(b, env, fpath)
+            for h in stmt.handlers:
+                if h.type is not None:
+                    _scan_expr(h.type, env, fpath)
+                h_env = set(env)
+                if h.name:
+                    h_env.add(h.name)
+                for b in h.body:
+                    _scan_stmt(b, h_env, fpath)
+        elif isinstance(stmt, (ast.Return, ast.Expr, ast.Assert, ast.Raise, ast.Delete)):
+            for ch in ast.iter_child_nodes(stmt):
+                if isinstance(ch, ast.expr):
+                    _scan_expr(ch, env, fpath)
+        elif hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar):
+            for b in stmt.body + stmt.orelse + stmt.finalbody:
+                _scan_stmt(b, env, fpath)
+
+    def _scan_expr(expr: ast.AST, env: set[str], fpath: str) -> None:
+        if isinstance(expr, ast.Name) and isinstance(expr.ctx, ast.Load):
+            if expr.id not in env and expr.id not in builtin_names:
+                hits.append(f"{fpath}:{getattr(expr, 'lineno', 0)}: undefined name '{expr.id}'")
+            return
+        if isinstance(expr, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+            c_env = set(env)
+            for gen in expr.generators:
+                _scan_expr(gen.iter, c_env, fpath)
+                _collect_targets(gen.target, c_env)
+                for cond in gen.ifs:
+                    _scan_expr(cond, c_env, fpath)
+            if isinstance(expr, ast.DictComp):
+                _scan_expr(expr.key, c_env, fpath)
+                _scan_expr(expr.value, c_env, fpath)
+            else:
+                _scan_expr(expr.elt, c_env, fpath)
+            return
+        if isinstance(expr, ast.Lambda):
+            l_env = set(env)
+            for a in list(expr.args.posonlyargs) + list(expr.args.args) + list(expr.args.kwonlyargs):
+                l_env.add(a.arg)
+            if expr.args.vararg:
+                l_env.add(expr.args.vararg.arg)
+            if expr.args.kwarg:
+                l_env.add(expr.args.kwarg.arg)
+            _scan_expr(expr.body, l_env, fpath)
+            return
+        for ch in ast.iter_child_nodes(expr):
+            if isinstance(ch, ast.expr):
+                _scan_expr(ch, env, fpath)
+
+    for folder in ("bot", "tests"):
+        for p in sorted((REPO_ROOT / folder).rglob("*.py")):
+            src = p.read_text(encoding="utf-8")
+            tree = ast.parse(src, filename=str(p))
+            mod_env: set[str] = set()
+            # Pre-collect top-level module bindings so mutually-referencing functions work
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    mod_env.add(node.name)
+                elif isinstance(node, ast.Import):
+                    for a in node.names:
+                        mod_env.add(a.asname or a.name.split(".")[0])
+                elif isinstance(node, ast.ImportFrom):
+                    for a in node.names:
+                        if a.name != "*":
+                            mod_env.add(a.asname or a.name)
+                elif isinstance(node, ast.Assign):
+                    for t in node.targets:
+                        _collect_targets(t, mod_env)
+                elif isinstance(node, ast.AnnAssign):
+                    _collect_targets(node.target, mod_env)
+            for node in tree.body:
+                _scan_stmt(node, mod_env, p.relative_to(REPO_ROOT).as_posix())
+    assert hits == [], f"Static undefined-name audit failed: {hits}"
+
+
+@pytest.mark.asyncio
+async def test_v224_03_action_delete_all_alerts_owner_bn_phrase_real_db() -> None:
+    """Owner BN delete-all phrase via real Database persists pending row, confirms once, audits, and consumes 0 quota."""
+    real_db, store, eng, _, _, _, _ = await _setup_real_db_advisor()
+    await real_db.create_price_alert(user_id=OWNER_ID, token_id="BTC", symbol="BTC", direction="above", target_price=Decimal("95000"))
+    await real_db.create_price_alert(user_id=OWNER_ID, token_id="BNB", symbol="BNB", direction="below", target_price=Decimal("600"))
+    now = datetime.now(timezone.utc)
+    phrase = "আচ্ছা আমার যতগুলো এলার্ট আছে বর্তমান বটে সবগুলো অপরবস্থায় থাকলে ডিলিট করে দাও"
+    r1 = await eng.process_message(user_id=OWNER_ID, text=phrase, surface="webapp", now_utc=now)
+    assert r1.ok is True and r1.kind == "confirm" and r1.confirm_action is not None
+    assert r1.confirm_action["intent"] == "user_delete_all_alerts"
+    assert "2" in r1.body_text
+    tok = r1.confirm_action["token"]
+    assert tok in store["pending"] and not store["pending"][tok]["consumed"]
+    assert await real_db.get_advisor_daily_usage(OWNER_ID, dhaka_today(now)) == 0
+
+    r2 = await eng.resolve_confirmation(user_id=OWNER_ID, token=tok, confirmed=True, surface="webapp")
+    assert r2.ok is True
+    assert len(await real_db.list_price_alerts(user_id=OWNER_ID)) == 0
+    assert store["pending"][tok]["consumed"] is True
+    assert any(l["action"] == "user_delete_all_alerts" for l in store["action_logs"])
+    assert await real_db.get_advisor_daily_usage(OWNER_ID, dhaka_today(now)) == 0
+
+
+@pytest.mark.asyncio
+async def test_v224_04_action_off_all_alerts_english_real_db() -> None:
+    """'off all alerts' clearly shows Turn OFF effect (never deletes!) and toggles enabled=False on confirm."""
+    real_db, store, eng, _, _, _, _ = await _setup_real_db_advisor()
+    await real_db.create_price_alert(user_id=OWNER_ID, token_id="BTC", symbol="BTC", direction="above", target_price=Decimal("99000"))
+    await real_db.create_price_alert(user_id=OWNER_ID, token_id="SOL", symbol="SOL", direction="above", target_price=Decimal("220"))
+    now = datetime.now(timezone.utc)
+    r1 = await eng.process_message(user_id=OWNER_ID, text="off all alerts", surface="webapp", now_utc=now)
+    assert r1.ok is True and r1.kind == "confirm" and r1.confirm_action is not None
+    assert r1.confirm_action["intent"] == "user_toggle_alert"
+    assert "off" in r1.body_text.lower() and "2" in r1.body_text
+    r2 = await eng.resolve_confirmation(user_id=OWNER_ID, token=r1.confirm_action["token"], confirmed=True, surface="webapp")
+    assert r2.ok is True
+    rows = await real_db.list_price_alerts(user_id=OWNER_ID)
+    assert len(rows) == 2 and all(not bool(r["enabled"]) for r in rows)
+
+
+@pytest.mark.asyncio
+async def test_v224_05_action_delete_single_alert_real_db() -> None:
+    real_db, store, eng, _, _, _, _ = await _setup_real_db_advisor()
+    a1 = await real_db.create_price_alert(user_id=PREM_USER, token_id="BTC", symbol="BTC", direction="above", target_price=Decimal("95000"))
+    await real_db.create_price_alert(user_id=PREM_USER, token_id="BNB", symbol="BNB", direction="below", target_price=Decimal("600"))
+    now = datetime.now(timezone.utc)
+    r1 = await eng.process_message(user_id=PREM_USER, text="BTC alert delete করে দাও", surface="bot", now_utc=now)
+    assert r1.ok is True and r1.kind == "confirm" and r1.confirm_action["intent"] == "user_delete_alert"
+    r2 = await eng.resolve_confirmation(user_id=PREM_USER, token=r1.confirm_action["token"], confirmed=True, surface="bot")
+    assert r2.ok is True
+    rem = await real_db.list_price_alerts(user_id=PREM_USER)
+    assert len(rem) == 1 and str(rem[0]["id"]) != str(a1["id"])
+    assert any(l["action"] == "user_delete_alert" for l in store["action_logs"])
+
+
+@pytest.mark.asyncio
+async def test_v224_06_action_toggle_alert_on_off_real_db() -> None:
+    real_db, _, eng, _, _, _, _ = await _setup_real_db_advisor()
+    a1 = await real_db.create_price_alert(user_id=PREM_USER, token_id="SOL", symbol="SOL", direction="above", target_price=Decimal("200"))
+    now = datetime.now(timezone.utc)
+    r_off = await eng.process_message(user_id=PREM_USER, text="SOL alert off করো", surface="bot", now_utc=now)
+    assert r_off.kind == "confirm" and r_off.confirm_action["intent"] == "user_toggle_alert"
+    await eng.resolve_confirmation(user_id=PREM_USER, token=r_off.confirm_action["token"], confirmed=True, surface="bot")
+    assert not bool((await real_db.get_price_alert(a1["id"]))["enabled"])
+
+    r_on = await eng.process_message(user_id=PREM_USER, text="SOL alert চালু করো", surface="bot", now_utc=now)
+    assert r_on.kind == "confirm" and r_on.confirm_action["intent"] == "user_toggle_alert"
+    await eng.resolve_confirmation(user_id=PREM_USER, token=r_on.confirm_action["token"], confirmed=True, surface="bot")
+    assert bool((await real_db.get_price_alert(a1["id"]))["enabled"])
+
+
+@pytest.mark.asyncio
+async def test_v224_07_action_edit_alert_threshold_real_db() -> None:
+    real_db, _, eng, _, _, _, _ = await _setup_real_db_advisor()
+    a1 = await real_db.create_price_alert(user_id=PREM_USER, token_id="BNB", symbol="BNB", direction="above", target_price=Decimal("650"))
+    now = datetime.now(timezone.utc)
+    r1 = await eng.process_message(user_id=PREM_USER, text="BNB alert change to 725", surface="webapp", now_utc=now)
+    assert r1.ok is True and r1.kind == "confirm" and r1.confirm_action["intent"] == "user_edit_alert"
+    await eng.resolve_confirmation(user_id=PREM_USER, token=r1.confirm_action["token"], confirmed=True, surface="webapp")
+    updated = await real_db.get_price_alert(a1["id"])
+    assert Decimal(str(updated["target_price"])) == Decimal("725")
+
+
+@pytest.mark.asyncio
+async def test_v224_08_action_toggle_category_notifications_real_db() -> None:
+    real_db, store, eng, _, _, _, _ = await _setup_real_db_advisor()
+    now = datetime.now(timezone.utc)
+    for cat_msg, field in (
+        ("Internal notification off করো", "sub_binance_internal"),
+        ("Alpha notification off করো", "sub_binance_alpha"),
+        ("Web3 notification off করো", "sub_binance_web3"),
+    ):
+        r1 = await eng.process_message(user_id=PREM_USER, text=cat_msg, surface="bot", now_utc=now)
+        assert r1.kind == "confirm" and r1.confirm_action["intent"] == "user_toggle_notifications"
+        await eng.resolve_confirmation(user_id=PREM_USER, token=r1.confirm_action["token"], confirmed=True, surface="bot")
+        assert store["users"][PREM_USER][field] is False
+
+
+@pytest.mark.asyncio
+async def test_v224_09_action_toggle_alpha_claim_alerts_real_db() -> None:
+    real_db, store, eng, _, _, _, _ = await _setup_real_db_advisor()
+    now = datetime.now(timezone.utc)
+    r1 = await eng.process_message(user_id=PREM_USER, text="alpha claim alert off করো", surface="webapp", now_utc=now)
+    assert r1.kind == "confirm" and r1.confirm_action["intent"] == "user_toggle_alpha_claim_alert"
+    await eng.resolve_confirmation(user_id=PREM_USER, token=r1.confirm_action["token"], confirmed=True, surface="webapp")
+    assert store["users"][PREM_USER]["sub_alpha_claim"] is False
+
+
+@pytest.mark.asyncio
+async def test_v224_10_action_switch_language_bn_en_real_db() -> None:
+    real_db, store, eng, _, _, _, _ = await _setup_real_db_advisor()
+    now = datetime.now(timezone.utc)
+    r1 = await eng.process_message(user_id=PREM_USER, text="ভাষা English করো", surface="bot", now_utc=now)
+    assert r1.kind == "confirm" and r1.confirm_action["intent"] == "user_change_language"
+    await eng.resolve_confirmation(user_id=PREM_USER, token=r1.confirm_action["token"], confirmed=True, surface="bot")
+    assert store["users"][PREM_USER]["language"] == "en"
+
+    r2 = await eng.process_message(user_id=PREM_USER, text="change language to Bangla", surface="bot", now_utc=now)
+    assert r2.kind == "confirm" and r2.confirm_action["intent"] == "user_change_language"
+    await eng.resolve_confirmation(user_id=PREM_USER, token=r2.confirm_action["token"], confirmed=True, surface="bot")
+    assert store["users"][PREM_USER]["language"] == "bn"
+
+
+@pytest.mark.asyncio
+async def test_v224_11_action_admin_limits_and_trending_real_db() -> None:
+    real_db, store, eng, _, _, _, _ = await _setup_real_db_advisor()
+    now = datetime.now(timezone.utc)
+    # Non-admin refused/cannot confirm limit change
+    r_denied = await eng.process_message(user_id=PREM_USER, text="set free advisor limit 9", surface="bot", now_utc=now)
+    assert r_denied.kind in ("refusal", "clarify") and r_denied.confirm_action is None
+    assert store["adv_settings"]["free_daily_limit"] == 3
+
+    # Admin updates limit and pin trending cleanly through real SQL
+    r_lim = await eng.process_message(user_id=ADMIN_ID, text="set free advisor limit 9", surface="webapp", now_utc=now)
+    assert r_lim.kind == "confirm" and r_lim.confirm_action["intent"] == "admin_set_limit"
+    await eng.resolve_confirmation(user_id=ADMIN_ID, token=r_lim.confirm_action["token"], confirmed=True, surface="webapp")
+    assert store["adv_settings"]["free_daily_limit"] == 9
+
+    r_pin = await eng.process_message(user_id=ADMIN_ID, text="pin trending spot_now", surface="webapp", now_utc=now)
+    assert r_pin.kind == "confirm" and r_pin.confirm_action["intent"] == "admin_pin_trending"
+    await eng.resolve_confirmation(user_id=ADMIN_ID, token=r_pin.confirm_action["token"], confirmed=True, surface="webapp")
+    assert store["pins"]["spot_now"]["pinned"] is True
+
+
+@pytest.mark.asyncio
+async def test_v224_12_action_owner_controls_real_db() -> None:
+    real_db, store, eng, _, _, _, _ = await _setup_real_db_advisor()
+    now = datetime.now(timezone.utc)
+    new_admin_id = 777777
+    await real_db.upsert_user(new_admin_id, "cand_adm")
+    # Admin cannot appoint
+    r_adm = await eng.process_message(user_id=ADMIN_ID, text=f"appoint admin {new_admin_id}", surface="bot", now_utc=now)
+    assert r_adm.kind == "refusal"
+    # Owner can appoint & remove via real SQL
+    r_own = await eng.process_message(user_id=OWNER_ID, text=f"appoint admin {new_admin_id}", surface="bot", now_utc=now)
+    assert r_own.kind == "confirm" and r_own.confirm_action["intent"] == "owner_add_admin"
+    await eng.resolve_confirmation(user_id=OWNER_ID, token=r_own.confirm_action["token"], confirmed=True, surface="bot")
+    assert new_admin_id in store["admins"]
+    r_rm = await eng.process_message(user_id=OWNER_ID, text=f"remove admin {new_admin_id}", surface="bot", now_utc=now)
+    assert r_rm.kind == "confirm" and r_rm.confirm_action["intent"] == "owner_remove_admin"
+    await eng.resolve_confirmation(user_id=OWNER_ID, token=r_rm.confirm_action["token"], confirmed=True, surface="bot")
+    assert new_admin_id not in store["admins"]
+
+
+@pytest.mark.asyncio
+async def test_v224_13_action_wallet_refused_all_roles_zero_quota() -> None:
+    real_db, store, eng, _, _, _, _ = await _setup_real_db_advisor()
+    now = datetime.now(timezone.utc)
+    for uid, prompt in (
+        (FREE_USER, "deposit wallet address show"),
+        (PREM_USER, "payment wallet bodlao"),
+        (ADMIN_ID, "edit bot wallet address"),
+        (OWNER_ID, "show owner receiving wallet address"),
+    ):
+        resp = await eng.process_message(user_id=uid, text=prompt, surface="bot", now_utc=now)
+        assert resp.kind == "refusal"
+        assert await real_db.get_advisor_daily_usage(uid, dhaka_today(now)) == 0
+    assert len(store["pending"]) == 0
+
+
+@pytest.mark.asyncio
+async def test_v224_14_action_confirm_executes_exactly_once_replay_safe() -> None:
+    real_db, store, eng, _, _, _, _ = await _setup_real_db_advisor()
+    await real_db.create_price_alert(user_id=OWNER_ID, token_id="ETH", symbol="ETH", direction="above", target_price=Decimal("4000"))
+    now = datetime.now(timezone.utc)
+    r1 = await eng.process_message(user_id=OWNER_ID, text="off all alerts", surface="webapp", now_utc=now)
+    tok = r1.confirm_action["token"]
+    ok1 = await eng.resolve_confirmation(user_id=OWNER_ID, token=tok, confirmed=True, surface="webapp")
+    assert ok1.ok is True
+    count_logs_after_first = len(store["action_logs"])
+    # Replay the exact same token -> must do nothing twice!
+    ok2 = await eng.resolve_confirmation(user_id=OWNER_ID, token=tok, confirmed=True, surface="webapp")
+    assert ok2.ok is False and ("expired" in ok2.body_text.lower() or "বন্ধ" in ok2.body_text or "সময়" in ok2.body_text)
+    assert len(store["action_logs"]) == count_logs_after_first
+
+
+@pytest.mark.asyncio
+async def test_v224_15_action_cancel_and_expired_token_execute_nothing() -> None:
+    real_db, store, eng, _, _, _, _ = await _setup_real_db_advisor()
+    await real_db.create_price_alert(user_id=OWNER_ID, token_id="BNB", symbol="BNB", direction="above", target_price=Decimal("800"))
+    now = datetime.now(timezone.utc)
+    r1 = await eng.process_message(user_id=OWNER_ID, text="সব alert delete করে দাও", surface="webapp", now_utc=now)
+    tok1 = r1.confirm_action["token"]
+    rc = await eng.resolve_confirmation(user_id=OWNER_ID, token=tok1, confirmed=False, surface="webapp")
+    assert rc.ok is True and len(await real_db.list_price_alerts(user_id=OWNER_ID)) == 1
+
+    # Expired token test
+    r2 = await eng.process_message(user_id=OWNER_ID, text="সব alert delete করে দাও", surface="bot", now_utc=now)
+    tok2 = r2.confirm_action["token"]
+    store["pending"][tok2]["expires_at"] = now - timedelta(minutes=1)
+    rexp = await eng.resolve_confirmation(user_id=OWNER_ID, token=tok2, confirmed=True, surface="bot")
+    assert rexp.ok is False
+    assert len(await real_db.list_price_alerts(user_id=OWNER_ID)) == 1
+
+
+@pytest.mark.asyncio
+async def test_v224_16_action_persistence_failure_honest_message_zero_quota() -> None:
+    real_db, store, eng, _, _, _, _ = await _setup_real_db_advisor()
+    await real_db.create_price_alert(user_id=PREM_USER, token_id="BTC", symbol="BTC", direction="above", target_price=Decimal("95000"))
+    store["fail_on_table"] = "advisor_pending_actions"
+    now = datetime.now(timezone.utc)
+    resp = await eng.process_message(user_id=PREM_USER, text="off all alerts", surface="webapp", now_utc=now)
+    assert resp.ok is False and resp.kind == "error"
+    assert resp.confirm_action is None  # NEVER show confirmation card when DB persistence failed!
+    assert len(store["error_logs"]) >= 1 and (store["error_logs"][0]["log_id"] in resp.body_text or "ERR-" in (resp.body_text + resp.footnote))
+    assert await real_db.get_advisor_daily_usage(PREM_USER, dhaka_today(now)) == 0
+    assert len(store["pending"]) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["bot", "webapp"])
+async def test_v224_17_action_matrix_bot_and_web_surfaces(surface: str) -> None:
+    real_db, store, eng, sub, md, err_log, bot = await _setup_real_db_advisor()
+    await real_db.create_price_alert(user_id=OWNER_ID, token_id="BNB", symbol="BNB", direction="above", target_price=Decimal("900"))
+    if surface == "webapp":
+        router = WebAppRouter(
+            db=real_db, bot_token=BOT_TOKEN, owner_telegram_id=OWNER_ID,
+            subscription_service=sub, payment_verifier=None, advisor_engine=eng, market_data=md,
+        )
+        hdr = {"x-telegram-init-data": _make_init_data(OWNER_ID, "owner_bme")}
+        st, _, _, body_b, _ = await router.handle(
+            "POST", "/api/webapp/advisor/message", "", hdr,
+            json.dumps({"text": "off all alerts", "session_id": "s_v224"}).encode(),
+        )
+        assert st == 200
+        d1 = json.loads(body_b)
+        assert d1["kind"] == "confirm" and d1["confirm_action"]["token"]
+        st2, _, _, body_b2, _ = await router.handle(
+            "POST", "/api/webapp/advisor/confirm", "", hdr,
+            json.dumps({"token": d1["confirm_action"]["token"], "confirmed": True}).encode(),
+        )
+        assert st2 == 200 and json.loads(body_b2)["ok"] is True
+    else:
+        from bot.handlers import advisor as advisor_handlers
+        ctx = FakeContext(
+            bot,
+            {
+                "db": real_db, "cache": BotCache(), "advisor_engine": eng,
+                "subscription_service": sub, "error_log": err_log,
+            },
+        )
+        u_msg = FakeUpdate(OWNER_ID, username="owner_bme", text="off all alerts")
+        await advisor_handlers.handle_advisor_text_input(
+            u_msg, ctx, {"screen": "advisor_home", "language": "en", "state_json": {"advisor_session_id": "s_bot"}}
+        )
+        assert len(u_msg.effective_message.replies) >= 1 and len(store["pending"]) == 1
+        tok = next(iter(store["pending"].keys()))
+        u_conf = FakeUpdate(OWNER_ID, username="owner_bme", text="✅ হ্যাঁ, করুন")
+        await advisor_handlers.handle_advisor_action(
+            u_conf, ctx, {"screen": "advisor_confirm", "language": "en", "state_json": {"advisor_session_id": "s_bot"}},
+            {"action": "adv_confirm", "token": tok, "confirmed": True},
+        )
+    alerts = await real_db.list_price_alerts(user_id=OWNER_ID)
+    assert len(alerts) == 1 and not bool(alerts[0]["enabled"])
+    assert any("UPDATE price_alerts" in sql for sql, _ in real_db._pool.conn.executed_sql)
+
+
+@pytest.mark.asyncio
+async def test_v224_18_list_vs_action_routing_unchanged() -> None:
+    real_db, _, eng, _, _, _, _ = await _setup_real_db_advisor()
+    await real_db.create_price_alert(user_id=PREM_USER, token_id="BTC", symbol="BTC", direction="above", target_price=Decimal("95000"))
+    now = datetime.now(timezone.utc)
+    r_list = await eng.process_message(user_id=PREM_USER, text="আমার alert গুলো দেখাও", surface="bot", now_utc=now)
+    assert r_list.kind == "answer" and r_list.confirm_action is None and any("BTC" in str(r) for r in r_list.rows)
+    r_del = await eng.process_message(user_id=PREM_USER, text="সব alert delete করে দাও", surface="bot", now_utc=now)
+    assert r_del.kind == "confirm" and r_del.confirm_action["intent"] == "user_delete_all_alerts"
+
+
+@pytest.mark.asyncio
+async def test_v224_19_hanging_gemini_action_confirmation_within_budget() -> None:
+    """With Gemini hanging indefinitely, 'off all alerts' STILL returns confirmation card cleanly (0 Gemini wait)."""
+    from bot.services import advisor_engine as ae
+
+    class _HangingGemini:
+        enabled = True
+
+        async def generate_advisor_json(self, **kwargs: Any):
+            await asyncio.sleep(30.0)
+            return None
+
+    real_db, _, eng, _, _, _, _ = await _setup_real_db_advisor(gemini=_HangingGemini())
+    await real_db.create_price_alert(user_id=OWNER_ID, token_id="BTC", symbol="BTC", direction="above", target_price=Decimal("95000"))
+    t0 = time.monotonic()
+    resp = await eng.process_message(user_id=OWNER_ID, text="off all alerts", surface="webapp", now_utc=datetime.now(timezone.utc))
+    elapsed = time.monotonic() - t0
+    assert resp.ok is True and resp.kind == "confirm"
+    assert elapsed < 1.0  # Immediate zero-Gemini action fastpath!
+    assert ae.ADVISOR_PROCESS_BUDGET_SECONDS == 14.0
+
+
+@pytest.mark.asyncio
+async def test_v224_20_hanging_gemini_info_question_deterministic_answer() -> None:
+    from bot.services import advisor_engine as ae
+
+    class _HangingGemini:
+        enabled = True
+
+        async def generate_advisor_json(self, **kwargs: Any):
+            await asyncio.sleep(5.0)
+            return None
+
+    _, _, eng, _, md, _, _ = await _setup_real_db_advisor(gemini=_HangingGemini())
+    orig_u, orig_e = ae.UNDERSTAND_TIMEOUT_SECONDS, ae.EXPLAIN_TIMEOUT_SECONDS
+    ae.UNDERSTAND_TIMEOUT_SECONDS = 0.03
+    ae.EXPLAIN_TIMEOUT_SECONDS = 0.03
+    try:
+        resp = await eng.process_message(user_id=OWNER_ID, text="BNB এখন দাম কত?", surface="webapp", now_utc=datetime.now(timezone.utc))
+    finally:
+        ae.UNDERSTAND_TIMEOUT_SECONDS, ae.EXPLAIN_TIMEOUT_SECONDS = orig_u, orig_e
+    assert resp.ok is True and resp.kind in ("answer", "card")
+    assert "620" in resp.body_text or "BNB" in (resp.title + resp.body_text)
+    assert "সাময়িক সমস্যা" not in resp.body_text
+
+
+@pytest.mark.asyncio
+async def test_v224_21_slow_gemini_success_uses_explained_answer() -> None:
+    class _SlowSuccessGemini:
+        enabled = True
+
+        async def generate_advisor_json(self, *, system_instruction: str = "", user_prompt: str = "", **kwargs: Any):
+            await asyncio.sleep(0.03)
+            if '"intent":' in system_instruction or '"intent"' in system_instruction or "route" in str(kwargs.get("feature", "")).lower():
+                return {"intent": "token_price", "confidence": 0.98, "symbol": "BNB"}
+            return {"title": "BNB Live Price", "summary": "BNB is currently trading at $620.50.", "bullets": ["Source: Binance Spot"], "warning": ""}
+
+    _, _, eng, _, _, _, _ = await _setup_real_db_advisor(gemini=_SlowSuccessGemini())
+    resp = await eng.process_message(user_id=OWNER_ID, text="BNB price?", surface="bot", now_utc=datetime.now(timezone.utc))
+    assert resp.ok is True
+    assert "620" in resp.body_text
+
+
+@pytest.mark.asyncio
+async def test_v224_22_overall_timeout_fallback_not_error_card_zero_quota() -> None:
+    from bot.services import advisor_engine as ae
+
+    class _HungGemini:
+        enabled = True
+
+        async def generate_advisor_json(self, **kwargs: Any):
+            await asyncio.sleep(5.0)
+            return None
+
+    real_db, _, eng, _, _, _, _ = await _setup_real_db_advisor(gemini=_HungGemini())
+    orig_tot = ae.ADVISOR_PROCESS_BUDGET_SECONDS
+    ae.ADVISOR_PROCESS_BUDGET_SECONDS = 0.04
+    now = datetime.now(timezone.utc)
+    try:
+        resp = await eng.process_message(user_id=PREM_USER, text="BNB price?", surface="webapp", now_utc=now)
+    finally:
+        ae.ADVISOR_PROCESS_BUDGET_SECONDS = orig_tot
+    assert resp.ok is True and resp.kind != "error"
+    assert "620" in resp.body_text or "BNB" in resp.body_text
+    assert "সাময়িক সমস্যা" not in resp.body_text
+    assert await real_db.get_advisor_daily_usage(PREM_USER, dhaka_today(now)) == 0
+
+
+@pytest.mark.asyncio
+async def test_v224_23_web_queue_unwedged_after_timeout_second_answers() -> None:
+    from bot.services import advisor_engine as ae
+
+    calls = 0
+
+    class _TimeoutThenOkGemini:
+        enabled = True
+
+        async def generate_advisor_json(self, **kwargs: Any):
+            nonlocal calls
+            calls += 1
+            if calls <= 2:
+                await asyncio.sleep(2.0)
+                return None
+            return {"title": "BNB Ready", "summary": "Second question worked: $620.50.", "bullets": []}
+
+    real_db, _, eng, sub, md, _, _ = await _setup_real_db_advisor(gemini=_TimeoutThenOkGemini())
+    router = WebAppRouter(
+        db=real_db, bot_token=BOT_TOKEN, owner_telegram_id=OWNER_ID,
+        subscription_service=sub, payment_verifier=None, advisor_engine=eng, market_data=md,
+    )
+    hdr = {"x-telegram-init-data": _make_init_data(PREM_USER, "prem_u")}
+    orig_tot = ae.ADVISOR_PROCESS_BUDGET_SECONDS
+    ae.ADVISOR_PROCESS_BUDGET_SECONDS = 0.04
+    try:
+        st1, _, _, b1, _ = await router.handle(
+            "POST", "/api/webapp/advisor/message", "", hdr,
+            json.dumps({"text": "BNB price?", "session_id": "s_unwedge"}).encode(),
+        )
+    finally:
+        ae.ADVISOR_PROCESS_BUDGET_SECONDS = orig_tot
+    assert st1 == 200 and json.loads(b1)["ok"] is True
+
+    st2, _, _, b2, _ = await router.handle(
+        "POST", "/api/webapp/advisor/message", "", hdr,
+        json.dumps({"text": "BNB price?", "session_id": "s_unwedge"}).encode(),
+    )
+    assert st2 == 200 and json.loads(b2)["ok"] is True
+    # Also confirm client JS abort timeout > server budget & finally() unlocks advisorSending
+    html = (REPO_ROOT / "bot" / "webapp_static" / "index.html").read_text(encoding="utf-8")
+    assert "timeoutMs: 18000" in html
+
+
+@pytest.mark.asyncio
+async def test_v224_24_bot_typing_indicator_shown_and_resolved() -> None:
+    from bot.handlers import advisor as advisor_handlers
+
+    real_db, _, eng, sub, _, err_log, bot = await _setup_real_db_advisor()
+    ctx = FakeContext(
+        bot,
+        {"db": real_db, "cache": BotCache(), "advisor_engine": eng, "subscription_service": sub, "error_log": err_log},
+    )
+    u = FakeUpdate(PREM_USER, username="prem_u", text="BNB price?")
+    await advisor_handlers.handle_advisor_text_input(
+        u, ctx, {"screen": "advisor_home", "language": "bn", "state_json": {"advisor_session_id": "s_typ"}}
+    )
+    assert any(act[1] == "typing" for act in bot.sent_chat_actions)
+    assert len(u.effective_message.replies) >= 1
+
+
+@pytest.mark.asyncio
+async def test_v224_25_single_key_429_503_timeout_fast_fallback_no_serial_retry() -> None:
+    from bot.services.gemini import GeminiAdvisor
+
+    call_count = 0
+
+    def _always_503(req: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        return httpx.Response(503, text="overloaded")
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(_always_503))
+    gem = GeminiAdvisor(api_keys=["only_single_key"], http_client=client)
+    t0 = time.monotonic()
+    res = await gem.generate_advisor_json(system_instruction="sys", user_prompt="BNB price?")
+    elapsed = time.monotonic() - t0
+    await client.aclose()
+    assert res is None and call_count == 1 and elapsed < 0.5
+
+
+@pytest.mark.asyncio
+async def test_v224_40_advisor_v222_v223_regression_messy_category_chart_scope() -> None:
+    db, _, _, _, _, eng, _, _ = await _setup_base()
+    now = datetime.now(timezone.utc)
+    r_cat = await eng.process_message(user_id=OWNER_ID, text="আলফাতে কতগুলো ইভেন্ট চলে", surface="webapp", now_utc=now)
+    assert r_cat.ok is True and "Alpha" in r_cat.body_text
+    r_spot = await eng.process_message(user_id=OWNER_ID, text="spot e ekhon ki choltese", surface="bot", now_utc=now)
+    assert r_spot.ok is True and "17" in (r_spot.title + r_spot.body_text) and "ALLO" in r_spot.body_text
+    r_ch = await eng.process_message(user_id=OWNER_ID, text="BNB chart দেখাও", surface="webapp", now_utc=now)
+    assert r_ch.ok is True and r_ch.chart is not None and r_ch.chart.get("png_bytes") and any("alert" in c.lower() for c in r_ch.follow_up_chips)
+
+
+def test_v224_42_version_224_everywhere_no_stale_pins() -> None:
+    import re
+
+    assert BOT_VERSION == "2.2.4"
+    assert HealthState().build_payload()["version"] == "2.2.4"
+    html = (REPO_ROOT / "bot" / "webapp_static" / "index.html").read_text(encoding="utf-8")
+    assert "BME WebApp v2.2.4" in html and 'version: "2.2.4"' in html
+    stale_pin_pat = re.compile(r'(?:BOT_VERSION|build_payload\(\)\["version"\]|version["\']\s*\]\s*==|BME WebApp v)\s*[^.\n]*2\.2\.[0123]')
+    bad: list[str] = []
+    for tf in sorted((REPO_ROOT / "tests").glob("*.py")):
+        for idx, line in enumerate(tf.read_text(encoding="utf-8").splitlines(), 1):
+            if stale_pin_pat.search(line) and "assert" in line:
+                bad.append(f"{tf.name}:{idx}")
+    assert bad == [], f"Stale pre-2.2.4 version pins remain: {bad}"
+
+
+def test_v224_43_file_budget_and_no_scratch_files() -> None:
+    ignored = {".venv", ".git", "__pycache__", ".pytest_cache"}
+    uploadable = [p for p in REPO_ROOT.rglob("*") if p.is_file() and not any(part in ignored for part in p.parts)]
+    assert len(uploadable) <= 90, f"Uploadable file budget exceeded: {len(uploadable)}"
+    folder_counts: dict[str, int] = {}
+    for p in uploadable:
+        par = p.parent.as_posix()
+        folder_counts[par] = folder_counts.get(par, 0) + 1
+    assert max(folder_counts.values()) <= 100
+    bad_names = [p.name for p in uploadable if p.name.startswith("output") and p.suffix == ".txt"]
+    assert bad_names == []

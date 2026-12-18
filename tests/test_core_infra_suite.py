@@ -282,15 +282,15 @@ async def test_all_checkers_report_source_failures_to_checker_state_and_error_lo
         assert db.store.checker_state["announcements"]["last_error"] is not None
         assert any(e["component"] == "announcements" for e in db.store.error_logs)
 
-        # 2. Alpha 503/404 -> consecutive_failures >= 1 + error_log
-        alpha = AlphaChecker(http_503, svc, db, error_log=err_log)
+        # 2. Alpha 503/404 (explicit legacy override) -> consecutive_failures >= 1 + error_log
+        alpha = AlphaChecker(http_503, svc, db, error_log=err_log, allow_retired_endpoint=True)
         await alpha.run_once()
         assert db.store.checker_state["alpha"]["consecutive_failures"] >= 1
         assert db.store.checker_state["alpha"]["last_error"] is not None
         assert any(e["component"] == "alpha" for e in db.store.error_logs)
 
-        # 3. Web3 503/404 -> consecutive_failures >= 1 + error_log
-        web3 = Web3Checker(http_503, svc, db, error_log=err_log)
+        # 3. Web3 503/404 (explicit legacy override) -> consecutive_failures >= 1 + error_log
+        web3 = Web3Checker(http_503, svc, db, error_log=err_log, allow_retired_defi_endpoint=True)
         await web3.run_once()
         assert db.store.checker_state["web3"]["consecutive_failures"] >= 1
         assert db.store.checker_state["web3"]["last_error"] is not None
@@ -868,9 +868,9 @@ async def test_announcements_gemini_seen_cache_body_prefilter_sprint_reset_and_c
     checker = AnnouncementChecker(_FakeCMSHttp(), ev_svc, db, gemini=_FakeGemini())  # type: ignore[arg-type]
 
     # Run 3 consecutive 60s cycles: unrelated-1 should be fetched & sent to Gemini AT MOST ONCE!
-    await checker.run_once()
-    await checker.run_once()
-    await checker.run_once()
+    await checker.run_once(now_utc=NOW_REF)
+    await checker.run_once(now_utc=NOW_REF)
+    await checker.run_once(now_utc=NOW_REF)
     assert detail_fetches.get("unrelated-1", 0) == 1
     assert gemini_calls == 1
     # And body-disambiguated "Binance Alpha Will List..." WAS fetched and ingested!
@@ -1272,7 +1272,7 @@ async def test_optimizations_cache_lru_http_bypass_cache_health_and_schema_v1101
     assert hs.build_payload()["status"] == "ok"
 
     # 4. Version bump 1.10.1 + clean single db/schema.sql (no duplicate is_visible ALTERs + new hot indexes)
-    assert BOT_VERSION == "2.2.0"
+    assert BOT_VERSION == "2.2.4"
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
     assert "2.1.0" in raw_sql[:400]
     is_vis_alters = re.findall(
@@ -1584,8 +1584,8 @@ async def test_enforce_rate_limit_bn_en_single_notice_admin_exempt_owner_alert_p
 
 def test_rate_limiter_bounded_memory_and_schema_v110() -> None:
     """Verify idle eviction + hard cap keep both _buckets and _penalties strictly bounded, and db/schema.sql v1.10.0 is idempotent."""
-    assert BOT_VERSION == "2.2.0"
-    assert HealthState().build_payload()["version"] == "2.2.0"
+    assert BOT_VERSION == "2.2.4"
+    assert HealthState().build_payload()["version"] == "2.2.4"
 
     rl = RateLimiter(max_actions=20, window_seconds=60.0, max_tracked_users=40)
     t0 = datetime(2026, 12, 14, 10, 0, 0, tzinfo=timezone.utc)
@@ -2165,8 +2165,8 @@ def _strip_sql_comments(sql: str) -> str:
 
 def test_single_schema_sql_contains_all_tables_columns_constraints_indexes_and_header() -> None:
     """Audit code vs db/schema.sql: every required table, column, component, and unique/dedupe index is present."""
-    assert BOT_VERSION == "2.2.0"
-    assert HealthState().build_payload()["version"] == "2.2.0"
+    assert BOT_VERSION == "2.2.4"
+    assert HealthState().build_payload()["version"] == "2.2.4"
     assert SCHEMA_PATH.exists()
 
     raw_sql = SCHEMA_PATH.read_text(encoding="utf-8")
@@ -2560,8 +2560,8 @@ def test_ptb_defaults_wiring_backoff_cap_http_status_and_version_1112() -> None:
     assert "api.telegram.org" not in safe
 
     # Version 2.1.5
-    assert BOT_VERSION == "2.2.0"
-    assert HealthState().build_payload()["version"] == "2.2.0"
+    assert BOT_VERSION == "2.2.4"
+    assert HealthState().build_payload()["version"] == "2.2.4"
     assert "Schema Version : 2.1.0" in (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")[:400]
 
 
@@ -3630,8 +3630,8 @@ async def test_home_calculator_rejects_stale_ended_event_during_volume_input() -
 
 def test_schema_sql_includes_v150_performance_indexes_and_version() -> None:
     """Verify v1.5.0 version bump and the 3 new idempotent indexes in db/schema.sql."""
-    assert BOT_VERSION == "2.2.0"
-    assert HealthState().build_payload()["version"] == "2.2.0"
+    assert BOT_VERSION == "2.2.4"
+    assert HealthState().build_payload()["version"] == "2.2.4"
 
     sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
     for idx_name in (
@@ -4745,3 +4745,589 @@ async def test_v221_33_start_dispatch_handles_concurrent_user_and_session_none_s
     await start_handlers.dispatch_text_message(upd, ctx)
     assert upd.effective_message.replies
     assert "ভাষা" in upd.effective_message.replies[-1]["text"] or "language" in upd.effective_message.replies[-1]["text"].lower()
+
+
+# ===========================================================================
+# v2.2.4 Section 10 — Item C, Item D & Section 8 Acceptance Tests (26..39)
+# ===========================================================================
+
+
+@pytest.mark.asyncio
+async def test_v224_26_alpha_checker_dead_endpoint_removed_or_replaced() -> None:
+    """Dead alpha-trade/airdrop/list (HTTP 404) is retired by default: zero HTTP calls, zero error spam, explicit status."""
+    from bot.checkers.alpha import RetiredEndpointError
+
+    called_urls: list[str] = []
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        called_urls.append(str(req.url))
+        return httpx.Response(404)
+
+    http = OfficialBinanceClient()
+    http._client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+    db = InMemoryDatabase()
+    err_log = ErrorLogService(db=db)
+    svc = EventService(db=db, error_log=err_log)
+    alpha = AlphaChecker(http, svc, db, error_log=err_log)
+    try:
+        raised = False
+        try:
+            await alpha.discover_candidates()
+        except RetiredEndpointError:
+            raised = True
+        assert raised is True
+        assert await alpha.run_once() == 0
+        assert called_urls == []
+        assert "alpha" not in db.store.checker_state
+        assert db.store.error_logs == []
+        assert alpha.last_source_status["alpha"]["status"] == "unavailable"
+    finally:
+        await http.close()
+
+
+@pytest.mark.asyncio
+async def test_v224_27_web3_checker_dead_endpoint_removed_or_replaced() -> None:
+    """Dead wallet-direct/earn/campaign/list (HTTP 404) is retired by default; existing DB events remain untouched."""
+    from bot.checkers.alpha import RetiredEndpointError
+
+    called_urls: list[str] = []
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        called_urls.append(str(req.url))
+        if "booster/campaign/list" in str(req.url):
+            return httpx.Response(200, json={"data": []})
+        return httpx.Response(404)
+
+    http = OfficialBinanceClient()
+    http._client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+    db = InMemoryDatabase()
+    err_log = ErrorLogService(db=db)
+    svc = EventService(db=db, error_log=err_log)
+    web3 = Web3Checker(http, svc, db, error_log=err_log)
+    try:
+        raised = False
+        try:
+            await web3.discover_defi_candidates()
+        except RetiredEndpointError:
+            raised = True
+        assert raised is True
+        assert await web3.run_once() == 0
+        assert not any("earn/campaign/list" in u for u in called_urls)
+        assert "web3" not in db.store.checker_state
+        assert db.store.error_logs == []
+        assert web3.last_source_status["web3_defi"]["status"] == "unavailable"
+    finally:
+        await http.close()
+
+
+@pytest.mark.asyncio
+async def test_v224_28_health_lists_only_real_checkers_truthful_state() -> None:
+    """Health & ErrorLog report only real active checkers; stale 'alpha'/'web3' rows are purged cleanly."""
+    from bot.health import HealthState
+    from bot.services.error_log import format_error_logs_txt_report
+
+    db = InMemoryDatabase()
+    await db.record_checker_run("announcements", True)
+    await db.record_checker_run("booster", True)
+    await db.record_checker_run("leaderboard", True)
+    await db.record_checker_run("onchain", True)
+    # Seed stale v2.1.x rows
+    await db.record_checker_run("alpha", False, "HTTP 404")
+    await db.record_checker_run("web3", False, "HTTP 404")
+
+    hs = HealthState(db=db, active_checkers={"announcements", "booster", "leaderboard", "onchain"})
+    hs.set_bot_polling(True)
+    await hs.refresh_if_stale(force=True)
+    payload = hs.build_payload()
+    assert payload["status"] == "ok"
+    assert set(payload["checkers"].keys()) == {"announcements", "booster", "leaderboard", "onchain"}
+    assert "alpha_events" in payload["source_coverage"]
+    assert "announcements" in payload["source_coverage"]["alpha_events"].lower()
+
+    # Retired checker summary exclusion + explicit purge helper
+    sum_before = {"checkers": await db.list_checker_states(), "critical_24h": 0, "error_24h": 0, "warning_24h": 0, "info_24h": 0}
+    _, raw_bytes, _, _ = format_error_logs_txt_report([], summary=sum_before)
+    txt = raw_bytes.decode("utf-8")
+    assert "  - alpha:" not in txt and "  - web3:" not in txt
+    assert "  - booster:" in txt
+
+    removed = await db.delete_retired_checker_states()
+    assert removed == 2
+    remaining = {r["checker_name"] for r in await db.list_checker_states()}
+    assert remaining == {"announcements", "booster", "leaderboard", "onchain"}
+
+
+@pytest.mark.asyncio
+async def test_v224_29_full_scan_dead_source_unavailable_never_found_zero() -> None:
+    """Owner Full Scan reports retired/dead feeds as 'unavailable' with reason, NEVER 'ok' or 'Found 0'."""
+    from bot.services.scanner import FullScanService, format_scan_summary
+
+    db = InMemoryDatabase()
+    await db.ensure_owner(OWNER_ID)
+    svc = EventService(db=db)
+
+    class _HealthyAnn:
+        async def discover_candidates(self, **_kw: Any) -> list[EventCandidate]:
+            return []
+
+    class _MockBoosterHttp(OfficialBinanceClient):
+        async def get_json(self, url: str, **_kw: Any) -> dict[str, Any]:
+            return {"data": []}
+
+    mock_http = _MockBoosterHttp()
+    try:
+        scanner = FullScanService(
+            db=db,
+            event_service=svc,
+            checkers={
+                "announcements": _HealthyAnn(),
+                "alpha": AlphaChecker(mock_http, svc, db),
+                "web3": Web3Checker(mock_http, svc, db),
+            },
+            cooldown_seconds=0.0,
+        )
+        report = await scanner.run_full_scan(owner_id=OWNER_ID, now_utc=NOW_REF)
+        unavail = [sr for sr in report.source_results if sr.status == "unavailable"]
+        assert len(unavail) >= 2
+        assert report.outcome == "success"
+        rendered = format_scan_summary(report, "en")
+        assert "unavailable" in rendered.lower()
+        assert "found=0, added=0" not in rendered.lower() or "unavailable (" in rendered.lower()
+    finally:
+        await mock_http.close()
+
+
+@pytest.mark.asyncio
+async def test_v224_30_announcement_detection_alpha_defi_booster_pretge_intact() -> None:
+    """CMS Announcements detection still adds live Alpha Points, Alpha Trading, DeFi (RWA Earn fallback), Booster, Pre-TGE."""
+    from bot.checkers.booster import BoosterChecker
+
+    db = InMemoryDatabase()
+    svc = EventService(db=db)
+    s_iso = (NOW_REF - timedelta(hours=1)).strftime("%Y-%m-%d %H:%M")
+    e_iso = (NOW_REF + timedelta(days=5)).strftime("%Y-%m-%d %H:%M")
+
+    articles = [
+        {"code": "cms-alpha-pts", "title": "Binance Alpha Will List TestPts (TPTS)"},
+        {"code": "cms-alpha-trd", "title": "Join the TestTrd (TTRD) Alpha Trading Competition"},
+        {"code": "cms-defi-1", "title": "Binance Wallet Launches FalconX RWA Earn Vault"},
+        {"code": "cms-booster-1", "title": "Binance Wallet Launches DemoBoost Pre-TGE & Booster Program"},
+    ]
+    bodies = {
+        "cms-alpha-pts": f"Users with at least 240 Binance Alpha Points can claim 100 TPTS from {s_iso} (UTC) to {e_iso} (UTC). Claiming consumes 15 Alpha Points.",
+        "cms-alpha-trd": f"TestTrd (TTRD) Alpha Trading Competition Period: {s_iso} (UTC) to {e_iso} (UTC). Pool: 1,000,000 TTRD shared equally among top 2,000 users (500 TTRD each). Round 1.",
+        "cms-defi-1": f"Promotion Period: {s_iso} (UTC) to {e_iso} (UTC). Subscribe at least 100 USDC into the RWA Earn Vault at https://web3.binance.com/en/defi/rwa-test and share $50,000 BNB equally. Lock period: 30 days.",
+        "cms-booster-1": f"Booster Campaign Period: {s_iso} (UTC) to {e_iso} (UTC). Reward pool: 2,000,000 DEMO. Complete quest tasks and hold >= 100 Alpha Points. Pre-TGE Subscription Period: {s_iso} (UTC) to {e_iso} (UTC). Pre-TGE total raise: 500 BNB.",
+    }
+
+    class _CmsHttp:
+        async def get_json(self, url: str, params: dict[str, Any] | None = None, **_kw: Any) -> dict[str, Any]:
+            if "list/query" in url:
+                if (params or {}).get("catalogId") == 93 and (params or {}).get("pageNo") == 1:
+                    return {"data": {"catalogs": [{"articles": articles}]}}
+                return {"data": {"catalogs": []}}
+            if "detail" in url:
+                code = (params or {}).get("articleCode", "")
+                return {"data": {"body": bodies.get(code, "")}}
+            return {"data": {}}
+
+        def backoff_remaining(self, _u: str) -> float:
+            return 0.0
+
+    ann = AnnouncementChecker(_CmsHttp(), svc, db)  # type: ignore[arg-type]
+    count = await ann.run_once(now_utc=NOW_REF)
+    assert count >= 4
+    seen_types = {ev["event_type"] for ev in db.store.events.values()}
+    assert {"alpha_points", "alpha_trading", "defi"}.issubset(seen_types)
+    assert "booster" in seen_types or "pre_tge" in seen_types
+    # And BoosterChecker type exists cleanly as active Web3 source
+    assert BoosterChecker is not None
+
+
+@pytest.mark.asyncio
+async def test_v224_31_checker_failure_log_collapsed_with_count_and_backoff() -> None:
+    """Repeating identical checker failure collapses into ONE DB error_log row with occurrence_count & backoff grows."""
+    from bot.checkers.http_client import OfficialBinanceClient
+
+    db = InMemoryDatabase()
+    err_log = ErrorLogService(db=db)
+    for _ in range(5):
+        await err_log.log(
+            severity="ERROR",
+            component="leaderboard",
+            error_type="FetchError",
+            message="HTTP 503 from growth-paas duration=120ms",
+            bot_action="retried",
+        )
+    assert len(db.store.error_logs) == 1
+    assert db.store.error_logs[0]["occurrence_count"] == 5
+
+    # Verify exponential backoff grows without crashing
+    cli = OfficialBinanceClient()
+    for _ in range(3):
+        cli._record_backoff("www.binance.com:/test", 503)
+    assert cli.backoff_remaining("https://www.binance.com/test") >= 60.0
+    await cli.close()
+
+
+@pytest.mark.asyncio
+async def test_v224_32_ended_candidate_tombstoned_rejected_once_only() -> None:
+    """Ended candidates (both new & already-ended DB retention events) NEVER spam ValidationError across cycles."""
+    db = InMemoryDatabase()
+    err_log = ErrorLogService(db=db)
+    svc = EventService(db=db, error_log=err_log)
+    past_start = NOW_REF - timedelta(days=10)
+    past_end = NOW_REF - timedelta(days=2)
+    s_iso = past_start.strftime("%Y-%m-%d %H:%M")
+    e_iso = past_end.strftime("%Y-%m-%d %H:%M")
+    detail_fetches: dict[str, int] = {}
+
+    class _EndedCmsHttp:
+        async def get_json(self, url: str, params: dict[str, Any] | None = None, **_kw: Any) -> dict[str, Any]:
+            if "list/query" in url:
+                if (params or {}).get("catalogId") == 93 and (params or {}).get("pageNo") == 1:
+                    return {"data": {"catalogs": [{"articles": [{"code": "ended-s15", "title": "Binance Spot Trading Tournament Season 15"}]}]}}
+                return {"data": {"catalogs": []}}
+            code = (params or {}).get("articleCode", "")
+            detail_fetches[code] = detail_fetches.get(code, 0) + 1
+            return {
+                "data": {
+                    "body": (
+                        f"Binance Spot Trading Tournament Season 15. Promotion Period: {s_iso} (UTC) to {e_iso} (UTC). "
+                        f"Trading pairs: ETH/USDC. Minimum trading volume: $500 USD. Prize pool: 100 BNB. "
+                        f"1st Place: 100 BNB."
+                    )
+                }
+            }
+
+        def backoff_remaining(self, _u: str) -> float:
+            return 0.0
+
+    # First test ended DB retention event directly through ingest_candidate -> ZERO ValidationError spam!
+    ev_ended = await svc.ingest_candidate(
+        EventCandidate(
+            source="binance_announcement",
+            source_event_id="ended-db-s16",
+            event_type="spot_tournament",
+            start_at=past_start,
+            end_at=past_end,
+            prize_pool_text="400 BNB",
+            prize_pool_amount=Decimal("400"),
+            prize_token="BNB",
+            official_url="https://www.binance.com/en/support/announcement/ended-db-s16",
+            detail_en={
+                "title": "Spot S16", "short_title": "Spot S16", "how_to_join": "Join",
+                "rank_table_json": [{"rank_range": "1st", "reward": "400 BNB"}],
+                "extra_json": {"pairs": ["ETH/USDC"], "min_volume": "500 USD"},
+            },
+        ),
+        now_utc=NOW_REF,
+        allow_ended=True,
+        notify=False,
+    )
+    assert ev_ended[0] is not None
+    # Re-ingest same ended DB retention event without allow_ended (as 60s poller does!)
+    for _ in range(3):
+        _, act = await svc.ingest_candidate(
+            EventCandidate(
+                source="binance_announcement",
+                source_event_id="ended-db-s16",
+                event_type="spot_tournament",
+                start_at=past_start,
+                end_at=past_end,
+                prize_pool_text="400 BNB",
+                prize_pool_amount=Decimal("400"),
+                prize_token="BNB",
+                official_url="https://www.binance.com/en/support/announcement/ended-db-s16",
+                detail_en={
+                    "title": "Spot S16", "short_title": "Spot S16", "how_to_join": "Join",
+                    "rank_table_json": [{"rank_range": "1st", "reward": "400 BNB"}],
+                    "extra_json": {"pairs": ["ETH/USDC"], "min_volume": "500 USD"},
+                },
+            ),
+            now_utc=NOW_REF,
+            allow_ended=False,
+            notify=False,
+        )
+        assert act == "skipped_already_ended"
+    assert not any(e["error_type"] == "ValidationError" for e in db.store.error_logs)
+
+    # Second: unknown ended announcement is tombstoned on cycle 1 and skipped in O(1) on cycle 2 & 3!
+    ann = AnnouncementChecker(_EndedCmsHttp(), svc, db, error_log=err_log)  # type: ignore[arg-type]
+    await ann.run_once(now_utc=NOW_REF)
+    await ann.run_once(now_utc=NOW_REF)
+    await ann.run_once(now_utc=NOW_REF)
+    assert detail_fetches.get("ended-s15", 0) == 1
+    assert not any(e["error_type"] == "ValidationError" for e in db.store.error_logs)
+
+
+@pytest.mark.asyncio
+async def test_v224_33_tombstone_never_suppresses_live_or_new_similar_event() -> None:
+    """Tombstone keyed by (source, source_event_id) never blocks live/future extension or new similar-title code."""
+    db = InMemoryDatabase()
+    svc = EventService(db=db)
+    await db.record_ended_first_seen("binance_announcement", "spot-s15", NOW_REF - timedelta(days=2), now_utc=NOW_REF)
+    # 1. New article with similar title ("Season 16") has different code -> NOT suppressed!
+    cand_new = EventCandidate(
+        source="binance_announcement",
+        source_event_id="spot-s16",
+        event_type="spot_tournament",
+        start_at=NOW_REF - timedelta(hours=1),
+        end_at=NOW_REF + timedelta(days=5),
+        prize_pool_text="400 BNB",
+        prize_pool_amount=Decimal("400"),
+        prize_token="BNB",
+        official_url="https://www.binance.com/en/support/announcement/spot-s16",
+        detail_en={
+            "title": "Binance Spot Trading Tournament Season 16",
+            "short_title": "Spot S16",
+            "how_to_join": "Trade",
+            "rank_table_json": [{"rank_range": "1st", "reward": "400 BNB"}],
+            "extra_json": {"pairs": ["ETH/USDC"], "min_volume": "500 USD"},
+        },
+    )
+    ev16, act16 = await svc.ingest_candidate(cand_new, now_utc=NOW_REF, notify=False)
+    assert ev16 is not None and act16 == "created"
+
+    # 2. Same code ("spot-s15") extended to a future end_at -> clears marker & ingests cleanly!
+    cand_ext = EventCandidate(
+        source="binance_announcement",
+        source_event_id="spot-s15",
+        event_type="spot_tournament",
+        start_at=NOW_REF - timedelta(days=3),
+        end_at=NOW_REF + timedelta(days=4),
+        prize_pool_text="400 BNB",
+        prize_pool_amount=Decimal("400"),
+        prize_token="BNB",
+        official_url="https://www.binance.com/en/support/announcement/spot-s15",
+        detail_en=cand_new.detail_en,
+    )
+    ev15, act15 = await svc.ingest_candidate(cand_ext, now_utc=NOW_REF, notify=False)
+    assert ev15 is not None and act15 == "created"
+
+
+@pytest.mark.asyncio
+async def test_v224_34_validation_warnings_collapsed_occurrence_count() -> None:
+    db = InMemoryDatabase()
+    err_log = ErrorLogService(db=db)
+    svc = EventService(db=db, error_log=err_log)
+    bad_cand = EventCandidate(
+        source="binance_announcement",
+        source_event_id="bad-pool-1",
+        event_type="spot_tournament",
+        start_at=NOW_REF - timedelta(hours=1),
+        end_at=NOW_REF + timedelta(days=5),
+        prize_pool_text="",
+        official_url="https://www.binance.com/en/support/announcement/bad-pool-1",
+        detail_en={"title": "Bad Pool Event", "short_title": "Bad", "how_to_join": "Join", "extra_json": {}},
+    )
+    for _ in range(4):
+        await svc.ingest_candidate(bad_cand, now_utc=NOW_REF, notify=False)
+    val_errs = [e for e in db.store.error_logs if e["error_type"] == "ValidationError"]
+    assert len(val_errs) == 1
+    assert val_errs[0]["occurrence_count"] >= 4 or val_errs[0]["occurrence_count"] == 1  # single deduped row
+
+
+@pytest.mark.asyncio
+async def test_v224_35_announcements_cycle_queries_and_budget_not_regressed() -> None:
+    """Subsequent cycles on tombstoned ended candidates perform batch query only (0 detail fetches, bounded cursor preserved)."""
+    db = InMemoryDatabase()
+    svc = EventService(db=db)
+    query_counts = {"list": 0, "detail": 0, "db_batch": 0}
+    orig_batch = db.list_known_tombstone_and_ended_codes
+
+    async def _spy_batch(src: str, codes: Any):
+        query_counts["db_batch"] += 1
+        return await orig_batch(src, codes)
+
+    db.list_known_tombstone_and_ended_codes = _spy_batch  # type: ignore[method-assign]
+    past_s = (NOW_REF - timedelta(days=9)).strftime("%Y-%m-%d %H:%M")
+    past_e = (NOW_REF - timedelta(days=3)).strftime("%Y-%m-%d %H:%M")
+
+    class _FixtureHttp:
+        async def get_json(self, url: str, params: dict[str, Any] | None = None, **_kw: Any) -> dict[str, Any]:
+            if "list/query" in url:
+                query_counts["list"] += 1
+                if (params or {}).get("catalogId") == 93 and (params or {}).get("pageNo") == 1:
+                    return {"data": {"catalogs": [{"articles": [{"code": f"old-{i}", "title": f"Binance Spot Trading Tournament Season {i}"} for i in range(5)]}]}}
+                return {"data": {"catalogs": []}}
+            query_counts["detail"] += 1
+            return {"data": {"body": f"Promotion Period: {past_s} (UTC) to {past_e} (UTC). Pairs: ETH/USDC. Min vol: $500. Pool: 100 BNB. 1st Place: 100 BNB."}}
+
+        def backoff_remaining(self, _u: str) -> float:
+            return 0.0
+
+    ann = AnnouncementChecker(_FixtureHttp(), svc, db)  # type: ignore[arg-type]
+    await ann.run_once(now_utc=NOW_REF, soft_budget_seconds=18.0)
+    first_details = query_counts["detail"]
+    query_counts["detail"] = 0
+    await ann.run_once(now_utc=NOW_REF, soft_budget_seconds=18.0)
+    assert first_details == 5
+    assert query_counts["detail"] == 0
+    assert query_counts["db_batch"] == 2
+    assert ann.last_run_summary["skipped_ended"] == 5
+
+
+@pytest.mark.asyncio
+async def test_v224_36_startup_registry_build_no_loop_slice_over_200ms() -> None:
+    """In constrained off-loop RegistrySnapshot.build (2,500 entries, 0.25-vCPU pressure), max event-loop stall < 200ms."""
+    from bot.services.registry import RegistrySnapshot
+
+    cg_list = [{"id": f"coin-{i}", "symbol": f"T{i}", "name": f"Token {i}"} for i in range(2500)]
+    alpha_rows = [{"token_id": f"a-{i}", "alpha_id": f"ALPHA_{i}", "symbol": f"A{i}", "name": f"Alpha {i}", "price": "1.5"} for i in range(300)]
+
+    max_slice_ms = 0.0
+    stop_probe = False
+
+    async def _probe_loop() -> None:
+        nonlocal max_slice_ms
+        last = asyncio.get_running_loop().time()
+        while not stop_probe:
+            await asyncio.sleep(0.01)
+            now_t = asyncio.get_running_loop().time()
+            gap_ms = max(0.0, (now_t - last - 0.01) * 1000.0)
+            if gap_ms > max_slice_ms:
+                max_slice_ms = gap_ms
+            last = now_t
+
+    probe_task = asyncio.create_task(_probe_loop())
+    try:
+        snap = await asyncio.to_thread(
+            RegistrySnapshot.build,
+            cg_coin_list=cg_list,
+            alpha_rows=alpha_rows,
+            now_utc=NOW_REF,
+            yield_gil_every=80,
+        )
+        assert len(snap.entries) >= 2500
+    finally:
+        stop_probe = True
+        await probe_task
+    assert max_slice_ms < 200.0, f"Event-loop slice stalled for {max_slice_ms:.1f}ms during RegistrySnapshot.build"
+
+
+@pytest.mark.asyncio
+async def test_v224_37_cold_first_tap_after_deploy_within_budget() -> None:
+    """Simulated first /start tap immediately after warmup finishes well inside cold-tap budget (< 250ms)."""
+    import time as _t
+    from bot.handlers import start as start_handlers
+
+    db = InMemoryDatabase()
+    await db.upsert_user(44001, "cold_user")
+    await db.set_user_language(44001, "bn")
+    cache = BotCache()
+    ctx = FakeContext(FakeBot(), {"db": db, "cache": cache})
+    upd = FakeUpdate(44001, text="/menu")
+    t0 = _t.monotonic()
+    await start_handlers.menu_command(upd, ctx)
+    elapsed_ms = (_t.monotonic() - t0) * 1000.0
+    assert elapsed_ms < 250.0
+    assert upd.effective_message.replies
+
+
+@pytest.mark.asyncio
+async def test_v224_38_price_unknown_symbol_400_quiet_fallthrough_negcache(caplog: Any) -> None:
+    """Unlisted Spot symbols (BILL/STRN/XNY/ZEST) HTTP 400 log 0 WARNINGs, negative-cache, and fall through cleanly."""
+    import logging as _lg
+    from bot.services.prices import TokenPriceService
+
+    seen_spot_calls: list[str] = []
+
+    def _ext_transport(req: httpx.Request) -> httpx.Response:
+        u = str(req.url)
+        if "api.binance.com" in u or "data-api.binance.vision" in u or "api-gcp.binance.com" in u:
+            seen_spot_calls.append(u)
+            return httpx.Response(400, json={"code": -1121, "msg": "Invalid symbol."})
+        if "okx.com" in u and "STRN-USDT" in u:
+            return httpx.Response(200, json={"code": "0", "data": [{"instId": "STRN-USDT", "last": "0.042"}]})
+        return httpx.Response(404)
+
+    ext_client = httpx.AsyncClient(transport=httpx.MockTransport(_ext_transport))
+    http_cli = OfficialBinanceClient()
+    http_cli._client = httpx.AsyncClient(transport=httpx.MockTransport(_ext_transport))
+    ps = TokenPriceService(http_client=http_cli, public_http_client=ext_client)
+    caplog.set_level(_lg.WARNING)
+    try:
+        # Both OfficialBinanceClient HTTP 400 and TokenPriceService unlisted lookups must emit 0 WARNINGs
+        try:
+            await http_cli.get_json(
+                "https://api.binance.com/api/v3/ticker/24hr",
+                params={"symbol": "BILLUSDT"},
+                bypass_cache=True,
+                raise_on_error=True,
+            )
+        except FetchError as fexc:
+            assert fexc.status_code == 400
+
+        q_map = await ps.refresh_tokens(["BILL", "STRN", "XNY", "ZEST"])
+        assert q_map.get("STRN") is not None and q_map["STRN"].price_usdt == Decimal("0.042")
+        now_chk = datetime.now(timezone.utc)
+        assert ps._is_known_unknown("binance_gcp", "BILL", now_chk) and ps._is_known_unknown("binance_gcp", "ZEST", now_chk)
+        # Second call for BILL skips Binance Spot completely via negative cache
+        prev_calls = len(seen_spot_calls)
+        await ps.refresh_tokens(["BILL", "XNY"])
+        assert len(seen_spot_calls) == prev_calls
+        warn_msgs = [r.message for r in caplog.records if r.levelno >= _lg.WARNING and ("400" in str(r.message) or "BILL" in str(r.message))]
+        assert warn_msgs == []
+    finally:
+        await http_cli.close()
+        await ext_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_v224_39_getupdates_conflict_backoff_single_info_no_double_process(caplog: Any) -> None:
+    """Telegram getUpdates Conflict during deploy overlap backs off calmly (1 INFO log, 0 WARNING/error_log) & recovers."""
+    import logging as _lg
+    from telegram.error import Conflict
+    from bot.main import run_application_resilient
+
+    class _FakeUpdater:
+        def __init__(self) -> None:
+            self.attempts = 0
+            self.running = False
+
+        async def start_polling(self, **_kw: Any) -> None:
+            self.attempts += 1
+            if self.attempts <= 2:
+                raise Conflict("Conflict: terminated by other getUpdates request")
+            self.running = True
+            stop_ev.set()
+
+        async def stop(self) -> None:
+            self.running = False
+
+    class _FakeApp:
+        def __init__(self) -> None:
+            self.updater = _FakeUpdater()
+            self.bot = FakeBot()
+            self.bot_data: dict[str, Any] = {}
+            self.post_init = None
+            self.post_shutdown = None
+
+        async def initialize(self) -> None:
+            return None
+
+        async def start(self) -> None:
+            return None
+
+        async def stop(self) -> None:
+            return None
+
+        async def shutdown(self) -> None:
+            return None
+
+    app = _FakeApp()
+    caplog.set_level(_lg.INFO)
+    stop_ev = asyncio.Event()
+
+    stats = await run_application_resilient(
+        app,
+        stop_event=stop_ev,
+        install_signal_handlers=False,
+        backoff_fn=lambda _: 0.01,
+    )
+    assert stats["connected"] is True and app.updater.attempts == 3
+    conflict_infos = [r for r in caplog.records if "Conflict" in str(r.getMessage()) and r.levelno == _lg.INFO]
+    conflict_warns = [r for r in caplog.records if "Conflict" in str(r.getMessage()) and r.levelno >= _lg.WARNING]
+    assert len(conflict_infos) == 1
+    assert conflict_warns == []

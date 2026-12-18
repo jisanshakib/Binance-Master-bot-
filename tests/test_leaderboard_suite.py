@@ -986,8 +986,8 @@ async def test_delay_metrics_timezone_fixture_structured_info_log_and_admin_stat
 ) -> None:
     """Verify 22:59 Dhaka (16:59 UTC) -> 23:02 Dhaka (17:02 UTC) = 180s delay, structured INFO log
     (UTC + Dhaka, zero secrets), legacy LEADERBOARD_POLL_SECONDS warning, and missing columns warning."""
-    assert BOT_VERSION == "2.2.0"
-    assert HealthState().build_payload()["version"] == "2.2.0"
+    assert BOT_VERSION == "2.2.4"
+    assert HealthState().build_payload()["version"] == "2.2.4"
     assert "leaderboard_poll_seconds" not in Settings.model_fields
 
     # Verify load_settings ignores legacy LEADERBOARD_POLL_SECONDS=3600 and records warning value
@@ -1830,8 +1830,8 @@ def _make_spot_event_and_details(
 @pytest.mark.asyncio
 async def test_locked_style_a_usdt_value_bn_en_regular_final_countdown_and_ended_with_bn_translation() -> None:
     """Verify BN & EN fixtures for leaderboard update, final update, countdown, and ended summary — including translated BN rank table!"""
-    assert BOT_VERSION == "2.2.0"
-    assert HealthState().build_payload()["version"] == "2.2.0"
+    assert BOT_VERSION == "2.2.4"
+    assert HealthState().build_payload()["version"] == "2.2.4"
 
     db = InMemoryDatabase()
     cache = BotCache()
@@ -2605,8 +2605,8 @@ async def _5__noop_sleep(_s: float) -> None:
 
 def test_legacy_leaderboard_poll_seconds_3600_cannot_hijack_5min_light_probe_and_version_146() -> None:
     """Legacy LEADERBOARD_POLL_SECONDS=3600 must NOT turn the 5-min light probe into a 60-min probe."""
-    assert BOT_VERSION == "2.2.0"
-    assert HealthState().build_payload()["version"] == "2.2.0"
+    assert BOT_VERSION == "2.2.4"
+    assert HealthState().build_payload()["version"] == "2.2.4"
 
     keys = (
         "BOT_TOKEN",
@@ -4906,3 +4906,36 @@ async def test_v223_17_admin_preview_equals_user_view_bn_and_en() -> None:
         admin_line = next(ln for ln in admin_text.splitlines() if ln.startswith("👥"))
         assert admin_line == user_line
 
+
+
+@pytest.mark.asyncio
+async def test_v224_41_rank_1001_line_and_leaderboard_hash_unchanged() -> None:
+    """Rank 1,001 line in Spot BN+EN cards & identical SHA256 leaderboard snapshot dedupe remain intact."""
+    db = InMemoryDatabase()
+    await db.ensure_owner(100001)
+    rid = 100055224
+    ev = await _v223_setup_spot_event(db, slug="spot-v224-t41", resource_id=rid)
+    rows = _v223_make_gp_rows(1500, rid, rank_1001_vol=Decimal("48250"))
+    upd_ms = int(datetime(2026, 12, 18, 9, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    http = _V223PaginatedGpHttp(resource_id=rid, rows_fn=lambda: rows, updated_ms_fn=lambda: upd_ms)
+    bot = FakeBot()
+    notifier = NotificationService(db=db, bot=bot)
+    lb = LeaderboardChecker(http, db, notifier=notifier, sleep_fn=_noop_sleep, page_delay_range=(0.0, 0.0))
+
+    changed1 = await lb.check_event(ev)
+    assert changed1 is True
+    snap1 = await db.get_latest_leaderboard(ev["id"])
+    assert snap1 is not None
+    # Identical payload on 2nd check produces exact same hash -> zero duplicate snapshot/notifications!
+    changed2 = await lb.check_event(ev)
+    assert changed2 is False
+
+    for lang in ("en", "bn"):
+        det = await db.get_event_detail(ev["id"], lang)
+        card = render_event_detail(ev, det, lang, snapshot=snap1)
+        assert "$48,250" in card
+        if lang == "en":
+            assert "After Top 1,000:" in card
+            assert "Rank 1,001 volume: <b>$48,250</b>" in card
+        else:
+            assert "১,০০০" in card or "Rank 1,001" in card
