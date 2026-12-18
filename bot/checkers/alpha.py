@@ -18,13 +18,25 @@ from bot.services.events import (
 
 logger = logging.getLogger(__name__)
 
-# Official Binance Alpha public endpoints
+# Official Binance Alpha public endpoints — LIVE VERIFIED RETIRED (HTTP 404, 2026-12-18).
+# Alpha Points & Alpha Trading events are now detected via official Binance CMS Announcements.
 ALPHA_EVENTS_API = (
     "https://www.binance.com/bapi/defi/v1/public/alpha-trade/agg-activity/list"
 )
 ALPHA_AIRDROP_API = (
     "https://www.binance.com/bapi/defi/v1/public/alpha-trade/airdrop/list"
 )
+ALPHA_ENDPOINT_RETIRED = True
+ALPHA_SOURCE_COVERED_BY = "announcements"
+ALPHA_SOURCE_RETIRED_REASON = (
+    "retired_http_404_verified_2026_12_18 "
+    "(alpha-trade/airdrop/list & agg-activity/list return 404; "
+    "Alpha Points & Alpha Trading covered by Binance CMS Announcements)"
+)
+
+
+class RetiredEndpointError(RuntimeError):
+    """Raised when a legacy checker endpoint has been confirmed permanently 404 / retired."""
 
 
 def _ms_to_utc(ms: Any) -> datetime | None:
@@ -50,16 +62,29 @@ class AlphaChecker:
         event_service: EventService,
         db: Any,
         error_log: Any | None = None,
+        *,
+        allow_retired_endpoint: bool = False,
     ) -> None:
         self.http = http_client
         self.events = event_service
         self.db = db
         self.error_log = error_log
+        self.allow_retired_endpoint = bool(allow_retired_endpoint)
+        self.last_source_status: dict[str, dict[str, Any]] = {}
 
     async def discover_candidates(
         self, *, bypass_cache: bool = False, now_utc: datetime | None = None
     ) -> list[EventCandidate]:
-        """Fetch Alpha Points airdrop/TGE candidates; raises on source failure."""
+        """Fetch Alpha Points airdrop/TGE candidates; raises RetiredEndpointError when dead."""
+        if not self.allow_retired_endpoint:
+            self.last_source_status["alpha"] = {
+                "ok": False,
+                "status": "unavailable",
+                "count": 0,
+                "error": ALPHA_SOURCE_RETIRED_REASON,
+                "covered_by": ALPHA_SOURCE_COVERED_BY,
+            }
+            raise RetiredEndpointError(ALPHA_SOURCE_RETIRED_REASON)
         payload = await self.http.get_json(
             ALPHA_AIRDROP_API, bypass_cache=bypass_cache, raise_on_error=True
         )
@@ -166,6 +191,16 @@ class AlphaChecker:
         return processed
 
     async def run_once(self) -> int:
+        if not self.allow_retired_endpoint:
+            self.last_source_status["alpha"] = {
+                "ok": False,
+                "status": "unavailable",
+                "count": 0,
+                "error": ALPHA_SOURCE_RETIRED_REASON,
+                "covered_by": ALPHA_SOURCE_COVERED_BY,
+            }
+            logger.debug("Alpha checker skipped: %s", ALPHA_SOURCE_RETIRED_REASON)
+            return 0
         processed = 0
         try:
             processed += await self._poll_alpha_airdrops()

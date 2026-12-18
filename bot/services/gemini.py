@@ -1512,6 +1512,7 @@ class GeminiAdvisor:
         last_g_stat: str | None = None
         last_g_msg: str | None = None
 
+        allow_single_retry = self.key_pool.configured_count > 1
         for slot_idx, slot_state in enumerate(cands):
             if slot_idx > 0:
                 self.key_pool.record_rotation()
@@ -1519,7 +1520,8 @@ class GeminiAdvisor:
                 "Content-Type": "application/json",
                 "x-goog-api-key": slot_state._key,
             }
-            for attempt in range(self._max_retries + 1):
+            max_attempts = (self._max_retries + 1) if allow_single_retry else 1
+            for attempt in range(max_attempts):
                 try:
                     slot_state.ensure_day()
                     slot_state.calls_today += 1
@@ -1530,7 +1532,7 @@ class GeminiAdvisor:
                         if request_timeout is not None and request_timeout > 0
                         else await post_coro
                     )
-                    if resp.status_code == 503 and attempt < self._max_retries:
+                    if resp.status_code == 503 and attempt + 1 < max_attempts:
                         retries_used += 1
                         await asyncio.sleep(0.5)
                         continue
@@ -1611,7 +1613,7 @@ class GeminiAdvisor:
                             break
 
                         if resp.status_code >= 500:
-                            if attempt < self._max_retries:
+                            if attempt + 1 < max_attempts:
                                 retries_used += 1
                                 await asyncio.sleep(0.5)
                                 continue
@@ -1753,7 +1755,7 @@ class GeminiAdvisor:
                     last_err_category = "timeout_network"
                     last_err_type = type(exc).__name__
                     last_g_msg = f"slot={slot_state.slot} | Request timed out: {exc}"
-                    if attempt < self._max_retries and request_timeout is None:
+                    if attempt + 1 < max_attempts and request_timeout is None:
                         retries_used += 1
                         await asyncio.sleep(0.5)
                         continue

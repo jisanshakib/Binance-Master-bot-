@@ -1804,7 +1804,12 @@ class MarketDataService:
                 db_rows = await self.db.list_alpha_tokens(include_offline=True)
                 if db_rows:
                     fb_dt = ensure_utc(db_rows[0].get("raw_updated_at") or now_dt)
-                    self._alpha_snapshot = AlphaMarketSnapshot.from_rows(fb_dt, db_rows)
+                    if len(db_rows) > 100:
+                        self._alpha_snapshot = await asyncio.to_thread(
+                            AlphaMarketSnapshot.from_rows, fb_dt, db_rows
+                        )
+                    else:
+                        self._alpha_snapshot = AlphaMarketSnapshot.from_rows(fb_dt, db_rows)
                     self.binance_token_count = len(db_rows)
             except Exception as exc:  # noqa: BLE001
                 logger.debug("Alpha L2 DB prewarm skipped: %s", type(exc).__name__)

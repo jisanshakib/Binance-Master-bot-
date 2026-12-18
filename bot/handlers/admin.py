@@ -782,7 +782,9 @@ async def _dispatch_admin_action(
         await _wiz_confirm_ended(update, context, session, action_obj)
     elif act == "wiz_ended_cancel":
         db = context.bot_data["db"]
-        lang = await _get_admin_lang(db, user_id, cache=context.bot_data.get("cache"))
+        lang = await _get_admin_lang(
+            db, update.effective_user.id, cache=context.bot_data.get("cache")
+        )
         await show_admin_menu(update, context, prefix_note=t(lang, "wiz_cancelled"))
     elif act == "wiz_done_quests":
         await _wiz_finish_booster_quests(update, context, session)

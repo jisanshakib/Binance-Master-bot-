@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -16,7 +17,12 @@ import uuid
 from typing import Any
 from urllib.parse import urlparse
 
-from bot.formatting import format_decimal, format_price_unavailable_line, format_utc_dhaka
+from bot.formatting import (
+    format_decimal,
+    format_price_unavailable_line,
+    format_utc_dhaka,
+    format_whole_usd,
+)
 from bot.services.advisor_analytics import (
     AdvisorEventFact,
     AdvisorSnapshot,
@@ -49,9 +55,48 @@ REPEAT_CACHE_TTL_SECONDS = 60.0
 
 UNDERSTAND_CONFIDENCE_MIN = 0.65
 UNDERSTAND_CONFIDENCE_GAP = 0.15
-UNDERSTAND_TIMEOUT_SECONDS = 4.0
-EXPLAIN_TIMEOUT_SECONDS = 6.0
+GROUND_TIMEOUT_SECONDS = 3.0
+UNDERSTAND_TIMEOUT_SECONDS = 3.5
+EXPLAIN_TIMEOUT_SECONDS = 5.0
+VALIDATE_RETRY_TIMEOUT_SECONDS = 2.0
 ADVISOR_PROCESS_BUDGET_SECONDS = 14.0
+
+_ACTIVE_CHARGE_CTX: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "bme_advisor_active_charge", default=None
+)
+
+_ZERO_GEMINI_ACTION_INTENTS: frozenset[str] = frozenset({
+    "delete_all_alerts",
+    "delete_alert",
+    "toggle_alert",
+    "edit_alert",
+    "toggle_alpha_claim_alert",
+    "toggle_daily_brief",
+    "toggle_beginner_mode",
+    "toggle_notifications",
+    "change_language",
+    "clear_profile",
+    "save_profile",
+    "set_price_alert",
+    "watch_event",
+    "join_my_event",
+    "my_alerts",
+    "my_watches",
+    "my_events",
+    "wallet_refusal",
+    "owner_manage_admin",
+    "admin_stats",
+    "admin_set_limit",
+    "admin_toggle_advisor",
+    "admin_pin_trending",
+})
+
+_EVENT_GROUNDING_INTENTS: frozenset[str] = frozenset({
+    "watch_event",
+    "join_my_event",
+    "my_watches",
+    "my_events",
+})
 
 _BN_TO_ASCII = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
 
@@ -93,6 +138,7 @@ _ADVISOR_INTENTS: frozenset[str] = frozenset({
     "admin_stats",
     "admin_set_limit",
     "admin_toggle_advisor",
+    "admin_pin_trending",
     "owner_manage_admin",
     "wallet_refusal",
     "outside_scope",
@@ -933,24 +979,73 @@ class AdvisorEngine:
                     return resp
 
                 stage_timings: dict[str, float] = {}
-                resp = await asyncio.wait_for(
-                    self._route_and_execute(
-                        user_id=int(user_id),
-                        raw_text=clean_prompt or raw_txt,
-                        norm_text=norm_text,
-                        lang=lang,
-                        role=role,
-                        surface=surface,
-                        session_id=session_id,
-                        quota=quota,
-                        ctx=ctx,
-                        now_utc=now_utc,
-                        skip_charge=skip_charge,
-                        skip_gemini=eff_rec,
-                        timings=stage_timings,
-                    ),
-                    timeout=ADVISOR_PROCESS_BUDGET_SECONDS,
-                )
+                charge_rec: dict[str, Any] = {"charged": False, "user_id": int(user_id), "usage_date": dhaka_today(now_utc)}
+                c_tok = _ACTIVE_CHARGE_CTX.set(charge_rec)
+                try:
+                    try:
+                        resp = await asyncio.wait_for(
+                            self._route_and_execute(
+                                user_id=int(user_id),
+                                raw_text=clean_prompt or raw_txt,
+                                norm_text=norm_text,
+                                lang=lang,
+                                role=role,
+                                surface=surface,
+                                session_id=session_id,
+                                quota=quota,
+                                ctx=ctx,
+                                now_utc=now_utc,
+                                skip_charge=skip_charge,
+                                skip_gemini=eff_rec,
+                                timings=stage_timings,
+                            ),
+                            timeout=ADVISOR_PROCESS_BUDGET_SECONDS,
+                        )
+                    except (asyncio.TimeoutError, TimeoutError):
+                        logger.warning(
+                            "Advisor process_message hit %.1fs budget (surface=%s uid=%s) — falling back deterministically",
+                            ADVISOR_PROCESS_BUDGET_SECONDS,
+                            surface,
+                            _uid_hash(user_id),
+                        )
+                        if charge_rec.get("charged") and hasattr(self.db, "rollback_advisor_daily_usage"):
+                            try:
+                                await self.db.rollback_advisor_daily_usage(int(user_id), charge_rec["usage_date"])
+                                charge_rec["charged"] = False
+                            except Exception:  # noqa: BLE001
+                                pass
+                        resp = await asyncio.wait_for(
+                            self._route_and_execute(
+                                user_id=int(user_id),
+                                raw_text=clean_prompt or raw_txt,
+                                norm_text=norm_text,
+                                lang=lang,
+                                role=role,
+                                surface=surface,
+                                session_id=session_id,
+                                quota=quota,
+                                ctx=ctx,
+                                now_utc=now_utc,
+                                skip_charge=True,
+                                skip_gemini=True,
+                                timings=stage_timings,
+                                db_only_ground=True,
+                            ),
+                            timeout=2.5,
+                        )
+                        resp.consumed_quota = False
+                        resp.remaining = int(quota.get("remaining", 0))
+                        if resp.kind == "answer" and resp.body_text:
+                            t_note = (
+                                "\n(ℹ️ বিস্তারিত AI ব্যাখ্যা এই মুহূর্তে তৈরি করা যায়নি — সরাসরি যাচাইকৃত তথ্য দেওয়া হলো।)"
+                                if lang == "bn"
+                                else "\n(ℹ️ Detailed explanation could not be prepared right now — showing verified data directly.)"
+                            )
+                            if "তৈরি করা যায়নি" not in resp.body_text and "could not be prepared" not in resp.body_text:
+                                resp.body_text = resp.body_text + t_note
+                                resp.html_text = escape(resp.body_text)
+                finally:
+                    _ACTIVE_CHARGE_CTX.reset(c_tok)
                 ground_ms = float(stage_timings.get("ground_ms", 0.0))
                 gemini_ms = float(stage_timings.get("gemini_ms", 0.0))
                 # Ensure ASCII digits 0-9 across Advisor event/reward/countdown/chart responses (preserve personal-plan 30-day phrasing)
@@ -973,6 +1068,11 @@ class AdvisorEngine:
                 return resp
         except Exception as exc:  # noqa: BLE001
             outcome = f"err:{type(exc).__name__}"
+            if "charge_rec" in locals() and charge_rec.get("charged") and hasattr(self.db, "rollback_advisor_daily_usage"):
+                try:
+                    await self.db.rollback_advisor_daily_usage(int(user_id), charge_rec["usage_date"])
+                except Exception:  # noqa: BLE001
+                    pass
             logger.warning(
                 "Advisor process_message recovered from error (surface=%s uid=%s rec=%s): %s: %s",
                 surface,
@@ -1056,7 +1156,11 @@ class AdvisorEngine:
             rem = int(quota["remaining"])
         else:
             ok, _, rem = await self._charge_one_question(user_id, quota, now_utc=now_utc)
-            if not ok:
+            if ok:
+                c_ctx = _ACTIVE_CHARGE_CTX.get()
+                if c_ctx is not None:
+                    c_ctx["charged"] = True
+            else:
                 rem = 0
         if q_type and q_type in _RECOMMENDED_CATALOG:
             try:
@@ -1089,16 +1193,22 @@ class AdvisorEngine:
         for idx, opt in enumerate(full_opts):
             opt["token"] = token
             opt["choice_index"] = idx
-        await self.db.create_advisor_pending_action(
-            token=token,
-            user_id=user_id,
-            surface=surface,
-            pending_kind="clarify",
-            intent=intent,
-            parameters={"prompt": prompt_text},
-            options_json=full_opts,
-            expires_at=exp,
-        )
+        try:
+            await self.db.create_advisor_pending_action(
+                token=token,
+                user_id=user_id,
+                surface=surface,
+                pending_kind="clarify",
+                intent=intent,
+                parameters={"prompt": prompt_text},
+                options_json=full_opts,
+                expires_at=exp,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return await self._record_action_persistence_failure(
+                user_id=user_id, surface=surface, stage="build_clarification",
+                exc=exc, lang=lang, quota=quota,
+            )
         return AdvisorResponse(
             ok=True,
             kind="clarify",
@@ -1109,6 +1219,56 @@ class AdvisorEngine:
             options=full_opts,
             remaining=quota["remaining"],
             daily_limit=quota["daily_limit"],
+            consumed_quota=False,
+        )
+
+    async def _record_action_persistence_failure(
+        self,
+        *,
+        user_id: int,
+        surface: str,
+        stage: str,
+        exc: BaseException,
+        lang: str,
+        quota: dict[str, Any],
+    ) -> AdvisorResponse:
+        c_ctx = _ACTIVE_CHARGE_CTX.get()
+        if c_ctx and c_ctx.get("charged") and hasattr(self.db, "rollback_advisor_daily_usage"):
+            try:
+                await self.db.rollback_advisor_daily_usage(int(user_id), c_ctx["usage_date"])
+                c_ctx["charged"] = False
+            except Exception:  # noqa: BLE001
+                pass
+        log_id: str | None = None
+        if self.error_log is not None:
+            try:
+                entry = await self.error_log.log(
+                    severity="ERROR",
+                    component="advisor",
+                    error_type=type(exc).__name__,
+                    message=f"Advisor action persistence failed at {stage} (surface={surface}, uid={_uid_hash(user_id)}): {exc}",
+                    exc=exc,
+                    bot_action="aborted confirmation card so nothing half-persisted; zero quota consumed",
+                )
+                log_id = (entry or {}).get("log_id") if isinstance(entry, dict) else None
+            except Exception:  # noqa: BLE001
+                pass
+        msg = (
+            "দুঃখিত, এই অ্যাকশনটি সেভ করা যায়নি — কোনো পরিবর্তন হয়নি। অনুগ্রহ করে আবার চেষ্টা করুন।"
+            if lang == "bn"
+            else "Could not save that action — nothing was changed. Please try again."
+        )
+        if log_id:
+            msg = f"{msg}\nLog ID: {log_id}"
+        return AdvisorResponse(
+            ok=False,
+            kind="error",
+            language=lang,
+            title="Action Not Saved" if lang == "en" else "অ্যাকশন সেভ হয়নি",
+            body_text=msg,
+            html_text=escape(msg),
+            remaining=int(quota.get("remaining", 0)),
+            daily_limit=int(quota.get("daily_limit", 3)),
             consumed_quota=False,
         )
 
@@ -1126,16 +1286,22 @@ class AdvisorEngine:
     ) -> AdvisorResponse:
         token = uuid.uuid4().hex[:16]
         exp = (now_utc or datetime.now(timezone.utc)) + timedelta(minutes=15)
-        await self.db.create_advisor_pending_action(
-            token=token,
-            user_id=user_id,
-            surface=surface,
-            pending_kind="confirm",
-            intent=intent,
-            parameters=parameters,
-            options_json=[],
-            expires_at=exp,
-        )
+        try:
+            await self.db.create_advisor_pending_action(
+                token=token,
+                user_id=user_id,
+                surface=surface,
+                pending_kind="confirm",
+                intent=intent,
+                parameters=parameters,
+                options_json=[],
+                expires_at=exp,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return await self._record_action_persistence_failure(
+                user_id=user_id, surface=surface, stage="build_confirmation",
+                exc=exc, lang=lang, quota=quota,
+            )
         yes_lbl = "হ্যাঁ, করুন" if lang == "bn" else "Yes, do it"
         no_lbl = "বাদ দিন" if lang == "bn" else "Cancel"
         return AdvisorResponse(
@@ -1405,8 +1571,10 @@ class AdvisorEngine:
             return {"intent": "owner_manage_admin", "confidence": 0.95, "second_intent": "", "second_confidence": 0.0, "entities": entities}
         if re.search(r"(?i)(?:advisor\s+stats|gemini\s+slots?|key\s+health|key\s+status)", low):
             return {"intent": "admin_stats", "confidence": 0.95, "second_intent": "", "second_confidence": 0.0, "entities": entities}
-        if re.search(r"(?i)(?:set|change)\s+(free|premium)\s+(?:daily\s+)?limit\s+(?:to\s+)?(\d+)", low):
+        if re.search(r"(?i)(?:set|change)\s+(free|premium)\s+(?:(?:advisor|daily)\s+)?limit\s+(?:to\s+)?(\d+)", low):
             return {"intent": "admin_set_limit", "confidence": 0.95, "second_intent": "", "second_confidence": 0.0, "entities": entities}
+        if re.search(r"(?i)(?:pin|unpin|hide|unhide)\s+(?:trending|recommended)\s+", low):
+            return {"intent": "admin_pin_trending", "confidence": 0.95, "second_intent": "", "second_confidence": 0.0, "entities": entities}
         if re.search(r"(?i)(enable|disable|pause|resume)\s+(?:bme\s+)?advisor", low):
             return {"intent": "admin_toggle_advisor", "confidence": 0.95, "second_intent": "", "second_confidence": 0.0, "entities": entities}
 
@@ -1497,7 +1665,7 @@ class AdvisorEngine:
 
         # Profit / reward simulation (including typos: volum/valume/riward/reword & "koto pabo")
         if re.search(r"(?i)(?:volume|volum|valume|\bvol\b|ভলিউম|reward|riward|reword|earn|profit|কত\s*পাবো|কত\s*পাব|লাভ\s*কত|কত\s*রিওয়ার্ড|simulate|koto\s*pabo|pabo)", low):
-            if vol is None and entities.get("season_number") is None and not re.search(r"\b(?:spot|alpha|defi|nfxcf)\b|স্পট", low) and not any((e.prize_token or "").lower() in low for e in snap.events if e.prize_token and e.prize_token.lower() not in ("usdt", "usdc", "busd", "usd")):
+            if vol is None and entities.get("season_number") is None and not re.search(r"\b(?:spot|alpha|defi|nfxcf)\b|স্পট", low) and not any((e.prize_token or "").lower() in low for e in (snap.events if snap is not None else []) if e.prize_token and e.prize_token.lower() not in ("usdt", "usdc", "busd", "usd")):
                 entities["uses_session_context"] = True
             return {"intent": "reward_simulation", "confidence": 0.88, "second_intent": "", "second_confidence": 0.0, "entities": entities}
 
@@ -1767,6 +1935,7 @@ class AdvisorEngine:
         skip_charge: bool,
         skip_gemini: bool = False,
         timings: dict[str, float] | None = None,
+        db_only_ground: bool = False,
     ) -> AdvisorResponse:
         norm_q = norm_text or _expand_human_multipliers(raw_text)
         low = norm_q.lower()
@@ -1779,30 +1948,59 @@ class AdvisorEngine:
                 skip_charge=skip_charge, now_utc=now_utc,
             )
 
-        # 2. Ground active DB/snapshot BEFORE Stage B so Gemini NLU sees live active events
-        tg0 = time.monotonic()
-        snap = await build_advisor_snapshot(
-            db=self.db,
-            market_data=self.market_data,
-            price_service=self.price_service,
-            now_utc=now_utc,
-        )
-        if timings is not None:
-            timings["ground_ms"] = max(0.0, (time.monotonic() - tg0) * 1000.0)
-        if snap.degraded:
-            raise RuntimeError(f"AdvisorSnapshot build failed: {snap.error_reason or 'db_error'}")
+        # 1b. Zero-Gemini Action Fast-Path (actions & own-task management NEVER wait on Gemini or price APIs)
+        det_pre = self._fallback_deterministic_understand(norm_text=norm_q, raw_text=raw_text, ctx=ctx, snap=None)
+        det_intent = str(det_pre.get("intent") or "")
+        det_conf = float(det_pre.get("confidence") or 0.0)
+        use_action_fastpath = det_intent in _ZERO_GEMINI_ACTION_INTENTS and det_conf >= 0.90
 
-        # 3. Stage B: Understand human phrasing (Gemini JSON for typed questions, fast deterministic for Recommended)
-        u_res, u_origin = await self._stage_b_understand(
-            norm_text=norm_q,
-            raw_text=raw_text,
-            lang=lang,
-            role=role,
-            ctx=ctx,
-            snap=snap,
-            skip_gemini=skip_gemini,
-            timings=timings,
+        # 2. Ground active DB/snapshot BEFORE Stage B (skipped for fast alert/setting actions)
+        snap = AdvisorSnapshot(
+            built_at=now_utc or datetime.now(timezone.utc),
+            snapshot_hash="skipped",
+            events=[],
+            by_id={},
+            hidden_category_keys=set(),
         )
+        if not use_action_fastpath or det_intent in _EVENT_GROUNDING_INTENTS:
+            tg0 = time.monotonic()
+            eff_md = None if db_only_ground else self.market_data
+            eff_ps = None if db_only_ground else self.price_service
+            try:
+                snap = await asyncio.wait_for(
+                    build_advisor_snapshot(
+                        db=self.db,
+                        market_data=eff_md,
+                        price_service=eff_ps,
+                        now_utc=now_utc,
+                    ),
+                    timeout=GROUND_TIMEOUT_SECONDS,
+                )
+            except (asyncio.TimeoutError, TimeoutError):
+                logger.warning("Advisor grounding hit %.1fs budget — retrying DB-only snapshot", GROUND_TIMEOUT_SECONDS)
+                snap = await asyncio.wait_for(
+                    build_advisor_snapshot(db=self.db, market_data=None, price_service=None, now_utc=now_utc),
+                    timeout=1.5,
+                )
+            if timings is not None:
+                timings["ground_ms"] = max(0.0, (time.monotonic() - tg0) * 1000.0)
+            if snap.degraded:
+                raise RuntimeError(f"AdvisorSnapshot build failed: {snap.error_reason or 'db_error'}")
+
+        # 3. Stage B: Understand human phrasing (skipped when clear deterministic action matched)
+        if use_action_fastpath:
+            u_res, u_origin = det_pre, "deterministic_action"
+        else:
+            u_res, u_origin = await self._stage_b_understand(
+                norm_text=norm_q,
+                raw_text=raw_text,
+                lang=lang,
+                role=role,
+                ctx=ctx,
+                snap=snap,
+                skip_gemini=skip_gemini,
+                timings=timings,
+            )
         intent = str(u_res["intent"])
         conf = float(u_res.get("confidence", 0.0))
         sec_intent = str(u_res.get("second_intent") or "")
@@ -1839,7 +2037,7 @@ class AdvisorEngine:
             )
 
         # Admin / Owner routes (code ALWAYS verifies role from DB, never text claims!)
-        if intent in ("owner_manage_admin", "admin_stats", "admin_set_limit", "admin_toggle_advisor"):
+        if intent in ("owner_manage_admin", "admin_stats", "admin_set_limit", "admin_toggle_advisor", "admin_pin_trending"):
             admin_resp = await self._maybe_handle_admin_or_owner(
                 user_id=user_id, raw_text=norm_q, low=low, lang=lang, role=role,
                 surface=surface, quota=quota, now_utc=now_utc, skip_charge=skip_charge,
@@ -2291,12 +2489,13 @@ class AdvisorEngine:
         last_fail = "unknown"
         for attempt in range(2):
             t_d0 = time.monotonic()
+            stage_t = EXPLAIN_TIMEOUT_SECONDS if attempt == 0 else VALIDATE_RETRY_TIMEOUT_SECONDS
             res, g_err = await self._call_gemini_json(
                 feature="advisor_answer",
                 system_instruction=sys_inst,
                 user_prompt=user_prompt,
                 max_output_tokens=450,
-                timeout_s=EXPLAIN_TIMEOUT_SECONDS,
+                timeout_s=stage_t,
             )
             if timings is not None:
                 timings["gemini_ms"] = float(timings.get("gemini_ms", 0.0)) + max(0.0, (time.monotonic() - t_d0) * 1000.0)
@@ -2324,6 +2523,14 @@ class AdvisorEngine:
             )
 
         logger.info("advisor_explain_fallback intent=%s reason=%s", intent, last_fail)
+        if last_fail == "timeout":
+            t_note = (
+                "\n(ℹ️ বিস্তারিত AI ব্যাখ্যা এই মুহূর্তে তৈরি করা যায়নি — সরাসরি যাচাইকৃত তথ্য দেওয়া হলো।)"
+                if lang == "bn"
+                else "\n(ℹ️ Detailed explanation could not be prepared right now — showing verified data directly.)"
+            )
+            if "তৈরি করা যায়নি" not in fallback_text and "could not be prepared" not in fallback_text:
+                fallback_text = fallback_text + t_note
         return fallback_text, f"fallback:{last_fail}"
 
     async def _answer_chart_query(
@@ -3970,7 +4177,7 @@ class AdvisorEngine:
             )
 
         # Admin limits change
-        lim_m = re.search(r"(?i)(?:set|change)\s+(free|premium)\s+(?:daily\s+)?limit\s+(?:to\s+)?(\d+)", low)
+        lim_m = re.search(r"(?i)(?:set|change)\s+(free|premium)\s+(?:(?:advisor|daily)\s+)?limit\s+(?:to\s+)?(\d+)", low)
         if lim_m:
             if role not in ("admin", "owner"):
                 txt = "শুধু Admin বা Owner এটি করতে পারবেন।" if lang == "bn" else "Only admins can do that."
@@ -3995,6 +4202,20 @@ class AdvisorEngine:
             return await self._build_confirmation(
                 user_id=user_id, surface=surface, intent="admin_toggle_advisor", summary_text=summary,
                 parameters={"enabled": new_flag}, lang=lang, quota=quota, now_utc=now_utc,
+            )
+
+        # Admin pin / hide trending question
+        pin_m = re.search(r"(?i)\b(pin|unpin|hide|unhide)\s+(?:trending|recommended)\s+([a-z0-9_]+)", low)
+        if pin_m:
+            if role not in ("admin", "owner"):
+                txt = "শুধু Admin বা Owner এটি করতে পারবেন।" if lang == "bn" else "Only admins can do that."
+                return AdvisorResponse(ok=False, kind="refusal", language=lang, body_text=txt, html_text=escape(txt), remaining=quota["remaining"], daily_limit=quota["daily_limit"])
+            act_k = pin_m.group(1).lower()
+            qt = pin_m.group(2).strip()
+            summary = f"Set trending '{qt}' {act_k}?"
+            return await self._build_confirmation(
+                user_id=user_id, surface=surface, intent="admin_pin_trending", summary_text=summary,
+                parameters={"question_type": qt, "mode": act_k}, lang=lang, quota=quota, now_utc=now_utc,
             )
 
         return None
@@ -4177,6 +4398,16 @@ class AdvisorEngine:
             en_v = bool(params["enabled"])
             await self.db.update_advisor_settings(advisor_enabled=en_v, updated_by=user_id)
             msg = f"✅ Advisor enabled = {en_v}."
+        elif intent == "admin_pin_trending":
+            if role not in ("admin", "owner"):
+                return self._refusal_response("security", lang, quota)
+            qt = str(params["question_type"])
+            mode = str(params["mode"])
+            if mode in ("pin", "unpin"):
+                await self.db.set_advisor_recommended_pin(qt, pinned=(mode == "pin"), updated_by=user_id)
+            else:
+                await self.db.set_advisor_recommended_pin(qt, hidden=(mode == "hide"), updated_by=user_id)
+            msg = f"✅ Trending '{qt}' updated ({mode})."
         elif intent == "owner_add_admin":
             if role != "owner":
                 return self._refusal_response("security", lang, quota)

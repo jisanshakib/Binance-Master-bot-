@@ -11,6 +11,7 @@ from urllib.parse import urljoin
 
 _EVM_ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 
+from bot.checkers.alpha import RetiredEndpointError
 from bot.checkers.announcements import detect_defi_reward_mechanic
 from bot.checkers.http_client import OfficialBinanceClient
 from bot.services.events import (
@@ -24,11 +25,20 @@ from bot.services.events import (
 logger = logging.getLogger(__name__)
 
 # Official Binance Wallet Discover endpoints (web3.binance.com / www.binance.com)
+# NOTE: WEB3_BOOSTER_API is polled via BoosterChecker; WEB3_DEFI_API is live-verified HTTP 404 (2026-12-18).
+# DeFi / RWA Earn events are covered by Binance CMS Announcements + curated fallback + On-Chain RPC.
 WEB3_BOOSTER_API = (
     "https://web3.binance.com/bapi/defi/v1/public/wallet-direct/booster/campaign/list"
 )
 WEB3_DEFI_API = (
     "https://web3.binance.com/bapi/defi/v1/public/wallet-direct/earn/campaign/list"
+)
+WEB3_DEFI_ENDPOINT_RETIRED = True
+WEB3_DEFI_SOURCE_COVERED_BY = "announcements+onchain"
+WEB3_DEFI_RETIRED_REASON = (
+    "retired_http_404_verified_2026_12_18 "
+    "(wallet-direct/earn/campaign/list returns 404; web3.binance.com/en/defi is app/WAF 202; "
+    "DeFi covered by Binance CMS Announcements + curated fallback + On-Chain RPC)"
 )
 
 
@@ -55,16 +65,28 @@ class Web3Checker:
         event_service: EventService,
         db: Any,
         error_log: Any | None = None,
+        *,
+        allow_retired_defi_endpoint: bool = False,
     ) -> None:
         self.http = http_client
         self.events = event_service
         self.db = db
         self.error_log = error_log
+        self.allow_retired_defi_endpoint = bool(allow_retired_defi_endpoint)
         self.last_source_status: dict[str, dict[str, Any]] = {}
 
     async def discover_defi_candidates(
         self, *, bypass_cache: bool = False, now_utc: datetime | None = None
     ) -> list[EventCandidate]:
+        if not self.allow_retired_defi_endpoint:
+            self.last_source_status["web3_defi"] = {
+                "ok": False,
+                "status": "unavailable",
+                "count": 0,
+                "error": WEB3_DEFI_RETIRED_REASON,
+                "covered_by": WEB3_DEFI_SOURCE_COVERED_BY,
+            }
+            raise RetiredEndpointError(WEB3_DEFI_RETIRED_REASON)
         try:
             payload = await self.http.get_json(
                 WEB3_DEFI_API, bypass_cache=bypass_cache, raise_on_error=True
@@ -432,10 +454,19 @@ class Web3Checker:
     async def run_once(self) -> int:
         processed = 0
         errors: list[tuple[str, Exception]] = []
-        for label, fn in (
-            ("defi", self._poll_defi_campaigns),
-            ("booster", self._poll_booster_campaigns),
-        ):
+        poll_plan: list[tuple[str, Any]] = []
+        if self.allow_retired_defi_endpoint:
+            poll_plan.append(("defi", self._poll_defi_campaigns))
+        else:
+            self.last_source_status["web3_defi"] = {
+                "ok": False,
+                "status": "unavailable",
+                "count": 0,
+                "error": WEB3_DEFI_RETIRED_REASON,
+                "covered_by": WEB3_DEFI_SOURCE_COVERED_BY,
+            }
+        poll_plan.append(("booster", self._poll_booster_campaigns))
+        for label, fn in poll_plan:
             try:
                 processed += await fn()
                 self.last_source_status[f"web3_{label}"] = {
@@ -460,6 +491,9 @@ class Web3Checker:
                         exc=exc,
                         bot_action="kept last good data, continued cycle",
                     )
+        if not self.allow_retired_defi_endpoint and not errors:
+            # Do not re-create a dead "web3" checker_state row in DB; BoosterChecker owns "booster".
+            return processed
         if errors:
             summary = "; ".join(f"{lbl}: {e}" for lbl, e in errors)
             await self.db.record_checker_run("web3", False, summary)

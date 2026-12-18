@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import json
 import logging
 import re
 import time
@@ -2443,6 +2444,19 @@ class Database:
                 "SELECT * FROM checker_state ORDER BY checker_name"
             )
             return [dict(r) for r in await cur.fetchall()]
+
+    async def delete_retired_checker_states(
+        self, names: tuple[str, ...] | list[str] = ("alpha", "web3")
+    ) -> int:
+        clean = [str(n).strip() for n in (names or ()) if str(n).strip()]
+        if not clean:
+            return 0
+        async with self._tx() as conn:
+            cur = await conn.execute(
+                "DELETE FROM checker_state WHERE checker_name = ANY(%s)",
+                (clean,),
+            )
+            return int(getattr(cur, "rowcount", 0) or 0)
 
     # ------------------------------------------------------------------
     # Admin-Only Error Logs (deduped, paginated, retention-pruned)
@@ -6061,6 +6075,30 @@ class Database:
                 return True, 0
             raise
 
+    async def rollback_advisor_daily_usage(self, user_id: int, usage_date_dhaka: Any) -> int:
+        """Refund one daily question charge (e.g. after timeout or error); never drops below 0."""
+        if "advisor_daily_usage" in self.missing_tables:
+            return 0
+        try:
+            async with self._tx(owner="advisor_usage_refund") as conn:
+                cur = await conn.execute(
+                    """
+                    UPDATE advisor_daily_usage
+                    SET question_count = GREATEST(0, question_count - 1),
+                        updated_at = now()
+                    WHERE user_id = %s AND usage_date_dhaka = %s
+                    RETURNING question_count
+                    """,
+                    (int(user_id), usage_date_dhaka),
+                )
+                row = await cur.fetchone()
+                return int(row["question_count"]) if row else 0
+        except Exception as exc:  # noqa: BLE001
+            if self._is_undefined_table_error(exc):
+                self._record_missing_table("advisor_daily_usage")
+                return 0
+            raise
+
     async def get_advisor_stats_for_date(self, usage_date_dhaka: Any) -> dict[str, Any]:
         out: dict[str, Any] = {
             "total_questions": 0,
@@ -6286,7 +6324,7 @@ class Database:
         expires_at: datetime,
     ) -> None:
         if "advisor_pending_actions" in self.missing_tables:
-            return
+            raise RuntimeError("advisor_pending_actions table is unavailable")
         norm_surf = "web" if str(surface).lower() == "webapp" else str(surface)
         norm_kind = (
             "clarification"
@@ -6317,7 +6355,6 @@ class Database:
         except Exception as exc:  # noqa: BLE001
             if self._is_undefined_table_error(exc):
                 self._record_missing_table("advisor_pending_actions")
-                return
             raise
 
     async def consume_advisor_pending_action(

@@ -25,6 +25,8 @@ logger = logging.getLogger(__name__)
 
 ERROR_LOGS_TXT_MAX_ENTRIES = 200
 ERROR_LOGS_TXT_MAX_BYTES = 512 * 1024
+RETIRED_CHECKER_NAMES = frozenset({"alpha", "web3"})
+ACTIVE_CHECKER_NAMES = frozenset({"announcements", "booster", "leaderboard", "onchain"})
 
 VALID_SEVERITIES = ("INFO", "WARNING", "ERROR", "CRITICAL")
 VALID_COMPONENTS = (
@@ -129,6 +131,9 @@ def compute_error_dedupe_hash(
     """Dedupe key for identical repeating errors: component + error_type + normalized message."""
     norm_msg = re.sub(r"\bduration=\d+ms\b", "duration=<ms>", redacted_message.strip())
     norm_msg = re.sub(r"\bafter \d+ms\b", "after <ms>", norm_msg)
+    norm_msg = re.sub(r"\btimed out after \d+(?:\.\d+)?s\b", "timed out after <s>", norm_msg)
+    norm_msg = re.sub(r"\battempt[s]?=\d+\b", "attempts=<n>", norm_msg)
+    norm_msg = re.sub(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?", "<ts>", norm_msg)
     norm_msg = re.sub(r"\s+", " ", norm_msg)[:300]
     raw = f"{component}|{error_type.strip()}|{norm_msg}".encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
@@ -312,10 +317,12 @@ def format_error_logs_txt_report(
     truncated = len(ordered) > effective_cap or db_total > effective_cap
     capped_entries = ordered[:effective_cap]
 
-    # Build checker status summary lines
+    # Build checker status summary lines (exclude retired/dead legacy checkers alpha & web3)
     checker_lines: list[str] = []
     for st in (summary or {}).get("checkers") or []:
-        cname = str(st.get("checker_name") or "unknown")
+        cname = str(st.get("checker_name") or "unknown").strip()
+        if cname in RETIRED_CHECKER_NAMES:
+            continue
         ok_dt = st.get("last_success_at")
         ok_str = (
             f"{ensure_utc(ok_dt).astimezone(DHAKA_TZ).strftime('%Y-%m-%d %H:%M')} Dhaka"

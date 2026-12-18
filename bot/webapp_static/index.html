@@ -1973,7 +1973,7 @@
       </span>
     </button>
 
-    <div class="build-marker" id="admin-build-marker">BME WebApp v2.2.3 · Build 2026-12-18</div>
+    <div class="build-marker" id="admin-build-marker">BME WebApp v2.2.4 · Build 2026-12-18</div>
   </section>
 
   <!-- =================================================================== -->
@@ -2699,7 +2699,7 @@ const STATE = {
   pendingFeatureToggle: null,
   pvState: "",
   pvDetailText: "",
-  version: "2.2.3",
+  version: "2.2.4",
   buildDate: "2026-12-18",
   advisorSessionId: (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : ("adv_" + Math.random().toString(36).slice(2, 14)),
   advisorMessages: [],
@@ -4867,7 +4867,7 @@ async function sendAdvisorMessage(overrideText, optsExtra = {}) {
       text: txt,
       session_id: STATE.advisorSessionId,
       is_recommended: Boolean(optsExtra && optsExtra.isRecommended),
-    }, { timeoutMs: 16000 });
+    }, { timeoutMs: 18000 });
     const data = res && res.data ? res.data : null;
     const pIdx = STATE.advisorMessages.findIndex(m => m.pendingId === pendingId);
     const hasContent = Boolean(data && (data.title || data.body_text || (Array.isArray(data.rows) && data.rows.length) || data.chart || (Array.isArray(data.options) && data.options.length) || data.confirm_action));
@@ -4887,7 +4887,7 @@ async function resolveAdvisorClarify(token, choiceIdx) {
   if (STATE.advisorBusy) return;
   STATE.advisorBusy = true;
   try {
-    const res = await api("/api/webapp/advisor/clarify", "POST", { token, choice_index: choiceIdx }, { timeoutMs: 16000 });
+    const res = await api("/api/webapp/advisor/clarify", "POST", { token, choice_index: choiceIdx }, { timeoutMs: 18000 });
     const data = res && res.data ? res.data : null;
     const hasContent = Boolean(data && (data.title || data.body_text || (Array.isArray(data.rows) && data.rows.length) || data.chart));
     handleAdvisorTurnPayload(hasContent ? data : _buildAdvisorErrorPayload(data, ""));
@@ -4902,7 +4902,7 @@ async function resolveAdvisorConfirm(token, confirmed) {
   if (STATE.advisorBusy) return;
   STATE.advisorBusy = true;
   try {
-    const res = await api("/api/webapp/advisor/confirm", "POST", { token, confirmed: Boolean(confirmed) }, { timeoutMs: 16000 });
+    const res = await api("/api/webapp/advisor/confirm", "POST", { token, confirmed: Boolean(confirmed) }, { timeoutMs: 18000 });
     const data = res && res.data ? res.data : null;
     const hasContent = Boolean(data && (data.title || data.body_text || (Array.isArray(data.rows) && data.rows.length)));
     handleAdvisorTurnPayload(hasContent ? data : _buildAdvisorErrorPayload(data, ""));

@@ -2718,6 +2718,9 @@ class AnnouncementChecker:
         self._seen_non_event_codes: OrderedDict[str, None] = OrderedDict()
         self._gemini_seen_codes: OrderedDict[str, None] = OrderedDict()
         self._max_seen_codes = 2000
+        # Bounded in-memory tombstone cache for ended candidates (keyed by (source, source_event_id), capped 512)
+        self._ended_candidate_tombstones: OrderedDict[tuple[str, str], datetime] = OrderedDict()
+        self._max_ended_tombstones = 512
         # Honest per-source status map (reported in FullScanService; failed != 0)
         self.last_source_status: dict[str, dict[str, Any]] = {}
         # Persisted resume cursor across budget yields and restarts (v2.2.1 Item C)
@@ -2811,8 +2814,23 @@ class AnnouncementChecker:
         except Exception:  # noqa: BLE001
             return False
 
+    def _prune_ended_tombstones_mem(self, *, now_utc: datetime | None = None) -> None:
+        cutoff = (now_utc or datetime.now(timezone.utc)) - timedelta(days=30)
+        stale_keys = [
+            k for k, v in self._ended_candidate_tombstones.items()
+            if isinstance(v, datetime) and (v.astimezone(timezone.utc) if v.tzinfo else v.replace(tzinfo=timezone.utc)) < cutoff
+        ]
+        for k in stale_keys:
+            self._ended_candidate_tombstones.pop(k, None)
+        while len(self._ended_candidate_tombstones) > self._max_ended_tombstones:
+            self._ended_candidate_tombstones.popitem(last=False)
+
     async def _has_ended_seen_marker(self, code: str) -> bool:
-        """Return True if this announcement code has a lightweight ended-first-seen marker (Rule 6)."""
+        """Return True if this announcement code has a bounded ended-candidate tombstone / seen marker."""
+        key = ("binance_announcement", str(code))
+        if key in self._ended_candidate_tombstones:
+            self._ended_candidate_tombstones.move_to_end(key)
+            return True
         if self.db is None or not hasattr(self.db, "get_ended_first_seen"):
             return False
         try:
@@ -2820,13 +2838,22 @@ class AnnouncementChecker:
             row = await self.db.get_ended_first_seen(
                 "binance_announcement", str(code), official_url=url
             )
-            return row is not None
+            if row is not None:
+                seen_end = row.get("seen_end_at") or datetime.now(timezone.utc)
+                self._ended_candidate_tombstones[key] = seen_end
+                self._prune_ended_tombstones_mem()
+                return True
+            return False
         except Exception:  # noqa: BLE001
             return False
 
     async def _record_ended_seen_marker(
         self, code: str, end_at: datetime, *, official_url: str | None = None, now_utc: datetime | None = None
     ) -> None:
+        key = ("binance_announcement", str(code))
+        self._ended_candidate_tombstones[key] = end_at
+        self._ended_candidate_tombstones.move_to_end(key)
+        self._prune_ended_tombstones_mem(now_utc=now_utc)
         if self.db is None or not hasattr(self.db, "record_ended_first_seen"):
             return
         try:
@@ -2841,6 +2868,7 @@ class AnnouncementChecker:
             pass
 
     async def _clear_ended_seen_marker(self, code: str) -> None:
+        self._ended_candidate_tombstones.pop(("binance_announcement", str(code)), None)
         if self.db is None or not hasattr(self.db, "clear_ended_first_seen"):
             return
         try:
@@ -3312,6 +3340,7 @@ class AnnouncementChecker:
         processed = 0
         scanned = 0
         skipped_known = 0
+        skipped_ended = 0
         detail_fetched = 0
         failed_articles = 0
         outcome = "ok"
@@ -3457,6 +3486,9 @@ class AnnouncementChecker:
                         continue
                     if code in batch_ended_codes:
                         skipped_known += 1
+                        skipped_ended += 1
+                        self._ended_candidate_tombstones[("binance_announcement", code)] = now_utc or datetime.now(timezone.utc)
+                        self._prune_ended_tombstones_mem(now_utc=now_utc)
                         continue
                 else:
                     if await self._is_tombstoned(code):
@@ -3466,6 +3498,7 @@ class AnnouncementChecker:
                         continue
                     if await self._has_ended_seen_marker(code):
                         skipped_known += 1
+                        skipped_ended += 1
                         continue
                 # Quick pre-filter on title (also inspect body for body-disambiguated campaign titles)
                 pre_cls = classify_announcement(title, "")
@@ -3578,8 +3611,10 @@ class AnnouncementChecker:
                         if cand_src_id != code and await self._is_tombstoned(cand_src_id):
                             continue
                         if cand_src_id != code and await self._has_ended_seen_marker(cand_src_id):
+                            skipped_ended += 1
                             continue
                         if is_past_retention_window(candidate.end_at, now_utc=now_utc):
+                            skipped_ended += 1
                             if len(parsed_cands) == 1:
                                 self._mark_seen(self._seen_non_event_codes, code)
                             continue
@@ -3596,8 +3631,15 @@ class AnnouncementChecker:
                                     await self._record_ended_seen_marker(
                                         cand_src_id, candidate.end_at, official_url=candidate.official_url, now_utc=now_utc
                                     )
+                                skipped_ended += 1
                                 if len(parsed_cands) == 1:
                                     self._mark_seen(self._seen_non_event_codes, code)
+                                continue
+                            if (
+                                not existing_ev.get("needs_review")
+                                and existing_ev.get("status") == "ended"
+                            ):
+                                skipped_ended += 1
                                 continue
                         elif candidate.end_at is not None:
                             await self._clear_ended_seen_marker(cand_src_id)
@@ -3678,6 +3720,7 @@ class AnnouncementChecker:
                 "resumed_from_index": resume_idx,
                 "scanned": scanned,
                 "skipped_known": skipped_known,
+                "skipped_ended": skipped_ended,
                 "detail_fetched": detail_fetched,
                 "ingested": processed,
                 "failed": failed_articles,
@@ -3686,12 +3729,13 @@ class AnnouncementChecker:
                 "work_ms": round(work_ms, 1),
             }
             logger.info(
-                "announcements_cycle cycle=%d total=%d resumed_idx=%d scanned=%d skipped_known=%d fetched=%d ingested=%d failed=%d next_idx=%s next_code=%s work_ms=%.1f outcome=%s",
+                "announcements_cycle cycle=%d total=%d resumed_idx=%d scanned=%d skipped_known=%d skipped_ended=%d fetched=%d ingested=%d failed=%d next_idx=%s next_code=%s work_ms=%.1f outcome=%s",
                 cycle_id,
                 total_articles,
                 resume_idx,
                 scanned,
                 skipped_known,
+                skipped_ended,
                 detail_fetched,
                 processed,
                 failed_articles,

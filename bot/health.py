@@ -173,6 +173,8 @@ class HealthState:
             name = str(row.get("checker_name") or "").strip()
             if not name:
                 continue
+            if self._active_checkers is not None and name not in self._active_checkers:
+                continue
             has_err = bool(row.get("last_error"))
             last_run = row.get("last_run_at")
             last_ok = row.get("last_success_at")
@@ -295,6 +297,12 @@ class HealthState:
                 **pool_info,
             },
             "checkers": dict(self._checkers),
+            "source_coverage": {
+                "spot_tournament": "announcements (CMS) + leaderboard (growth-paas)",
+                "alpha_events": "announcements (CMS) — legacy alpha-trade/airdrop/list retired (HTTP 404)",
+                "defi_events": "announcements (CMS) + curated fallback + onchain RPC — legacy wallet-direct/earn retired (HTTP 404)",
+                "booster_and_pretge": "booster (Web3 Booster API) + announcements (CMS)",
+            },
             "gemini": gemini_payload,
             **adv_payload,
             "loop_lag_p95_ms": lag_snap.get("p95_lag_ms", 0.0),

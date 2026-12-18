@@ -908,6 +908,24 @@ class EventService:
             )
             return existing, "skipped_hidden_or_deleted"
 
+        # If an existing valid event already ended (retention / final-update window), do NOT trigger
+        # "Event end date/time is already in the past" ValidationError spam every cycle!
+        if (
+            not validation.ok
+            and existing is not None
+            and not allow_ended
+            and not existing.get("needs_review")
+            and _dates_order_valid
+            and is_event_already_ended(candidate_with_bn.end_at, now_utc=now_utc)
+        ):
+            validation_ended = validate_event_candidate(
+                candidate_with_bn, now_utc=now_utc, allow_ended=True
+            )
+            if validation_ended.ok:
+                if existing.get("status") == "ended":
+                    return existing, "skipped_already_ended"
+                validation = validation_ended
+
         # Validation failure handling (§0.4, §0.6, §5.3, §12)
         if not validation.ok:
             reason = "; ".join(validation.errors)

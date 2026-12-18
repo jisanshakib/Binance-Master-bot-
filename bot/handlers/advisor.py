@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from html import escape
 import logging
 import time
@@ -397,17 +398,44 @@ async def handle_advisor_text_input(
     lang = normalize_lang(user.get("language") or "en")
     eng = get_or_build_advisor_engine(context)
     sess_id = ((session or {}).get("state_json") or {}).get("advisor_session_id") or uuid.uuid4().hex[:16]
-    if update.effective_chat is not None and hasattr(update.effective_chat, "send_action"):
+    typing_stop = asyncio.Event()
+    typing_task: asyncio.Task[Any] | None = None
+    async def _send_typing_once() -> None:
+        chat_obj = getattr(update, "effective_chat", None)
+        chat_id = getattr(chat_obj, "id", None)
+        bot_obj = getattr(context, "bot", None)
+        if bot_obj is not None and chat_id is not None and hasattr(bot_obj, "send_chat_action"):
+            await bot_obj.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+        elif chat_obj is not None and hasattr(chat_obj, "send_action"):
+            await chat_obj.send_action(ChatAction.TYPING)
+
+    if update.effective_chat is not None or getattr(context, "bot", None) is not None:
         try:
-            await update.effective_chat.send_action(ChatAction.TYPING)
+            await _send_typing_once()
         except Exception:  # noqa: BLE001
             pass
+
+        async def _typing_keepalive() -> None:
+            try:
+                while not typing_stop.is_set():
+                    await asyncio.sleep(4.0)
+                    if typing_stop.is_set():
+                        break
+                    await _send_typing_once()
+            except Exception:  # noqa: BLE001
+                pass
+
+        typing_task = asyncio.create_task(_typing_keepalive())
     try:
         resp = await eng.process_message(user_id=user_id, text=text, surface="bot", session_id=sess_id)
         await _render_advisor_response(update, context, resp=resp, lang=lang, sess_id=sess_id)
     except Exception as exc:  # noqa: BLE001
         logger.warning("Advisor text input failed cleanly: %s: %s", type(exc).__name__, exc)
         await _send_advisor_error_recovery(update, context, lang=lang, sess_id=sess_id, exc=exc, action_label="text")
+    finally:
+        typing_stop.set()
+        if typing_task is not None and not typing_task.done():
+            typing_task.cancel()
 
 
 async def handle_advisor_non_text(

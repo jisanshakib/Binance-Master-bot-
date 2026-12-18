@@ -12,7 +12,12 @@ from typing import Any, Awaitable, Callable
 
 import httpx
 
+from bot.checkers.alpha import (
+    ALPHA_SOURCE_RETIRED_REASON,
+    RetiredEndpointError,
+)
 from bot.checkers.http_client import FetchError
+from bot.checkers.web3 import WEB3_DEFI_RETIRED_REASON
 from bot.formatting import escape
 from bot.i18n import normalize_lang, t
 from bot.services.events import (
@@ -148,6 +153,8 @@ class ScanReport:
 
 def _is_retryable_scan_error(exc: BaseException) -> bool:
     """Return True if an exception is transient and eligible for bounded retry."""
+    if isinstance(exc, RetiredEndpointError):
+        return False
     if isinstance(exc, (asyncio.TimeoutError, TimeoutError, httpx.TimeoutException, httpx.TransportError, OSError)):
         return True
     if isinstance(exc, FetchError):
@@ -318,6 +325,17 @@ def format_scan_summary(report: ScanReport, lang: str) -> str:
         lines.append(f"\n<b>{t(norm, 'scan_section_per_source')}:</b>")
         for sr in report.source_results:
             src_esc = escape(sr.source)
+            if sr.status == "unavailable":
+                err_esc = escape(sr.error or "unavailable")
+                if norm == "bn":
+                    lines.append(
+                        f"  ℹ️ <b>{src_esc}</b>: অনুপলব্ধ ({err_esc})"
+                    )
+                else:
+                    lines.append(
+                        f"  ℹ️ <b>{src_esc}</b>: unavailable ({err_esc})"
+                    )
+                continue
             if sr.status == "failed" or sr.status == "skipped_budget":
                 err_esc = escape(sr.error or "failed")
                 if norm == "bn":
@@ -1099,6 +1117,23 @@ class FullScanService:
                             )
                         await _emit_progress("spot_alpha_web3")
                         return source_name, cands, sr, p_errs
+                    except RetiredEndpointError as ret_exc:
+                        dur = time.monotonic() - s_start
+                        msg = str(ret_exc)[:180]
+                        sr = SourceScanResult(
+                            source=source_name,
+                            status="unavailable",
+                            failed_count=0,
+                            error=msg,
+                            attempts=1,
+                            duration_seconds=dur,
+                        )
+                        async with progress_lock:
+                            completed_progress.append(
+                                {"source": source_name, "status": "unavailable", "found": 0, "error": msg}
+                            )
+                        await _emit_progress("spot_alpha_web3")
+                        return source_name, [], sr, []
                     except Exception as exc:  # noqa: BLE001
                         dur = time.monotonic() - s_start
                         attempts = int(getattr(exc, "_scan_attempts", 1))
@@ -1153,6 +1188,9 @@ class FullScanService:
             for s_name, batch, sr, p_errs in results:
                 report.source_results.append(sr)
                 source_result_map[s_name] = sr
+                if sr.status == "unavailable":
+                    report.total_sources_checked = max(0, report.total_sources_checked - 1)
+                    continue
                 if sr.status in ("ok", "partial"):
                     discovery_succeeded_count += 1
                 else:
@@ -1177,6 +1215,28 @@ class FullScanService:
                     kept_for_source += 1
                 sr.found = kept_for_source
 
+            # Always record retired dead Binance endpoints honestly as unavailable (never "ok", never "Found 0")
+            if alpha is None:
+                report.source_results.append(
+                    SourceScanResult(
+                        source="Binance Alpha Points (legacy endpoint)",
+                        status="unavailable",
+                        error=ALPHA_SOURCE_RETIRED_REASON,
+                        attempts=0,
+                        duration_seconds=0.0,
+                    )
+                )
+            if web3 is None:
+                report.source_results.append(
+                    SourceScanResult(
+                        source="Binance Web3 DeFi (legacy endpoint)",
+                        status="unavailable",
+                        error=WEB3_DEFI_RETIRED_REASON,
+                        attempts=0,
+                        duration_seconds=0.0,
+                    )
+                )
+
             report.found = len(all_candidates)
 
             # Collect honest non-fatal sub-source errors recorded by checkers (e.g. HTTP 202 WAF on linked page)
@@ -1187,6 +1247,7 @@ class FullScanService:
                     for src_key, st_info in status_map.items():
                         if (
                             isinstance(st_info, dict)
+                            and st_info.get("status") != "unavailable"
                             and (st_info.get("ok") is False or st_info.get("status") == "failed")
                             and src_key not in already_reported
                         ):

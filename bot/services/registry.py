@@ -507,16 +507,16 @@ class RegistrySnapshot:
         venue_symbols: dict[str, set[str] | frozenset[str]] | None = None,
         dex_tokens: dict[str, dict[str, Any]] | None = None,
         now_utc: datetime | None = None,
-        yield_gil_every: int = 250,
+        yield_gil_every: int = 80,
     ) -> "RegistrySnapshot":
         now_dt = _ensure_utc(now_utc)
         off_main_thread = threading.current_thread() is not threading.main_thread()
         gil_stride = max(0, int(yield_gil_every)) if off_main_thread else 0
 
         def _maybe_yield_gil(counter: int, *, dense: bool = False) -> None:
-            stride = max(40, gil_stride // 4) if (dense and gil_stride) else gil_stride
+            stride = max(20, gil_stride // 4) if (dense and gil_stride) else gil_stride
             if stride and counter > 0 and (counter % stride) == 0:
-                time.sleep(0.012 if dense else 0.008)
+                time.sleep(0.010 if dense else 0.008)
         alpha_fresh = (
             isinstance(alpha_fetched_at, datetime)
             and (now_dt - _ensure_utc(alpha_fetched_at)).total_seconds() <= ALPHA_LISTING_STALE_UNKNOWN_HOURS * 3600
@@ -533,9 +533,10 @@ class RegistrySnapshot:
         }
 
         markets_by_cg_id: dict[str, dict[str, Any]] = {}
-        for m in cg_markets or ():
+        for m_i, m in enumerate(cg_markets or ()):
             if isinstance(m, dict) and m.get("id"):
                 markets_by_cg_id[str(m["id"]).strip().lower()] = m
+            _maybe_yield_gil(m_i)
 
         # Step 1: Seed base entries from CoinGecko worldwide list (+ any market rows absent from coin list)
         cg_entries_by_id: dict[str, dict[str, Any]] = {}
@@ -620,14 +621,16 @@ class RegistrySnapshot:
             if isinstance(cg, dict):
                 _register_cg_entry(cg)
             _maybe_yield_gil(cg_i)
-        for cid, m_row in markets_by_cg_id.items():
+        for m_reg_i, (cid, m_row) in enumerate(markets_by_cg_id.items()):
             if cid not in cg_entries_by_id:
                 _register_cg_entry(m_row, m_row=m_row)
+            _maybe_yield_gil(m_reg_i)
 
         # Step 2: Merge Binance Alpha tokens into CoinGecko by exact (chain, contract) or unambiguous (sym, name)
         alpha_sym_counts: dict[str, int] = {}
         valid_alpha: list[dict[str, Any]] = []
-        for tk in alpha_rows or ():
+        for tk_i, tk in enumerate(alpha_rows or ()):
+            _maybe_yield_gil(tk_i)
             if not isinstance(tk, dict):
                 continue
             sym_u = str(tk.get("symbol") or "").strip().upper()
@@ -638,7 +641,8 @@ class RegistrySnapshot:
 
         standalone_entries: list[dict[str, Any]] = []
         merged_alpha_tids: set[str] = set()
-        for tk in valid_alpha:
+        for va_i, tk in enumerate(valid_alpha):
+            _maybe_yield_gil(va_i)
             tid = str(tk.get("token_id") or tk.get("tokenId") or "").strip()
             aid = str(tk.get("alpha_id") or tk.get("alphaId") or "").strip() or None
             sym_u = str(tk.get("symbol") or "").strip().upper()
@@ -717,7 +721,8 @@ class RegistrySnapshot:
             for ch, ca in (e.get("contracts") or {}).items()
             if ca
         }
-        for d_row in (dex_tokens or {}).values():
+        for d_i, d_row in enumerate((dex_tokens or {}).values()):
+            _maybe_yield_gil(d_i)
             if not isinstance(d_row, dict):
                 continue
             ch_c, ch_d = normalize_chain_key(d_row.get("chain_id") or d_row.get("chain_name"))
@@ -733,7 +738,8 @@ class RegistrySnapshot:
 
         # Ensure canonical fixed majors exist when Spot universe covers them (even on empty CG fixture)
         syms_present: dict[str, list[dict[str, Any]]] = {}
-        for e in all_entries:
+        for sp_i, e in enumerate(all_entries):
+            _maybe_yield_gil(sp_i)
             s_u = str(e.get("symbol") or "").strip().upper()
             if s_u:
                 syms_present.setdefault(s_u, []).append(e)
@@ -782,7 +788,8 @@ class RegistrySnapshot:
 
         # Also materialize Spot-listed non-major tokens not in CG or Alpha so every Spot asset is searchable!
         if spot_fresh:
-            for base_u in sorted(spot_set):
+            for sb_i, base_u in enumerate(sorted(spot_set)):
+                _maybe_yield_gil(sb_i)
                 if base_u not in syms_present:
                     syn = {
                         "registry_id": f"spot:{base_u}",

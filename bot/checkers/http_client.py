@@ -556,7 +556,10 @@ class OfficialBinanceClient:
                 return None
             except httpx.HTTPError as exc:
                 status_code = getattr(getattr(exc, "response", None), "status_code", None)
-                logger.warning("HTTP error fetching %s (status=%s): %s", backoff_key, status_code, exc)
+                if status_code in (400, 404):
+                    logger.debug("Expected HTTP %s for %s: %s", status_code, backoff_key, exc)
+                else:
+                    logger.warning("HTTP error fetching %s (status=%s): %s", backoff_key, status_code, exc)
                 now_err = time.monotonic()
                 self._neg_cache_until[cache_key] = now_err + self._negative_ttl
                 self._prune_tracking_dicts(now_err)

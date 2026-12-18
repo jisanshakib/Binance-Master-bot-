@@ -17,7 +17,7 @@ from apscheduler.events import EVENT_JOB_MAX_INSTANCES, EVENT_JOB_MISSED
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from telegram import Update
 from telegram.constants import ParseMode
-from telegram.error import InvalidToken, NetworkError, RetryAfter, TelegramError, TimedOut
+from telegram.error import Conflict, InvalidToken, NetworkError, RetryAfter, TelegramError, TimedOut
 from telegram.ext import Application, ApplicationBuilder
 from telegram.request import HTTPXRequest
 
@@ -81,6 +81,7 @@ logger = logging.getLogger(__name__)
 
 _BOT_TOKEN_IN_TEXT_RE = re.compile(r"\b\d{6,}:[A-Za-z0-9_-]{20,}\b")
 _TRANSIENT_TELEGRAM_ERRORS: tuple[type[BaseException], ...] = (
+    Conflict,
     TimedOut,
     NetworkError,
     RetryAfter,
@@ -469,6 +470,7 @@ def build_application(
             token_jc, jc = bind_job_counters()
             outcome = "ok"
             res: Any = None
+            stage_timings: dict[str, float] = {}
             try:
                 res = await coro_fn()
                 return res
@@ -478,14 +480,14 @@ def build_application(
                 raise
             finally:
                 coro_bound = getattr(coro_fn, "__self__", None)
-            summary = getattr(coro_bound, "last_run_summary", None) if coro_bound is not None else None
-            items, db_q, up_c, deliv, res_out = _extract_job_telemetry(res, jc)
-            if isinstance(summary, dict) and summary.get("scanned") is not None:
-                items = max(items, int(summary.get("scanned") or 0))
-                if outcome == "ok" and isinstance(summary.get("outcome"), str) and summary["outcome"]:
-                    res_out = str(summary["outcome"])
-                if isinstance(summary.get("work_ms"), (int, float)):
-                    stage_timings["work_ms"] = float(summary["work_ms"])
+                summary = getattr(coro_bound, "last_run_summary", None) if coro_bound is not None else None
+                items, db_q, up_c, deliv, res_out = _extract_job_telemetry(res, jc)
+                if isinstance(summary, dict) and summary.get("scanned") is not None:
+                    items = max(items, int(summary.get("scanned") or 0))
+                    if outcome == "ok" and isinstance(summary.get("outcome"), str) and summary["outcome"]:
+                        res_out = str(summary["outcome"])
+                    if isinstance(summary.get("work_ms"), (int, float)):
+                        stage_timings["work_ms"] = float(summary["work_ms"])
                 final_outcome = res_out if outcome == "ok" else outcome
                 GLOBAL_PERF.finish_job(
                     job_id,
@@ -496,6 +498,7 @@ def build_application(
                     db_queries=db_q,
                     upstream_calls=up_c,
                     deliveries=deliv,
+                    stage_timings=stage_timings or None,
                 )
                 reset_job_counters(token_jc)
 
@@ -1377,6 +1380,7 @@ def build_application(
                         cid = int(cat["id"])
                         subs = await db.list_subcategories(cid)
                         cache.set_subcategories(cid, subs)
+                        await asyncio.sleep(0)
                         if cat.get("is_visible", True):
                             for sc in subs:
                                 scid = int(sc["id"])
@@ -1395,6 +1399,7 @@ def build_application(
                                         },
                                     )
                                     stage_counts["event_lists"] += 1
+                                    await asyncio.sleep(0)
             except Exception as cat_exc:  # noqa: BLE001
                 logger.debug("Warmup categories/events note: %s", type(cat_exc).__name__)
             stage_timings["hot_menu_ms"] = round((time.monotonic() - ts1) * 1000.0, 1)
@@ -1507,6 +1512,13 @@ def build_application(
             health_state.set_bot_polling(bool(app.updater.running))
         else:
             health_state.set_bot_polling(True)
+        try:
+            if hasattr(db, "delete_retired_checker_states"):
+                removed_retired = await db.delete_retired_checker_states()
+                if removed_retired:
+                    logger.info("Purged %d retired checker_state row(s) on startup", removed_retired)
+        except Exception as ret_exc:  # noqa: BLE001
+            logger.debug("Retired checker_state cleanup skipped: %s", type(ret_exc).__name__)
         await health_state.refresh_if_stale(force=True)
         await error_log.log(
             severity="INFO",
@@ -1782,7 +1794,21 @@ async def run_application_resilient(
     prolonged_last_error = ""
     total_retry_failures = 0
 
+    last_conflict_log_at = -1000.0
+
+    def _is_getupdates_conflict(exc: BaseException) -> bool:
+        return isinstance(exc, Conflict) or "terminated by other getupdates request" in str(exc).lower()
+
     def _polling_error_callback(exc: TelegramError) -> None:
+        nonlocal last_conflict_log_at
+        if _is_getupdates_conflict(exc):
+            now_m = float(clock())
+            if (now_m - last_conflict_log_at) >= 30.0:
+                last_conflict_log_at = now_m
+                logger.info(
+                    "Telegram getUpdates Conflict during deploy overlap (auto-backing off cleanly until old instance exits)"
+                )
+            return
         status_code = _extract_http_status(exc)
         logger.warning(
             "Telegram updater polling error (auto-recovering; http_status=%s): %s",
@@ -1867,17 +1893,30 @@ async def run_application_resilient(
                     ra_s = ra.total_seconds() if hasattr(ra, "total_seconds") else float(ra or 0)
                     delay_s = min(max(delay_s, ra_s), 300.0)
 
-                logger.warning(
-                    "Telegram bootstrap %s attempt #%d failed (error=%s, http_status=%s, attempt_elapsed=%.2fs, total_elapsed=%.1fs); %sretrying in %.1fs",
-                    stage,
-                    attempt,
-                    err_summary,
-                    status_code if status_code is not None else "none",
-                    attempt_elapsed_s,
-                    total_elapsed_s,
-                    "closing client and " if is_factory else "",
-                    delay_s,
-                )
+                if _is_getupdates_conflict(exc):
+                    if backoff_fn is None:
+                        delay_s = min(max(delay_s, 3.0), 15.0)
+                    now_m = float(clock())
+                    if (now_m - last_conflict_log_at) >= 30.0:
+                        last_conflict_log_at = now_m
+                        logger.info(
+                            "Telegram bootstrap %s waiting cleanly for deploy overlap Conflict to clear (attempt #%d, retry in %.1fs)",
+                            stage,
+                            attempt,
+                            delay_s,
+                        )
+                else:
+                    logger.warning(
+                        "Telegram bootstrap %s attempt #%d failed (error=%s, http_status=%s, attempt_elapsed=%.2fs, total_elapsed=%.1fs); %sretrying in %.1fs",
+                        stage,
+                        attempt,
+                        err_summary,
+                        status_code if status_code is not None else "none",
+                        attempt_elapsed_s,
+                        total_elapsed_s,
+                        "closing client and " if is_factory else "",
+                        delay_s,
+                    )
 
                 if total_elapsed_s >= prolonged_threshold_seconds:
                     prolonged_failure_elapsed = total_elapsed_s
@@ -2069,7 +2108,7 @@ def main() -> None:
         level=settings.log_level,
         secrets=settings.secrets_for_redaction(),
     )
-    shared_health_state = HealthState(active_checkers={"announcements", "leaderboard", "onchain"})
+    shared_health_state = HealthState(active_checkers={"announcements", "booster", "leaderboard", "onchain"})
     shared_health_server = HealthServer(shared_health_state, host="0.0.0.0", port=get_health_port())
 
     def _app_factory() -> Application:
