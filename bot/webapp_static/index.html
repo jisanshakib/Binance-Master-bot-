@@ -1443,6 +1443,9 @@
     border-top: 1px solid var(--divider);
     padding: 9px 8px calc(10px + env(safe-area-inset-bottom, 0px));
   }
+  .bottom-nav.adv-kb-hidden {
+    display: none !important;
+  }
   .bottom-nav-inner {
     max-width: 440px;
     margin: 0 auto;
@@ -1623,12 +1626,12 @@
   .adv-bot-mini { width: 26px; height: 26px; border-radius: 50%; border: 1.5px solid #F0B90B; color: #F0B90B; font-size: 9px; font-weight: 800; display: flex; align-items: center; justify-content: center; flex-shrink: 0; margin-top: 2px; }
   .adv-card { flex: 1; background: #12161C; border: 1px solid #212933; border-radius: 14px; padding: 12px; min-width: 0; }
   .adv-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-  .adv-card-title { font-size: 14px; font-weight: 800; color: #FFFFFF; }
-  .adv-live-tag { font-size: 10.5px; font-weight: 800; color: #16C784; letter-spacing: 0.04em; }
-  .adv-card-sub { font-size: 12px; color: #8B95A5; margin-top: 2px; margin-bottom: 8px; }
+  .adv-card-title { font-size: 14px; font-weight: 800; color: #FFFFFF; white-space: normal; overflow-wrap: anywhere; }
+  .adv-live-tag { font-size: 10.5px; font-weight: 800; color: #16C784; letter-spacing: 0.04em; flex-shrink: 0; }
+  .adv-card-sub { font-size: 12px; color: #8B95A5; margin-top: 2px; margin-bottom: 8px; white-space: normal; overflow-wrap: anywhere; }
   .adv-kv { display: flex; justify-content: space-between; gap: 10px; padding: 5px 0; border-top: 1px solid #1C222B; font-size: 12.5px; }
-  .adv-kv-k { color: #8B95A5; }
-  .adv-kv-v { color: #FFFFFF; font-weight: 700; text-align: right; }
+  .adv-kv-k { color: #8B95A5; overflow-wrap: anywhere; }
+  .adv-kv-v { color: #FFFFFF; font-weight: 700; text-align: right; overflow-wrap: anywhere; }
   .adv-card-body { font-size: 13px; color: #D7DCE2; line-height: 1.45; margin-top: 6px; white-space: pre-wrap; }
   .adv-card-foot { font-size: 11px; color: #7C8798; margin-top: 8px; }
   .adv-clarify-list { display: flex; flex-direction: column; gap: 7px; margin-top: 8px; }
@@ -1970,7 +1973,7 @@
       </span>
     </button>
 
-    <div class="build-marker" id="admin-build-marker">BME WebApp v2.2.2 · Build 2026-12-18</div>
+    <div class="build-marker" id="admin-build-marker">BME WebApp v2.2.3 · Build 2026-12-18</div>
   </section>
 
   <!-- =================================================================== -->
@@ -2696,7 +2699,7 @@ const STATE = {
   pendingFeatureToggle: null,
   pvState: "",
   pvDetailText: "",
-  version: "2.2.2",
+  version: "2.2.3",
   buildDate: "2026-12-18",
   advisorSessionId: (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : ("adv_" + Math.random().toString(36).slice(2, 14)),
   advisorMessages: [],
@@ -4679,16 +4682,14 @@ async function loadAdminApps() {
   window.addEventListener("beforeunload", closeAdvisorSessionBeacon);
   const navH = () => {
     const navEl = document.getElementById("bottom-nav");
-    if (!navEl || navEl.classList.contains("hidden")) return 0;
+    if (!navEl || navEl.classList.contains("hidden") || navEl.classList.contains("adv-kb-hidden")) return 0;
     const r = navEl.getBoundingClientRect();
     return r && r.height > 20 ? Math.round(r.height) : 58;
   };
   let baseVpHeight = (window.visualViewport && window.visualViewport.height) || window.innerHeight || 0;
   const syncAdvComposerMetrics = () => {
     const root = document.documentElement.style;
-    const nh = navH();
-    const closedBottom = nh > 0 ? `${nh}px` : "env(safe-area-inset-bottom, 0px)";
-    root.setProperty("--adv-nav-h", (nh || 0) + "px");
+    const navEl = document.getElementById("bottom-nav");
     const vv = window.visualViewport;
     const advInp = document.getElementById("adv-text-input");
     const inpFocused = Boolean(advInp && document.activeElement === advInp);
@@ -4696,7 +4697,11 @@ async function loadAdminApps() {
     const tgStable = tg && typeof tg.viewportStableHeight === "number" ? tg.viewportStableHeight : 0;
     const tgCurr = tg && typeof tg.viewportHeight === "number" ? tg.viewportHeight : 0;
     const tgDelta = tgStable > 0 && tgCurr > 0 ? Math.max(0, Math.round(tgStable - tgCurr)) : 0;
-    if (!inpFocused) {
+    if (!inpFocused || STATE.activeTab !== "advisor") {
+      if (navEl && navEl.classList) navEl.classList.remove("adv-kb-hidden");
+      const nhClosed = navH();
+      const closedBottom = nhClosed > 0 ? `${nhClosed}px` : "env(safe-area-inset-bottom, 0px)";
+      root.setProperty("--adv-nav-h", (nhClosed || 0) + "px");
       if (vv) baseVpHeight = Math.max(baseVpHeight, vv.height, window.innerHeight || 0);
       else baseVpHeight = Math.max(baseVpHeight, window.innerHeight || 0);
       root.setProperty("--adv-kb-inset", "0px");
@@ -4707,11 +4712,17 @@ async function loadAdminApps() {
     const baseDelta = vv ? Math.max(0, Math.round(baseVpHeight - vv.height)) : 0;
     const kbHeight = Math.max(winDelta, baseDelta, tgDelta);
     if (kbHeight > 100) {
+      if (navEl && navEl.classList) navEl.classList.add("adv-kb-hidden");
+      root.setProperty("--adv-nav-h", "0px");
       root.setProperty("--adv-kb-inset", kbHeight + "px");
       root.setProperty("--adv-composer-bottom", `${kbHeight}px`);
       const feed = document.getElementById("adv-feed");
       if (feed && STATE.activeTab === "advisor") window.scrollTo(0, document.body.scrollHeight);
     } else {
+      if (navEl && navEl.classList) navEl.classList.remove("adv-kb-hidden");
+      const nhClosed = navH();
+      const closedBottom = nhClosed > 0 ? `${nhClosed}px` : "env(safe-area-inset-bottom, 0px)";
+      root.setProperty("--adv-nav-h", (nhClosed || 0) + "px");
       root.setProperty("--adv-kb-inset", "0px");
       root.setProperty("--adv-composer-bottom", closedBottom);
     }

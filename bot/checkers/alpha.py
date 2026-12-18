@@ -138,7 +138,7 @@ class AlphaChecker:
                         official_url=official_url,
                         detail_en={
                             "title": title,
-                            "short_title": title[:28],
+                            "short_title": title,
                             "how_to_join": (
                                 "1. Open Binance Alpha Events.\n"
                                 "2. Verify your Alpha Points meet the active threshold.\n"

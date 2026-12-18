@@ -157,28 +157,21 @@ def _fmt_usdt_approx(usd: Decimal | None) -> str:
 
 
 def _active_alpha_multiplier(extra: dict[str, Any], start_at: datetime | None, now_dt: datetime) -> tuple[Decimal | None, str]:
-    steps = parse_alpha_multiplier_steps(extra.get("early_bird_multipliers") or extra.get("volume_multipliers") or "")
-    if not steps or not isinstance(start_at, datetime):
+    steps, ok_parsed = parse_alpha_multiplier_steps(extra.get("early_bird_multipliers") or extra.get("volume_multipliers") or "")
+    if not ok_parsed or not steps or not isinstance(start_at, datetime):
         return None, ""
     st = _safe_utc(start_at)
     if st is None or now_dt < st:
         return None, ""
     elapsed_days = int((now_dt - st).total_seconds() // 86400) + 1
-    for day_range, mult in steps:
-        if "-" in day_range:
-            parts = day_range.split("-", 1)
-            try:
-                lo, hi = int(parts[0]), int(parts[1])
-                if lo <= elapsed_days <= hi:
-                    return _to_dec(mult), f"Day {elapsed_days}: {mult}x"
-            except ValueError:
-                continue
-        else:
-            try:
-                if int(day_range) == elapsed_days:
-                    return _to_dec(mult), f"Day {elapsed_days}: {mult}x"
-            except ValueError:
-                continue
+    for step in steps:
+        if not isinstance(step, dict):
+            continue
+        d1 = int(step.get("start_day") or 0)
+        d2 = step.get("end_day")
+        mult = step.get("multiplier_str") or step.get("multiplier")
+        if mult is not None and d1 > 0 and elapsed_days >= d1 and (d2 is None or elapsed_days <= int(d2)):
+            return _to_dec(mult), f"Day {elapsed_days}: {mult}"
     return None, ""
 
 
@@ -228,6 +221,7 @@ class AdvisorEventFact:
     pairs: list[str]
     official_url: str
     data_captured_at: datetime | None
+    rank_1001_volume: Decimal | None = None
     profitability_score: float = 0.0
     risk_en: str = "Medium"
     risk_bn: str = "মাঝারি"
@@ -260,27 +254,47 @@ class AdvisorEventFact:
             return f"{self.prize_pool_text} ({_fmt_usdt_approx(self.prize_pool_usd)})"
         return self.prize_pool_text or ("প্রকাশ করা হয়নি" if lang == "bn" else "Not published")
 
+    @property
+    def category_key(self) -> str:
+        return _EVENT_TYPE_TO_CAT_KEY.get(self.event_type, "")
+
     def to_prompt_dict(self, lang: str) -> dict[str, Any]:
-        """Minimal JSON dict with pre-formatted strings for Gemini DATA block (zero raw PII)."""
-        return {
-            "event_id": self.event_id,
-            "sector": self.sector_label_bn if lang == "bn" else self.sector_label_en,
-            "title": self.title_for(lang),
+        """Minimal JSON dict with human-readable labels for Gemini DATA block (zero raw DB field names)."""
+        cap_s = (
+            f"{format_decimal(self.cap_token)} {self.prize_token} ({_fmt_usdt_approx(self.cap_usdt)})"
+            if self.cap_token and self.cap_usdt
+            else (
+                f"{format_decimal(self.cap_token)} {self.prize_token}"
+                if self.cap_token
+                else ("প্রকাশ করা হয়নি" if lang == "bn" else "Not published")
+            )
+        )
+        ranked_s = (
+            (f"কমপক্ষে {self.ranked_count_lower_bound}" if lang == "bn" else f"at least {self.ranked_count_lower_bound}")
+            if self.ranked_count_lower_bound
+            else ("প্রকাশ করা হয়নি" if lang == "bn" else "Not published")
+        )
+        d: dict[str, Any] = {
+            "category": self.sector_label_bn if lang == "bn" else self.sector_label_en,
+            "event title": self.title_for(lang),
             "status": self.status,
-            "ends_dhaka": format_utc_dhaka(self.end_at, lang) if self.end_at else ("প্রকাশ করা হয়নি" if lang == "bn" else "Not published"),
-            "time_left": self.time_left_bn if lang == "bn" else self.time_left_en,
-            "prize_pool": self.prize_pool_text,
-            "reward_basis": self.reward_basis_text(lang),
-            "cap": f"{format_decimal(self.cap_token)} {self.prize_token} ({_fmt_usdt_approx(self.cap_usdt)})" if self.cap_token and self.cap_usdt else (f"{format_decimal(self.cap_token)} {self.prize_token}" if self.cap_token else ("প্রকাশ করা হয়নি" if lang == "bn" else "Not published")),
-            "ranked_participants": (f"কমপক্ষে {self.ranked_count_lower_bound}" if lang == "bn" else f"at least {self.ranked_count_lower_bound}") if self.ranked_count_lower_bound else ("প্রকাশ করা হয়নি" if lang == "bn" else "Not published"),
-            "risk": self.risk_bn if lang == "bn" else self.risk_en,
-            "risk_reason": self.risk_reason_bn if lang == "bn" else self.risk_reason_en,
-            "why": self.why_bn if lang == "bn" else self.why_en,
-            "min_entry_usd": f"${format_decimal(self.min_entry_usd)}" if self.min_entry_usd is not None else "Not published",
-            "alpha_points_req": self.alpha_points_required,
-            "claim_deadline": format_utc_dhaka(self.claim_deadline, lang) if self.claim_deadline else "Not published",
+            "ends": format_utc_dhaka(self.end_at, lang) if self.end_at else ("প্রকাশ করা হয়নি" if lang == "bn" else "Not published"),
+            "time left": self.time_left_bn if lang == "bn" else self.time_left_en,
+            "prize pool": self.prize_pool_text,
+            "reward rate": self.reward_basis_text(lang),
+            "maximum cap": cap_s,
+            "ranked users": ranked_s,
+            "risk level": self.risk_bn if lang == "bn" else self.risk_en,
+            "summary note": self.why_bn if lang == "bn" else self.why_en,
+            "minimum volume": f"${format_decimal(self.min_entry_usd)}" if self.min_entry_usd is not None else "Not published",
+            "alpha points needed": self.alpha_points_required,
+            "claim deadline": format_utc_dhaka(self.claim_deadline, lang) if self.claim_deadline else "Not published",
             "multiplier": self.multiplier_note or None,
         }
+        if self.rank_1001_volume is not None and self.rank_1001_volume > 0:
+            r1001_round = self.rank_1001_volume.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+            d["Rank 1,001 cutoff volume"] = f"${int(r1001_round):,}"
+        return d
 
 
 @dataclass
@@ -590,8 +604,10 @@ async def build_advisor_snapshot(
             verified_el: int | None = None
             min_entry = parse_min_volume_usd(den) if et == "spot_tournament" else _to_dec(extra.get("min_deposit"))
 
+            r1001_vol: Decimal | None = None
             if et == "spot_tournament":
                 spot_ctx, _ = extract_spot_calculator_context(ev, den, latest_lb)
+                after_stats = get_cached_after_1000_stats(latest_lb, den, ev)
                 if spot_ctx is not None:
                     per_1k_tok = spot_ctx.rate_per_1000
                     cap_tok = spot_ctx.cap_per_user
@@ -599,10 +615,12 @@ async def build_advisor_snapshot(
                     ranked_lb = 1000 + int(spot_ctx.after_1000_count or 0)
                 elif latest_lb and latest_lb.get("total_participants"):
                     ranked_lb = int(latest_lb["total_participants"])
-                if per_1k_tok is None:
-                    after_stats = get_cached_after_1000_stats(latest_lb, den, ev)
-                    if after_stats and after_stats.get("reward_per_1000"):
-                        per_1k_tok = _to_dec(after_stats["reward_per_1000"])
+                if after_stats and after_stats.get("status") != "under_1000":
+                    r1001_cand = _to_dec(after_stats.get("rank_1001_volume"))
+                    if r1001_cand is not None and r1001_cand > 0:
+                        r1001_vol = r1001_cand
+                if per_1k_tok is None and after_stats and after_stats.get("reward_per_1000"):
+                    per_1k_tok = _to_dec(after_stats["reward_per_1000"])
                 if cap_tok is None:
                     _, _, cap_tok = extract_proportional_tier(den, ev)
                 if per_1k_tok is not None and tok_usd is not None:
@@ -625,11 +643,9 @@ async def build_advisor_snapshot(
                     except (TypeError, ValueError):
                         verified_el = None
 
-            # Listing status for prize token (mark + full text always)
-            tk_entry = reg_snap.lookup(prize_tok) if (reg_snap is not None and prize_tok) else None
-            a_state, s_state = resolve_token_listing_states(tk_entry, snapshot=reg_snap)
-            list_en = format_listing_lines(a_state, s_state, "en") if prize_tok else []
-            list_bn = format_listing_lines(a_state, s_state, "bn") if prize_tok else []
+            # Listing status is strictly a TOKEN property (Bug 5): event cards never carry listing lines
+            list_en: list[str] = []
+            list_bn: list[str] = []
 
             mult_dec, mult_note = _active_alpha_multiplier(extra, start_dt, now_dt) if et == "alpha_trading" else (None, "")
             ap_req = None
@@ -663,6 +679,14 @@ async def build_advisor_snapshot(
             else:
                 t_left_en, t_left_bn = "Not published", "প্রকাশ করা হয়নি"
 
+            t_en = str(den.get("title") or ev.get("source_event_id") or "Event").strip()
+            t_bn = str(dbn.get("title") or t_en or "Event").strip()
+            st_en_raw = str(den.get("short_title") or t_en).strip()
+            st_bn_raw = str(dbn.get("short_title") or den.get("short_title") or t_bn).strip()
+            # Never carry a 28-char prefix slice (e.g. "Introducing RWA Earn: Explor") when full title exists
+            st_en = t_en if (len(st_en_raw) <= 30 and t_en.startswith(st_en_raw) and len(t_en) > len(st_en_raw)) else st_en_raw
+            st_bn = t_bn if (len(st_bn_raw) <= 30 and t_bn.startswith(st_bn_raw) and len(t_bn) > len(st_bn_raw)) else st_bn_raw
+
             fact = AdvisorEventFact(
                 event_id=ev_id,
                 source=str(ev.get("source") or ""),
@@ -671,10 +695,10 @@ async def build_advisor_snapshot(
                 sector_label_en=sec_en,
                 sector_label_bn=sec_bn,
                 status=str(ev.get("status") or "running"),
-                title_en=str(den.get("title") or ev.get("source_event_id") or "Event"),
-                title_bn=str(dbn.get("title") or den.get("title") or "Event"),
-                short_title_en=str(den.get("short_title") or den.get("title") or "Event"),
-                short_title_bn=str(dbn.get("short_title") or den.get("short_title") or den.get("title") or "Event"),
+                title_en=t_en,
+                title_bn=t_bn,
+                short_title_en=st_en,
+                short_title_bn=st_bn,
                 start_at=start_dt,
                 end_at=end_dt,
                 hours_left=hl,
@@ -706,6 +730,7 @@ async def build_advisor_snapshot(
                 pairs=pairs,
                 official_url=str(ev.get("official_url") or ""),
                 data_captured_at=_safe_utc(ev.get("updated_at") or ev.get("created_at")),
+                rank_1001_volume=r1001_vol,
                 raw_event=ev,
                 detail_en=den,
                 detail_bn=dbn,
@@ -1043,22 +1068,23 @@ def build_personal_plan(
     for ev in ending_soon:
         dt_s = format_dhaka_event_datetime(ev.end_at, "en")
         dt_s_bn = format_dhaka_event_datetime(ev.end_at, "bn")
-        steps_en.append(f"Finish or verify entry for {ev.short_title_en} before {dt_s} Dhaka ({ev.time_left_en}).")
-        steps_bn.append(f"{ev.short_title_bn}-এর কাজ {dt_s_bn} Dhaka-র আগে শেষ করো ({ev.time_left_bn} বাকি)।")
+        steps_en.append(f"Finish or verify entry for {ev.title_for('en')} before {dt_s} Dhaka ({ev.time_left_en}).")
+        steps_bn.append(f"{ev.title_for('bn')}-এর কাজ {dt_s_bn} Dhaka-র আগে শেষ করো ({ev.time_left_bn} বাকি)।")
 
     for ev in top_ev:
         if len(steps_en) >= 3:
             break
-        if any(ev.short_title_en in s for s in steps_en):
+        t_en = ev.title_for("en")
+        if any(t_en in s for s in steps_en):
             continue
-        steps_en.append(f"Evaluate {ev.short_title_en} ({ev.reward_basis_text('en')}).")
-        steps_bn.append(f"{ev.short_title_bn} দেখো ({ev.reward_basis_text('bn')})।")
+        steps_en.append(f"Evaluate {t_en} ({ev.reward_basis_text('en')}).")
+        steps_bn.append(f"{ev.title_for('bn')} দেখো ({ev.reward_basis_text('bn')})।")
 
     for me in (my_events or [])[:2]:
         ev_obj = snapshot.by_id.get(str(me.get("event_id")))
         if ev_obj and ev_obj.claim_deadline:
-            steps_en.append(f"Claim reminder: {ev_obj.short_title_en} before {format_dhaka_event_datetime(ev_obj.claim_deadline, 'en')} Dhaka.")
-            steps_bn.append(f"Claim রিমাইন্ডার: {ev_obj.short_title_bn} {format_dhaka_event_datetime(ev_obj.claim_deadline, 'bn')} Dhaka-র আগে ক্লেইম করো।")
+            steps_en.append(f"Claim reminder: {ev_obj.title_for('en')} before {format_dhaka_event_datetime(ev_obj.claim_deadline, 'en')} Dhaka.")
+            steps_bn.append(f"Claim রিমাইন্ডার: {ev_obj.title_for('bn')} {format_dhaka_event_datetime(ev_obj.claim_deadline, 'bn')} Dhaka-র আগে ক্লেইম করো।")
 
     if not steps_en:
         steps_en.append("Check running Internal Spot and Web3 opportunities in the menu.")

@@ -76,6 +76,7 @@ class LeaderboardFetchResult:
     ranked_total: int | None = None
     after_1000_count: int | None = None
     after_1000_total_volume: Decimal | None = None
+    rank_1001_volume: Decimal | None = None
     tier_cutoffs: dict[str, str] = field(default_factory=dict)
     binance_updated_at: datetime | None = None
     resource_id: int | None = None
@@ -478,8 +479,7 @@ def deduplicate_ranked_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             else item.get("score")
         )
         vol_dec = _parse_volume_decimal(raw_vol)
-        if vol_dec is None:
-            continue
+        is_malformed = vol_dec is None or vol_dec < 0
 
         raw_opt = (
             item.get("optInId")
@@ -518,15 +518,20 @@ def deduplicate_ranked_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             {
                 "rank": rank,
                 "user_masked": user_masked or "***",
-                "volume_dec": vol_dec,
-                "volume_str": _fmt_plain_decimal(vol_dec),
+                "volume_dec": None if is_malformed else vol_dec,
+                "volume_str": "" if is_malformed else _fmt_plain_decimal(vol_dec),
+                "volume_malformed": is_malformed,
                 "reward": reward_str,
                 "opt_in_id": opt_in_id or None,
             }
         )
 
     normalized.sort(
-        key=lambda r: (r["rank"], -r["volume_dec"], r["opt_in_id"] or r["user_masked"])
+        key=lambda r: (
+            r["rank"],
+            -(r["volume_dec"] if r["volume_dec"] is not None else Decimal("0")),
+            r["opt_in_id"] or r["user_masked"],
+        )
     )
     return normalized
 
@@ -565,8 +570,7 @@ async def deduplicate_ranked_rows_async(
             else item.get("tradeVolume")
         )
         vol_dec = raw_vol if isinstance(raw_vol, Decimal) else _parse_volume_decimal(raw_vol)
-        if vol_dec is None or vol_dec < 0:
-            continue
+        is_malformed = vol_dec is None or vol_dec < 0
 
         opt_in_id = str(item.get("optInId") or item.get("opt_in_id") or "").strip()
         user_masked_raw = (
@@ -601,8 +605,9 @@ async def deduplicate_ranked_rows_async(
             {
                 "rank": rank,
                 "user_masked": user_masked or "***",
-                "volume_dec": vol_dec,
-                "volume_str": _fmt_plain_decimal(vol_dec),
+                "volume_dec": None if is_malformed else vol_dec,
+                "volume_str": "" if is_malformed else _fmt_plain_decimal(vol_dec),
+                "volume_malformed": is_malformed,
                 "reward": reward_str,
                 "opt_in_id": opt_in_id or None,
             }
@@ -613,7 +618,11 @@ async def deduplicate_ranked_rows_async(
 
     await asyncio.sleep(0)
     normalized.sort(
-        key=lambda r: (r["rank"], -r["volume_dec"], r["opt_in_id"] or r["user_masked"])
+        key=lambda r: (
+            r["rank"],
+            -(r["volume_dec"] if r["volume_dec"] is not None else Decimal("0")),
+            r["opt_in_id"] or r["user_masked"],
+        )
     )
     return normalized
 
@@ -681,13 +690,34 @@ def compute_leaderboard_aggregates(
     deduped = ranked_entries if already_deduped else deduplicate_ranked_rows(ranked_entries)
     ranked_total = len(deduped)
 
-    after_rows = [r for r in deduped if r["rank"] > 1000]
+    is_full_list = bool(
+        len(deduped) >= 1001
+        and deduped[0]["rank"] <= 1
+        and deduped[999]["rank"] <= 1000
+    )
+    if is_full_list:
+        after_rows = deduped[1000:] if ranked_total > 1000 else []
+        r1001_row = deduped[1000] if ranked_total >= 1001 else None
+    else:
+        after_rows = [r for r in deduped if r["rank"] > 1000]
+        r1001_row = after_rows[0] if (after_rows and after_rows[0]["rank"] == 1001) else None
     after_count = len(after_rows)
-    after_vol = sum((r["volume_dec"] for r in after_rows), Decimal("0"))
+    after_vol = sum((r["volume_dec"] for r in after_rows if r.get("volume_dec") is not None), Decimal("0"))
+    rank_1001_vol: Decimal | None = None
+    if r1001_row is not None:
+        if r1001_row.get("volume_malformed") or r1001_row.get("volume_dec") is None:
+            logger.warning(
+                "leaderboard_rank_1001_malformed_volume ranked_total=%d rank=%s opt_in_id=%s",
+                ranked_total,
+                r1001_row.get("rank"),
+                r1001_row.get("opt_in_id") or "-",
+            )
+        else:
+            rank_1001_vol = r1001_row["volume_dec"]
 
     tier_cutoffs: dict[str, str] = {}
     for cutoff_rank in TIER_CUTOFF_RANKS:
-        if ranked_total >= cutoff_rank:
+        if ranked_total >= cutoff_rank and deduped[cutoff_rank - 1].get("volume_dec") is not None:
             tier_cutoffs[str(cutoff_rank)] = _fmt_plain_decimal(
                 deduped[cutoff_rank - 1]["volume_dec"]
             )
@@ -732,6 +762,7 @@ def compute_leaderboard_aggregates(
         "ranked_total": ranked_total,
         "after_1000_count": after_count,
         "after_1000_total_volume": after_vol,
+        "rank_1001_volume": rank_1001_vol,
         "reward_per_1000": reward_per_1000,
         "token": (token or "").strip().upper() or None,
         "cap_per_user": cap_dec,
@@ -758,20 +789,44 @@ async def compute_leaderboard_aggregates_async(
         )
     )
     ranked_total = len(deduped)
+    is_full_list = bool(
+        len(deduped) >= 1001
+        and deduped[0]["rank"] <= 1
+        and deduped[999]["rank"] <= 1000
+    )
     after_count = 0
     after_vol = Decimal("0")
     last_yield = time.perf_counter()
     for idx, r in enumerate(deduped, 1):
-        if r["rank"] > 1000:
+        in_after = (idx > 1000) if is_full_list else (r["rank"] > 1000)
+        if in_after:
             after_count += 1
-            after_vol += r["volume_dec"]
+            if r.get("volume_dec") is not None:
+                after_vol += r["volume_dec"]
         if idx % yield_every_rows == 0 or ((time.perf_counter() - last_yield) * 1000.0) >= yield_every_ms:
             await asyncio.sleep(0)
             last_yield = time.perf_counter()
 
+    r1001_row = (
+        (deduped[1000] if ranked_total >= 1001 else None)
+        if is_full_list
+        else next((r for r in deduped if r["rank"] == 1001), None)
+    )
+    rank_1001_vol: Decimal | None = None
+    if r1001_row is not None:
+        if r1001_row.get("volume_malformed") or r1001_row.get("volume_dec") is None:
+            logger.warning(
+                "leaderboard_rank_1001_malformed_volume ranked_total=%d rank=%s opt_in_id=%s",
+                ranked_total,
+                r1001_row.get("rank"),
+                r1001_row.get("opt_in_id") or "-",
+            )
+        else:
+            rank_1001_vol = r1001_row["volume_dec"]
+
     tier_cutoffs: dict[str, str] = {}
     for cutoff_rank in TIER_CUTOFF_RANKS:
-        if ranked_total >= cutoff_rank:
+        if ranked_total >= cutoff_rank and deduped[cutoff_rank - 1].get("volume_dec") is not None:
             tier_cutoffs[str(cutoff_rank)] = _fmt_plain_decimal(deduped[cutoff_rank - 1]["volume_dec"])
 
     pool_dec: Decimal | None = None
@@ -806,6 +861,7 @@ async def compute_leaderboard_aggregates_async(
         "ranked_total": ranked_total,
         "after_1000_count": after_count,
         "after_1000_total_volume": after_vol,
+        "rank_1001_volume": rank_1001_vol,
         "reward_per_1000": reward_per_1000,
         "token": (token or "").strip().upper() or None,
         "cap_per_user": cap_dec,
@@ -896,7 +952,8 @@ def get_cached_after_1000_stats(
     if use_persisted_override and persisted:
         cache_id = (
             f"manual:{persisted.get('binance_updated_at', '')}:"
-            f"{persisted.get('after_1000_count', '')}:{persisted.get('after_1000_total_volume', '')}"
+            f"{persisted.get('after_1000_count', '')}:{persisted.get('after_1000_total_volume', '')}:"
+            f"{persisted.get('rank_1001_volume', '')}"
         )
     else:
         cache_id = snap_hash
@@ -920,6 +977,7 @@ def get_cached_after_1000_stats(
     )
     raw_count = None if use_persisted_override else (snapshot or {}).get("after_1000_count")
     raw_vol = None if use_persisted_override else (snapshot or {}).get("after_1000_total_volume")
+    raw_r1001 = None if use_persisted_override else (snapshot or {}).get("rank_1001_volume")
     ranked_total = None if use_persisted_override else (snapshot or {}).get("ranked_total")
     if (
         not use_persisted_override
@@ -943,9 +1001,12 @@ def get_cached_after_1000_stats(
         if ranked_entries is None and (raw_count is None or raw_vol is None):
             raw_count = stored.get("after_1000_count")
             raw_vol = stored.get("after_1000_total_volume")
+            raw_r1001 = stored.get("rank_1001_volume")
             ranked_total = stored.get("ranked_total", ranked_total)
             tier_cutoffs = stored.get("tier_cutoffs") or tier_cutoffs
             source = str(stored.get("source") or source)
+        elif raw_r1001 is None and "rank_1001_volume" in stored:
+            raw_r1001 = stored.get("rank_1001_volume")
 
     # Durable DB fallback (survives worker restarts & serves admin_manual entries!)
     if persisted:
@@ -966,9 +1027,12 @@ def get_cached_after_1000_stats(
             if ranked_entries is None and (raw_count is None or raw_vol is None):
                 raw_count = persisted.get("after_1000_count")
                 raw_vol = persisted.get("after_1000_total_volume")
+                raw_r1001 = persisted.get("rank_1001_volume")
                 ranked_total = persisted.get("ranked_total", ranked_total)
                 tier_cutoffs = persisted.get("tier_cutoffs") or tier_cutoffs
                 source = p_source
+            elif raw_r1001 is None and "rank_1001_volume" in persisted:
+                raw_r1001 = persisted.get("rank_1001_volume")
 
     if recv_ts is None and snap_fetched_ts is not None:
         recv_ts = snap_fetched_ts
@@ -983,6 +1047,7 @@ def get_cached_after_1000_stats(
                 "ranked_total": agg["ranked_total"],
                 "after_1000_count": agg["after_1000_count"],
                 "after_1000_total_volume": agg["after_1000_total_volume"],
+                "rank_1001_volume": agg["rank_1001_volume"],
                 "reward_per_1000": agg["reward_per_1000"],
                 "token": agg["token"],
                 "cap_per_user": agg["cap_per_user"],
@@ -995,6 +1060,7 @@ def get_cached_after_1000_stats(
                 "ranked_total": agg["ranked_total"],
                 "after_1000_count": 0,
                 "after_1000_total_volume": Decimal("0"),
+                "rank_1001_volume": None,
                 "reward_per_1000": None,
                 "token": agg["token"],
                 "cap_per_user": agg["cap_per_user"],
@@ -1005,6 +1071,7 @@ def get_cached_after_1000_stats(
         try:
             cnt = int(raw_count)
             vol = _parse_volume_decimal(raw_vol)
+            r1001_dec = _parse_volume_decimal(raw_r1001) if raw_r1001 is not None else None
             rt = int(ranked_total) if ranked_total is not None else None
             if cnt > 0 and vol is not None and vol > 0:
                 reward_per_1000 = (
@@ -1017,6 +1084,7 @@ def get_cached_after_1000_stats(
                     "ranked_total": rt,
                     "after_1000_count": cnt,
                     "after_1000_total_volume": vol,
+                    "rank_1001_volume": r1001_dec,
                     "reward_per_1000": reward_per_1000,
                     "token": token,
                     "cap_per_user": cap,
@@ -1029,6 +1097,7 @@ def get_cached_after_1000_stats(
                     "ranked_total": rt,
                     "after_1000_count": 0,
                     "after_1000_total_volume": Decimal("0"),
+                    "rank_1001_volume": None,
                     "reward_per_1000": None,
                     "token": token,
                     "cap_per_user": cap,
@@ -1058,8 +1127,9 @@ def compute_leaderboard_hash(
     total_volume: Decimal | None,
     after_1000_count: int | None = None,
     after_1000_total_volume: Decimal | None = None,
+    rank_1001_volume: Decimal | str | None = None,
 ) -> str:
-    """Canonical SHA256 hash of Top 10 + totals + optional After-Top-1,000 summary (§6.3)."""
+    """Canonical SHA256 hash of Top 10 + totals + optional After-Top-1,000 summary & rank-1,001 cutoff (§6.3)."""
     canonical_top = [
         {
             "rank": int(row["rank"]),
@@ -1083,6 +1153,10 @@ def compute_leaderboard_hash(
             if after_1000_total_volume is not None
             else None
         )
+    if rank_1001_volume is not None:
+        r1001_dec = rank_1001_volume if isinstance(rank_1001_volume, Decimal) else _parse_volume_decimal(rank_1001_volume)
+        if r1001_dec is not None:
+            payload["rank_1001_volume"] = _fmt_plain_decimal(r1001_dec)
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
@@ -1314,16 +1388,17 @@ async def fetch_growth_paas_leaderboard(
             last_y = time.perf_counter()
 
     deduped = await deduplicate_ranked_rows_async(all_raw_rows, yield_every_rows=200, yield_every_ms=20.0)
-    if api_total > 0 and len(deduped) < api_total:
+    if api_total > 0 and len(all_raw_rows) < api_total:
         raise FetchError(
             f"Incomplete leaderboard pagination for resourceId={rid}: "
-            f"got {len(deduped)} unique rows out of reported total={api_total}"
+            f"got {len(all_raw_rows)} raw rows ({len(deduped)} unique) out of reported total={api_total}"
         )
 
     agg = await compute_leaderboard_aggregates_async(deduped, already_deduped=True, yield_every_rows=200, yield_every_ms=20.0)
     ranked_total = int(agg["ranked_total"])
     after_1000_count = int(agg["after_1000_count"])
     after_1000_vol = agg["after_1000_total_volume"]
+    rank_1001_vol = agg.get("rank_1001_volume")
     # Accuracy gate: counts & volumes must stay mathematically consistent (allows sparse rank gaps)
     if after_1000_count < 0 or after_1000_count > ranked_total or after_1000_vol < 0:
         raise FetchError(
@@ -1347,7 +1422,7 @@ async def fetch_growth_paas_leaderboard(
         total_volume = Decimal("0")
         last_y = time.perf_counter()
         for idx, r in enumerate(deduped, 1):
-            total_volume += r["volume_dec"]
+            total_volume += (r["volume_dec"] or Decimal("0"))
             if idx % 200 == 0 or ((time.perf_counter() - last_y) * 1000.0) >= 20.0:
                 await asyncio.sleep(0)
                 last_y = time.perf_counter()
@@ -1377,6 +1452,7 @@ async def fetch_growth_paas_leaderboard(
         ranked_total=ranked_total,
         after_1000_count=after_1000_count,
         after_1000_total_volume=after_1000_vol,
+        rank_1001_volume=rank_1001_vol,
         tier_cutoffs=agg["tier_cutoffs"],
         binance_updated_at=binance_updated_at,
         resource_id=rid,
@@ -2350,6 +2426,7 @@ class LeaderboardChecker:
         ranked_total: int | None = None,
         after_1000_count: int | None = None,
         after_1000_total_volume: Decimal | None = None,
+        rank_1001_volume: Decimal | None = None,
         tier_cutoffs: dict[str, str] | None = None,
         binance_updated_at: datetime | None = None,
         received_at: datetime | None = None,
@@ -2369,12 +2446,15 @@ class LeaderboardChecker:
             return False
 
         eff_tier_cutoffs = dict(tier_cutoffs or {})
+        eff_rank_1001 = rank_1001_volume
         if ranked_entries and (after_1000_count is None or after_1000_total_volume is None):
             agg = compute_leaderboard_aggregates(ranked_entries)
             if agg["status"] in ("ok", "under_1000"):
                 ranked_total = ranked_total if ranked_total is not None else agg["ranked_total"]
                 after_1000_count = agg["after_1000_count"]
                 after_1000_total_volume = agg["after_1000_total_volume"]
+                if eff_rank_1001 is None:
+                    eff_rank_1001 = agg.get("rank_1001_volume")
                 if not eff_tier_cutoffs:
                     eff_tier_cutoffs = agg["tier_cutoffs"]
 
@@ -2387,6 +2467,7 @@ class LeaderboardChecker:
             total_volume,
             after_1000_count=after_1000_count,
             after_1000_total_volume=after_1000_total_volume,
+            rank_1001_volume=eff_rank_1001,
         )
         latest = await self.db.get_latest_leaderboard(event["id"])
         if latest and latest.get("snapshot_hash") == snap_hash:
@@ -2402,6 +2483,11 @@ class LeaderboardChecker:
                 "after_1000_total_volume": _fmt_plain_decimal(after_1000_total_volume)
                 if isinstance(after_1000_total_volume, Decimal)
                 else str(after_1000_total_volume),
+                "rank_1001_volume": (
+                    _fmt_plain_decimal(eff_rank_1001)
+                    if isinstance(eff_rank_1001, Decimal)
+                    else (str(eff_rank_1001) if eff_rank_1001 is not None else None)
+                ),
                 "tier_cutoffs": eff_tier_cutoffs,
                 "binance_updated_at": binance_updated_at.astimezone(timezone.utc).isoformat()
                 if isinstance(binance_updated_at, datetime)
@@ -2419,6 +2505,7 @@ class LeaderboardChecker:
                 {
                     **raw_agg,
                     "after_1000_total_volume": after_1000_total_volume,
+                    "rank_1001_volume": eff_rank_1001,
                     "binance_updated_at": binance_updated_at,
                     "received_at": recv_dt,
                 },
@@ -2465,6 +2552,7 @@ class LeaderboardChecker:
                         received_at=recv_dt,
                         after_1000_count=after_1000_count,
                         after_1000_total_volume=after_1000_total_volume,
+                        rank_1001_volume=eff_rank_1001,
                         ranked_total=ranked_total,
                         is_final=is_final_update,
                     )
@@ -2658,6 +2746,7 @@ class LeaderboardChecker:
                     ranked_total=fetched.ranked_total,
                     after_1000_count=fetched.after_1000_count,
                     after_1000_total_volume=fetched.after_1000_total_volume,
+                    rank_1001_volume=fetched.rank_1001_volume,
                     tier_cutoffs=fetched.tier_cutoffs,
                     binance_updated_at=fetched.binance_updated_at,
                     received_at=detected_at,
@@ -2798,6 +2887,7 @@ class LeaderboardChecker:
                 "ranked_total": res.ranked_total if res else None,
                 "after_1000_count": res.after_1000_count if res else None,
                 "after_1000_total_volume": res.after_1000_total_volume if res else None,
+                "rank_1001_volume": res.rank_1001_volume if res else None,
                 "binance_updated_at": res.binance_updated_at if res else None,
                 "pages_fetched": res.pages_fetched if res else 0,
                 "duration_seconds": (
@@ -3217,6 +3307,7 @@ class LeaderboardChecker:
                     )
                     a_cnt = after_meta.get("after_1000_count")
                     a_vol = _parse_volume_decimal(after_meta.get("after_1000_total_volume"))
+                    a_r1001 = _parse_volume_decimal(after_meta.get("rank_1001_volume"))
                     r_tot = after_meta.get("ranked_total") or stored_snap.get("total_participants")
                     b_upd = _parse_iso_dt(after_meta.get("binance_updated_at")) or signal.updated_at
                     recv_at = (
@@ -3233,6 +3324,7 @@ class LeaderboardChecker:
                             received_at=recv_at,
                             after_1000_count=int(a_cnt) if a_cnt is not None else None,
                             after_1000_total_volume=a_vol,
+                            rank_1001_volume=a_r1001,
                             ranked_total=int(r_tot) if r_tot is not None else None,
                             is_final=is_final_u,
                             now_utc=now_dt,

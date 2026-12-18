@@ -2692,6 +2692,9 @@ async def _admin_update_leaderboard(
                 lines.append(
                     f"• <b>{t(lang, 'label_after_1000_volume')}:</b> {escape(format_usd_amount(a1000_vol))}"
                 )
+                r1001_v = res.get("rank_1001_volume")
+                if r1001_v is not None:
+                    lines.append(f"• <b>Rank 1,001 volume:</b> {escape(format_usd_amount(r1001_v))}")
                 if pool_amt is not None and pool_amt > 0 and token:
                     per_1000 = (pool_amt / a1000_vol) * Decimal("1000")
                     price_service = context.bot_data.get("price_service")
@@ -3737,6 +3740,9 @@ async def _event_id_confirm_save(
                     lb_summary_lines.append(
                         f"• <b>{t(lang, 'label_after_1000_volume')}:</b> {escape(format_usd_amount(a1000_vol))}"
                     )
+                    r1001_v = res.get("rank_1001_volume")
+                    if r1001_v is not None:
+                        lb_summary_lines.append(f"• <b>Rank 1,001 volume:</b> {escape(format_usd_amount(r1001_v))}")
                     if pool_amt is not None and pool_amt > 0 and token_sym:
                         per_1000 = (pool_amt / a1000_vol) * Decimal("1000")
                         price_service = context.bot_data.get("price_service")

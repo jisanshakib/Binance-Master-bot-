@@ -585,6 +585,47 @@ def format_usd_compact(value: Decimal | int | float | str) -> str:
     return format_usd_amount(dec)
 
 
+def format_whole_usd(value: Decimal | int | float | str) -> str:
+    """Format USD cutoff strictly as whole dollars with thousands separators and zero decimals (Section 3.2)."""
+    dec = value if isinstance(value, Decimal) else Decimal(str(value))
+    rounded = dec.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    return f"${int(rounded):,}"
+
+
+def format_after_1000_users_line(
+    after_count: int,
+    lang: str,
+    *,
+    rank_1001_volume: Decimal | int | float | str | None = None,
+) -> str:
+    """Pure renderer for the locked 👥 After Top 1,000 line with optional Rank 1,001 cutoff volume."""
+    norm = normalize_lang(lang)
+    cnt_int = int(after_count)
+    r1001_dec: Decimal | None = None
+    if rank_1001_volume is not None and str(rank_1001_volume).strip() != "":
+        try:
+            r1001_dec = (
+                rank_1001_volume
+                if isinstance(rank_1001_volume, Decimal)
+                else Decimal(str(rank_1001_volume).replace(",", "").replace("$", "").strip())
+            )
+            if not r1001_dec.is_finite() or r1001_dec <= 0:
+                r1001_dec = None
+        except (InvalidOperation, ValueError):
+            r1001_dec = None
+
+    if r1001_dec is not None:
+        cutoff_s = escape(format_whole_usd(r1001_dec))
+        if norm == "bn":
+            return f"👥 Top 1,000-এর পরে: <b>{cnt_int:,} জন</b> · Rank 1,001-এর volume: <b>{cutoff_s}</b>"
+        return f"👥 After Top 1,000: <b>{cnt_int:,} users</b> · Rank 1,001 volume: <b>{cutoff_s}</b>"
+
+    if norm == "bn":
+        cnt_bn = escape(to_bn_digits(f"{cnt_int:,}"))
+        return f"👥 Top 1,000-এর পরে: <b>{cnt_bn} জন</b>"
+    return f"👥 After Top 1,000: <b>{cnt_int:,} users</b>"
+
+
 def extract_short_event_label(
     detail: dict[str, Any] | None, event: dict[str, Any]
 ) -> str:
@@ -627,6 +668,7 @@ def render_leaderboard_notification_short(
     received_at: datetime | None = None,
     after_1000_count: int | None = None,
     after_1000_total_volume: Decimal | int | float | str | None = None,
+    rank_1001_volume: Decimal | int | float | str | None = None,
     ranked_total: int | None = None,
     price_quote: TokenPriceQuote | None = None,
     is_final: bool = False,
@@ -663,6 +705,16 @@ def render_leaderboard_notification_short(
             else Decimal(str(after_1000_total_volume))
         )
     eff_ranked = ranked_total
+    eff_r1001: Decimal | None = None
+    if rank_1001_volume is not None and str(rank_1001_volume).strip() != "":
+        try:
+            eff_r1001 = (
+                rank_1001_volume
+                if isinstance(rank_1001_volume, Decimal)
+                else Decimal(str(rank_1001_volume))
+            )
+        except (InvalidOperation, ValueError):
+            eff_r1001 = None
     eff_updated = binance_updated_at
     eff_received = received_at
     pool_amt, token_sym, cap = extract_proportional_tier(det, event)
@@ -693,6 +745,8 @@ def render_leaderboard_notification_short(
                 eff_count = cached_stats.get("after_1000_count")
             if eff_vol is None and cached_stats.get("after_1000_total_volume") is not None:
                 eff_vol = cached_stats["after_1000_total_volume"]
+            if eff_r1001 is None and cached_stats.get("rank_1001_volume") is not None:
+                eff_r1001 = cached_stats.get("rank_1001_volume")
             if eff_ranked is None:
                 eff_ranked = cached_stats.get("ranked_total")
         if eff_updated is None:
@@ -741,12 +795,10 @@ def render_leaderboard_notification_short(
     if eff_count is not None and int(eff_count) > 0 and eff_vol is not None and eff_vol > 0:
         cnt_int = int(eff_count)
         vol_str = escape(format_usd_compact(eff_vol))
+        stats_lines.append(format_after_1000_users_line(cnt_int, norm, rank_1001_volume=eff_r1001))
         if norm == "bn":
-            cnt_bn = escape(to_bn_digits(f"{cnt_int:,}"))
-            stats_lines.append(f"👥 Top 1,000-এর পরে: <b>{cnt_bn} জন</b>")
             stats_lines.append(f"📈 মোট volume: <b>{vol_str}</b>")
         else:
-            stats_lines.append(f"👥 After Top 1,000: <b>{cnt_int:,} users</b>")
             stats_lines.append(f"📈 Total volume: <b>{vol_str}</b>")
 
         per_1000_val: Decimal | None = None
@@ -909,11 +961,24 @@ def render_spot_countdown_alert(
                 and not _is_fresh_non_stable_price_quote(price_quote, tok_str)
             ):
                 group2.append(format_price_unavailable_line(tok_str, norm))
+        cd_r1001 = after_stats.get("rank_1001_volume")
+        r1001_suffix = ""
+        if cd_r1001 is not None and str(cd_r1001).strip() != "":
+            try:
+                cd_r1001_dec = cd_r1001 if isinstance(cd_r1001, Decimal) else Decimal(str(cd_r1001))
+                if cd_r1001_dec.is_finite() and cd_r1001_dec > 0:
+                    r1001_s = escape(format_whole_usd(cd_r1001_dec))
+                    if norm == "bn":
+                        r1001_suffix = f" · Rank 1,001-এর volume: <b>{r1001_s}</b>"
+                    else:
+                        r1001_suffix = f" · Rank 1,001 volume: <b>{r1001_s}</b>"
+            except (InvalidOperation, ValueError):
+                r1001_suffix = ""
         if norm == "bn":
-            cnt_bn = escape(to_bn_digits(f"{cnt_int:,}"))
-            group2.append(f"👥 Top 1,000-এর পরে: {cnt_bn} জন · {vol_str} volume")
+            cnt_disp = f"{cnt_int:,}" if r1001_suffix else escape(to_bn_digits(f"{cnt_int:,}"))
+            group2.append(f"👥 Top 1,000-এর পরে: {cnt_disp} জন · {vol_str} volume{r1001_suffix}")
         else:
-            group2.append(f"👥 After Top 1,000: {cnt_int:,} users · {vol_str} volume")
+            group2.append(f"👥 After Top 1,000: {cnt_int:,} users · {vol_str} volume{r1001_suffix}")
 
     end_at = event.get("end_at")
     now_dt = ensure_utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
@@ -1663,12 +1728,16 @@ def render_spot_tournament(
         else:
             cnt_int = int(after_stats["after_1000_count"])
             vol_fmt = escape(format_usd_compact(after_stats["after_1000_total_volume"]))
+            group3.append(
+                format_after_1000_users_line(
+                    cnt_int,
+                    norm,
+                    rank_1001_volume=after_stats.get("rank_1001_volume"),
+                )
+            )
             if norm == "bn":
-                cnt_bn = escape(to_bn_digits(f"{cnt_int:,}"))
-                group3.append(f"👥 Top 1,000-এর পরে: <b>{cnt_bn} জন</b>")
                 group3.append(f"📈 মোট volume: <b>{vol_fmt}</b>")
             else:
-                group3.append(f"👥 After Top 1,000: <b>{cnt_int:,} users</b>")
                 group3.append(f"📈 Total volume: <b>{vol_fmt}</b>")
 
             if after_stats.get("reward_per_1000") is not None and after_stats.get("token"):
@@ -3872,16 +3941,15 @@ def _build_defi_equal_share_priority_block(
 
 def _extract_short_defi_title(detail: dict[str, Any], event: dict[str, Any]) -> str:
     short_t = str(detail.get("short_title") or "").strip()
+    raw_t = str(detail.get("title") or event.get("source_event_id") or "DeFi Event").strip()
+    # Reject mid-word prefix truncations like "Introducing RWA Earn: Explor" when full title exists
+    if short_t and raw_t and len(raw_t) > len(short_t) and raw_t.startswith(short_t):
+        return raw_t
     if short_t and len(short_t) <= 36:
         return short_t
-    raw_t = str(detail.get("title") or event.get("source_event_id") or "DeFi Event").strip()
-    # Shorten common announcement titles like "Introducing RWA Earn: Explore ..." -> "RWA Earn"
-    m_intro = re.match(r"^(?:Introducing|Binance\s+Wallet(?:\s+Launches)?)\s+([^:—–\-]{3,36})", raw_t, re.IGNORECASE)
-    if m_intro:
-        return m_intro.group(1).strip()
-    if ":" in raw_t and len(raw_t.split(":", 1)[0].strip()) <= 36:
-        return raw_t.split(":", 1)[0].strip()
-    return raw_t
+    if raw_t:
+        return raw_t
+    return "DeFi Event"
 
 
 def render_defi_event(
@@ -4116,7 +4184,9 @@ def render_defi_equal_share_update_notification(
     norm = normalize_lang(lang)
     det = detail or {}
     extra = det.get("extra_json") or {}
-    title = str(det.get("short_title") or det.get("title") or "DeFi Event").strip()
+    short_t = str(det.get("short_title") or "").strip()
+    raw_t = str(det.get("title") or "DeFi Event").strip()
+    title = raw_t if (not short_t or (len(raw_t) > len(short_t) and raw_t.startswith(short_t))) else short_t
     uniq = int(onchain_stats.get("unique_participants") or 0)
     est_raw = onchain_stats.get("estimated_reward_per_person")
     est_str = format_decimal(est_raw, max_decimals=2) if est_raw is not None else None

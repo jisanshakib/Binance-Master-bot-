@@ -918,7 +918,11 @@ class NotificationService:
             event_id, "en"
         )
         title = (detail or {}).get("title") or "Spot Trading Tournament"
-        short_title = ((detail or {}).get("short_title") or title)[:28].strip()
+        raw_short = str((detail or {}).get("short_title") or "").strip()
+        if raw_short and len(raw_short) <= 30 and title.startswith(raw_short) and len(title) > len(raw_short):
+            short_title = title
+        else:
+            short_title = (raw_short or title).strip()
         extra = (detail or {}).get("extra_json") or {}
         landing_url = extra.get("landing_url") or event.get("official_url") or ""
 
@@ -1117,6 +1121,7 @@ class NotificationService:
         received_at: datetime | None = None,
         after_1000_count: int | None = None,
         after_1000_total_volume: Any | None = None,
+        rank_1001_volume: Any | None = None,
         ranked_total: int | None = None,
         is_final: bool = False,
         now_utc: datetime | None = None,
@@ -1148,6 +1153,7 @@ class NotificationService:
                 received_at=received_at,
                 after_1000_count=after_1000_count,
                 after_1000_total_volume=after_1000_total_volume,
+                rank_1001_volume=rank_1001_volume,
                 ranked_total=ranked_total,
                 price_quote=shared_quote,
                 is_final=is_final,

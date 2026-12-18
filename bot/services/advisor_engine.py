@@ -69,6 +69,11 @@ _ADVISOR_INTENTS: frozenset[str] = frozenset({
     "claim_deadline",
     "my_alerts",
     "set_price_alert",
+    "delete_alert",
+    "delete_all_alerts",
+    "toggle_alert",
+    "edit_alert",
+    "toggle_alpha_claim_alert",
     "my_watches",
     "watch_event",
     "my_events",
@@ -92,6 +97,35 @@ _ADVISOR_INTENTS: frozenset[str] = frozenset({
     "wallet_refusal",
     "outside_scope",
     "ambiguous",
+})
+
+_RAW_FIELD_NAMES_RE = re.compile(r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b")
+_RAW_FIELD_DENYLIST = frozenset({
+    "reward_basis",
+    "prize_pool",
+    "prize_pool_text",
+    "prize_pool_amount",
+    "prize_pool_usd",
+    "min_volume_usd",
+    "min_entry_usd",
+    "after_1000_count",
+    "after_1000_total_volume",
+    "rank_1001_volume",
+    "rank_table_json",
+    "extra_json",
+    "event_id",
+    "per_1000_token",
+    "per_1000_usdt",
+    "cap_per_user",
+    "cap_token",
+    "cap_usdt",
+    "expected_tok",
+    "expected_usd",
+    "expected_reward",
+    "ranked_participants",
+    "ranked_count_lower_bound",
+    "price_unavailable",
+    "alpha_cutoff_not_published",
 })
 
 _FORBIDDEN_PROMISE_RE = re.compile(
@@ -118,7 +152,7 @@ _SECURITY_REFUSAL_RE = re.compile(
 _OUT_OF_SCOPE_RE = re.compile(
     r"(?i)(?:\b(?:weather|forecast|temperature|cricket|football|soccer|ipl|bpl|world\s*cup|"
     r"recipe|cook|biryani|biriyani|kacchi|ranna|poem|poetry|lyrics|song|movie|cinema|actor|actress|politics|"
-    r"election|prime\s*minister|president|homework|essay|python\s*code|javascript|html\s*code|"
+    r"election|prime\s*minister|president|homework|essay|python(?:\s*code)?|quicksort|javascript|html\s*code|"
     r"java\s*code|sql\s*query|joke|funny\s*story|doctor|medicine|symptom|fever|headache)\b|"
     r"আবহাওয়া|আবহাওয়া|বৃষ্টি|ক্রিকেট|ফুটবল|খেলা|রান্না|রেসিপি|বিরিয়ানি|বিরিয়ানি|কবিতা|গান|সিনেমা|মুভি|"
     r"রাজনীতি|নির্বাচন|প্রোগ্রামিং|জোকস|কৌতুক|ডাক্তার|ওষুধ|জ্বর|মাথাব্যথা)"
@@ -1316,6 +1350,7 @@ class AdvisorEngine:
         low = norm_text.lower()
         entities: dict[str, Any] = {
             "event_hint": None,
+            "category": None,
             "event_type": None,
             "season_number": None,
             "token": None,
@@ -1324,20 +1359,36 @@ class AdvisorEngine:
             "chart_interval": None,
             "target_price_usd": None,
             "alert_direction": None,
+            "alert_action": None,
             "setting_target": None,
             "setting_value": None,
+            "is_count_query": bool(re.search(r"(?i)(?:কতগুলো|কয়টা|কয়টা|how\s*many|count|koyta|koto\s*gulo|koto\s*ta\s*(?:event|ইভেন্ট))", low)),
             "uses_session_context": False,
         }
 
         sm = re.search(r"(?:season|সিজন|সেশন)\s*(\d+)|\bs(\d+)\b", low)
         if sm:
             entities["season_number"] = int(sm.group(1) or sm.group(2))
-        if re.search(r"(?i)\b(?:spot|tourn[a-z]*|tornament)\b|স্পট|টুর্নামেন্ট", low):
+        if re.search(r"(?i)\b(?:spot|tourn[a-z]*|tornament|internal)\b|স্পট|টুর্নামেন্ট|ইন্টারনাল", low):
+            entities["category"] = "internal"
             entities["event_type"] = "spot_tournament"
         elif re.search(r"(?i)\b(?:alpha)\b|আলফা", low):
-            entities["event_type"] = "alpha_trading" if re.search(r"(?i)comp|trading|top\s*2000", low) else "alpha_points"
+            entities["category"] = "alpha"
+            if re.search(r"(?i)comp|trading|top\s*2000", low):
+                entities["event_type"] = "alpha_trading"
+            elif re.search(r"(?i)points?|airdrop|tge|box|পয়েন্ট|পয়েন্ট", low):
+                entities["event_type"] = "alpha_points"
         elif re.search(r"(?i)\b(?:defi|vault|nfxcf|rwa)\b|ডিফাই|ভল্ট", low):
+            entities["category"] = "web3"
             entities["event_type"] = "defi"
+        elif re.search(r"(?i)\b(?:booster)\b|বুস্টার", low):
+            entities["category"] = "web3"
+            entities["event_type"] = "booster"
+        elif re.search(r"(?i)\b(?:pre[- ]?tge)\b|প্রি[- ]?টিজিই", low):
+            entities["category"] = "web3"
+            entities["event_type"] = "pre_tge"
+        elif re.search(r"(?i)\b(?:web3|ওয়েব3|ওয়েব3)\b|ওয়েব৩|ওয়েব৩", low):
+            entities["category"] = "web3"
         vol = _extract_volume_usd(raw_text)
         if vol is not None:
             entities["volume_usd"] = str(vol)
@@ -1368,19 +1419,37 @@ class AdvisorEngine:
             return {"intent": "clear_profile", "confidence": 0.92, "second_intent": "", "second_confidence": 0.0, "entities": entities}
         if re.search(r"(?i)(?:save|set)\s+(?:my\s+)?(?:budget|alpha\s*points?)", low):
             return {"intent": "save_profile", "confidence": 0.90, "second_intent": "", "second_confidence": 0.0, "entities": entities}
-        if re.search(r"(?i)(?:change\s*language|switch\s*to\s*(?:bengali|bangla|english)|ভাষা\s*(?:বদলা|পরিবর্তন|চেঞ্জ)|(?:english|bangla|ইংরেজি|বাংলা)\s*(?:kore\s*dao|kor|করে\s*দাও|করো))", low):
+        if re.search(r"(?i)(?:(?:change|switch)\s*(?:my\s*)?language|switch\s*(?:language\s*)?to\s*(?:bengali|bangla|english)|ভাষা\s*(?:বদলা|পরিবর্তন|চেঞ্জ)|(?:english|bangla|ইংরেজি|বাংলা)\s*(?:kore\s*dao|kor|করে\s*দাও|করো))", low):
             return {"intent": "change_language", "confidence": 0.90, "second_intent": "", "second_confidence": 0.0, "entities": entities}
         if re.search(r"(?i)(?:daily\s*brief.*(?:on|off|enable|disable)|ডেইলি\s*ব্রিফ\s*(?:চালু|বন্ধ))", low):
             return {"intent": "toggle_daily_brief", "confidence": 0.90, "second_intent": "", "second_confidence": 0.0, "entities": entities}
         if re.search(r"(?i)(?:beginner\s*mode.*(?:on|off)|বিগিনার\s*মোড\s*(?:চালু|বন্ধ))", low):
             return {"intent": "toggle_beginner_mode", "confidence": 0.90, "second_intent": "", "second_confidence": 0.0, "entities": entities}
-        if re.search(r"(?i)(?:notification|notif|নোটিফিকেশন).*(?:on|off|stop|start|enable|disable|চালু|বন্ধ|bandho|koro)", low):
+        if re.search(r"(?i)(?:alpha\s*claim\s*(?:alert|notif|নোটিফিকেশন)|claim\s*alert|আলফা\s*(?:ক্লেইম\s*)?(?:এলার্ট|অ্যালার্ট|নোটিফিকেশন)).*(?:on|off|চালু|বন্ধ|অন|অফ|enable|disable)", low):
+            return {"intent": "toggle_alpha_claim_alert", "confidence": 0.92, "second_intent": "", "second_confidence": 0.0, "entities": entities}
+        if re.search(r"(?i)(?:notification|notif|নোটিফিকেশন).*(?:on|off|stop|start|enable|disable|চালু|বন্ধ|অন|অফ|bandho|koro)", low):
             return {"intent": "toggle_notifications", "confidence": 0.90, "second_intent": "", "second_confidence": 0.0, "entities": entities}
 
-        # Alerts view vs set
+        # Alerts: Action vs Read-only list (Bug 1: action verbs ALWAYS beat list phrases!)
         if re.search(r"(?i)(?:alert|alerts|এলার্ট|অ্যালার্ট)", low):
+            has_del_verb = bool(re.search(r"(?i)\b(?:delete|remove|clear|del)\b|ডিলিট|মুছ|মুছে|সরাও|বাদ\s*দাও", low))
+            has_all_scope = bool(re.search(r"(?i)\b(?:all|every|sob|shob|jotogulo)\b|যতগুলো|সবগুলো|সব\s*(?:এলার্ট|alert)", low))
+            has_toggle_verb = bool(re.search(r"(?i)\b(?:turn\s*on|turn\s*off|enable|disable|pause|resume)\b|\b(?:on|off)\b(?:\s*(?:koro|kor|করে|করো|কর))?|চালু\s*কর|বন্ধ\s*কর|অন\s*কর|অফ\s*কর", low))
+            has_edit_verb = bool(re.search(r"(?i)\b(?:edit|change|update|modify)\b|এডিট|বদলা|পাল্টা", low))
+            if has_del_verb and has_all_scope:
+                entities["alert_action"] = "delete_all"
+                return {"intent": "delete_all_alerts", "confidence": 0.95, "second_intent": "", "second_confidence": 0.0, "entities": entities}
+            if has_del_verb:
+                entities["alert_action"] = "delete_one"
+                return {"intent": "delete_alert", "confidence": 0.92, "second_intent": "", "second_confidence": 0.0, "entities": entities}
+            if has_edit_verb:
+                entities["alert_action"] = "edit"
+                return {"intent": "edit_alert", "confidence": 0.90, "second_intent": "", "second_confidence": 0.0, "entities": entities}
+            if has_toggle_verb:
+                entities["alert_action"] = "toggle"
+                return {"intent": "toggle_alert", "confidence": 0.92, "second_intent": "", "second_confidence": 0.0, "entities": entities}
             is_view = bool(re.search(r"(?i)(?:my\s+alerts?|show\s+.*alerts?|list\s+alerts?|amar\s+.*alert|ki\s+ki\s+.*alert|kora\s+ache|আমার\s*alert|অ্যালার্ট\s*(?:গুলো|দেখাও)|দেখাও)", low))
-            has_create_kw = bool(re.search(r"(?i)(?:\$|\d+|lagbe|create|boshai|turn\s*off|off\s*koro|লাগবে|সেট\s*করো|দাও|বন্ধ|চালু|উপরে|নিচে|above|below)", low)) or (bool(re.search(r"(?i)\b(?:set|add)\b", low)) and not re.search(r"(?i)(?:kora\s+ache|dekhao|show|list|কি\s*কি)", low))
+            has_create_kw = bool(re.search(r"(?i)(?:\$|\d+|lagbe|create|boshai|লাগবে|সেট\s*করো|দাও|উপরে|নিচে|above|below)", low)) or (bool(re.search(r"(?i)\b(?:set|add)\b", low)) and not re.search(r"(?i)(?:kora\s+ache|dekhao|show|list|কি\s*কি)", low))
             if is_view and not has_create_kw:
                 return {"intent": "my_alerts", "confidence": 0.92, "second_intent": "", "second_confidence": 0.0, "entities": entities}
             if has_create_kw:
@@ -1440,8 +1509,8 @@ class AdvisorEngine:
                 entities["uses_session_context"] = True
             return {"intent": "token_price", "confidence": 0.86, "second_intent": "", "second_confidence": 0.0, "entities": entities}
 
-        if re.search(r"(?i)(?:spot|tournament|tournment|tornament|alpha|defi|booster|pre[- ]?tge|event|events|running|active|best|ongoing|স্পট|টুর্নামেন্ট|আলফা|ডিফাই|বুস্টার|ইভেন্ট|চলছে|choltese|cholche|chole|ache\s*naki)", low):
-            return {"intent": "event_list_status", "confidence": 0.85, "second_intent": "", "second_confidence": 0.0, "entities": entities}
+        if re.search(r"(?i)(?:spot|tournament|tournment|tornament|alpha|defi|booster|pre[- ]?tge|web3|internal|event|events|running|active|best|ongoing|স্পট|টুর্নামেন্ট|আলফা|ডিফাই|বুস্টার|প্রি[- ]?টিজিই|ইভেন্ট|চলছে|চলে|কতগুলো|কয়টা|কয়টা|choltese|cholche|chole|koyta|ache\s*naki)", low):
+            return {"intent": "event_list_status", "confidence": 0.88, "second_intent": "", "second_confidence": 0.0, "entities": entities}
 
         if re.search(r"(?i)^(?:hi|hello|hey|help|সালাম|হ্যালো|হাই|কী\s*পারো|কি\s*পারো)$", low.strip(" ?!.")):
             return {"intent": "bot_capabilities", "confidence": 0.85, "second_intent": "", "second_confidence": 0.0, "entities": entities}
@@ -1469,7 +1538,7 @@ class AdvisorEngine:
         events_idx = [
             {
                 "id": ev.event_id,
-                "short_title": ev.short_title_en,
+                "title": ev.title_for(lang),
                 "token": ev.prize_token,
                 "type": ev.event_type,
                 "status": ev.status,
@@ -1488,18 +1557,20 @@ class AdvisorEngine:
             "Users write in Bengali script, English, Banglish (Bengali in Latin letters), with typos, shorthand (5k, 1 lakh), or half-sentence follow-ups.\n"
             "Classify into ONE primary intent from INTENTS and extract structured entities. Return STRICT JSON ONLY:\n"
             '{"intent":"...","confidence":0.0,"second_intent":"","second_confidence":0.0,'
-            '"entities":{"event_hint":null,"event_type":null,"season_number":null,"token":null,"volume_usd":null,'
-            '"budget_usd":null,"chart_interval":null,"target_price_usd":null,"alert_direction":null,'
-            '"setting_target":null,"setting_value":null,"uses_session_context":false},'
+            '"entities":{"event_hint":null,"category":null,"event_type":null,"season_number":null,"token":null,"volume_usd":null,'
+            '"budget_usd":null,"chart_interval":null,"target_price_usd":null,"alert_direction":null,"alert_action":null,'
+            '"setting_target":null,"setting_value":null,"is_count_query":false,"uses_session_context":false},'
             '"ambiguous_candidates":[]}\n'
             f"ALLOWED INTENTS: {sorted(_ADVISOR_INTENTS)}\n"
             "RULES:\n"
             "1. Never mistake a leading numbered list prefix like '2. 1,000 volume' for volume=2; extract volume=1000.\n"
-            "2. For ellipsis/pronoun follow-ups ('আর কতদিন বাকি?', 'ওটার chart?', 'koto pabo', 'dam koto ekhon', 'tahole 10k korle?'), set uses_session_context=true and resolve against SESSION_CONTEXT.\n"
-            "3. For typos ('tournment','volum','riward','charrt','BMB') understand what the user actually means.\n"
-            "4. Wallet address/deposit/payment wallet requests for ANY role (even owner) MUST use intent='wallet_refusal'.\n"
-            "5. Clearly unrelated off-topic questions (weather, cricket, recipes, coding) -> intent='outside_scope'.\n"
-            "6. If clearly bot-related but unclear -> intent='ambiguous'."
+            "2. Distinguish READ ('my_alerts') vs ACTION ('delete_all_alerts', 'delete_alert', 'toggle_alert', 'edit_alert', 'toggle_alpha_claim_alert'): any delete/remove/turn off/on/edit verb on own alerts/settings MUST classify as the action intent, NOT 'my_alerts'.\n"
+            "3. Category extraction: Internal/Spot -> category='internal', Alpha -> category='alpha' (event_type='alpha_points' or 'alpha_trading' if stated), Web3 -> category='web3' (event_type='defi'|'booster'|'pre_tge' if stated). Keep categories strictly separate.\n"
+            "4. For ellipsis/pronoun follow-ups ('আর কতদিন বাকি?', 'ওটার chart?', 'koto pabo', 'dam koto ekhon', 'tahole 10k korle?'), set uses_session_context=true and resolve against SESSION_CONTEXT.\n"
+            "5. For typos ('tournment','volum','riward','charrt','BMB') understand what the user actually means.\n"
+            "6. Wallet address/deposit/payment wallet requests for ANY role (even owner) MUST use intent='wallet_refusal'.\n"
+            "7. Clearly unrelated off-topic questions (weather, cricket, recipes, coding) -> intent='outside_scope'.\n"
+            "8. If clearly bot-related but unclear -> intent='ambiguous'."
         )
         user_prompt = (
             f"USER_QUERY_RAW: {raw_text}\n"
@@ -1544,6 +1615,7 @@ class AdvisorEngine:
         raw_ent = res.get("entities") if isinstance(res.get("entities"), dict) else {}
         ent: dict[str, Any] = {
             "event_hint": str(raw_ent.get("event_hint") or "").strip() or None,
+            "category": str(raw_ent.get("category") or "").strip().lower() or None,
             "event_type": str(raw_ent.get("event_type") or "").strip() or None,
             "season_number": None,
             "token": str(raw_ent.get("token") or "").strip().upper() or None,
@@ -1552,8 +1624,10 @@ class AdvisorEngine:
             "chart_interval": None,
             "target_price_usd": None,
             "alert_direction": str(raw_ent.get("alert_direction") or "").strip().lower() or None,
+            "alert_action": str(raw_ent.get("alert_action") or "").strip().lower() or None,
             "setting_target": str(raw_ent.get("setting_target") or "").strip() or None,
             "setting_value": str(raw_ent.get("setting_value") or "").strip() or None,
+            "is_count_query": bool(raw_ent.get("is_count_query")),
             "uses_session_context": bool(raw_ent.get("uses_session_context")),
         }
         if raw_ent.get("season_number") is not None:
@@ -1812,7 +1886,9 @@ class AdvisorEngine:
 
         # User mutations / settings (EVERY change creates pending confirmation first!)
         if intent in (
-            "watch_event", "join_my_event", "set_price_alert", "toggle_daily_brief",
+            "watch_event", "join_my_event", "set_price_alert",
+            "delete_alert", "delete_all_alerts", "toggle_alert", "edit_alert",
+            "toggle_alpha_claim_alert", "toggle_daily_brief",
             "toggle_beginner_mode", "toggle_notifications", "change_language",
             "save_profile", "clear_profile",
         ):
@@ -2071,7 +2147,7 @@ class AdvisorEngine:
             else:
                 p_txt = f"{ev.short_title_en} details"
             opts.append({
-                "label": lbl[:60],
+                "label": lbl,
                 "primary": idx == 0,
                 "action_type": "re_ask",
                 "prompt": p_txt,
@@ -2120,8 +2196,17 @@ class AdvisorEngine:
             return False, "forbidden_promise", ["promise"]
         if _WALLET_SENSITIVE_RE.search(txt):
             return False, "wallet_leak", ["wallet"]
-        if any(bad in txt for bad in ("prize_pool_amount", "event_id:", "\"event_id\"", "rank_table_json")):
-            return False, "raw_field_leak", ["raw_field"]
+        # Bug 3 guard: reject ANY raw DB snake_case identifier or known internal field key in explained prose
+        txt_no_url = re.sub(r"https?://\S+", "", txt)
+        bad_fields: list[str] = []
+        for candidate_snake in _RAW_FIELD_NAMES_RE.findall(txt_no_url):
+            if candidate_snake not in bad_fields:
+                bad_fields.append(candidate_snake)
+        for deny_tok in _RAW_FIELD_DENYLIST:
+            if re.search(rf"\b{re.escape(deny_tok)}\b", txt_no_url) and deny_tok not in bad_fields:
+                bad_fields.append(deny_tok)
+        if bad_fields:
+            return False, f"raw_field_leak:{','.join(bad_fields[:4])}", bad_fields[:4]
 
         allowed = AdvisorEngine._collect_pack_allowed_numbers(pack, raw_text=raw_text)
         allowed_decs: list[Decimal] = []
@@ -2192,10 +2277,10 @@ class AdvisorEngine:
             f"INTENT: {intent}\n"
             "STRICT RULES:\n"
             "1. Answer what the user specifically asked FIRST (headline), then add 1-2 short supporting facts.\n"
-            "2. Use ONLY verbatim numbers, dates, tokens, and facts from DATA_PACK — NEVER invent, estimate or change any number.\n"
+            "2. Use ONLY verbatim numbers, dates, tokens, and full event titles from DATA_PACK — NEVER invent, estimate, truncate, or alter any number or event title.\n"
             "3. When DATA_PACK has a token reward + USDT value, ALWAYS include BOTH together.\n"
-            "4. If DATA_PACK marks price_unavailable=true or alpha_cutoff_not_published=true, state that honesty note plainly.\n"
-            "5. Never use profit-guarantee words, never dump raw JSON/field names, keep under 420 characters.\n"
+            "4. If DATA_PACK marks price unavailable or alpha cutoff unpublished, state that honesty note plainly.\n"
+            "5. NEVER output snake_case identifiers or internal keys (like reward_basis, prize_pool, min_volume_usd, event_id); use natural human words only (e.g. 'প্রতি 1,000 volume-এ reward' / 'reward per 1,000 volume', 'মোট prize pool' / 'prize pool'). Never use profit-guarantee words, keep under 420 characters.\n"
             f"6. {lang_rule}\n"
             + ("7. Use simple beginner-friendly words.\n" if beginner else "")
             + 'Return STRICT JSON ONLY: {"explanation": "..."}'
@@ -2545,15 +2630,21 @@ class AdvisorEngine:
         chg = quote.get("percent_change_24h") if quote else None
         chg_txt = f"{Decimal(str(chg)):+.2f}%" if chg is not None else "N/A"
         sym = str(tok.get("symbol") or q).upper()
+        reg_snap = getattr(self.market_data, "_registry_snapshot", None)
+        from bot.services.registry import format_listing_lines, resolve_token_listing_states
+
+        a_state, s_state = resolve_token_listing_states(tok, reg_snap)
+        listing_lines = format_listing_lines(a_state, s_state, lang)
+        list_tail = f" {' '.join(listing_lines)}" if listing_lines else ""
         await self._save_context(user_id, {"topic": "price", "token": sym, "chart_token": tok, "last_intent": "token_price"}, now_utc=now_utc)
         rem = await self._charge_and_record_trending(
             user_id=user_id, quota=quota, q_type=None, lang=lang,
             skip_charge=skip_charge, now_utc=now_utc,
         )
         fb_body = (
-            (f"{sym}-এর বর্তমান দাম {p_txt} (গত 24 ঘণ্টায় পরিবর্তন {chg_txt})।" if not price_unavail else f"{sym}: {p_txt}। এখন লাইভ প্রাইস ফিড পাওয়া যায়নি।")
+            (f"{sym}-এর বর্তমান দাম {p_txt} (গত 24 ঘণ্টায় পরিবর্তন {chg_txt})।{list_tail}" if not price_unavail else f"{sym}: {p_txt}। এখন লাইভ প্রাইস ফিড পাওয়া যায়নি।{list_tail}")
             if lang == "bn"
-            else (f"{sym} is currently trading at {p_txt} (24h change: {chg_txt})." if not price_unavail else f"{sym}: {p_txt} right now.")
+            else (f"{sym} is currently trading at {p_txt} (24h change: {chg_txt}).{list_tail}" if not price_unavail else f"{sym}: {p_txt} right now.{list_tail}")
         )
         pack = {
             "symbol": sym,
@@ -2561,21 +2652,25 @@ class AdvisorEngine:
             "price": p_txt,
             "price_unavailable": price_unavail,
             "change_24h": chg_txt,
+            "listing": " · ".join(listing_lines),
             "require_usdt": not price_unavail,
         }
         explained, _ = await self._stage_d_explain_with_validation(
             intent="token_price", pack=pack, fallback_text=fb_body, raw_text=raw_text,
             lang=lang, skip_gemini=skip_gemini, timings=timings,
         )
+        tok_rows = [
+            {"label": "Price", "value": p_txt},
+            {"label": "24h", "value": chg_txt},
+        ]
+        if listing_lines:
+            tok_rows.append({"label": "Binance Listing" if lang == "en" else "Binance লিস্টিং", "value": " · ".join(listing_lines)})
         return AdvisorResponse(
             ok=True, kind="answer", language=lang, title=f"{sym} Price",
-            subtitle=str(tok.get("name") or sym), badge="LIVE",
+            subtitle=listing_lines[0] if listing_lines else str(tok.get("name") or sym), badge="LIVE",
             body_text=explained,
             html_text=f"<b>{escape(sym)}</b>\n{escape(explained)}",
-            rows=[
-                {"label": "Price", "value": p_txt},
-                {"label": "24h", "value": chg_txt},
-            ],
+            rows=tok_rows,
             footnote="Source: Binance",
             remaining=rem, daily_limit=quota["daily_limit"], consumed_quota=not skip_charge,
             follow_up_chips=[f"{sym} 1h chart", f"{sym} alert set"],
@@ -2714,7 +2809,7 @@ class AdvisorEngine:
         for w in watches:
             eid = str(w.get("event_id") or "")
             ev = snap.by_id.get(eid)
-            title = ev.short_title_bn if (ev and lang == "bn") else (ev.short_title_en if ev else eid[:8])
+            title = ev.title_for(lang) if ev else eid[:8]
             val = (ev.time_left_bn if lang == "bn" else ev.time_left_en) if ev else "Ended / Unavailable"
             rows.append({"label": title, "value": val})
         body = (f"Watch list ({len(watches)}/{MAX_WATCHES_PER_USER})" if lang == "en" else f"Watch লিস্ট ({len(watches)}/{MAX_WATCHES_PER_USER})")
@@ -2734,7 +2829,7 @@ class AdvisorEngine:
         for it in items:
             eid = str(it.get("event_id") or "")
             ev = snap.by_id.get(eid)
-            title = ev.short_title_bn if (ev and lang == "bn") else (ev.short_title_en if ev else eid[:8])
+            title = ev.title_for(lang) if ev else eid[:8]
             cd = format_utc_dhaka(ev.claim_deadline, lang) if (ev and ev.claim_deadline) else ("প্রকাশ করা হয়নি" if lang == "bn" else "Not published")
             rows.append({"label": title, "value": cd})
         body = (f"My Events ({len(items)}) — claim 24h & 2h আগে রিমাইন্ডার পাবেন।" if lang == "bn" else f"My Events ({len(items)}) — claim reminders sent 24h & 2h before deadline.")
@@ -2762,6 +2857,8 @@ class AdvisorEngine:
         ]
         if ev.cap_token is not None:
             rows.append({"label": "সর্বোচ্চ (cap)" if lang == "bn" else "Max Cap", "value": f"~${format_decimal(ev.cap_usdt)}" if ev.cap_usdt else f"{format_decimal(ev.cap_token)} {ev.prize_token}"})
+        if ev.rank_1001_volume is not None and (ev.ranked_count_lower_bound or 0) > 1000:
+            rows.append({"label": "Rank 1,001 volume" if lang == "en" else "Rank 1,001-এর volume", "value": format_whole_usd(ev.rank_1001_volume)})
         if extra_rows:
             rows.extend(extra_rows)
         rows.append({"label": "শেষ হবে" if lang == "bn" else "Ends", "value": format_utc_dhaka(ev.end_at, lang) if ev.end_at else ("প্রকাশ করা হয়নি" if lang == "bn" else "Not published")})
@@ -2880,7 +2977,7 @@ class AdvisorEngine:
             kind="answer",
             language=lang,
             title=f"{ev_name} · ${vol_s}",
-            subtitle=(ev.listing_lines_bn[0] if (lang == "bn" and ev.listing_lines_bn) else (ev.listing_lines_en[0] if ev.listing_lines_en else ev.prize_token)),
+            subtitle=(ev.sector_label_bn if lang == "bn" else ev.sector_label_en),
             badge="LIVE" if ev.status == "running" else ev.status.upper(),
             body_text=explained,
             html_text=escape(explained),
@@ -2907,6 +3004,11 @@ class AdvisorEngine:
         await self._save_context(user_id, {"topic": "event", "event_id": ev.event_id, "token": ev.prize_token, "last_intent": "leaderboard_cutoff"}, now_utc=now_utc)
         rem = await self._charge_and_record_trending(user_id=user_id, quota=quota, q_type=None, lang=lang, skip_charge=skip_charge, now_utc=now_utc)
         ranked_s = f"কমপক্ষে {ev.ranked_count_lower_bound:,} জন" if (ev.ranked_count_lower_bound and lang == "bn") else (f"at least {ev.ranked_count_lower_bound:,}" if ev.ranked_count_lower_bound else ("প্রকাশ করা হয়নি" if lang == "bn" else "Not published"))
+        r1001_s = (
+            f"${int(ev.rank_1001_volume.quantize(Decimal('1'))):,}"
+            if (ev.rank_1001_volume is not None and ev.rank_1001_volume > 0)
+            else None
+        )
         if ev.event_type == "alpha_trading":
             fb = (
                 f"{ev.title_for(lang)}: Binance Top-2,000 cutoff বা লাইভ লিডারবোর্ড প্রকাশ করে না, তাই নিশ্চিত কাটঅফ ভলিউম বলা সম্ভব নয়।"
@@ -2915,18 +3017,21 @@ class AdvisorEngine:
             )
         else:
             min_s = f"${format_decimal(ev.min_entry_usd)}" if ev.min_entry_usd else ("প্রকাশিত নয়" if lang == "bn" else "Not published")
+            cutoff_part_bn = f" বর্তমান Rank 1,001-এর volume (proportional cutoff): {r1001_s}।" if r1001_s else ""
+            cutoff_part_en = f" Current Rank 1,001 cutoff volume: {r1001_s}." if r1001_s else ""
             fb = (
-                f"{ev.title_for(lang)}: Binance মোট অংশগ্রহণকারী প্রকাশ করে না, তবে এখন পর্যন্ত {ranked_s} ranked আছে। সর্বনিম্ন যোগ্য ভলিউম {min_s} এবং প্রতি 1,000 ভলিউমে {ev.reward_basis_text(lang)}।"
+                f"{ev.title_for(lang)}: Binance মোট অংশগ্রহণকারী প্রকাশ করে না, তবে এখন পর্যন্ত {ranked_s} ranked আছে।{cutoff_part_bn} সর্বনিম্ন যোগ্য ভলিউম {min_s} এবং প্রতি 1,000 ভলিউমে {ev.reward_basis_text(lang)}।"
                 if lang == "bn"
-                else f"{ev.title_for(lang)}: Binance does not publish total joined users, and at least {ev.ranked_count_lower_bound or 0:,} are ranked so far. Minimum volume is {min_s} with {ev.reward_basis_text(lang)}."
+                else f"{ev.title_for(lang)}: Binance does not publish total joined users, and at least {ev.ranked_count_lower_bound or 0:,} are ranked so far.{cutoff_part_en} Minimum volume is {min_s} with {ev.reward_basis_text(lang)}."
             )
         pack = {
-            "event_title": ev.title_for(lang),
-            "ranked_participants": ranked_s,
+            "event title": ev.title_for(lang),
+            "ranked users": ranked_s,
+            "Rank 1,001 cutoff volume": r1001_s or "Not published",
             "total_joined_not_published": True,
             "alpha_cutoff_not_published": ev.event_type == "alpha_trading",
-            "min_entry_usd": f"${format_decimal(ev.min_entry_usd)}" if ev.min_entry_usd else "Not published",
-            "reward_basis": ev.reward_basis_text(lang),
+            "minimum volume": f"${format_decimal(ev.min_entry_usd)}" if ev.min_entry_usd else "Not published",
+            "reward rate": ev.reward_basis_text(lang),
             "require_usdt": bool(ev.per_1000_usdt is not None),
             "price_unavailable": bool(ev.token_price_unavailable),
         }
@@ -2934,9 +3039,11 @@ class AdvisorEngine:
             intent="leaderboard_cutoff", pack=pack, fallback_text=fb, raw_text=raw_text or "cutoff",
             lang=lang, skip_gemini=skip_gemini, timings=timings,
         )
+        c_rows = ([{"label": "Rank 1,001-এর volume" if lang == "bn" else "Rank 1,001 volume", "value": r1001_s}] if r1001_s else None)
         return self._build_event_card_response(
             ev=ev, lang=lang, subtitle=ev.reward_basis_text(lang),
             body_lines=[explained], remaining=rem, daily_limit=quota["daily_limit"], consumed=not skip_charge,
+            extra_rows=c_rows,
         )
 
     async def _answer_join_guide(
@@ -3155,10 +3262,36 @@ class AdvisorEngine:
         mode = "best"
         q_type: str | None = None
         ent = entities or {}
+        cat_ent = str(ent.get("category") or "").strip().lower()
         etype_ent = str(ent.get("event_type") or "").strip().lower()
-        if etype_ent == "spot_tournament" or "spot" in low or "tournament" in low or "tournment" in low or "স্পট" in raw_text or "টুর্নামেন্ট" in raw_text:
+        is_count_query = bool(ent.get("is_count_query")) or bool(
+            re.search(r"(?i)(?:কতগুলো|কয়টা|কয়টা|how\s*many|count|koyta)", low)
+        )
+
+        # Normalize explicit category / subcategory filter from text + Stage B entity
+        req_cat = cat_ent or ""
+        req_sub = etype_ent or ""
+        if not req_cat and not req_sub:
+            if re.search(r"(?i)\b(?:spot|tourn[a-z]*|tornament|internal)\b|স্পট|টুর্নামেন্ট|ইন্টারনাল", low):
+                req_cat, req_sub = "internal", "spot_tournament"
+            elif re.search(r"(?i)\b(?:alpha)\b|আলফা", low):
+                req_cat = "alpha"
+                if re.search(r"(?i)trading|comp|top\s*2000", low):
+                    req_sub = "alpha_trading"
+                elif re.search(r"(?i)points?|airdrop|box|পয়েন্ট|পয়েন্ট", low):
+                    req_sub = "alpha_points"
+            elif re.search(r"(?i)\b(?:defi|vault|nfxcf|rwa)\b|ডিফাই|ভল্ট", low):
+                req_cat, req_sub = "web3", "defi"
+            elif re.search(r"(?i)\b(?:booster)\b|বুস্টার", low):
+                req_cat, req_sub = "web3", "booster"
+            elif re.search(r"(?i)\b(?:pre[- ]?tge)\b|প্রি[- ]?টিজিই", low):
+                req_cat, req_sub = "web3", "pre_tge"
+            elif re.search(r"(?i)\b(?:web3|ওয়েব3|ওয়েব3)\b|ওয়েব৩|ওয়েব৩", low):
+                req_cat = "web3"
+
+        if req_cat == "internal" or req_sub == "spot_tournament":
             q_type = "best_event_now"
-        if etype_ent in ("alpha_points", "alpha_trading") or "alpha" in low or "আলফা" in raw_text:
+        elif req_cat == "alpha" or req_sub in ("alpha_points", "alpha_trading"):
             q_type = "alpha_threshold_now"
         elif intent == "event_risk" or "risk" in low or "safe" in low or "ঝুঁকি" in raw_text or "রিস্ক" in raw_text:
             mode = "low_risk"
@@ -3166,6 +3299,7 @@ class AdvisorEngine:
         elif "ending" in low or "soon" in low or "শেষ" in raw_text:
             mode = "ending_soon"
 
+        # Bug 2 STRICT Category Filtering — NEVER fall back to another category when requested category has 0 running!
         filtered = list(snap.events)
         s_num = ent.get("season_number")
         if s_num is None:
@@ -3180,22 +3314,53 @@ class AdvisorEngine:
             ]
             if s_only:
                 filtered = s_only
-        if etype_ent == "spot_tournament" or "spot" in low or "স্পট" in raw_text or "tournment" in low or "tournament" in low:
-            spot_only = [e for e in filtered if e.event_type == "spot_tournament"]
-            if spot_only:
-                filtered = spot_only
-        elif etype_ent in ("alpha_points", "alpha_trading") or "alpha" in low or "আলফা" in raw_text:
-            alpha_only = [e for e in filtered if e.event_type in ("alpha_points", "alpha_trading")]
-            if alpha_only:
-                filtered = alpha_only
-        elif etype_ent == "defi" or "defi" in low or "ডিফাই" in raw_text:
-            defi_only = [e for e in filtered if e.event_type == "defi"]
-            if defi_only:
-                filtered = defi_only
-        elif etype_ent in ("booster", "pre_tge") or "booster" in low or "বুস্টার" in raw_text:
-            b_only = [e for e in filtered if e.event_type in ("booster", "pre_tge")]
-            if b_only:
-                filtered = b_only
+
+        _cat_names = {
+            "internal": ("Binance Internal (Spot)", "Binance Internal (Spot)"),
+            "alpha": ("Binance Alpha", "Binance Alpha"),
+            "web3": ("Binance Web3", "Binance Web3"),
+        }
+        _sub_names = {
+            "spot_tournament": ("Spot Trading Tournament", "Spot Trading Tournament"),
+            "alpha_points": ("Alpha Points Events", "Alpha Points Events"),
+            "alpha_trading": ("Alpha Trading Competition", "Alpha Trading Competition"),
+            "defi": ("Web3 DeFi Event", "Web3 DeFi Event"),
+            "booster": ("Web3 Booster Campaign", "Web3 Booster Campaign"),
+            "pre_tge": ("Web3 Pre-TGE", "Web3 Pre-TGE"),
+        }
+        scope_label = None
+        if req_sub in _sub_names:
+            filtered = [e for e in filtered if e.event_type == req_sub]
+            scope_label = _sub_names[req_sub][1 if lang == "bn" else 0]
+        elif req_cat == "alpha":
+            filtered = [e for e in filtered if e.event_type in ("alpha_points", "alpha_trading") or e.category_key == "alpha"]
+            scope_label = _cat_names["alpha"][1 if lang == "bn" else 0]
+        elif req_cat == "web3":
+            filtered = [e for e in filtered if e.event_type in ("defi", "booster", "pre_tge") or e.category_key == "web3"]
+            scope_label = _cat_names["web3"][1 if lang == "bn" else 0]
+        elif req_cat == "internal":
+            filtered = [e for e in filtered if e.event_type == "spot_tournament" or e.category_key == "internal"]
+            scope_label = _cat_names["internal"][1 if lang == "bn" else 0]
+
+        rem = await self._charge_and_record_trending(
+            user_id=user_id, quota=quota, q_type=q_type, lang=lang,
+            skip_charge=skip_charge, now_utc=now_utc,
+        )
+        if not filtered:
+            if scope_label:
+                txt = (
+                    f"এই মুহূর্তে {scope_label} ক্যাটাগরিতে কোনো চলমান ইভেন্ট নেই (0টি)।"
+                    if lang == "bn"
+                    else f"There are currently 0 running events in {scope_label}."
+                )
+            else:
+                txt = "এই মুহূর্তে কোনো চলমান ইভেন্ট পাওয়া যায়নি।" if lang == "bn" else "No running or upcoming events found right now."
+            return AdvisorResponse(
+                ok=True, kind="answer", language=lang,
+                title=scope_label or "BME Advisor",
+                badge="LIVE", body_text=txt, html_text=f"<b>{escape(scope_label or 'BME Advisor')}</b>\n{escape(txt)}",
+                footnote="Source: Binance", remaining=rem, daily_limit=quota["daily_limit"], consumed_quota=not skip_charge,
+            )
 
         tmp_snap = AdvisorSnapshot(
             built_at=snap.built_at,
@@ -3204,25 +3369,50 @@ class AdvisorEngine:
             by_id={e.event_id: e for e in filtered},
             hidden_category_keys=snap.hidden_category_keys,
         )
-        ranked = rank_events(tmp_snap, mode=mode, limit=3)
-        rem = await self._charge_and_record_trending(
-            user_id=user_id, quota=quota, q_type=q_type, lang=lang,
-            skip_charge=skip_charge, now_utc=now_utc,
-        )
-        if not ranked:
-            txt = "এই মুহূর্তে কোনো চলমান ইভেন্ট পাওয়া যায়নি।" if lang == "bn" else "No running or upcoming events found right now."
+        ranked = rank_events(tmp_snap, mode=mode, limit=len(filtered) if (is_count_query or req_cat in ("alpha", "web3")) else 3)
+        top = ranked[0]
+        await self._save_context(user_id, {"topic": "event", "event_id": top.event_id, "token": top.prize_token, "last_intent": intent}, now_utc=now_utc)
+
+        # Bug 2 + Bug 4: Category count / multi-event list (Alpha, Web3, or "কতগুলো ইভেন্ট") lists count & ALL events with FULL titles
+        if scope_label and (is_count_query or (req_cat in ("alpha", "web3") and not req_sub) or len(ranked) > 1 and is_count_query):
+            cat_rows = [
+                {
+                    "label": e.title_for(lang),
+                    "value": f"{e.reward_basis_text(lang)} · {format_utc_dhaka(e.end_at, lang) if e.end_at else ('প্রকাশ করা হয়নি' if lang == 'bn' else 'Not published')}",
+                }
+                for e in ranked
+            ]
+            names_line = "\n".join(f"• {e.title_for(lang)} ({e.reward_basis_text(lang)})" for e in ranked)
+            if lang == "bn":
+                fb_cat = f"এখন {scope_label} ক্যাটাগরিতে মোট {len(ranked)}টি চলমান ইভেন্ট আছে:\n{names_line}"
+            else:
+                fb_cat = f"There are currently {len(ranked)} running event(s) in {scope_label}:\n{names_line}"
+            pack_cat = {
+                "category": scope_label,
+                "running count": len(ranked),
+                "events": [ev.to_prompt_dict(lang) for ev in ranked],
+                "require_usdt": False,
+            }
+            explained_cat, _ = await self._stage_d_explain_with_validation(
+                intent="event_list_status", pack=pack_cat, fallback_text=fb_cat,
+                raw_text=raw_text, lang=lang, skip_gemini=skip_gemini, timings=timings,
+            )
             return AdvisorResponse(
-                ok=True, kind="answer", language=lang, title="BME Advisor",
-                body_text=txt, html_text=escape(txt),
+                ok=True, kind="answer", language=lang,
+                title=f"{scope_label} ({len(ranked)})",
+                subtitle=scope_label, badge="LIVE",
+                body_text=explained_cat, html_text=f"<b>{escape(scope_label)} ({len(ranked)})</b>\n{escape(explained_cat)}",
+                rows=cat_rows, footnote="Source: Binance",
                 remaining=rem, daily_limit=quota["daily_limit"], consumed_quota=not skip_charge,
             )
 
-        top = ranked[0]
-        await self._save_context(user_id, {"topic": "event", "event_id": top.event_id, "token": top.prize_token, "last_intent": intent}, now_utc=now_utc)
         extra_rows = []
+        if top.rank_1001_volume is not None and top.rank_1001_volume > 0:
+            r1001_s = f"${int(top.rank_1001_volume.quantize(Decimal('1'))):,}"
+            extra_rows.append({"label": "Rank 1,001-এর volume" if lang == "bn" else "Rank 1,001 volume", "value": r1001_s})
         if len(ranked) > 1:
             for alt in ranked[1:]:
-                extra_rows.append({"label": "অন্য অপশন" if lang == "bn" else "Also active", "value": alt.short_title_bn if lang == "bn" else alt.short_title_en})
+                extra_rows.append({"label": "অন্য অপশন" if lang == "bn" else "Also active", "value": alt.title_for(lang)})
 
         end_dhaka = format_utc_dhaka(top.end_at, lang) if top.end_at else ("প্রকাশ করা হয়নি" if lang == "bn" else "Not published")
         ranked_s = f"অন্তত {top.ranked_count_lower_bound:,} জন ranked" if (top.ranked_count_lower_bound and lang == "bn") else (f"at least {top.ranked_count_lower_bound:,} ranked" if top.ranked_count_lower_bound else "")
@@ -3231,7 +3421,7 @@ class AdvisorEngine:
                 f"এখন {top.title_for(lang)} চলছে (মোট পুল {top.prize_pool_text})। "
                 f"শেষ হবে {end_dhaka}। "
                 + (f"{ranked_s}, " if ranked_s else "")
-                + f"রিওয়ার্ড: {top.reward_basis_text(lang)} — {top.why_bn}।"
+                + f"প্রতি 1,000 volume-এ reward: {top.reward_basis_text(lang)} — {top.why_bn}।"
             )
         else:
             fb_explain = (
@@ -3244,9 +3434,9 @@ class AdvisorEngine:
         prof = await self.db.get_advisor_profile(user_id) or {}
         pack = {
             "events": [ev.to_prompt_dict(lang) for ev in ranked[:3]],
-            "primary_event": top.to_prompt_dict(lang),
-            "prize_pool_usd": format_decimal(top.prize_pool_usd) if top.prize_pool_usd is not None else None,
-            "ends_dhaka_utc": end_dhaka,
+            "primary event": top.to_prompt_dict(lang),
+            "prize pool USD": format_decimal(top.prize_pool_usd) if top.prize_pool_usd is not None else None,
+            "ends": end_dhaka,
             "price_unavailable": bool(top.token_price_unavailable),
             "alpha_cutoff_not_published": top.event_type == "alpha_trading",
             "require_usdt": bool(top.per_1000_usdt is not None or top.per_person_usdt is not None),
@@ -3261,9 +3451,10 @@ class AdvisorEngine:
             skip_gemini=skip_gemini,
             timings=timings,
         )
+        # Bug 5: NEVER display Alpha/Spot token listing lines on Event Cards
         return self._build_event_card_response(
             ev=top, lang=lang,
-            subtitle=(top.listing_lines_bn[0] if (lang == "bn" and top.listing_lines_bn) else (top.listing_lines_en[0] if top.listing_lines_en else "")),
+            subtitle=(top.sector_label_bn if lang == "bn" else top.sector_label_en),
             body_lines=[explained], remaining=rem, daily_limit=quota["daily_limit"], consumed=not skip_charge,
             extra_rows=extra_rows,
         )
@@ -3410,7 +3601,7 @@ class AdvisorEngine:
                 return AdvisorResponse(ok=False, kind="error", language=lang, body_text=txt, html_text=escape(txt), remaining=quota["remaining"], daily_limit=quota["daily_limit"])
             is_unwatch = bool(re.search(r"(?i)unwatch|বন্ধ|সরাও|বাদ", low))
             intent = "user_unwatch_event" if is_unwatch else "user_watch_event"
-            t_disp = ev.short_title_bn if lang == "bn" else ev.short_title_en
+            t_disp = ev.title_for(lang)
             summary = (
                 f"'{t_disp}'-এর Watch {'বন্ধ' if is_unwatch else 'চালু'} করা হবে। নিশ্চিত?"
                 if lang == "bn"
@@ -3431,7 +3622,7 @@ class AdvisorEngine:
                 return AdvisorResponse(ok=False, kind="error", language=lang, body_text=txt, html_text=escape(txt), remaining=quota["remaining"], daily_limit=quota["daily_limit"])
             is_rem = bool(re.search(r"(?i)remove|delete|সরাও|বাদ", low))
             intent = "user_remove_my_event" if is_rem else "user_add_my_event"
-            t_disp = ev.short_title_bn if lang == "bn" else ev.short_title_en
+            t_disp = ev.title_for(lang)
             summary = (
                 f"'{t_disp}'-কে My Events থেকে {'সরিয়ে নেওয়া' if is_rem else 'যোগ করা'} হবে। নিশ্চিত?"
                 if lang == "bn"
@@ -3441,6 +3632,152 @@ class AdvisorEngine:
                 user_id=user_id, surface=surface, intent=intent, summary_text=summary,
                 parameters={"event_id": ev.event_id}, lang=lang, quota=quota, now_utc=now_utc,
             )
+
+        # 2b. Alert delete / toggle / edit & Alpha Claim Alert toggle
+        if intent_hint == "toggle_alpha_claim_alert":
+            sv = str(ent.get("setting_value") or "").lower()
+            en_flag = (sv not in ("off", "false", "0")) if sv else (not bool(re.search(r"(?i)\b(?:off|stop|disable)\b|বন্ধ|অফ|bandho", low)))
+            summary = (
+                f"Alpha Claim Alert {'চালু' if en_flag else 'বন্ধ'} করা হবে। নিশ্চিত?"
+                if lang == "bn"
+                else f"Turn Alpha Claim Alert {'ON' if en_flag else 'OFF'}?"
+            )
+            return await self._build_confirmation(
+                user_id=user_id, surface=surface, intent="user_toggle_alpha_claim_alert",
+                summary_text=summary, parameters={"enabled": en_flag},
+                lang=lang, quota=quota, now_utc=now_utc,
+            )
+
+        if intent_hint in ("delete_all_alerts", "delete_alert", "toggle_alert", "edit_alert"):
+            alerts = await self.db.list_price_alerts(user_id=user_id)
+            if not alerts:
+                txt = (
+                    "আপনার কোনো active বা saved price alert নেই — পরিবর্তন করার কিছু নেই।"
+                    if lang == "bn"
+                    else "You currently have no saved price alerts."
+                )
+                return AdvisorResponse(
+                    ok=True, kind="answer", language=lang,
+                    title="Price Alerts" if lang == "en" else "আপনার Alert লিস্ট",
+                    body_text=txt, html_text=escape(txt),
+                    remaining=quota["remaining"], daily_limit=quota["daily_limit"], consumed_quota=False,
+                )
+
+            def _fmt_alert(a: dict[str, Any]) -> str:
+                s = str(a.get("symbol") or a.get("token_id") or "?").upper()
+                d = str(a.get("direction") or "above")
+                p = format_decimal(a.get("target_price"))
+                st = "ON" if a.get("enabled", True) else "OFF"
+                return f"• Price Alert: {s} {d} ${p} ({st})"
+
+            if intent_hint == "delete_all_alerts":
+                items = [_fmt_alert(a) for a in alerts]
+                list_preview = "\n".join(items[:10])
+                extra_more = (f"\n... (+{len(items) - 10} more)" if len(items) > 10 else "")
+                summary = (
+                    f"আপনার {len(alerts)}টি alert delete করা হবে:\n{list_preview}{extra_more}\nনিশ্চিত?"
+                    if lang == "bn"
+                    else f"Delete all {len(alerts)} alert(s)?\n{list_preview}{extra_more}"
+                )
+                return await self._build_confirmation(
+                    user_id=user_id, surface=surface, intent="user_delete_all_alerts",
+                    summary_text=summary,
+                    parameters={"alert_ids": [str(a["id"]) for a in alerts], "count": len(alerts), "summary_items": items},
+                    lang=lang, quota=quota, now_utc=now_utc,
+                )
+
+            sym = str(ent.get("token") or "").upper() or None
+            if not sym:
+                for a in alerts:
+                    s_cand = str(a.get("symbol") or "").upper()
+                    if s_cand and re.search(rf"\b{re.escape(s_cand)}\b", raw_text, re.IGNORECASE):
+                        sym = s_cand
+                        break
+            matched = [a for a in alerts if str(a.get("symbol") or a.get("token_id") or "").upper() == sym] if sym else alerts
+
+            if intent_hint == "delete_alert":
+                if len(matched) == 1:
+                    target_a = matched[0]
+                    lbl = _fmt_alert(target_a).lstrip("• ")
+                    summary = (
+                        f"এই alert-টি delete করা হবে: {lbl}। নিশ্চিত?"
+                        if lang == "bn"
+                        else f"Delete this alert: {lbl}?"
+                    )
+                    return await self._build_confirmation(
+                        user_id=user_id, surface=surface, intent="user_delete_alert",
+                        summary_text=summary, parameters={"alert_id": str(target_a["id"]), "label": lbl},
+                        lang=lang, quota=quota, now_utc=now_utc,
+                    )
+                if not matched:
+                    txt = (f"{sym}-এর কোনো alert খুঁজে পাওয়া যায়নি।" if lang == "bn" else f"No {sym} alert found.") if sym else ("কোনো মিল পাওয়া যায়নি।" if lang == "bn" else "No matching alert found.")
+                    return AdvisorResponse(ok=False, kind="error", language=lang, body_text=txt, html_text=escape(txt), remaining=quota["remaining"], daily_limit=quota["daily_limit"], consumed_quota=False)
+                opts = [
+                    {
+                        "label": _fmt_alert(a).lstrip("• "),
+                        "primary": idx == 0,
+                        "action_type": "re_ask",
+                        "prompt": f"Delete {str(a.get('symbol') or '').upper()} alert ${format_decimal(a.get('target_price'))}",
+                    }
+                    for idx, a in enumerate(matched[:4])
+                ]
+                prompt = "কোন alert-টি delete করবেন?" if lang == "bn" else "Which alert would you like to delete?"
+                return await self._build_clarification(
+                    user_id=user_id, surface=surface, intent="alert_delete_clarify",
+                    prompt_text=prompt, options=opts, lang=lang, quota=quota, now_utc=now_utc,
+                )
+
+            if intent_hint == "toggle_alert":
+                sv = str(ent.get("setting_value") or "").lower()
+                en_flag = (sv not in ("off", "false", "0")) if sv else (not bool(re.search(r"(?i)\b(?:off|pause|stop|disable)\b|বন্ধ|অফ|bandho", low)))
+                targets = matched if sym and matched else alerts
+                lbl_list = ", ".join(_fmt_alert(a).lstrip("• ") for a in targets[:4])
+                summary = (
+                    f"{len(targets)}টি alert {'চালু (ON)' if en_flag else 'বন্ধ (OFF)'} করা হবে ({lbl_list})। নিশ্চিত?"
+                    if lang == "bn"
+                    else f"Turn {len(targets)} alert(s) {'ON' if en_flag else 'OFF'} ({lbl_list})?"
+                )
+                return await self._build_confirmation(
+                    user_id=user_id, surface=surface, intent="user_toggle_alert",
+                    summary_text=summary,
+                    parameters={"alert_ids": [str(a["id"]) for a in targets], "enabled": en_flag},
+                    lang=lang, quota=quota, now_utc=now_utc,
+                )
+
+            if intent_hint == "edit_alert":
+                new_price: Decimal | None = None
+                if ent.get("target_price_usd"):
+                    try:
+                        new_price = Decimal(str(ent["target_price_usd"]))
+                    except (InvalidOperation, ValueError):
+                        new_price = None
+                if new_price is None:
+                    pm = re.findall(r"\$?\s*([\d,]+(?:\.\d+)?)", raw_text)
+                    if pm:
+                        try:
+                            new_price = Decimal(pm[-1].replace(",", ""))
+                        except InvalidOperation:
+                            new_price = None
+                if new_price is None or new_price <= 0:
+                    txt = "নতুন target price লিখুন (যেমন: BNB alert $980 করো)।" if lang == "bn" else "Please specify the new target price (e.g. 'Change BNB alert to $980')."
+                    return AdvisorResponse(ok=False, kind="error", language=lang, body_text=txt, html_text=escape(txt), remaining=quota["remaining"], daily_limit=quota["daily_limit"], consumed_quota=False)
+                if len(matched) == 1:
+                    target_a = matched[0]
+                    s_disp = str(target_a.get("symbol") or sym or "").upper()
+                    old_p = format_decimal(target_a.get("target_price"))
+                    summary = (
+                        f"{s_disp} alert ${old_p} থেকে ${format_decimal(new_price)}-এ আপডেট করা হবে। নিশ্চিত?"
+                        if lang == "bn"
+                        else f"Update {s_disp} alert target from ${old_p} to ${format_decimal(new_price)}?"
+                    )
+                    return await self._build_confirmation(
+                        user_id=user_id, surface=surface, intent="user_edit_alert",
+                        summary_text=summary,
+                        parameters={"alert_id": str(target_a["id"]), "symbol": s_disp, "target_price": str(new_price), "before": old_p},
+                        lang=lang, quota=quota, now_utc=now_utc,
+                    )
+                txt = (f"আপনার একাধিক alert রয়েছে — অনুগ্রহ করে কোন token-এর alert পরিবর্তন করবেন তা লিখুন।" if lang == "bn" else "Multiple alerts matched — please specify which token alert to edit.")
+                return AdvisorResponse(ok=False, kind="error", language=lang, body_text=txt, html_text=escape(txt), remaining=quota["remaining"], daily_limit=quota["daily_limit"], consumed_quota=False)
 
         # 3. Price alert creation / clarification ("BNB alert লাগবে" vs "BNB price alert $950-এর উপরে")
         if intent_hint == "set_price_alert" or re.search(r"(?i)(?:alert|এলার্ট|অ্যালার্ট)", low):
@@ -3727,6 +4064,72 @@ class AdvisorEngine:
             if self.cache is not None and hasattr(self.cache, "invalidate_user_alerts"):
                 self.cache.invalidate_user_alerts(user_id)
             msg = f"✅ {sym} price alert set (${format_decimal(target)}, {direction})."
+        elif intent == "user_delete_all_alerts":
+            ids = list(params.get("alert_ids") or [])
+            deleted = 0
+            for aid in ids:
+                if await self.db.delete_price_alert(str(aid), user_id=user_id):
+                    deleted += 1
+            if self.cache is not None and hasattr(self.cache, "invalidate_user_alerts"):
+                self.cache.invalidate_user_alerts(user_id)
+            msg = (
+                f"✅ আপনার {deleted}টি alert delete হয়েছে।"
+                if lang == "bn"
+                else f"✅ Deleted {deleted} alert(s)."
+            )
+        elif intent == "user_delete_alert":
+            aid = str(params.get("alert_id") or "")
+            ok_del = await self.db.delete_price_alert(aid, user_id=user_id) if aid else False
+            if self.cache is not None and hasattr(self.cache, "invalidate_user_alerts"):
+                self.cache.invalidate_user_alerts(user_id)
+            msg = (
+                f"✅ Alert delete হয়েছে।" if ok_del else "⚠️ Alert পাওয়া যায়নি।"
+                if lang == "bn"
+                else ("✅ Alert deleted." if ok_del else "⚠️ Alert not found.")
+            )
+        elif intent == "user_toggle_alert":
+            ids = [str(x) for x in (params.get("alert_ids") or [])]
+            en_v = bool(params.get("enabled"))
+            updated = 0
+            owned = {str(a["id"]) for a in await self.db.list_price_alerts(user_id=user_id)}
+            for aid in ids:
+                if aid in owned:
+                    res_u = await self.db.update_price_alert(aid, enabled=en_v)
+                    if res_u is not None:
+                        updated += 1
+            if self.cache is not None and hasattr(self.cache, "invalidate_user_alerts"):
+                self.cache.invalidate_user_alerts(user_id)
+            msg = (
+                f"✅ {updated}টি alert {'চালু (ON)' if en_v else 'বন্ধ (OFF)'} করা হয়েছে।"
+                if lang == "bn"
+                else f"✅ Updated {updated} alert(s) to {'ON' if en_v else 'OFF'}."
+            )
+        elif intent == "user_edit_alert":
+            aid = str(params.get("alert_id") or "")
+            new_p = Decimal(str(params["target_price"]))
+            owned_row = await self.db.get_price_alert(aid) if aid else None
+            if owned_row and int(owned_row.get("user_id", -1)) == int(user_id):
+                await self.db.update_price_alert(aid, target_price=new_p)
+                if self.cache is not None and hasattr(self.cache, "invalidate_user_alerts"):
+                    self.cache.invalidate_user_alerts(user_id)
+                s_disp = str(params.get("symbol") or owned_row.get("symbol") or "").upper()
+                msg = (
+                    f"✅ {s_disp} alert নতুন target ${format_decimal(new_p)}-এ সেট হয়েছে।"
+                    if lang == "bn"
+                    else f"✅ Updated {s_disp} alert target to ${format_decimal(new_p)}."
+                )
+            else:
+                msg = "⚠️ Alert পাওয়া যায়নি।" if lang == "bn" else "⚠️ Alert not found."
+        elif intent == "user_toggle_alpha_claim_alert":
+            en_v = bool(params.get("enabled"))
+            await self.db.set_user_alpha_claim_subscription(user_id, en_v)
+            if self.cache is not None and hasattr(self.cache, "invalidate_user"):
+                self.cache.invalidate_user(user_id)
+            msg = (
+                f"✅ Alpha Claim Alert {'চালু (ON)' if en_v else 'বন্ধ (OFF)'} হয়েছে।"
+                if lang == "bn"
+                else f"✅ Alpha Claim Alert turned {'ON' if en_v else 'OFF'}."
+            )
         elif intent == "user_toggle_daily_brief":
             await self.db.upsert_advisor_profile(user_id, daily_brief_opt_in=bool(params.get("enabled")))
             msg = "✅ Daily Brief সেটিংস আপডেট হয়েছে।" if lang == "bn" else "✅ Daily Brief setting updated."
@@ -3940,7 +4343,7 @@ class AdvisorEngine:
             if not await self.db.mark_daily_brief_sent(uid, today_d):
                 continue
             lang = "bn" if str(row.get("language") or "en").lower().startswith("bn") else "en"
-            lines = [f"• {escape(e.short_title_bn if lang == 'bn' else e.short_title_en)} — {escape(e.reward_basis_text(lang))}" for e in top]
+            lines = [f"• {escape(e.title_for(lang))} — {escape(e.reward_basis_text(lang))}" for e in top]
             txt = (
                 "☀️ <b>আজকের BME Daily Brief</b>\n" + ("\n".join(lines) if lines else "আজ কোনো active event নেই।")
                 if lang == "bn"
