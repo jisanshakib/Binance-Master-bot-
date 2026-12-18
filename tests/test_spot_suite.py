@@ -213,7 +213,7 @@ async def test_short_spot_card_with_mock_after_1000_data_exact_decimal_math_and_
 
     # Render EN locked Style 1 card
     en_card = render_event_detail(ev, det_en, "en", snapshot=snap)
-    assert "👥 After Top 1,000: <b>508 users</b>" in en_card
+    assert "👥 After Top 1,000: <b>508 users</b> · Rank 1,001 volume: <b>$500</b>" in en_card
     assert "📈 Total volume: <b>$267,000</b>" in en_card
     assert "🎁 Per 1,000 volume: <b>~5,993 SENT</b>" in en_card
     assert "🔒 Cap: 2,000 SENT" in en_card
@@ -224,7 +224,7 @@ async def test_short_spot_card_with_mock_after_1000_data_exact_decimal_math_and_
 
     # Render BN locked Style 1 card
     bn_card = render_event_detail(ev, det_bn, "bn", snapshot=snap)
-    assert "👥 Top 1,000-এর পরে: <b>৫০৮ জন</b>" in bn_card
+    assert "👥 Top 1,000-এর পরে: <b>508 জন</b> · Rank 1,001-এর volume: <b>$500</b>" in bn_card
     assert "📈 মোট volume: <b>$267,000</b>" in bn_card
     assert "🎁 প্রতি 1,000 volume-এ: <b>~5,993 SENT</b>" in bn_card
     assert "🔒 Cap: 2,000 SENT" in bn_card

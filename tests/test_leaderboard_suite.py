@@ -404,7 +404,7 @@ async def test_hash_change_notifies_once_and_persists_across_worker_restart() ->
         assert "🎁 Per 1,000 volume: <b>~61,538 SENT</b>" in en_card
         assert "🔒 Cap: 2,000 SENT" in en_card
         assert "🕐 Data as of " in en_card and "23:59" in en_card
-        assert "👥 Top 1,000-এর পরে: <b>৫০ জন</b>" in bn_card
+        assert "👥 Top 1,000-এর পরে: <b>50 জন</b> · Rank 1,001-এর volume: <b>$520</b>" in bn_card
         assert "📈 মোট volume: <b>$26,000</b>" in bn_card
         assert "🎁 প্রতি 1,000 volume-এ: <b>~61,538 SENT</b>" in bn_card
         assert "🔒 Cap: 2,000 SENT" in bn_card
@@ -1452,10 +1452,10 @@ async def test_probe_signal_changed_runs_full_fetch_aggregates_saves_and_notifie
     assert len(bot.sent_messages) == 2
     en_msg = next(m["text"] for m in bot.sent_messages if m["chat_id"] == _2_USER_EN)
     bn_msg = next(m["text"] for m in bot.sent_messages if m["chat_id"] == _2_USER_BN)
-    assert "👥 After Top 1,000: <b>250 users</b>" in en_msg
+    assert "👥 After Top 1,000: <b>250 users</b> · Rank 1,001 volume: <b>$800</b>" in en_msg
     assert "📈 Total volume: <b>$200,000</b>" in en_msg
     assert "🕐 Data as of " in en_msg and "11:59" in en_msg
-    assert "👥 Top 1,000-এর পরে: <b>২৫০ জন</b>" in bn_msg
+    assert "👥 Top 1,000-এর পরে: <b>250 জন</b> · Rank 1,001-এর volume: <b>$800</b>" in bn_msg
     assert "📈 মোট volume: <b>$200,000</b>" in bn_msg
     assert "🕐 " in bn_msg and "সকাল ১১:৫৯-এর হিসাব" in bn_msg
 
@@ -4400,3 +4400,509 @@ async def test_v221_12_lb_hash_unchanged_suppresses_duplicate_broadcast() -> Non
     sent_first = len(bot.sent_messages)
     await chk.check_event(await db.get_event(ev["id"]), detected_at=now + _v221_timedelta(minutes=5))
     assert len(bot.sent_messages) == sent_first
+
+
+# ===========================================================================
+# v2.2.3 Section 9 — 17 Individual Rank-1,001 Volume & Consistency Tests
+# ===========================================================================
+
+
+def _v223_make_gp_rows(
+    total: int,
+    resource_id: int,
+    *,
+    rank_1001_vol: Decimal | str = Decimal("48250"),
+    other_after_vol: Decimal = Decimal("500"),
+    row_mutator: Any = None,
+) -> list[dict[str, Any]]:
+    """Build production-shaped Binance growth-paas rows at pageSize=100 precision."""
+    rows: list[dict[str, Any]] = []
+    for pos in range(1, total + 1):
+        if pos <= 1000:
+            vol_val: Any = str(Decimal("500000") - Decimal(pos) * Decimal("400"))
+        elif pos == 1001:
+            vol_val = str(rank_1001_vol) if not isinstance(rank_1001_vol, str) else rank_1001_vol
+        else:
+            vol_val = str(other_after_vol)
+        row: dict[str, Any] = {
+            "resourceId": resource_id,
+            "sequence": pos,
+            "userId": f"{10 + (pos % 89)}****{10 + (pos % 89)}",
+            "nickName": f"Trader***{pos}",
+            "tradingVolume": vol_val,
+            "rewardCount": "0",
+            "optInId": f"opt_{resource_id}_{pos}",
+        }
+        if row_mutator is not None:
+            row = row_mutator(pos, row)
+        rows.append(row)
+    return rows
+
+
+class _V223PaginatedGpHttp:
+    """Stub Binance HTTP server paginating growth-paas responses at pageSize=10 / 100."""
+
+    def __init__(
+        self,
+        *,
+        resource_id: int,
+        rows_fn: Any,
+        updated_ms_fn: Any,
+        eligible_fn: Any | None = None,
+    ) -> None:
+        self.resource_id = resource_id
+        self.rows_fn = rows_fn
+        self.updated_ms_fn = updated_ms_fn
+        self.eligible_fn = eligible_fn
+        self.probe_calls: list[dict[str, Any]] = []
+        self.full_page_calls: list[dict[str, Any]] = []
+
+    async def post_json(self, url: str, json_body: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        assert "growth-paas" in url
+        pno = int(json_body.get("pageIndex") or 1)
+        psz = int(json_body.get("pageSize") or 100)
+        rows = self.rows_fn()
+        if psz <= 10:
+            self.probe_calls.append({"pageIndex": pno, "pageSize": psz, "resourceId": self.resource_id})
+        else:
+            self.full_page_calls.append({"pageIndex": pno, "pageSize": psz, "resourceId": self.resource_id})
+        start = (pno - 1) * psz
+        end = start + psz
+        elig = self.eligible_fn(rows) if self.eligible_fn is not None else len(rows)
+        return {
+            "success": True,
+            "data": {
+                "eligibleUserCount": elig,
+                "updatedTime": self.updated_ms_fn(),
+                "resourceSummaryList": {
+                    "total": len(rows),
+                    "data": rows[start:end],
+                },
+            },
+        }
+
+    async def get_json(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+        return {"data": {}}
+
+
+async def _v223_setup_spot_event(
+    db: InMemoryDatabase,
+    *,
+    slug: str = "spot-v223-s17",
+    season: int = 17,
+    resource_id: int = 100055001,
+    status: str = "running",
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    ref_now = now_utc or datetime(2026, 12, 18, 10, 0, tzinfo=timezone.utc)
+    start_at = ref_now - _v221_timedelta(days=3)
+    end_at = ref_now + _v221_timedelta(days=4) if status == "running" else ref_now - _v221_timedelta(days=2)
+    await db.ensure_owner(100001)
+    svc = EventService(db=db)
+    cand = _spot_cand(slug, season, resource_id)
+    cand.start_at = start_at
+    cand.end_at = ref_now + _v221_timedelta(days=4)
+    ev, _ = await svc.ingest_candidate(cand, now_utc=ref_now, notify=False)
+    assert ev is not None
+    if status == "ended":
+        db.store.events[ev["id"]]["status"] = "ended"
+        db.store.events[ev["id"]]["end_at"] = ref_now - _v221_timedelta(days=2)
+        ev = await db.get_event(ev["id"])
+    return ev
+
+
+@pytest.mark.asyncio
+async def test_v223_01_large_leaderboard_3949_rows_40_pages_bn_line() -> None:
+    _AFTER_1000_RAW_BY_HASH.clear()
+    _AFTER_1000_COMPUTE_CACHE.clear()
+    db = InMemoryDatabase()
+    rid = 100055001
+    ev = await _v223_setup_spot_event(db, slug="spot-v223-t01", resource_id=rid)
+    rows = _v223_make_gp_rows(3949, rid, rank_1001_vol=Decimal("48250"), other_after_vol=Decimal("500"))
+    upd_ms = int(datetime(2026, 12, 18, 8, 59, 59, tzinfo=timezone.utc).timestamp() * 1000)
+    http = _V223PaginatedGpHttp(resource_id=rid, rows_fn=lambda: rows, updated_ms_fn=lambda: upd_ms)
+    lb = LeaderboardChecker(http, db, notifier=None, sleep_fn=_noop_sleep, page_delay_range=(0.0, 0.0))
+
+    changed = await lb.check_event(ev)
+    assert changed is True
+    assert len(http.full_page_calls) == 40
+    res = lb._last_fetch_result.get(ev["id"])
+    assert res is not None and res.after_1000_count == 2949 and res.rank_1001_volume == Decimal("48250")
+
+    det_bn = await db.get_event_detail(ev["id"], "bn")
+    snap = await db.get_latest_leaderboard(ev["id"])
+    bn_card = render_event_detail(ev, det_bn, "bn", snapshot=snap)
+    assert "👥 Top 1,000-এর পরে: <b>2,949 জন</b> · Rank 1,001-এর volume: <b>$48,250</b>" in bn_card
+
+
+@pytest.mark.asyncio
+async def test_v223_02_large_leaderboard_en_mirror_line() -> None:
+    db = InMemoryDatabase()
+    rid = 100055002
+    ev = await _v223_setup_spot_event(db, slug="spot-v223-t02", resource_id=rid)
+    rows = _v223_make_gp_rows(3949, rid, rank_1001_vol=Decimal("48250"), other_after_vol=Decimal("500"))
+    upd_ms = int(datetime(2026, 12, 18, 8, 59, 59, tzinfo=timezone.utc).timestamp() * 1000)
+    http = _V223PaginatedGpHttp(resource_id=rid, rows_fn=lambda: rows, updated_ms_fn=lambda: upd_ms)
+    lb = LeaderboardChecker(http, db, notifier=None, sleep_fn=_noop_sleep, page_delay_range=(0.0, 0.0))
+    await lb.check_event(ev)
+    det_en = await db.get_event_detail(ev["id"], "en")
+    snap = await db.get_latest_leaderboard(ev["id"])
+    en_card = render_event_detail(ev, det_en, "en", snapshot=snap)
+    assert "👥 After Top 1,000: <b>2,949 users</b> · Rank 1,001 volume: <b>$48,250</b>" in en_card
+
+
+@pytest.mark.asyncio
+async def test_v223_03_notification_style_a_bn_en_carry_extended_line() -> None:
+    db = InMemoryDatabase()
+    await db.upsert_user(71001, "user_en")
+    await db.set_user_language(71001, "en")
+    await db.upsert_user(71002, "user_bn")
+    await db.set_user_language(71002, "bn")
+    bot = FakeBot()
+    notif = NotificationService(db=db, bot=bot)
+    rid = 100055003
+    ev = await _v223_setup_spot_event(db, slug="spot-v223-t03", resource_id=rid)
+    rows = _v223_make_gp_rows(3949, rid, rank_1001_vol=Decimal("48250"), other_after_vol=Decimal("500"))
+    upd_ms = int(datetime(2026, 12, 18, 8, 59, 59, tzinfo=timezone.utc).timestamp() * 1000)
+    http = _V223PaginatedGpHttp(resource_id=rid, rows_fn=lambda: rows, updated_ms_fn=lambda: upd_ms)
+    lb = LeaderboardChecker(http, db, notifier=notif, sleep_fn=_noop_sleep, page_delay_range=(0.0, 0.0))
+
+    assert await lb.check_event(ev) is True
+    assert len(bot.sent_messages) == 2
+    en_msg = next(m["text"] for m in bot.sent_messages if m["chat_id"] == 71001)
+    bn_msg = next(m["text"] for m in bot.sent_messages if m["chat_id"] == 71002)
+    assert "👥 After Top 1,000: <b>2,949 users</b> · Rank 1,001 volume: <b>$48,250</b>" in en_msg
+    assert "👥 Top 1,000-এর পরে: <b>2,949 জন</b> · Rank 1,001-এর volume: <b>$48,250</b>" in bn_msg
+
+
+@pytest.mark.asyncio
+async def test_v223_04_exact_1001_ranked_users_count_1_and_cutoff() -> None:
+    db = InMemoryDatabase()
+    rid = 100055004
+    ev = await _v223_setup_spot_event(db, slug="spot-v223-t04", resource_id=rid)
+    rows = _v223_make_gp_rows(1001, rid, rank_1001_vol=Decimal("48250"))
+    upd_ms = int(datetime(2026, 12, 18, 8, 59, 59, tzinfo=timezone.utc).timestamp() * 1000)
+    http = _V223PaginatedGpHttp(resource_id=rid, rows_fn=lambda: rows, updated_ms_fn=lambda: upd_ms)
+    lb = LeaderboardChecker(http, db, notifier=None, sleep_fn=_noop_sleep, page_delay_range=(0.0, 0.0))
+    await lb.check_event(ev)
+    snap = await db.get_latest_leaderboard(ev["id"])
+    en_card = render_event_detail(ev, await db.get_event_detail(ev["id"], "en"), "en", snapshot=snap)
+    bn_card = render_event_detail(ev, await db.get_event_detail(ev["id"], "bn"), "bn", snapshot=snap)
+    assert "👥 After Top 1,000: <b>1 users</b> · Rank 1,001 volume: <b>$48,250</b>" in en_card
+    assert "👥 Top 1,000-এর পরে: <b>1 জন</b> · Rank 1,001-এর volume: <b>$48,250</b>" in bn_card
+
+
+@pytest.mark.asyncio
+async def test_v223_05_exact_1000_ranked_users_omits_rank_1001_text() -> None:
+    db = InMemoryDatabase()
+    await db.upsert_user(71005, "u5")
+    await db.set_user_language(71005, "en")
+    bot = FakeBot()
+    notif = NotificationService(db=db, bot=bot)
+    rid = 100055005
+    ev = await _v223_setup_spot_event(db, slug="spot-v223-t05", resource_id=rid)
+    rows = _v223_make_gp_rows(1000, rid)
+    upd_ms = int(datetime(2026, 12, 18, 8, 59, 59, tzinfo=timezone.utc).timestamp() * 1000)
+    http = _V223PaginatedGpHttp(resource_id=rid, rows_fn=lambda: rows, updated_ms_fn=lambda: upd_ms)
+    lb = LeaderboardChecker(http, db, notifier=notif, sleep_fn=_noop_sleep, page_delay_range=(0.0, 0.0))
+    await lb.check_event(ev)
+    snap = await db.get_latest_leaderboard(ev["id"])
+    en_card = render_event_detail(ev, await db.get_event_detail(ev["id"], "en"), "en", snapshot=snap)
+    bn_card = render_event_detail(ev, await db.get_event_detail(ev["id"], "bn"), "bn", snapshot=snap)
+    assert "Rank 1,001" not in en_card
+    assert "Rank 1,001" not in bn_card
+    assert bot.sent_messages and "Rank 1,001" not in bot.sent_messages[0]["text"]
+
+
+def test_v223_06_below_1000_ranked_users_598_count_only_structure() -> None:
+    from bot.formatting import format_after_1000_users_line
+
+    en_line = format_after_1000_users_line(598, "en", rank_1001_volume=None)
+    bn_line = format_after_1000_users_line(598, "bn", rank_1001_volume=None)
+    assert en_line == "👥 After Top 1,000: <b>598 users</b>"
+    assert bn_line == "👥 Top 1,000-এর পরে: <b>৫৯৮ জন</b>"
+    rows = _v223_make_gp_rows(598, 100055006)
+    agg = compute_leaderboard_aggregates(rows)
+    assert agg["after_1000_count"] == 0 and agg["rank_1001_volume"] is None
+
+
+def test_v223_07_tie_at_boundary_ranks_1000_and_1001_equal_volume() -> None:
+    rows = _v223_make_gp_rows(1200, 100055007)
+    rows[999]["sequence"] = 1000
+    rows[999]["tradingVolume"] = "12345.00"
+    rows[1000]["sequence"] = 1000
+    rows[1000]["tradingVolume"] = "12345.00"
+    rows[1001]["sequence"] = 1002
+    rows[1001]["tradingVolume"] = "11000.00"
+    agg = compute_leaderboard_aggregates(rows)
+    assert agg["ranked_total"] == 1200
+    assert agg["after_1000_count"] == 200
+    assert agg["rank_1001_volume"] == Decimal("12345.00")
+
+
+def test_v223_08_tie_group_spanning_positions_998_to_1005() -> None:
+    rows = _v223_make_gp_rows(1100, 100055008)
+    for pos in range(998, 1006):
+        rows[pos - 1]["sequence"] = 998
+        rows[pos - 1]["tradingVolume"] = "33333.25"
+    agg = compute_leaderboard_aggregates(rows)
+    assert agg["ranked_total"] == 1100
+    assert agg["after_1000_count"] == 100
+    assert agg["rank_1001_volume"] == Decimal("33333.25")
+
+
+@pytest.mark.asyncio
+async def test_v223_09_duplicate_optin_id_straddling_page_10_and_11() -> None:
+    db = InMemoryDatabase()
+    rid = 100055009
+    ev = await _v223_setup_spot_event(db, slug="spot-v223-t09", resource_id=rid)
+    rows = _v223_make_gp_rows(1101, rid, rank_1001_vol=Decimal("41000"))
+    # Page 10 last row (idx 999) and Page 11 first row (idx 1000) share exact optInId;
+    # distinct position 1,001 after dedupe becomes old idx 1001 (tradingVolume=40555).
+    rows[1000]["optInId"] = rows[999]["optInId"]
+    rows[1000]["tradingVolume"] = rows[999]["tradingVolume"]
+    rows[1001]["optInId"] = f"opt_{rid}_distinct_1001"
+    rows[1001]["tradingVolume"] = "40555"
+
+    upd_ms = int(datetime(2026, 12, 18, 9, 59, 59, tzinfo=timezone.utc).timestamp() * 1000)
+    http = _V223PaginatedGpHttp(resource_id=rid, rows_fn=lambda: rows, updated_ms_fn=lambda: upd_ms)
+    lb = LeaderboardChecker(http, db, notifier=None, sleep_fn=_noop_sleep, page_delay_range=(0.0, 0.0))
+    await lb.check_event(ev)
+    res = lb._last_fetch_result.get(ev["id"])
+    assert res is not None
+    assert res.ranked_total == 1100
+    assert res.after_1000_count == 100
+    assert res.rank_1001_volume == Decimal("40555")
+    en_card = render_event_detail(ev, await db.get_event_detail(ev["id"], "en"), "en", snapshot=await db.get_latest_leaderboard(ev["id"]))
+    assert "👥 After Top 1,000: <b>100 users</b> · Rank 1,001 volume: <b>$40,555</b>" in en_card
+
+
+@pytest.mark.asyncio
+async def test_v223_10_malformed_rank_1001_row_logs_warning_no_zero_and_still_notifies(caplog: Any) -> None:
+    db = InMemoryDatabase()
+    await db.upsert_user(71010, "u10")
+    await db.set_user_language(71010, "en")
+    bot = FakeBot()
+    notif = NotificationService(db=db, bot=bot)
+    rid = 100055010
+    ev = await _v223_setup_spot_event(db, slug="spot-v223-t10", resource_id=rid)
+    rows = _v223_make_gp_rows(1200, rid, rank_1001_vol="NOT_A_NUMBER", other_after_vol=Decimal("500"))
+    upd_ms = int(datetime(2026, 12, 18, 8, 59, 59, tzinfo=timezone.utc).timestamp() * 1000)
+    http = _V223PaginatedGpHttp(resource_id=rid, rows_fn=lambda: rows, updated_ms_fn=lambda: upd_ms)
+    lb = LeaderboardChecker(http, db, notifier=notif, sleep_fn=_noop_sleep, page_delay_range=(0.0, 0.0))
+
+    with caplog.at_level("WARNING"):
+        changed = await lb.check_event(ev)
+    assert changed is True
+    assert any("leaderboard_rank_1001_malformed_volume" in r.message for r in caplog.records)
+    assert len(bot.sent_messages) == 1
+    msg = bot.sent_messages[0]["text"]
+    assert "👥 After Top 1,000: <b>200 users</b>" in msg
+    assert "Rank 1,001" not in msg
+    assert "$0" not in msg
+
+
+@pytest.mark.parametrize(
+    ("raw_cutoff", "expected"),
+    [
+        (Decimal("500"), "$500"),
+        (Decimal("48250"), "$48,250"),
+        (Decimal("1250000"), "$1,250,000"),
+        (Decimal("48250.75"), "$48,251"),
+    ],
+)
+def test_v223_11_formatting_cutoffs_exact_whole_usd_both_langs(raw_cutoff: Decimal, expected: str) -> None:
+    from bot.formatting import format_after_1000_users_line
+
+    en_line = format_after_1000_users_line(2949, "en", rank_1001_volume=raw_cutoff)
+    bn_line = format_after_1000_users_line(2949, "bn", rank_1001_volume=raw_cutoff)
+    assert en_line == f"👥 After Top 1,000: <b>2,949 users</b> · Rank 1,001 volume: <b>{expected}</b>"
+    assert bn_line == f"👥 Top 1,000-এর পরে: <b>2,949 জন</b> · Rank 1,001-এর volume: <b>{expected}</b>"
+    assert not SCI_NOTATION_RE.search(en_line)
+    assert not SCI_NOTATION_RE.search(bn_line)
+
+
+@pytest.mark.asyncio
+async def test_v223_12_unavailable_after_1000_state_clears_previous_rank_1001() -> None:
+    db = InMemoryDatabase()
+    rid = 100055012
+    ev = await _v223_setup_spot_event(db, slug="spot-v223-t12", resource_id=rid)
+    state = {"rows": _v223_make_gp_rows(1500, rid, rank_1001_vol=Decimal("48250"))}
+    upd_ms = [int(datetime(2026, 12, 18, 8, 59, 59, tzinfo=timezone.utc).timestamp() * 1000)]
+    http = _V223PaginatedGpHttp(resource_id=rid, rows_fn=lambda: state["rows"], updated_ms_fn=lambda: upd_ms[0])
+    lb = LeaderboardChecker(http, db, notifier=None, sleep_fn=_noop_sleep, page_delay_range=(0.0, 0.0))
+
+    assert await lb.check_event(ev) is True
+    snap1 = await db.get_latest_leaderboard(ev["id"])
+    assert "$48,250" in render_event_detail(ev, await db.get_event_detail(ev["id"], "en"), "en", snapshot=snap1)
+
+    # Now transition to unavailable/under-1000 snapshot
+    state["rows"] = _v223_make_gp_rows(800, rid)
+    upd_ms[0] += 3_600_000
+    assert await lb.check_event(ev) is True
+    snap2 = await db.get_latest_leaderboard(ev["id"])
+    en_card2 = render_event_detail(ev, await db.get_event_detail(ev["id"], "en"), "en", snapshot=snap2)
+    assert "Rank 1,001" not in en_card2
+    assert "$48,250" not in en_card2
+
+
+@pytest.mark.asyncio
+async def test_v223_13_cross_surface_snapshot_consistency_card_notify_countdown_advisor() -> None:
+    from bot.formatting import render_leaderboard_notification_short, render_spot_countdown_alert
+    from bot.services.advisor_analytics import build_advisor_snapshot, invalidate_advisor_snapshot_cache
+
+    invalidate_advisor_snapshot_cache()
+    db = InMemoryDatabase()
+    rid = 100055013
+    ev = await _v223_setup_spot_event(db, slug="spot-v223-t13", resource_id=rid)
+    rows = _v223_make_gp_rows(2000, rid, rank_1001_vol=Decimal("48250"), other_after_vol=Decimal("500"))
+    upd_dt = datetime(2026, 12, 18, 8, 59, 59, tzinfo=timezone.utc)
+    http = _V223PaginatedGpHttp(resource_id=rid, rows_fn=lambda: rows, updated_ms_fn=lambda: int(upd_dt.timestamp() * 1000))
+    lb = LeaderboardChecker(http, db, notifier=None, sleep_fn=_noop_sleep, page_delay_range=(0.0, 0.0))
+    await lb.check_event(ev)
+
+    det_en = await db.get_event_detail(ev["id"], "en")
+    snap = await db.get_latest_leaderboard(ev["id"])
+    card = render_event_detail(ev, det_en, "en", snapshot=snap)
+    notif_live = render_leaderboard_notification_short(ev, det_en, "en", snapshot=snap, binance_updated_at=upd_dt, is_final=False)
+    notif_final = render_leaderboard_notification_short(ev, det_en, "en", snapshot=snap, binance_updated_at=upd_dt, is_final=True)
+    countdown = render_spot_countdown_alert(ev, det_en, "en", 120, snapshot=snap)
+    adv_snap = await build_advisor_snapshot(db=db, now_utc=upd_dt + _v221_timedelta(minutes=5))
+    adv_ev = adv_snap.by_id[ev["id"]]
+
+    assert "$48,250" in card
+    assert "$48,250" in notif_live
+    assert "$48,250" in notif_final
+    assert "$48,250" in countdown
+    assert adv_ev.rank_1001_volume == Decimal("48250")
+
+
+@pytest.mark.asyncio
+async def test_v223_14_hash_change_on_rank_1001_only_notifies_once_and_identical_sends_zero() -> None:
+    db = InMemoryDatabase()
+    await db.upsert_user(71014, "u14")
+    await db.set_user_language(71014, "en")
+    bot = FakeBot()
+    notif = NotificationService(db=db, bot=bot)
+    rid = 100055014
+    ev = await _v223_setup_spot_event(db, slug="spot-v223-t14", resource_id=rid)
+    rows1 = _v223_make_gp_rows(1200, rid, rank_1001_vol=Decimal("48250"), other_after_vol=Decimal("500"))
+    state = {"rows": rows1}
+    upd_ms = int(datetime(2026, 12, 18, 8, 59, 59, tzinfo=timezone.utc).timestamp() * 1000)
+    http = _V223PaginatedGpHttp(resource_id=rid, rows_fn=lambda: state["rows"], updated_ms_fn=lambda: upd_ms)
+    lb = LeaderboardChecker(http, db, notifier=notif, sleep_fn=_noop_sleep, page_delay_range=(0.0, 0.0))
+
+    assert await lb.check_event(ev) is True
+    assert len(bot.sent_messages) == 1
+    assert "$48,250" in bot.sent_messages[0]["text"]
+    hash1 = (await db.get_latest_leaderboard(ev["id"]))["snapshot_hash"]
+
+    # Byte-identical snapshot -> 0 notifications
+    assert await lb.check_event(ev) is False
+    assert len(bot.sent_messages) == 1
+
+    # Change ONLY Rank 1,001 volume while keeping after-1,000 total equal (shift 750 between 1001 & 1002)
+    rows2 = _v223_make_gp_rows(1200, rid, rank_1001_vol=Decimal("49000"), other_after_vol=Decimal("500"))
+    rows2[1001]["tradingVolume"] = "0"  # keep sum equal across after_rows while changing rank 1,001!
+    rows1[1001]["tradingVolume"] = "750"
+    from bot.checkers.leaderboard import compute_leaderboard_hash
+
+    h_with_diff_r1001 = compute_leaderboard_hash(
+        top_10=[{"rank": r["sequence"], "user_masked": r["nickName"], "volume": r["tradingVolume"], "reward": r["rewardCount"]} for r in rows2[:10]],
+        total_participants=1200,
+        total_volume=Decimal("148250"),
+        after_1000_count=200,
+        after_1000_total_volume=Decimal("148250"),
+        rank_1001_volume=Decimal("49000"),
+    )
+    assert h_with_diff_r1001 != hash1
+
+    state["rows"] = rows2
+    assert await lb.check_event(ev) is True
+    assert len(bot.sent_messages) == 2
+    assert "$49,000" in bot.sent_messages[1]["text"]
+
+
+@pytest.mark.asyncio
+async def test_v223_15_no_extra_upstream_calls_probe_unchanged_and_card_render_zero() -> None:
+    db = InMemoryDatabase()
+    rid = 100055015
+    ev = await _v223_setup_spot_event(db, slug="spot-v223-t15", resource_id=rid)
+    rows = _v223_make_gp_rows(1500, rid, rank_1001_vol=Decimal("48250"))
+    upd_ms = int(datetime(2026, 12, 18, 8, 59, 59, tzinfo=timezone.utc).timestamp() * 1000)
+    http = _V223PaginatedGpHttp(resource_id=rid, rows_fn=lambda: rows, updated_ms_fn=lambda: upd_ms)
+    lb = LeaderboardChecker(http, db, notifier=None, sleep_fn=_noop_sleep, page_delay_range=(0.0, 0.0))
+
+    # First probe builds stored snapshot
+    assert await lb.probe_event(ev) == "updated"
+    http.probe_calls.clear()
+    http.full_page_calls.clear()
+
+    # Unchanged probe cycle: 1 light probe (pageSize=10), 0 full pagination calls
+    assert await lb.probe_event(ev) == "unchanged"
+    assert len(http.probe_calls) == 1
+    assert len(http.full_page_calls) == 0
+
+    # Rendering BN and EN cards performs 0 upstream calls
+    snap = await db.get_latest_leaderboard(ev["id"])
+    render_event_detail(ev, await db.get_event_detail(ev["id"], "en"), "en", snapshot=snap)
+    render_event_detail(ev, await db.get_event_detail(ev["id"], "bn"), "bn", snapshot=snap)
+    assert len(http.probe_calls) == 1
+    assert len(http.full_page_calls) == 0
+
+
+@pytest.mark.asyncio
+async def test_v223_16_ended_event_final_update_within_20_day_window() -> None:
+    now_ref = datetime(2026, 12, 18, 10, 0, tzinfo=timezone.utc)
+    db = InMemoryDatabase()
+    await db.upsert_user(71016, "u16")
+    await db.set_user_language(71016, "en")
+    bot = FakeBot()
+    notif = NotificationService(db=db, bot=bot)
+    rid = 100055016
+    ev = await _v223_setup_spot_event(db, slug="spot-v223-t16", resource_id=rid, status="ended", now_utc=now_ref)
+    rows = _v223_make_gp_rows(1500, rid, rank_1001_vol=Decimal("48250"))
+    upd_ms = int((now_ref - _v221_timedelta(hours=1)).timestamp() * 1000)
+    http = _V223PaginatedGpHttp(resource_id=rid, rows_fn=lambda: rows, updated_ms_fn=lambda: upd_ms)
+    lb = LeaderboardChecker(http, db, notifier=notif, sleep_fn=_noop_sleep, page_delay_range=(0.0, 0.0))
+
+    assert await lb.probe_event(ev, now_utc=now_ref) == "updated"
+    assert len(bot.sent_messages) == 1
+    final_msg = bot.sent_messages[0]["text"]
+    assert "👥 After Top 1,000: <b>500 users</b> · Rank 1,001 volume: <b>$48,250</b>" in final_msg
+    # Past 20-day window -> settled
+    assert await lb.probe_event(ev, now_utc=now_ref + _v221_timedelta(days=25)) == "skipped_post_end_settled"
+
+
+@pytest.mark.asyncio
+async def test_v223_17_admin_preview_equals_user_view_bn_and_en() -> None:
+    from bot.handlers.admin import _show_admin_preview_card
+
+    db = InMemoryDatabase()
+    await db.ensure_owner(100001)
+    rid = 100055017
+    ev = await _v223_setup_spot_event(db, slug="spot-v223-t17", resource_id=rid)
+    rows = _v223_make_gp_rows(1500, rid, rank_1001_vol=Decimal("48250"))
+    upd_ms = int(datetime(2026, 12, 18, 9, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    http = _V223PaginatedGpHttp(resource_id=rid, rows_fn=lambda: rows, updated_ms_fn=lambda: upd_ms)
+    lb = LeaderboardChecker(http, db, notifier=None, sleep_fn=_noop_sleep, page_delay_range=(0.0, 0.0))
+    await lb.check_event(ev)
+
+    snap = await db.get_latest_leaderboard(ev["id"])
+    for lang in ("en", "bn"):
+        await db.set_user_language(100001, lang)
+        det = await db.get_event_detail(ev["id"], lang)
+        user_card = render_event_detail(ev, det, lang, snapshot=snap)
+        bot = FakeBot()
+        upd = FakeUpdate(user_id=100001, text="/admin", callback_data=f"adm:ev:preview:{ev['id']}")
+        ctx = FakeContext(bot=bot, bot_data={"db": db})
+        await _show_admin_preview_card(upd, ctx, ev["id"], lang)
+        admin_text = (
+            upd.callback_query.edits[-1]["text"]
+            if (upd.callback_query and upd.callback_query.edits)
+            else upd.effective_message.replies[-1]["text"]
+        )
+        user_line = next(ln for ln in user_card.splitlines() if ln.startswith("👥"))
+        admin_line = next(ln for ln in admin_text.splitlines() if ln.startswith("👥"))
+        assert admin_line == user_line
+

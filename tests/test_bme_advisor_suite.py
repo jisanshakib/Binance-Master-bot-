@@ -253,7 +253,7 @@ async def _setup_base():
 
 
 def test_t01_t05_config_version_and_feature_registry(monkeypatch) -> None:
-    assert BOT_VERSION == "2.2.2"
+    assert BOT_VERSION == "2.2.3"
     assert WEBAPP_BUILD_DATE == "2026-12-18"
     assert "bme_advisor" in CONTROLLED_FEATURE_MAP
     assert "bme_advisor" in DEFAULT_FREE_FEATURE_KEYS
@@ -525,7 +525,7 @@ async def test_t71_t77_webapp_admin_api_health_static_js_and_budget() -> None:
     hs.set_gemini(gemini)
     hs.set_advisor(eng)
     payload = hs.build_payload()
-    assert payload["version"] == "2.2.2"
+    assert payload["version"] == "2.2.3"
     assert payload["gemini"]["keys_configured"] == 2
     assert payload["advisor_gemini_keys_configured"] == 2
 
@@ -544,7 +544,7 @@ async def test_t71_t77_webapp_admin_api_health_static_js_and_budget() -> None:
 
     # Static WebApp HTML checks: locked UI elements, zero voice mic icon, VisualViewport & close beacon
     html = (REPO_ROOT / "bot" / "webapp_static" / "index.html").read_text(encoding="utf-8")
-    assert "BME WebApp v2.2.2" in html
+    assert "BME WebApp v2.2.3" in html
     assert "BME Advisor · Online" in html
     assert "visualViewport" in html
     assert "closeAdvisorSessionBeacon" in html
@@ -818,7 +818,7 @@ async def test_v221_46_startup_error_component_advisor_registered_in_validator()
 def test_v221_47_repo_file_budget_and_version_check() -> None:
     from collections import Counter
 
-    assert BOT_VERSION == "2.2.2"
+    assert BOT_VERSION == "2.2.3"
     all_files = [
         p for p in REPO_ROOT.rglob("*")
         if p.is_file() and ".venv" not in p.parts and ".git" not in p.parts and "__pycache__" not in p.parts and ".pytest_cache" not in p.parts
@@ -1443,9 +1443,14 @@ const listeners = {{ win: {{}}, vv: {{}}, tg: {{}} }};
 const scrolled = [];
 globalThis.STATE = {{ activeTab: 'advisor' }};
 let activeEl = null;
+const navClasses = new Set();
 const navEl = {{
-  classList: {{ contains: (c) => false }},
-  getBoundingClientRect: () => ({{ height: 68 }})
+  classList: {{
+    add: (c) => navClasses.add(c),
+    remove: (c) => navClasses.delete(c),
+    contains: (c) => navClasses.has(c)
+  }},
+  getBoundingClientRect: () => ({{ height: navClasses.has('adv-kb-hidden') ? 0 : 68 }})
 }};
 const inpEl = {{ id: 'adv-text-input' }};
 const feedEl = {{ id: 'adv-feed' }};
@@ -1466,7 +1471,7 @@ globalThis.window = {{
 globalThis.setTimeout = (fn) => fn();
 {snippet}
 {js_probe}
-console.log(JSON.stringify({{ props, scrolled }}));
+console.log(JSON.stringify({{ props, scrolled, navHidden: navEl.classList.contains('adv-kb-hidden') }}));
 """
     proc = _v221_sub.run(["node", "-e", harness], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"node harness failed: {proc.stderr}"
@@ -1486,6 +1491,7 @@ def test_v222_36_composer_pinned_to_footer_phone_viewport_keyboard_closed() -> N
     out = _run_composer_js_emulation("syncAdvComposerMetrics();")
     assert out["props"]["--adv-composer-bottom"] == "68px"
     assert out["props"]["--adv-kb-inset"] == "0px"
+    assert out["navHidden"] is False
 
 
 def test_v222_37_composer_keyboard_open_rises_above_keyboard_and_scrolls_feed() -> None:
@@ -1499,6 +1505,7 @@ syncAdvComposerMetrics();
     out = _run_composer_js_emulation(probe)
     assert out["props"]["--adv-composer-bottom"] == "344px"
     assert out["props"]["--adv-kb-inset"] == "344px"
+    assert out["navHidden"] is True
     assert len(out["scrolled"]) >= 1
 
 
@@ -1515,6 +1522,7 @@ else syncAdvComposerMetrics();
     out = _run_composer_js_emulation(probe)
     assert out["props"]["--adv-composer-bottom"] == "68px"
     assert out["props"]["--adv-kb-inset"] == "0px"
+    assert out["navHidden"] is False
 
 
 def test_v222_39_composer_scroll_without_focus_does_not_move() -> None:
@@ -1545,9 +1553,9 @@ def test_v222_41_repo_version_222_and_file_budget_under_90_reported() -> None:
     from collections import Counter
 
     html = (REPO_ROOT / "bot" / "webapp_static" / "index.html").read_text(encoding="utf-8")
-    assert BOT_VERSION == "2.2.2"
+    assert BOT_VERSION == "2.2.3"
     assert WEBAPP_BUILD_DATE == "2026-12-18"
-    assert "BME WebApp v2.2.2" in html
+    assert "BME WebApp v2.2.3" in html
     all_files = [
         p for p in REPO_ROOT.rglob("*")
         if p.is_file() and ".venv" not in p.parts and ".git" not in p.parts and "__pycache__" not in p.parts and ".pytest_cache" not in p.parts
@@ -1555,3 +1563,467 @@ def test_v222_41_repo_version_222_and_file_budget_under_90_reported() -> None:
     folder_counts = Counter(p.parent for p in all_files)
     assert len(all_files) <= 90
     assert max(folder_counts.values()) <= 100
+
+
+# ==============================================================================
+# v2.2.3 Section 9 — Tests 19–28 (6 Advisor Live Bugs + Full Regression)
+# ==============================================================================
+
+
+async def _v223_seed_multi_category_events(db: InMemoryDatabase, now_utc: datetime) -> dict[str, dict[str, Any]]:
+    """Seed one running Spot, two Alpha (Points + Comp), and three Web3 (DeFi long-title, Booster, Pre-TGE)."""
+    await db.ensure_owner(OWNER_ID)
+    end_dt = now_utc + timedelta(days=5)
+    created: dict[str, dict[str, Any]] = {}
+
+    defs = [
+        (
+            "spot_s17",
+            "spot_tournament",
+            "spot_trading_tournament",
+            "Spot Tournament Season 17",
+            "Spot Trading Tournament Season 17",
+            "স্পট ট্রেডিং টুর্নামেন্ট সিজন ১৭",
+            "ALLO",
+            "2,500,000 ALLO",
+            Decimal("2500000"),
+            {"pairs": ["ALLO/USDT"], "min_volume": "$500", "proportional_pool_amount": "500000", "cap_per_user": "2000"},
+        ),
+        (
+            "alpha_pts",
+            "alpha_points",
+            "alpha_points_events",
+            "Alpha Points Event: KITE Airdrop",
+            "Binance Alpha Points KITE Airdrop Event",
+            "বাইনান্স আলফা পয়েন্টস KITE এয়ারড্রপ",
+            "KITE",
+            "1,000,000 KITE",
+            Decimal("1000000"),
+            {"threshold_points": 220, "cost_points": 15},
+        ),
+        (
+            "alpha_comp",
+            "alpha_trading",
+            "alpha_trading_competition",
+            "Alpha Comp: STRN",
+            "Binance Alpha Trading Competition STRN",
+            "বাইনান্স আলফা ট্রেডিং কম্পিটিশন STRN",
+            "STRN",
+            "1,000,000 STRN",
+            Decimal("1000000"),
+            {"winners_count": 2000, "pool_per_round": "1,000,000 STRN"},
+        ),
+        (
+            "web3_defi",
+            "defi",
+            "defi_event",
+            "Introducing RWA Earn: Explor",
+            "Introducing RWA Earn: Explore FalconX & Nest Institutional Vaults for Sustainable Yield",
+            "Introducing RWA Earn: Explore FalconX ও Nest প্রাতিষ্ঠানিক ভল্ট ইভেন্ট",
+            "BNB",
+            "$50,000 BNB",
+            Decimal("50000"),
+            {"deposit_token": "USDC", "min_deposit": "100", "apy": "11.5%"},
+        ),
+        (
+            "web3_booster",
+            "booster",
+            "booster_campaign",
+            "Booster: ZETA",
+            "ZETA Pre-TGE Booster Campaign",
+            "ZETA প্রি-টিজিই বুস্টার ক্যাম্পেইন",
+            "ZETA",
+            "500,000 ZETA",
+            Decimal("500000"),
+            {"threshold_points": 180, "quests": ["Swap $50", "Hold 7 days"]},
+        ),
+        (
+            "web3_pretge",
+            "pre_tge",
+            "booster_campaign",
+            "Pre-TGE: MIRA",
+            "MIRA Pre-TGE Subscription Campaign",
+            "MIRA প্রি-টিজিই সাবস্ক্রিপশন ক্যাম্পেইন",
+            "MIRA",
+            "300,000 MIRA",
+            Decimal("300000"),
+            {"is_pre_tge": True, "threshold_points": 200},
+        ),
+    ]
+    for key, ev_type, sub_key, short_en, title_en, title_bn, tok, pool_txt, pool_amt, extra in defs:
+        sub = await db.get_subcategory_by_key(sub_key)
+        assert sub is not None, f"missing subcategory {sub_key}"
+        ev = await db.insert_event_with_details(
+            {
+                "source": "binance_official",
+                "source_event_id": f"v223-{key}",
+                "subcategory_id": sub["id"],
+                "event_type": ev_type,
+                "status": "running",
+                "is_hidden": False,
+                "needs_review": False,
+                "start_at": now_utc - timedelta(days=2),
+                "end_at": end_dt,
+                "prize_pool_text": pool_txt,
+                "prize_pool_amount": pool_amt,
+                "prize_token": tok,
+                "official_url": f"https://www.binance.com/en/support/announcement/{key}",
+                "source_hash": f"hash-{key}",
+            },
+            detail_en={
+                "title": title_en,
+                "short_title": short_en,
+                "how_to_join": "Click Join Now and complete the task.",
+                "reward_text": pool_txt,
+                "rank_table_json": [],
+                "extra_json": extra,
+            },
+            detail_bn={
+                "title": title_bn,
+                "short_title": short_en,
+                "how_to_join": "Join Now বাটনে ক্লিক করে টাস্ক সম্পন্ন করুন।",
+                "reward_text": pool_txt,
+                "rank_table_json": [],
+                "extra_json": extra,
+            },
+        )
+        created[key] = ev
+    return created
+
+
+class _ScriptedGemini:
+    """Deterministic scripted Gemini fake implementing generate_advisor_json."""
+
+    def __init__(self, responses: list[dict[str, Any]]) -> None:
+        self._responses = list(responses)
+        self.calls: list[dict[str, Any]] = []
+
+    def is_configured(self) -> bool:
+        return True
+
+    def status_summary(self) -> dict[str, Any]:
+        return {"keys_configured": 1, "rotations_today": 0}
+
+    async def generate_advisor_json(self, **kwargs: Any) -> dict[str, Any] | None:
+        self.calls.append(kwargs)
+        if not self._responses:
+            return None
+        return self._responses.pop(0)
+
+
+@pytest.mark.asyncio
+async def test_v223_19_action_delete_all_owner_exact_phrase() -> None:
+    db, bot, sub, md, notifier, eng, _, _ = await _setup_base()
+    await db.upsert_user(OWNER_ID, "owner_bme")
+    await db.set_user_language(OWNER_ID, "bn")
+    await db.create_price_alert(user_id=OWNER_ID, token_id="BTC", symbol="BTC", direction="above", target_price=Decimal("95000"))
+    await db.create_price_alert(user_id=OWNER_ID, token_id="ETH", symbol="ETH", direction="below", target_price=Decimal("2800"))
+
+    now = datetime(2026, 12, 18, 10, 0, tzinfo=timezone.utc)
+    resp = await eng.process_message(
+        user_id=OWNER_ID,
+        text="আচ্ছা আমার যতগুলো এলার্ট আছে বর্তমান বটে সবগুলো অপরবস্থায় থাকলে ডিলিট করে দাও",
+        surface="bot",
+        now_utc=now,
+    )
+    assert resp.kind == "confirm" and resp.confirm_action is not None
+    assert "BTC" in resp.body_text and "ETH" in resp.body_text and "2" in resp.body_text
+    # Nothing deleted BEFORE confirmation!
+    assert len(await db.list_price_alerts(user_id=OWNER_ID)) == 2
+
+    res_exec = await eng.resolve_confirmation(
+        user_id=OWNER_ID,
+        token=resp.confirm_action["token"],
+        confirmed=True,
+        surface="bot",
+        now_utc=now,
+    )
+    assert res_exec.ok is True
+    assert "2" in res_exec.body_text
+    assert len(await db.list_price_alerts(user_id=OWNER_ID)) == 0
+    assert any(a.get("action") == "user_delete_all_alerts" for a in await db.list_advisor_action_logs())
+
+
+@pytest.mark.asyncio
+async def test_v223_20_action_cancel_and_list_vs_action_routing() -> None:
+    db, bot, sub, md, notifier, eng, _, _ = await _setup_base()
+    await db.upsert_user(FREE_USER, "u_free")
+    await db.set_user_language(FREE_USER, "bn")
+    await sub.grant_subscription(FREE_USER, days=7, actor_id=OWNER_ID, actor_role="owner")
+    await db.create_price_alert(user_id=FREE_USER, token_id="BNB", symbol="BNB", direction="above", target_price=Decimal("900"))
+    await db.create_price_alert(user_id=FREE_USER, token_id="SOL", symbol="SOL", direction="below", target_price=Decimal("180"))
+    now = datetime(2026, 12, 18, 10, 0, tzinfo=timezone.utc)
+
+    # Cancel leaves both untouched
+    r_del = await eng.process_message(user_id=FREE_USER, text="আমার সবগুলো এলার্ট ডিলিট করে দাও", surface="bot", now_utc=now)
+    assert r_del.kind == "confirm" and r_del.confirm_action is not None
+    r_cancel = await eng.resolve_confirmation(user_id=FREE_USER, token=r_del.confirm_action["token"], confirmed=False, surface="bot", now_utc=now)
+    assert r_cancel.ok is True
+    assert len(await db.list_price_alerts(user_id=FREE_USER)) == 2
+
+    # List query must STILL just list with zero confirmation card
+    r_list = await eng.process_message(user_id=FREE_USER, text="আমার alert গুলো দেখাও", surface="bot", now_utc=now)
+    assert r_list.kind == "answer" and r_list.confirm_action is None
+    assert len(r_list.rows) >= 2
+
+    # EN and Banglish phrasings both produce confirmation card
+    for q in ("Delete all my alerts", "amar sob alert delete koro"):
+        r_alt = await eng.process_message(user_id=FREE_USER, text=q, surface="bot", now_utc=now)
+        assert r_alt.kind == "confirm" and r_alt.confirm_action is not None
+        assert r_alt.confirm_action["intent"] == "user_delete_all_alerts"
+
+
+@pytest.mark.asyncio
+async def test_v223_21_action_coverage_alert_toggle_notif_lang_rbac_wallet() -> None:
+    db, bot, sub, md, notifier, eng, _, _ = await _setup_base()
+    await db.upsert_user(OWNER_ID, "owner_bme")
+    await db.set_user_language(OWNER_ID, "bn")
+    await db.upsert_user(FREE_USER, "other_user")
+    await db.create_price_alert(user_id=OWNER_ID, token_id="BNB", symbol="BNB", direction="above", target_price=Decimal("950"))
+    await db.create_price_alert(user_id=FREE_USER, token_id="SOL", symbol="SOL", direction="above", target_price=Decimal("250"))
+    now = datetime(2026, 12, 18, 10, 0, tzinfo=timezone.utc)
+
+    # 1. Alert OFF (confirm) + execute, leaving other user untouched
+    r_off = await eng.process_message(user_id=OWNER_ID, text="আমার BNB alert off করো", surface="bot", now_utc=now)
+    assert r_off.kind == "confirm" and r_off.confirm_action is not None
+    await eng.resolve_confirmation(user_id=OWNER_ID, token=r_off.confirm_action["token"], confirmed=True, surface="bot", now_utc=now)
+    owner_alerts = await db.list_price_alerts(user_id=OWNER_ID)
+    other_alerts = await db.list_price_alerts(user_id=FREE_USER)
+    assert owner_alerts[0]["enabled"] is False
+    assert other_alerts[0]["enabled"] is True
+
+    # 2. Category notification toggle (cancel no-op vs confirm executes)
+    r_notif = await eng.process_message(user_id=OWNER_ID, text="Spot notification off করো", surface="bot", now_utc=now)
+    assert r_notif.kind == "confirm" and r_notif.confirm_action is not None
+    await eng.resolve_confirmation(user_id=OWNER_ID, token=r_notif.confirm_action["token"], confirmed=False, surface="bot", now_utc=now)
+    assert (await db.get_user(OWNER_ID)).get("sub_binance_internal", True) is True
+
+    r_notif2 = await eng.process_message(user_id=OWNER_ID, text="Spot notification off করো", surface="bot", now_utc=now)
+    await eng.resolve_confirmation(user_id=OWNER_ID, token=r_notif2.confirm_action["token"], confirmed=True, surface="bot", now_utc=now)
+    assert (await db.get_user(OWNER_ID)).get("sub_binance_internal") is False
+
+    # 3. Language switch via Advisor
+    r_lang = await eng.process_message(user_id=OWNER_ID, text="Switch language to English", surface="bot", now_utc=now)
+    assert r_lang.kind == "confirm" and r_lang.confirm_action is not None
+    await eng.resolve_confirmation(user_id=OWNER_ID, token=r_lang.confirm_action["token"], confirmed=True, surface="bot", now_utc=now)
+    assert (await db.get_user(OWNER_ID))["language"] == "en"
+
+    # 4. Wallet address refused even for owner; non-owner admin action refused
+    r_wal = await eng.process_message(user_id=OWNER_ID, text="Show payment wallet address", surface="bot", now_utc=now)
+    assert r_wal.kind == "refusal"
+    r_adm = await eng.process_message(user_id=FREE_USER, text="Appoint admin 999999", surface="bot", now_utc=now)
+    assert r_adm.kind == "refusal"
+
+
+@pytest.mark.asyncio
+async def test_v223_22_category_alpha_owner_exact_phrase_bn_en_banglish() -> None:
+    invalidate_advisor_snapshot_cache()
+    db = InMemoryDatabase()
+    now = datetime(2026, 12, 18, 10, 0, tzinfo=timezone.utc)
+    await _v223_seed_multi_category_events(db, now)
+    await db.set_user_language(OWNER_ID, "bn")
+    eng = AdvisorEngine(db=db, gemini=None, market_data=_FakeMarketData(), owner_telegram_id=OWNER_ID)
+
+    for q, exp_lang in (
+        ("আলফাতে কতগুলো ইভেন্ট চলে", "bn"),
+        ("How many Alpha events are running?", "en"),
+        ("Alpha te koyta event chole?", "bn"),
+    ):
+        await db.set_user_language(OWNER_ID, exp_lang)
+        resp = await eng.process_message(user_id=OWNER_ID, text=q, surface="bot", now_utc=now)
+        assert resp.ok is True
+        joined = resp.body_text + " " + json.dumps(resp.rows, ensure_ascii=False)
+        assert "2" in joined
+        assert "KITE" in joined and "STRN" in joined
+        assert "Season 17" not in joined
+        assert "ALLO" not in joined
+        assert "Spot Trading Tournament" not in joined
+
+
+@pytest.mark.asyncio
+async def test_v223_23_category_matrix_spot_web3_defi_booster_pretge_zero_and_clarify() -> None:
+    invalidate_advisor_snapshot_cache()
+    db = InMemoryDatabase()
+    now = datetime(2026, 12, 18, 10, 0, tzinfo=timezone.utc)
+    await _v223_seed_multi_category_events(db, now)
+    await db.set_user_language(OWNER_ID, "en")
+    eng = AdvisorEngine(db=db, gemini=None, market_data=_FakeMarketData(), owner_telegram_id=OWNER_ID)
+
+    cases = [
+        ("How many Spot events running?", "ALLO", ("KITE", "FalconX", "MIRA")),
+        ("Web3 events list", "FalconX", ("ALLO", "KITE")),
+        ("Which DeFi events are running?", "FalconX", ("ALLO", "ZETA", "KITE")),
+        ("Which Booster campaigns are live?", "ZETA", ("ALLO", "FalconX")),
+        ("Any Pre-TGE campaigns running?", "MIRA", ("ALLO", "KITE")),
+    ]
+    for q, must_have, must_not in cases:
+        r = await eng.process_message(user_id=OWNER_ID, text=q, surface="bot", now_utc=now)
+        blob = r.body_text + " " + json.dumps(r.rows, ensure_ascii=False)
+        assert must_have in blob, f"Expected {must_have!r} in response to {q!r}: {blob}"
+        for bad in must_not:
+            assert bad not in blob, f"Cross-category leak {bad!r} in response to {q!r}"
+
+    # Zero-running Alpha category reports 0 honestly (never substitutes Spot!)
+    for ev in list(db.store.events.values()):
+        if ev["event_type"] in ("alpha_points", "alpha_trading"):
+            ev["status"] = "ended"
+    invalidate_advisor_snapshot_cache()
+    eng2 = AdvisorEngine(db=db, gemini=None, market_data=_FakeMarketData(), owner_telegram_id=OWNER_ID)
+    r_zero = await eng2.process_message(user_id=OWNER_ID, text="আলফাতে কতগুলো ইভেন্ট চলে", surface="bot", now_utc=now + timedelta(minutes=2))
+    assert "0" in r_zero.body_text and "ALLO" not in r_zero.body_text and "Season 17" not in r_zero.body_text
+
+    # Genuinely ambiguous phrasing returns clarification options instead of guessing Spot
+    r_amb = await eng2.process_message(user_id=OWNER_ID, text="hmm check", surface="bot", now_utc=now + timedelta(minutes=3))
+    assert r_amb.kind in ("clarify", "refusal", "error") or "ALLO" not in r_amb.body_text
+
+
+@pytest.mark.asyncio
+async def test_v223_24_no_raw_field_names_gemini_retry_fallback_and_templates() -> None:
+    invalidate_advisor_snapshot_cache()
+    db, bot, sub, md, notifier, _, _, _ = await _setup_base()
+    now = datetime(2026, 12, 18, 10, 0, tzinfo=timezone.utc)
+    await db.upsert_user(OWNER_ID, "owner_bme")
+    await db.set_user_language(OWNER_ID, "en")
+
+    # Attempt 1 NLU -> reward_simulation; Attempt 1 explain leaks reward_basis -> REJECTED -> Retry 2 clean -> ACCEPTED
+    gem = _ScriptedGemini(
+        [
+            {"intent": "reward_simulation", "confidence": 0.95, "entities": {"volume_usd": "1000"}},
+            {"explanation": "For Season 17, reward_basis is 20 ALLO and prize_pool is 2,500,000 ALLO."},
+            {"explanation": "At $1,000 volume in Spot Tournament Season 17, you earn ~20 ALLO (~$2.00) from the 2,500,000 ALLO prize pool."},
+        ]
+    )
+    eng = AdvisorEngine(db=db, gemini=gem, market_data=md, subscription_service=sub, owner_telegram_id=OWNER_ID)
+    r_ok = await eng.process_message(user_id=OWNER_ID, text="How much ALLO reward for 1000 volume?", surface="bot", now_utc=now)
+    assert "reward_basis" not in r_ok.body_text and "prize_pool" not in r_ok.body_text
+    assert len(gem.calls) == 3  # 1 understand + 2 explain (rejected 1st, accepted 2nd)
+
+    # Now both attempts leak raw DB identifiers -> validator rejects BOTH and falls back to clean deterministic text!
+    gem_bad = _ScriptedGemini(
+        [
+            {"intent": "reward_simulation", "confidence": 0.95, "entities": {"volume_usd": "1000"}},
+            {"explanation": "See reward_basis for $1,000 volume: 20 ALLO ($2.00)."},
+            {"explanation": "Estimated prize_pool rate: 20 ALLO ($2.00)."},
+        ]
+    )
+    eng_bad = AdvisorEngine(db=db, gemini=gem_bad, market_data=md, subscription_service=sub, owner_telegram_id=OWNER_ID)
+    r_fb = await eng_bad.process_message(user_id=OWNER_ID, text="How much ALLO reward for 1000 volume?", surface="bot", now_utc=now)
+    full_out = r_fb.body_text + " " + json.dumps(r_fb.rows, ensure_ascii=False)
+    for raw_key in ("reward_basis", "prize_pool", "min_volume_usd", "event_id", "per_1000_usdt"):
+        assert raw_key not in full_out
+
+
+@pytest.mark.asyncio
+async def test_v223_25_full_event_names_untruncated_card_notify_advisor_and_css() -> None:
+    invalidate_advisor_snapshot_cache()
+    db = InMemoryDatabase()
+    now = datetime(2026, 12, 18, 10, 0, tzinfo=timezone.utc)
+    seeded = await _v223_seed_multi_category_events(db, now)
+    ev_defi = seeded["web3_defi"]
+    full_en = "Introducing RWA Earn: Explore FalconX & Nest Institutional Vaults for Sustainable Yield"
+    full_bn = "Introducing RWA Earn: Explore FalconX ও Nest প্রাতিষ্ঠানিক ভল্ট ইভেন্ট"
+
+    from bot.formatting import render_event_detail
+
+    import html as _html
+
+    card_en = _html.unescape(render_event_detail(ev_defi, await db.get_event_detail(ev_defi["id"], "en"), "en"))
+    card_bn = _html.unescape(render_event_detail(ev_defi, await db.get_event_detail(ev_defi["id"], "bn"), "bn"))
+    assert full_en in card_en and "Introducing RWA Earn: Explor..." not in card_en
+    assert full_bn in card_bn and "Introducing RWA Earn: Explor..." not in card_bn
+
+    # Advisor answer preserves full title without [:28] truncation
+    eng = AdvisorEngine(db=db, gemini=None, market_data=_FakeMarketData(), owner_telegram_id=OWNER_ID)
+    await db.set_user_language(OWNER_ID, "en")
+    r_adv = await eng.process_message(user_id=OWNER_ID, text="Which DeFi events are running?", surface="bot", now_utc=now)
+    adv_blob = r_adv.body_text + " " + json.dumps(r_adv.rows, ensure_ascii=False)
+    assert full_en in adv_blob
+    assert "Introducing RWA Earn: Explor..." not in adv_blob
+
+    # WebApp CSS allows full wrapping on .adv-card-title
+    html = (REPO_ROOT / "bot" / "webapp_static" / "index.html").read_text(encoding="utf-8")
+    css_m = _v221_re.search(r"\.adv-card-title\s*\{[^}]*\}", html)
+    assert css_m and "overflow-wrap: anywhere" in css_m.group(0) and "text-overflow: ellipsis" not in css_m.group(0)
+
+
+@pytest.mark.asyncio
+async def test_v223_26_listing_line_removed_from_events_kept_on_token_queries() -> None:
+    invalidate_advisor_snapshot_cache()
+    db = InMemoryDatabase()
+    now = datetime(2026, 12, 18, 10, 0, tzinfo=timezone.utc)
+    seeded = await _v223_seed_multi_category_events(db, now)
+    from bot.formatting import render_event_detail
+
+    for ev in seeded.values():
+        for lang in ("en", "bn"):
+            det = await db.get_event_detail(ev["id"], lang)
+            card = render_event_detail(ev, det, lang)
+            assert "Binance Alpha/Spot" not in card
+            assert "listed কিনা" not in card
+
+    eng = AdvisorEngine(db=db, gemini=None, market_data=_FakeMarketData(), owner_telegram_id=OWNER_ID)
+    await db.set_user_language(OWNER_ID, "bn")
+    r_ev = await eng.process_message(user_id=OWNER_ID, text="Spot Tournament 1000 volume-এ কত reward পাবো?", surface="bot", now_utc=now)
+    ev_blob = r_ev.body_text + " " + json.dumps(r_ev.rows, ensure_ascii=False)
+    assert "listed কিনা" not in ev_blob and "Binance Alpha/Spot" not in ev_blob
+
+    # Token query STILL shows listing badge + full status (listed & honest unknown)
+    r_tok = await eng.process_message(user_id=OWNER_ID, text="BNB দাম কত এখন?", surface="bot", now_utc=now)
+    tok_blob = r_tok.body_text + " " + json.dumps(r_tok.rows, ensure_ascii=False)
+    assert "Binance" in tok_blob and ("Spot" in tok_blob or "Listing" in tok_blob or "স্পট" in tok_blob)
+
+    md_unk = _FakeMarketData()
+    md_unk.tokens["XYZ"] = {"id": "unk:XYZ", "registry_id": "unk:XYZ", "symbol": "XYZ", "name": "Unknown Coin", "is_spot_listed": None, "is_alpha_listed": None}
+    eng_unk = AdvisorEngine(db=db, gemini=None, market_data=md_unk, owner_telegram_id=OWNER_ID)
+    r_unk = await eng_unk.process_message(user_id=OWNER_ID, text="XYZ দাম কত এখন?", surface="bot", now_utc=now)
+    unk_blob = r_unk.body_text + " " + json.dumps(r_unk.rows, ensure_ascii=False)
+    assert "❔" in unk_blob and "যাচাই করা যাচ্ছে না" in unk_blob
+
+
+def test_v223_27_bottom_nav_hidden_on_keyboard_open_and_restored_on_close() -> None:
+    html = (REPO_ROOT / "bot" / "webapp_static" / "index.html").read_text(encoding="utf-8")
+    assert ".bottom-nav.adv-kb-hidden" in html and "display: none !important" in html
+
+    out_closed = _run_composer_js_emulation("syncAdvComposerMetrics();")
+    assert out_closed["navHidden"] is False
+    assert out_closed["props"]["--adv-composer-bottom"] == "68px"
+
+    out_open = _run_composer_js_emulation(
+        "syncAdvComposerMetrics(); activeEl = inpEl; "
+        "globalThis.visualViewport.height = 480; globalThis.window.Telegram.WebApp.viewportHeight = 480; "
+        "syncAdvComposerMetrics();"
+    )
+    assert out_open["navHidden"] is True
+    assert out_open["props"]["--adv-composer-bottom"] == "364px"
+
+    out_blur = _run_composer_js_emulation(
+        "activeEl = inpEl; globalThis.visualViewport.height = 480; syncAdvComposerMetrics(); "
+        "activeEl = null; globalThis.visualViewport.height = 844; "
+        "if (listeners.win.focusout) listeners.win.focusout(); else syncAdvComposerMetrics();"
+    )
+    assert out_blur["navHidden"] is False
+    assert out_blur["props"]["--adv-composer-bottom"] == "68px"
+
+
+@pytest.mark.asyncio
+async def test_v223_28_advisor_v222_regression_messy_followups_scopelock_chart_rec() -> None:
+    invalidate_advisor_snapshot_cache()
+    db, bot, sub, md, notifier, eng, ev, _ = await _setup_base()
+    await db.upsert_user(OWNER_ID, "owner_bme")
+    await db.set_user_language(OWNER_ID, "bn")
+    now = datetime(2026, 12, 18, 10, 0, tzinfo=timezone.utc)
+
+    # 1. Recommended fast path (skip_gemini path)
+    r_rec = await eng.process_message(user_id=OWNER_ID, text="এখন কোন Spot Tournament চলছে?", surface="bot", is_recommended=True, now_utc=now)
+    assert r_rec.ok is True and r_rec.kind == "answer" and "ALLO" in r_rec.body_text
+
+    # 2. Scope lock outside-bot refusal
+    r_out = await eng.process_message(user_id=OWNER_ID, text="Write a Python quicksort function", surface="bot", now_utc=now)
+    assert r_out.kind == "refusal"
+
+    # 3. Chart + context save follow-up
+    r_ch = await eng.process_message(user_id=OWNER_ID, text="BNB chart 4h দেখাও", surface="bot", now_utc=now)
+    assert r_ch.ok is True and r_ch.chart is not None
+    r_fu = await eng.process_message(user_id=OWNER_ID, text="এখন দাম কত?", surface="bot", now_utc=now)
+    assert r_fu.ok is True and "BNB" in (r_fu.title + r_fu.body_text)
+
