@@ -308,7 +308,7 @@
   }
   @keyframes pageEnter {
     from { opacity: 0; transform: translateY(6px); }
-    to { opacity: 1; transform: translateY(0); }
+    to { opacity: 1; transform: none; }
   }
 
   /* Typography */
@@ -1637,7 +1637,8 @@
   .adv-confirm-row { display: grid; grid-template-columns: 1.4fr 1fr; gap: 8px; margin-top: 10px; }
   .adv-chart-img { width: 100%; border-radius: 10px; border: 1px solid #212933; margin-top: 8px; cursor: zoom-in; background: #0B0E14; }
   .adv-chart-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; }
-  .adv-composer { position: fixed; left: 0; right: 0; bottom: var(--adv-composer-bottom, calc(var(--adv-nav-h, 58px) + env(safe-area-inset-bottom, 0px))); z-index: 90; background: #0B0E14; border-top: 1px solid #212933; padding: 8px 12px; transition: bottom 0.14s ease-out; }
+  .adv-composer { position: fixed; left: 0; right: 0; bottom: var(--adv-composer-bottom, var(--adv-nav-h, 58px)); z-index: 101; background: #0B0E14; border-top: 1px solid #212933; padding: 8px 12px; transition: bottom 0.14s ease-out; }
+  .adv-composer-inner { max-width: 440px; margin: 0 auto; }
   .adv-card-loading { display: flex; align-items: center; gap: 8px; color: #C2CAD4; font-size: 13px; padding: 4px 0; }
   .adv-card-error { border-color: rgba(234, 57, 67, 0.45); background: rgba(234, 57, 67, 0.08); }
   .adv-retry-btn { margin-top: 8px; padding: 6px 12px; border-radius: 9px; border: 1px solid rgba(240, 185, 11, 0.65); background: rgba(240, 185, 11, 0.10); color: #F0B90B; font-size: 12px; font-weight: 700; cursor: pointer; }
@@ -1969,7 +1970,7 @@
       </span>
     </button>
 
-    <div class="build-marker" id="admin-build-marker">BME WebApp v2.2.1 · Build 2026-12-17</div>
+    <div class="build-marker" id="admin-build-marker">BME WebApp v2.2.2 · Build 2026-12-18</div>
   </section>
 
   <!-- =================================================================== -->
@@ -1996,23 +1997,6 @@
 
       <div id="adv-rec-card" class="adv-rec-card"></div>
       <div id="adv-feed" class="adv-feed"></div>
-    </div>
-
-    <div id="adv-composer" class="adv-composer hidden">
-      <div class="adv-quick-row">
-        <button class="adv-quick-chip" type="button" onclick="sendAdvisorQuick('price')" id="adv-q-price">Quick: দাম</button>
-        <button class="adv-quick-chip" type="button" onclick="sendAdvisorQuick('alert')">Alert</button>
-        <button class="adv-quick-chip" type="button" onclick="sendAdvisorQuick('tournament')">Tournament</button>
-      </div>
-      <div class="adv-input-row">
-        <div class="adv-input-wrap">
-          <input id="adv-text-input" type="text" maxlength="1000" placeholder="আপনার প্রশ্ন লিখুন..." onkeydown="if(event.key==='Enter'){event.preventDefault();sendAdvisorMessage();}" />
-          <div class="adv-input-hint" id="adv-input-hint">Enter চাপলে পাঠাবে · আজ বাকি —টা</div>
-        </div>
-        <button class="adv-send-btn" type="button" onclick="sendAdvisorMessage()" aria-label="Send">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/></svg>
-        </button>
-      </div>
     </div>
   </section>
 
@@ -2312,6 +2296,26 @@
   <div class="pv-hint" id="pv-hint">This usually takes a few seconds</div>
   <div class="pv-detail hidden" id="pv-detail"></div>
   <div class="pv-actions hidden" id="pv-actions"></div>
+</div>
+
+<!-- Fixed Advisor Composer docked cleanly above Bottom Nav (v2.2.2: outside .page transform tree) -->
+<div id="adv-composer" class="adv-composer hidden">
+  <div class="adv-composer-inner">
+    <div class="adv-quick-row">
+      <button class="adv-quick-chip" type="button" onclick="sendAdvisorQuick('price')" id="adv-q-price">Quick: দাম</button>
+      <button class="adv-quick-chip" type="button" onclick="sendAdvisorQuick('alert')">Alert</button>
+      <button class="adv-quick-chip" type="button" onclick="sendAdvisorQuick('tournament')">Tournament</button>
+    </div>
+    <div class="adv-input-row">
+      <div class="adv-input-wrap">
+        <input id="adv-text-input" type="text" maxlength="1000" placeholder="আপনার প্রশ্ন লিখুন..." onkeydown="if(event.key==='Enter'){event.preventDefault();sendAdvisorMessage();}" />
+        <div class="adv-input-hint" id="adv-input-hint">Enter চাপলে পাঠাবে · আজ বাকি —টা</div>
+      </div>
+      <button class="adv-send-btn" type="button" onclick="sendAdvisorMessage()" aria-label="Send">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/></svg>
+      </button>
+    </div>
+  </div>
 </div>
 
 <!-- Fixed Bottom Navigation Bar (Public: 3 tabs | Admin/Owner: 4 tabs) -->
@@ -2692,8 +2696,8 @@ const STATE = {
   pendingFeatureToggle: null,
   pvState: "",
   pvDetailText: "",
-  version: "2.2.1",
-  buildDate: "2026-12-17",
+  version: "2.2.2",
+  buildDate: "2026-12-18",
   advisorSessionId: (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : ("adv_" + Math.random().toString(36).slice(2, 14)),
   advisorMessages: [],
   advisorBundle: null,
@@ -2735,6 +2739,7 @@ function renderBottomNav() {
       ${NAV_ICONS[id]}
       <span>${esc(tr("tab_" + id))}</span>
     </button>`).join("");
+  if (typeof window._syncAdvComposerMetrics === "function") window._syncAdvComposerMetrics();
 }
 
 function switchTab(tab) {
@@ -2760,6 +2765,7 @@ function switchTab(tab) {
   if (tab === "profile") renderProfile();
   const advComp = document.getElementById("adv-composer");
   if (advComp) advComp.classList.toggle("hidden", tab !== "advisor" || !STATE.advisorBundle);
+  if (typeof window._syncAdvComposerMetrics === "function") window._syncAdvComposerMetrics();
   if (tab === "advisor") openAdvisorTab();
   if (tab !== "users") STATE.adminUsersFromDashboard = false;
   const backBtn = document.getElementById("btn-users-back-dash");
@@ -4673,34 +4679,41 @@ async function loadAdminApps() {
   window.addEventListener("beforeunload", closeAdvisorSessionBeacon);
   const navH = () => {
     const navEl = document.getElementById("bottom-nav");
-    const r = navEl && !navEl.classList.contains("hidden") ? navEl.getBoundingClientRect() : null;
+    if (!navEl || navEl.classList.contains("hidden")) return 0;
+    const r = navEl.getBoundingClientRect();
     return r && r.height > 20 ? Math.round(r.height) : 58;
   };
   let baseVpHeight = (window.visualViewport && window.visualViewport.height) || window.innerHeight || 0;
   const syncAdvComposerMetrics = () => {
     const root = document.documentElement.style;
     const nh = navH();
-    root.setProperty("--adv-nav-h", nh + "px");
+    const closedBottom = nh > 0 ? `${nh}px` : "env(safe-area-inset-bottom, 0px)";
+    root.setProperty("--adv-nav-h", (nh || 0) + "px");
     const vv = window.visualViewport;
     const advInp = document.getElementById("adv-text-input");
     const inpFocused = Boolean(advInp && document.activeElement === advInp);
-    if (!vv || !inpFocused) {
-      if (vv && !inpFocused) baseVpHeight = Math.max(baseVpHeight, vv.height, window.innerHeight || 0);
+    const tg = window.Telegram && window.Telegram.WebApp;
+    const tgStable = tg && typeof tg.viewportStableHeight === "number" ? tg.viewportStableHeight : 0;
+    const tgCurr = tg && typeof tg.viewportHeight === "number" ? tg.viewportHeight : 0;
+    const tgDelta = tgStable > 0 && tgCurr > 0 ? Math.max(0, Math.round(tgStable - tgCurr)) : 0;
+    if (!inpFocused) {
+      if (vv) baseVpHeight = Math.max(baseVpHeight, vv.height, window.innerHeight || 0);
+      else baseVpHeight = Math.max(baseVpHeight, window.innerHeight || 0);
       root.setProperty("--adv-kb-inset", "0px");
-      root.setProperty("--adv-composer-bottom", `calc(${nh}px + env(safe-area-inset-bottom, 0px))`);
+      root.setProperty("--adv-composer-bottom", closedBottom);
       return;
     }
-    const winDelta = Math.max(0, Math.round((window.innerHeight || baseVpHeight) - vv.height - vv.offsetTop));
-    const baseDelta = Math.max(0, Math.round(baseVpHeight - vv.height));
-    const kbHeight = Math.max(winDelta, baseDelta);
-    if (kbHeight > 120) {
+    const winDelta = vv ? Math.max(0, Math.round((window.innerHeight || baseVpHeight) - vv.height - vv.offsetTop)) : 0;
+    const baseDelta = vv ? Math.max(0, Math.round(baseVpHeight - vv.height)) : 0;
+    const kbHeight = Math.max(winDelta, baseDelta, tgDelta);
+    if (kbHeight > 100) {
       root.setProperty("--adv-kb-inset", kbHeight + "px");
       root.setProperty("--adv-composer-bottom", `${kbHeight}px`);
       const feed = document.getElementById("adv-feed");
       if (feed && STATE.activeTab === "advisor") window.scrollTo(0, document.body.scrollHeight);
     } else {
       root.setProperty("--adv-kb-inset", "0px");
-      root.setProperty("--adv-composer-bottom", `calc(${nh}px + env(safe-area-inset-bottom, 0px))`);
+      root.setProperty("--adv-composer-bottom", closedBottom);
     }
   };
   window._syncAdvComposerMetrics = syncAdvComposerMetrics;
@@ -4708,8 +4721,12 @@ async function loadAdminApps() {
     window.visualViewport.addEventListener("resize", syncAdvComposerMetrics);
     window.visualViewport.addEventListener("scroll", syncAdvComposerMetrics);
   }
-  window.addEventListener("focusin", () => setTimeout(syncAdvComposerMetrics, 60));
-  window.addEventListener("focusout", () => setTimeout(syncAdvComposerMetrics, 120));
+  window.addEventListener("resize", syncAdvComposerMetrics);
+  if (window.Telegram && window.Telegram.WebApp && typeof window.Telegram.WebApp.onEvent === "function") {
+    try { window.Telegram.WebApp.onEvent("viewportChanged", syncAdvComposerMetrics); } catch (_) {}
+  }
+  window.addEventListener("focusin", () => { syncAdvComposerMetrics(); setTimeout(syncAdvComposerMetrics, 60); });
+  window.addEventListener("focusout", () => { syncAdvComposerMetrics(); setTimeout(syncAdvComposerMetrics, 120); });
   setInterval(() => {
     if (document.visibilityState === "visible" && STATE.authenticated && (STATE.activeTab === "plans" || STATE.activeTab === "pay")) {
       refreshCheckoutFeatures();

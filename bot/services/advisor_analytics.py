@@ -1078,23 +1078,24 @@ def build_personal_plan(
 
 def extract_chart_query_and_interval(raw_text: str) -> tuple[str | None, str]:
     """Parse token hint and kline interval ('15m'|'1h'|'4h'|'1d') from BN/EN/Banglish chart query."""
-    txt = (raw_text or "").strip()
+    txt = (raw_text or "").strip().translate(str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789"))
     low = txt.lower()
     interval = "1h"  # Exact default Tools > Chart interval
-    if re.search(r"\b15m\b|15\s*min|১৫\s*মিনিট", low):
+    if re.search(r"\b15m\b|15\s*(?:min|minit|minute)|১৫\s*মিনিট", low):
         interval = "15m"
-    elif re.search(r"\b4h\b|4\s*hour|৪\s*ঘণ্টা", low):
+    elif re.search(r"\b4h\b|4\s*(?:hour|ghonta|ghontar)|৪\s*ঘণ্টা", low):
         interval = "4h"
-    elif re.search(r"\b1d\b|\bdaily\b|দিনের\s*chart|দিন(?:ের)?\s*চার্ট", low):
+    elif re.search(r"\b1d\b|\bdaily\b|1\s*(?:day|din|diner)|দিনের\s*chart|দিন(?:ের)?\s*চার্ট", low):
         interval = "1d"
-    elif re.search(r"\b1h\b|\bhourly\b|ঘণ্টার\s*chart", low):
+    elif re.search(r"\b1h\b|\bhourly\b|1\s*(?:hour|ghonta|ghontar)|ঘণ্টার\s*chart", low):
         interval = "1h"
 
-    # Strip boilerplate chart words to isolate the token query
+    # Strip boilerplate chart & Banglish words to isolate the token query
     stripped = re.sub(
-        r"(?i)\b(?:show|give|get|send|me|please|the|a|chart|graph|candlestick|kline|price|for|of|with|"
-        r"15m|1h|4h|1d|daily|hourly|ta|dao|dekhao|dekhbo|kemon)\b|"
-        r"(?:চার্ট|দেখাও|দেখি|দাও|কেমন|এর|-এর|-র|টা|ঘণ্টার|দিনের|১৫\s*মিনিট(?:ের)?|৪\s*ঘণ্টার)",
+        r"(?i)\b(?:what|whats|is|are|check|tell|about|show|give|get|send|me|please|plz|the|a|chart|charrt|graph|candlestick|kline|price|for|of|with|"
+        r"15m|1h|4h|1d|15|1|4|daily|hourly|minit|minute|ghontar|ghonta|diner|din|er|ar|ta|te|ke|dao|dekhao|dekhi|dekhbo|kemon|"
+        r"oitar|etar|otai|sheitar|seitar|bhai|ektu|ekta|amar|ki|koto|ekhon|dam)\b|"
+        r"(?:চার্ট|দেখাও|দেখি|দাও|কেমন|ওটার|এটার|সেটার|একটু|ভাই|এর|-এর|-র|টা|ঘণ্টার|দিনের|১৫\s*মিনিট(?:ের)?|৪\s*ঘণ্টার)",
         " ",
         txt,
     )

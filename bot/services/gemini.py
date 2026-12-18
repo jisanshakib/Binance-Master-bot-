@@ -1386,6 +1386,7 @@ class GeminiAdvisor:
         max_output_tokens: int = 1500,
         bypass_cache: bool = False,
         store_in_cache: bool = True,
+        request_timeout: float | None = None,
     ) -> dict[str, Any] | None:
         self._last_failure_by_feature.pop(feature, None)
         if not self.enabled:
@@ -1523,7 +1524,12 @@ class GeminiAdvisor:
                     slot_state.ensure_day()
                     slot_state.calls_today += 1
                     self._calls_today += 1
-                    resp = await self._client.post(url, json=payload, headers=headers)
+                    post_coro = self._client.post(url, json=payload, headers=headers)
+                    resp = (
+                        await asyncio.wait_for(post_coro, timeout=float(request_timeout))
+                        if request_timeout is not None and request_timeout > 0
+                        else await post_coro
+                    )
                     if resp.status_code == 503 and attempt < self._max_retries:
                         retries_used += 1
                         await asyncio.sleep(0.5)
@@ -1743,11 +1749,11 @@ class GeminiAdvisor:
                     self.last_success_at = datetime.now(timezone.utc)
                     return dict(parsed)
 
-                except httpx.TimeoutException as exc:
+                except (httpx.TimeoutException, asyncio.TimeoutError, TimeoutError) as exc:
                     last_err_category = "timeout_network"
                     last_err_type = type(exc).__name__
                     last_g_msg = f"slot={slot_state.slot} | Request timed out: {exc}"
-                    if attempt < self._max_retries:
+                    if attempt < self._max_retries and request_timeout is None:
                         retries_used += 1
                         await asyncio.sleep(0.5)
                         continue
@@ -1794,6 +1800,7 @@ class GeminiAdvisor:
         user_prompt: str,
         max_output_tokens: int = 850,
         bypass_cache: bool = True,
+        request_timeout: float | None = None,
     ) -> dict[str, Any] | None:
         """Execute one concurrency-bounded Advisor Gemini JSON call using the shared 5-key pool."""
         sem = self.get_advisor_concurrency_sem(4)
@@ -1805,6 +1812,7 @@ class GeminiAdvisor:
                 max_output_tokens=max_output_tokens,
                 bypass_cache=bypass_cache,
                 store_in_cache=False,
+                request_timeout=request_timeout,
             )
 
     async def classify_ambiguous_announcement(

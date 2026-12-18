@@ -9,6 +9,7 @@ import uuid
 from typing import Any
 
 from telegram import Update
+from telegram.constants import ChatAction
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -396,6 +397,11 @@ async def handle_advisor_text_input(
     lang = normalize_lang(user.get("language") or "en")
     eng = get_or_build_advisor_engine(context)
     sess_id = ((session or {}).get("state_json") or {}).get("advisor_session_id") or uuid.uuid4().hex[:16]
+    if update.effective_chat is not None and hasattr(update.effective_chat, "send_action"):
+        try:
+            await update.effective_chat.send_action(ChatAction.TYPING)
+        except Exception:  # noqa: BLE001
+            pass
     try:
         resp = await eng.process_message(user_id=user_id, text=text, surface="bot", session_id=sess_id)
         await _render_advisor_response(update, context, resp=resp, lang=lang, sess_id=sess_id)
