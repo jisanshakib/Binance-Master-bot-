@@ -112,6 +112,7 @@ class InMemoryStore:
         self.defi_vaults: dict[str, dict[str, Any]] = {}
         self.defi_mints: dict[tuple[str, str, int], dict[str, Any]] = {}
         self.notifications_log: list[dict[str, Any]] = []
+        self.notification_deliveries: dict[tuple[str, str, str, int], dict[str, Any]] = {}
         self.audit_log: list[dict[str, Any]] = []
         self.checker_state: dict[str, dict[str, Any]] = {}
         self.error_logs: list[dict[str, Any]] = []
@@ -995,16 +996,160 @@ class InMemoryDatabase:
 
     # Notifications Log
     async def has_notification_been_sent(
-        self, event_id: str, kind: str, dedupe_key: str
+        self, event_id: str | None, kind: str, dedupe_key: str
     ) -> bool:
+        ev_str = str(event_id) if event_id is not None else None
         for row in self.store.notifications_log:
             if (
-                row["event_id"] == str(event_id)
+                row["event_id"] == ev_str
                 and row["kind"] == kind
                 and row["dedupe_key"] == dedupe_key
             ):
                 return True
         return False
+
+    async def claim_notification(
+        self,
+        event_id: str | None,
+        kind: str,
+        dedupe_key: str,
+        *,
+        legacy_dedupe_keys: list[str] | tuple[str, ...] | None = None,
+        suppressed: bool = False,
+        suppressed_reason: str | None = None,
+        force_resume: bool = False,
+    ) -> dict[str, Any]:
+        ev_str = str(event_id) if event_id else None
+        legacy_keys = {str(k) for k in (legacy_dedupe_keys or ()) if k and str(k) != dedupe_key}
+        if legacy_keys and ev_str is not None:
+            for row in self.store.notifications_log:
+                if row["event_id"] == ev_str and row["kind"] == kind and row["dedupe_key"] in legacy_keys:
+                    return {"claimed": False, "claim_id": row.get("id"), "status": "sent", "resumed": False}
+
+        now_dt = datetime.now(timezone.utc)
+        for row in self.store.notifications_log:
+            if row["event_id"] == ev_str and row["kind"] == kind and row["dedupe_key"] == dedupe_key:
+                ex_id = int(row["id"])
+                ex_status = str(row.get("status") or "sent")
+                if suppressed or ex_status in ("sent", "suppressed", "failed"):
+                    return {"claimed": False, "claim_id": ex_id, "status": ex_status, "resumed": False}
+                stale = (now_dt - (row.get("updated_at") or now_dt)) >= timedelta(seconds=120)
+                if force_resume or ex_status == "claimed" or (ex_status == "sending" and stale):
+                    row["status"] = "sending"
+                    row["updated_at"] = now_dt
+                    return {"claimed": True, "claim_id": ex_id, "status": "sending", "resumed": True}
+                return {"claimed": False, "claim_id": ex_id, "status": ex_status, "resumed": False}
+
+        new_id = max((int(r.get("id") or 0) for r in self.store.notifications_log), default=0) + 1
+        initial_status = "suppressed" if suppressed else "sending"
+        self.store.notifications_log.append(
+            {
+                "id": new_id,
+                "event_id": ev_str,
+                "kind": kind,
+                "dedupe_key": dedupe_key,
+                "sent_at": now_dt,
+                "sent_count": 0,
+                "failed_count": 0,
+                "suppressed": bool(suppressed),
+                "suppressed_reason": suppressed_reason,
+                "status": initial_status,
+                "updated_at": now_dt,
+            }
+        )
+        return {"claimed": not suppressed, "claim_id": new_id, "status": initial_status, "resumed": False}
+
+    async def update_notification_claim(
+        self,
+        claim_id: int | None,
+        *,
+        status: str | None = None,
+        sent_count: int | None = None,
+        failed_count: int | None = None,
+        suppressed: bool | None = None,
+        suppressed_reason: str | None = None,
+    ) -> None:
+        if claim_id is None:
+            return
+        for row in self.store.notifications_log:
+            if row.get("id") == int(claim_id):
+                if status is not None:
+                    row["status"] = str(status)
+                if sent_count is not None:
+                    row["sent_count"] = int(sent_count)
+                if failed_count is not None:
+                    row["failed_count"] = int(failed_count)
+                if suppressed is not None:
+                    row["suppressed"] = bool(suppressed)
+                if suppressed_reason is not None:
+                    row["suppressed_reason"] = suppressed_reason
+                row["updated_at"] = datetime.now(timezone.utc)
+                return
+
+    async def list_incomplete_notification_claims(
+        self, *, max_age_hours: int = 24, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=max(1, int(max_age_hours)))
+        out = [
+            copy.deepcopy(r)
+            for r in self.store.notifications_log
+            if r.get("status") in ("claimed", "sending")
+            and r.get("dedupe_key") is not None
+            and (r.get("sent_at") or datetime.now(timezone.utc)) >= cutoff
+        ]
+        out.sort(key=lambda r: r.get("sent_at") or datetime.now(timezone.utc))
+        return out[:max(1, int(limit))]
+
+    async def claim_user_notification_delivery(
+        self,
+        *,
+        claim_id: int | None,
+        event_id: str | None,
+        kind: str,
+        dedupe_key: str,
+        user_id: int,
+        retry_failed: bool = False,
+    ) -> bool:
+        ev_str = str(event_id) if event_id else None
+        scope_key = ev_str or "global"
+        uid = int(user_id)
+        key = (scope_key, kind, dedupe_key, uid)
+        existing = self.store.notification_deliveries.get(key)
+        now_dt = datetime.now(timezone.utc)
+        if existing is not None:
+            if retry_failed and existing.get("status") == "failed":
+                existing["status"] = "claimed"
+                existing["updated_at"] = now_dt
+                return True
+            return False
+        self.store.notification_deliveries[key] = {
+            "id": len(self.store.notification_deliveries) + 1,
+            "claim_id": claim_id,
+            "event_id": ev_str,
+            "scope_key": scope_key,
+            "kind": kind,
+            "dedupe_key": dedupe_key,
+            "user_id": uid,
+            "status": "claimed",
+            "created_at": now_dt,
+            "updated_at": now_dt,
+        }
+        return True
+
+    async def mark_user_notification_delivery(
+        self,
+        *,
+        event_id: str | None,
+        kind: str,
+        dedupe_key: str,
+        user_id: int,
+        status: str,
+    ) -> None:
+        scope_key = (str(event_id) if event_id else None) or "global"
+        row = self.store.notification_deliveries.get((scope_key, kind, dedupe_key, int(user_id)))
+        if row is not None:
+            row["status"] = str(status)
+            row["updated_at"] = datetime.now(timezone.utc)
 
     async def log_notification(
         self,
@@ -1016,7 +1161,7 @@ class InMemoryDatabase:
         *,
         suppressed: bool = False,
         suppressed_reason: str | None = None,
-    ) -> None:
+    ) -> bool:
         ev_str = str(event_id) if event_id else None
         if dedupe_key is not None:
             for existing in self.store.notifications_log:
@@ -1025,19 +1170,26 @@ class InMemoryDatabase:
                     and existing["kind"] == kind
                     and existing["dedupe_key"] == dedupe_key
                 ):
-                    return
+                    return False
+        new_id = max((int(r.get("id") or 0) for r in self.store.notifications_log), default=0) + 1
+        now_dt = datetime.now(timezone.utc)
+        final_status = "suppressed" if suppressed else ("sent" if (sent_count > 0 or failed_count == 0) else "failed")
         self.store.notifications_log.append(
             {
+                "id": new_id,
                 "event_id": ev_str,
                 "kind": kind,
                 "dedupe_key": dedupe_key,
-                "sent_at": datetime.now(timezone.utc),
+                "sent_at": now_dt,
                 "sent_count": sent_count,
                 "failed_count": failed_count,
                 "suppressed": bool(suppressed),
                 "suppressed_reason": suppressed_reason,
+                "status": final_status,
+                "updated_at": now_dt,
             }
         )
+        return True
 
     # Audit & Checker State
     async def log_audit(
@@ -1795,6 +1947,32 @@ class InMemoryDatabase:
             row["note"] = note
         row["updated_at"] = datetime.now(timezone.utc)
         return copy.deepcopy(row)
+
+    async def claim_subscription_reminder(
+        self,
+        user_id: int,
+        *,
+        kind: str,
+        target_expires_at: datetime,
+    ) -> bool:
+        uid = int(user_id)
+        row = self.store.subscriptions.get(uid)
+        if not row:
+            return False
+        if kind == "renew":
+            if row.get("renew_reminder_sent_for") == target_expires_at:
+                return False
+            row["renew_reminder_sent_for"] = target_expires_at
+            row["updated_at"] = datetime.now(timezone.utc)
+            return True
+        if kind == "expiry":
+            if row.get("expiry_notified_for") == target_expires_at:
+                return False
+            row["status"] = "expired"
+            row["expiry_notified_for"] = target_expires_at
+            row["updated_at"] = datetime.now(timezone.utc)
+            return True
+        raise ValueError(f"Unknown subscription reminder kind: {kind}")
 
     async def list_subscriptions(self, *, limit: int = 200) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
@@ -2952,6 +3130,35 @@ class InMemoryDatabase:
             "error_class": error_class,
         }
         return True
+
+    async def claim_alert_delivery(
+        self,
+        *,
+        user_id: int,
+        alert_type: str,
+        dedup_key: str,
+        payload_summary: str,
+    ) -> bool:
+        return await self.record_alert_delivery(
+            user_id=user_id,
+            alert_type=alert_type,
+            dedup_key=dedup_key,
+            payload_summary=payload_summary,
+            delivery_status="claimed",
+        )
+
+    async def finalize_alert_delivery(
+        self,
+        dedup_key: str,
+        *,
+        delivery_status: str,
+        error_class: str | None = None,
+    ) -> None:
+        row = self.store.alert_deliveries.get(str(dedup_key))
+        if row is not None:
+            row["delivery_status"] = str(delivery_status)
+            row["error_class"] = error_class
+            row["sent_at"] = datetime.now(timezone.utc)
 
     async def get_alerts_overview_stats(self, *, now_utc: datetime | None = None) -> dict[str, int]:
         now_dt = now_utc or datetime.now(timezone.utc)

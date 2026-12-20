@@ -259,8 +259,8 @@ async def _setup_base():
 
 
 def test_t01_t05_config_version_and_feature_registry(monkeypatch) -> None:
-    assert BOT_VERSION == "2.2.4"
-    assert WEBAPP_BUILD_DATE == "2026-12-18"
+    assert BOT_VERSION == "2.2.5"
+    assert WEBAPP_BUILD_DATE == "2026-12-20"
     assert "bme_advisor" in CONTROLLED_FEATURE_MAP
     assert "bme_advisor" in DEFAULT_FREE_FEATURE_KEYS
 
@@ -531,7 +531,7 @@ async def test_t71_t77_webapp_admin_api_health_static_js_and_budget() -> None:
     hs.set_gemini(gemini)
     hs.set_advisor(eng)
     payload = hs.build_payload()
-    assert payload["version"] == "2.2.4"
+    assert payload["version"] == "2.2.5"
     assert payload["gemini"]["keys_configured"] == 2
     assert payload["advisor_gemini_keys_configured"] == 2
 
@@ -550,7 +550,7 @@ async def test_t71_t77_webapp_admin_api_health_static_js_and_budget() -> None:
 
     # Static WebApp HTML checks: locked UI elements, zero voice mic icon, VisualViewport & close beacon
     html = (REPO_ROOT / "bot" / "webapp_static" / "index.html").read_text(encoding="utf-8")
-    assert "BME WebApp v2.2.4" in html
+    assert "BME WebApp v2.2.5" in html
     assert "BME Advisor · Online" in html
     assert "visualViewport" in html
     assert "closeAdvisorSessionBeacon" in html
@@ -824,7 +824,7 @@ async def test_v221_46_startup_error_component_advisor_registered_in_validator()
 def test_v221_47_repo_file_budget_and_version_check() -> None:
     from collections import Counter
 
-    assert BOT_VERSION == "2.2.4"
+    assert BOT_VERSION == "2.2.5"
     all_files = [
         p for p in REPO_ROOT.rglob("*")
         if p.is_file() and ".venv" not in p.parts and ".git" not in p.parts and "__pycache__" not in p.parts and ".pytest_cache" not in p.parts
@@ -1559,9 +1559,9 @@ def test_v222_41_repo_version_222_and_file_budget_under_90_reported() -> None:
     from collections import Counter
 
     html = (REPO_ROOT / "bot" / "webapp_static" / "index.html").read_text(encoding="utf-8")
-    assert BOT_VERSION == "2.2.4"
-    assert WEBAPP_BUILD_DATE == "2026-12-18"
-    assert "BME WebApp v2.2.4" in html
+    assert BOT_VERSION == "2.2.5"
+    assert WEBAPP_BUILD_DATE == "2026-12-20"
+    assert "BME WebApp v2.2.5" in html
     all_files = [
         p for p in REPO_ROOT.rglob("*")
         if p.is_file() and ".venv" not in p.parts and ".git" not in p.parts and "__pycache__" not in p.parts and ".pytest_cache" not in p.parts
@@ -3200,17 +3200,17 @@ async def test_v224_40_advisor_v222_v223_regression_messy_category_chart_scope()
 def test_v224_42_version_224_everywhere_no_stale_pins() -> None:
     import re
 
-    assert BOT_VERSION == "2.2.4"
-    assert HealthState().build_payload()["version"] == "2.2.4"
+    assert BOT_VERSION == "2.2.5"
+    assert HealthState().build_payload()["version"] == "2.2.5"
     html = (REPO_ROOT / "bot" / "webapp_static" / "index.html").read_text(encoding="utf-8")
-    assert "BME WebApp v2.2.4" in html and 'version: "2.2.4"' in html
-    stale_pin_pat = re.compile(r'(?:BOT_VERSION|build_payload\(\)\["version"\]|version["\']\s*\]\s*==|BME WebApp v)\s*[^.\n]*2\.2\.[0123]')
+    assert "BME WebApp v2.2.5" in html and 'version: "2.2.5"' in html
+    stale_pin_pat = re.compile(r'(?:BOT_VERSION|build_payload\(\)\["version"\]|version["\']\s*\]\s*==|BME WebApp v)\s*[^.\n]*2\.2\.[01234]')
     bad: list[str] = []
     for tf in sorted((REPO_ROOT / "tests").glob("*.py")):
         for idx, line in enumerate(tf.read_text(encoding="utf-8").splitlines(), 1):
             if stale_pin_pat.search(line) and "assert" in line:
                 bad.append(f"{tf.name}:{idx}")
-    assert bad == [], f"Stale pre-2.2.4 version pins remain: {bad}"
+    assert bad == [], f"Stale pre-2.2.5 version pins remain: {bad}"
 
 
 def test_v224_43_file_budget_and_no_scratch_files() -> None:

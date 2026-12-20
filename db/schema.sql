@@ -1,8 +1,8 @@
 -- ============================================================================
 -- Binance Events Telegram Bot — ONE Complete Database SQL File (db/schema.sql)
 -- ============================================================================
--- Schema Version : 2.1.0 (extended for v2.1.4 universal token registry + alert identities)
--- Last Updated   : 2026-12-17 (v2.1.4 universal token registry + alert identities; base 2.1.0 from 2026-12-13)
+-- Schema Version : 2.2.5 (base 2.1.0 + v2.2.5 atomic notification claims & per-user dedupe)
+-- Last Updated   : 2026-12-20 (v2.2.5 atomic notification claims; base 2.1.0 from 2026-12-13)
 --
 -- WHAT THIS FILE IS (Simple Guide):
 --   This is the ONLY SQL file you need for the bot's Supabase PostgreSQL database.
@@ -175,7 +175,28 @@ CREATE TABLE IF NOT EXISTS public.notifications_log (
     sent_count int NOT NULL DEFAULT 0,
     failed_count int NOT NULL DEFAULT 0,
     suppressed boolean NOT NULL DEFAULT false,
-    suppressed_reason text
+    suppressed_reason text,
+    status text NOT NULL DEFAULT 'sent' CHECK (
+        status IN ('claimed', 'sending', 'sent', 'suppressed', 'failed')
+    ),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- 10b. Per-User Notification Deliveries (crash-safe resume + DB-enforced zero per-user duplicate)
+CREATE TABLE IF NOT EXISTS public.notification_deliveries (
+    id bigserial PRIMARY KEY,
+    claim_id bigint REFERENCES public.notifications_log(id) ON DELETE CASCADE,
+    event_id uuid REFERENCES public.events(id) ON DELETE CASCADE,
+    scope_key text NOT NULL DEFAULT 'global',
+    kind text NOT NULL,
+    dedupe_key text NOT NULL,
+    user_id bigint NOT NULL,
+    status text NOT NULL DEFAULT 'claimed' CHECK (
+        status IN ('claimed', 'sent', 'blocked', 'failed', 'suppressed')
+    ),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT uq_notification_deliveries_identity_user UNIQUE (scope_key, kind, dedupe_key, user_id)
 );
 
 -- 11. Admin Audit Log (every admin mutation)
@@ -388,6 +409,17 @@ ALTER TABLE public.event_details
     ADD CONSTRAINT event_details_language_check CHECK (language IN ('bn', 'en'));
 
 ALTER TABLE public.notifications_log
+    ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT 'sent',
+    ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();
+
+ALTER TABLE public.notifications_log
+    DROP CONSTRAINT IF EXISTS notifications_log_status_check;
+ALTER TABLE public.notifications_log
+    ADD CONSTRAINT notifications_log_status_check CHECK (
+        status IN ('claimed', 'sending', 'sent', 'suppressed', 'failed')
+    );
+
+ALTER TABLE public.notifications_log
     DROP CONSTRAINT IF EXISTS notifications_log_kind_check;
 ALTER TABLE public.notifications_log
     ADD CONSTRAINT notifications_log_kind_check CHECK (
@@ -476,6 +508,19 @@ CREATE INDEX IF NOT EXISTS idx_users_username_lower
 CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_log_unique_dedupe
     ON public.notifications_log (event_id, kind, dedupe_key)
     WHERE dedupe_key IS NOT NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_log_unique_global_dedupe
+    ON public.notifications_log (kind, dedupe_key)
+    WHERE event_id IS NULL AND dedupe_key IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_notifications_log_status_updated
+    ON public.notifications_log (status, updated_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_notification_deliveries_claim_user
+    ON public.notification_deliveries (claim_id, user_id);
+
+CREATE INDEX IF NOT EXISTS idx_notification_deliveries_user
+    ON public.notification_deliveries (user_id, created_at DESC);
 
 CREATE INDEX IF NOT EXISTS idx_error_logs_last_seen
     ON public.error_logs (last_seen_at DESC);
@@ -1053,9 +1098,16 @@ CREATE TABLE IF NOT EXISTS public.alert_deliveries (
     dedup_key       TEXT NOT NULL UNIQUE,
     payload_summary TEXT NOT NULL DEFAULT '',
     sent_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
-    delivery_status TEXT NOT NULL DEFAULT 'sent' CHECK (delivery_status IN ('sent', 'failed', 'blocked')),
+    delivery_status TEXT NOT NULL DEFAULT 'sent' CHECK (delivery_status IN ('claimed', 'sent', 'failed', 'blocked')),
     error_class     TEXT
 );
+
+ALTER TABLE public.alert_deliveries
+    DROP CONSTRAINT IF EXISTS alert_deliveries_delivery_status_check;
+ALTER TABLE public.alert_deliveries
+    ADD CONSTRAINT alert_deliveries_delivery_status_check CHECK (
+        delivery_status IN ('claimed', 'sent', 'failed', 'blocked')
+    );
 
 CREATE INDEX IF NOT EXISTS idx_alert_deliveries_sent_at
     ON public.alert_deliveries (sent_at DESC);

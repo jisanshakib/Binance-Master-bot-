@@ -632,8 +632,8 @@ async def test_admin_preview_parity_and_alpha_short_notifications_preserve_spot_
     assert "👥 Top 1,000-এর পরে: <b>৫৯৮ জন</b>" in spot_style_a
 
     # 4. Version bump check
-    assert BOT_VERSION == "2.2.4"
-    assert HealthState().build_payload()["version"] == "2.2.4"
+    assert BOT_VERSION == "2.2.5"
+    assert HealthState().build_payload()["version"] == "2.2.5"
 
 
 # ===========================================================================
@@ -986,10 +986,10 @@ async def test_join_guide_and_effective_volume_calculator_share_full_schedule_bn
 
 def test_version_bump_v1140_and_single_schema_sql() -> None:
     """Confirm BOT_VERSION, HealthState payload, and db/schema.sql are bumped to 1.23.0."""
-    assert BOT_VERSION == "2.2.4"
-    assert HealthState().build_payload()["version"] == "2.2.4"
+    assert BOT_VERSION == "2.2.5"
+    assert HealthState().build_payload()["version"] == "2.2.5"
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 2.1.0" in raw_sql[:400]
+    assert "Schema Version : 2.2.5" in raw_sql[:400]
 
 
 # ===========================================================================
@@ -1628,11 +1628,11 @@ def test_alpha_points_join_guide_covers_all_verified_rules_bn_and_en() -> None:
 
 def test_schema_sql_v190_alpha_claim_sub_and_alert_kinds_idempotent() -> None:
     """Verify db/schema.sql v1.9.0 adds sub_alpha_claim and Alpha Claim notification kinds idempotently."""
-    assert BOT_VERSION == "2.2.4"
-    assert HealthState().build_payload()["version"] == "2.2.4"
+    assert BOT_VERSION == "2.2.5"
+    assert HealthState().build_payload()["version"] == "2.2.5"
 
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 2.1.0" in raw_sql
+    assert "Schema Version : 2.2.5" in raw_sql
     assert re.search(
         r"ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+sub_alpha_claim\s+boolean\s+NOT\s+NULL\s+DEFAULT\s+true",
         raw_sql,
@@ -2396,11 +2396,11 @@ async def test_event_ended_immediate_and_post_end_spot_probing_final_notificatio
 
 def test_schema_sql_v180_subscriptions_and_alert_kinds_idempotent() -> None:
     """Verify db/schema.sql has idempotent subscription columns, expanded notification kinds, and version 1.8.0."""
-    assert BOT_VERSION == "2.2.4"
-    assert HealthState().build_payload()["version"] == "2.2.4"
+    assert BOT_VERSION == "2.2.5"
+    assert HealthState().build_payload()["version"] == "2.2.5"
 
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 2.1.0" in raw_sql
+    assert "Schema Version : 2.2.5" in raw_sql
     for col in ("sub_binance_internal", "sub_binance_web3", "sub_binance_alpha"):
         assert re.search(
             rf"ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+{col}\s+boolean\s+NOT\s+NULL\s+DEFAULT\s+true",
@@ -2416,3 +2416,722 @@ def test_schema_sql_v180_subscriptions_and_alert_kinds_idempotent() -> None:
         "alpha_claim_deadline",
     ):
         assert f"'{kind}'" in raw_sql, f"Missing notification kind {kind} in db/schema.sql"
+
+
+# ==============================================================================
+# v2.2.5 Alpha Notification Duplicate Fix & Atomic DB Claims (T01 .. T23)
+# ==============================================================================
+
+
+class _NotifPgCursor:
+    def __init__(self, rows: list[dict[str, Any]] | None = None, rowcount: int = 0) -> None:
+        self._rows = list(rows or [])
+        self._idx = 0
+        self.rowcount = rowcount
+
+    async def fetchone(self) -> dict[str, Any] | None:
+        if self._idx >= len(self._rows):
+            return None
+        r = self._rows[self._idx]
+        self._idx += 1
+        return r
+
+    async def fetchall(self) -> list[dict[str, Any]]:
+        out = list(self._rows[self._idx:])
+        self._idx = len(self._rows)
+        return out
+
+
+class _NotifPgTx:
+    def __init__(self, lock: Any) -> None:
+        self._lock = lock
+
+    async def __aenter__(self) -> "_NotifPgTx":
+        await self._lock.acquire()
+        return self
+
+    async def __aexit__(self, *_a: Any) -> bool:
+        self._lock.release()
+        return False
+
+
+class _NotifPgConnCtx:
+    def __init__(self, conn: "_NotifPgConn") -> None:
+        self._conn = conn
+
+    async def __aenter__(self) -> "_NotifPgConn":
+        return self._conn
+
+    async def __aexit__(self, *_a: Any) -> bool:
+        return False
+
+
+class _NotifPgConn:
+    """Real SQL double executing Database notifications_log/deliveries/alert/sub SQL under Postgres uniqueness."""
+
+    def __init__(self, store: dict[str, Any]) -> None:
+        import asyncio
+        self.store = store
+        self._tx_lock = asyncio.Lock()
+        self.executed: list[tuple[str, Any]] = []
+
+    def transaction(self) -> _NotifPgTx:
+        return _NotifPgTx(self._tx_lock)
+
+    async def execute(self, sql: str, params: Any = None) -> _NotifPgCursor:
+        from psycopg import errors as pg_errors
+
+        self.executed.append((sql, params))
+        s_low = " ".join(str(sql).split()).lower()
+        p = params if isinstance(params, (list, tuple)) else ()
+        now_dt = datetime.now(timezone.utc)
+
+        if s_low.startswith("set local statement_timeout") or s_low == "select 1 as ok":
+            return _NotifPgCursor([{"ok": 1}] if "select 1" in s_low else [])
+
+        # Simulate unmigrated notifications_log_kind_check when requested
+        if self.store.get("inject_kind_check_violation") and "into notifications_log" in s_low:
+            raise pg_errors.CheckViolation('new row for relation "notifications_log" violates check constraint "notifications_log_kind_check"')
+
+        # Legacy dedupe_key check: SELECT id FROM notifications_log WHERE event_id = %s::uuid AND kind = %s AND dedupe_key = ANY(%s)
+        if "from notifications_log" in s_low and "dedupe_key = any" in s_low:
+            ev_s, kind, keys = str(p[0]), str(p[1]), set(p[2] or ())
+            for r in self.store["notifications_log"]:
+                if r["event_id"] == ev_s and r["kind"] == kind and r["dedupe_key"] in keys:
+                    return _NotifPgCursor([{"id": r["id"]}])
+            return _NotifPgCursor([])
+
+        # INSERT INTO notifications_log ... ON CONFLICT DO NOTHING RETURNING ...
+        if s_low.startswith("insert into notifications_log"):
+            ev_s = str(p[0]) if p[0] is not None else None
+            kind = str(p[1])
+            dedupe = str(p[2]) if p[2] is not None else None
+            has_status = "status, updated_at" in s_low
+            has_supp = "suppressed, suppressed_reason" in s_low
+            if has_status and has_supp:
+                if "now(), 0, 0," in s_low:
+                    sent_c, fail_c, supp, supp_r, st = 0, 0, bool(p[3]), p[4], str(p[5])
+                else:
+                    sent_c, fail_c, supp, supp_r, st = int(p[3]), int(p[4]), bool(p[5]), p[6], str(p[7])
+            elif has_supp:
+                if "now(), 0, 0," in s_low:
+                    sent_c, fail_c, supp, supp_r, st = 0, 0, bool(p[3]), p[4], "sent"
+                else:
+                    sent_c, fail_c, supp, supp_r, st = int(p[3]), int(p[4]), bool(p[5]), p[6], "sent"
+            else:
+                if "now(), 0, 0" in s_low:
+                    sent_c, fail_c, supp, supp_r, st = 0, 0, False, None, "sent"
+                else:
+                    sent_c, fail_c, supp, supp_r, st = int(p[3]), int(p[4]), False, None, "sent"
+
+            if dedupe is not None:
+                for ex in self.store["notifications_log"]:
+                    if ex["event_id"] == ev_s and ex["kind"] == kind and ex["dedupe_key"] == dedupe:
+                        return _NotifPgCursor([], rowcount=0)
+
+            nid = len(self.store["notifications_log"]) + 1
+            row = {
+                "id": nid,
+                "event_id": ev_s,
+                "kind": kind,
+                "dedupe_key": dedupe,
+                "sent_at": now_dt,
+                "sent_count": sent_c,
+                "failed_count": fail_c,
+                "suppressed": supp,
+                "suppressed_reason": supp_r,
+                "status": st,
+                "updated_at": now_dt,
+            }
+            self.store["notifications_log"].append(row)
+            return _NotifPgCursor([{"id": nid, "status": st}], rowcount=1)
+
+        # SELECT id, status, updated_at FROM notifications_log ...
+        if "from notifications_log" in s_low and "dedupe_key = %s" in s_low:
+            if "event_id is null" in s_low:
+                ev_s, kind, dedupe = None, str(p[0]), str(p[1])
+            else:
+                ev_s, kind, dedupe = str(p[0]), str(p[1]), str(p[2])
+            for r in self.store["notifications_log"]:
+                if r["event_id"] == ev_s and r["kind"] == kind and r["dedupe_key"] == dedupe:
+                    return _NotifPgCursor([dict(r)])
+            return _NotifPgCursor([])
+
+        if "from notifications_log" in s_low and "status in ('claimed', 'sending')" in s_low:
+            cutoff = now_dt - timedelta(hours=int(p[0]))
+            out = [dict(r) for r in self.store["notifications_log"] if r["status"] in ("claimed", "sending") and r["sent_at"] >= cutoff]
+            return _NotifPgCursor(out[: int(p[1])])
+
+        if s_low.startswith("update notifications_log set"):
+            # Two patterns: resume claim WHERE id = %s AND ... OR finalize WHERE id = %s
+            rid = int(p[-1])
+            for r in self.store["notifications_log"]:
+                if r["id"] == rid:
+                    if "status in ('claimed', 'sending')" in s_low and r["status"] not in ("claimed", "sending"):
+                        return _NotifPgCursor([], rowcount=0)
+                    if "status = 'claimed'" in s_low and "updated_at <=" in s_low:
+                        stale = (now_dt - r["updated_at"]) >= timedelta(seconds=120)
+                        if not (r["status"] == "claimed" or (r["status"] == "sending" and stale)):
+                            return _NotifPgCursor([], rowcount=0)
+                    if "status = 'sending'" in s_low:
+                        r["status"] = "sending"
+                    else:
+                        idx = 0
+                        if "sent_count = %s" in s_low:
+                            r["sent_count"] = int(p[idx]); idx += 1
+                        if "failed_count = %s" in s_low:
+                            r["failed_count"] = int(p[idx]); idx += 1
+                        if "status = %s" in s_low:
+                            r["status"] = str(p[idx]); idx += 1
+                        if "suppressed = %s" in s_low:
+                            r["suppressed"] = bool(p[idx]); idx += 1
+                        if "suppressed_reason = %s" in s_low:
+                            r["suppressed_reason"] = p[idx]; idx += 1
+                    r["updated_at"] = now_dt
+                    return _NotifPgCursor([{"id": rid}], rowcount=1)
+            return _NotifPgCursor([], rowcount=0)
+
+        # notification_deliveries
+        if s_low.startswith("insert into notification_deliveries"):
+            cid, ev_s, scope, kind, dk, uid = p[0], (str(p[1]) if p[1] else None), str(p[2]), str(p[3]), str(p[4]), int(p[5])
+            key = (scope, kind, dk, uid)
+            if key in self.store["notification_deliveries"]:
+                return _NotifPgCursor([], rowcount=0)
+            row = {"id": len(self.store["notification_deliveries"]) + 1, "claim_id": cid, "event_id": ev_s, "scope_key": scope, "kind": kind, "dedupe_key": dk, "user_id": uid, "status": "claimed"}
+            self.store["notification_deliveries"][key] = row
+            return _NotifPgCursor([{"id": row["id"]}], rowcount=1)
+
+        if s_low.startswith("update notification_deliveries set status = 'claimed'"):
+            scope, kind, dk, uid = str(p[0]), str(p[1]), str(p[2]), int(p[3])
+            row = self.store["notification_deliveries"].get((scope, kind, dk, uid))
+            if row and row["status"] == "failed":
+                row["status"] = "claimed"
+                return _NotifPgCursor([{"id": row["id"]}], rowcount=1)
+            return _NotifPgCursor([], rowcount=0)
+
+        if s_low.startswith("update notification_deliveries set status = %s"):
+            st, scope, kind, dk, uid = str(p[0]), str(p[1]), str(p[2]), str(p[3]), int(p[4])
+            row = self.store["notification_deliveries"].get((scope, kind, dk, uid))
+            if row:
+                row["status"] = st
+                return _NotifPgCursor([], rowcount=1)
+            return _NotifPgCursor([], rowcount=0)
+
+        # alert_deliveries
+        if s_low.startswith("insert into alert_deliveries"):
+            uid, atype, dk, psumm, dst, errc = int(p[0]), str(p[1]), str(p[2]), str(p[3]), str(p[4]), p[5]
+            if dk in self.store["alert_deliveries"]:
+                return _NotifPgCursor([], rowcount=0)
+            row = {"id": len(self.store["alert_deliveries"]) + 1, "user_id": uid, "alert_type": atype, "dedup_key": dk, "payload_summary": psumm, "delivery_status": dst, "error_class": errc}
+            self.store["alert_deliveries"][dk] = row
+            return _NotifPgCursor([{"id": row["id"]}], rowcount=1)
+
+        if s_low.startswith("update alert_deliveries set delivery_status = %s"):
+            dst, errc, dk = str(p[0]), p[1], str(p[2])
+            row = self.store["alert_deliveries"].get(dk)
+            if row:
+                row["delivery_status"] = dst
+                row["error_class"] = errc
+                return _NotifPgCursor([], rowcount=1)
+            return _NotifPgCursor([], rowcount=0)
+
+        # subscriptions claim_subscription_reminder
+        if s_low.startswith("update subscriptions set renew_reminder_sent_for"):
+            exp, uid = p[0], int(p[1])
+            row = self.store["subscriptions"].get(uid)
+            if row and row.get("renew_reminder_sent_for") != exp:
+                row["renew_reminder_sent_for"] = exp
+                return _NotifPgCursor([{"user_id": uid}], rowcount=1)
+            return _NotifPgCursor([], rowcount=0)
+
+        if s_low.startswith("update subscriptions set status = 'expired', expiry_notified_for"):
+            exp, uid = p[0], int(p[1])
+            row = self.store["subscriptions"].get(uid)
+            if row and row.get("expiry_notified_for") != exp:
+                row["status"] = "expired"
+                row["expiry_notified_for"] = exp
+                return _NotifPgCursor([{"user_id": uid}], rowcount=1)
+            return _NotifPgCursor([], rowcount=0)
+
+        # feature_toggle support on real Database SQL
+        if "from feature_flags" in s_low:
+            return _NotifPgCursor([{"feature": k, "is_free": v} for k, v in self.store["feature_flags"].items()])
+        if s_low.startswith("insert into feature_flags"):
+            fk, is_f = str(p[0]), bool(p[1])
+            self.store["feature_flags"][fk] = is_f
+            return _NotifPgCursor([{"feature": fk, "is_free": is_f}], rowcount=1)
+        if s_low.startswith("insert into audit_log"):
+            return _NotifPgCursor([], rowcount=1)
+        if "from subscriptions s" in s_low or "from users" in s_low:
+            if "count(" in s_low:
+                return _NotifPgCursor([{"cnt": len(self.store["users"])}])
+            return _NotifPgCursor([dict(u) for u in self.store["users"].values() if not u.get("is_blocked") and u.get("notifications_on", True)])
+        return _NotifPgCursor([])
+
+
+class _NotifPgPool:
+    def __init__(self) -> None:
+        self.store: dict[str, Any] = {
+            "notifications_log": [],
+            "notification_deliveries": {},
+            "alert_deliveries": {},
+            "subscriptions": {},
+            "feature_flags": {},
+            "users": {},
+        }
+        self.conn = _NotifPgConn(self.store)
+
+    def connection(self, timeout: float | None = None) -> _NotifPgConnCtx:  # noqa: ARG002
+        return _NotifPgConnCtx(self.conn)
+
+
+async def _make_bill_env(*, extra_users: int = 0) -> tuple[Any, InMemoryDatabase, FakeBot, NotificationService, dict[str, Any]]:
+    from tests.conftest import InMemoryStore
+
+    store = InMemoryStore()
+    db = InMemoryDatabase(store)
+    bot = FakeBot()
+    cache = BotCache()
+    await db.upsert_user(_3_USER_EN, "u_en")
+    await db.set_user_language(_3_USER_EN, "en")
+    await db.upsert_user(_3_USER_BN, "u_bn")
+    await db.set_user_language(_3_USER_BN, "bn")
+    for idx in range(extra_users):
+        uid = 7000 + idx
+        await db.upsert_user(uid, f"u_{idx}")
+        await db.set_user_language(uid, "bn" if idx % 2 else "en")
+
+    ns = NotificationService(db=db, bot=bot, cache=cache)
+    svc = EventService(db=db, notifier=ns, cache=cache)
+    cand = parse_announcement_to_candidate(
+        "alpha-bill-v225",
+        "Binance Alpha Trading Competition: Trade BILL and Share 25,000,000 BILL",
+        BILL_ANNOUNCEMENT,
+    )
+    assert cand is not None
+    ev, _ = await svc.ingest_candidate(
+        cand, now_utc=datetime(2026, 12, 8, 13, 5, tzinfo=timezone.utc), notify=False
+    )
+    assert ev is not None
+    await db.claim_notification(str(ev["id"]), "alpha_round_start", "round_1_start")
+    await db.update_notification_claim(1, status="sent", sent_count=2 + extra_users, failed_count=0)
+    return store, db, bot, ns, ev
+
+
+@pytest.mark.asyncio
+async def test_v225_t01_alpha_mult_drop_advance_warning_once_across_many_cycles() -> None:
+    """T01: 20 lifecycle ticks in the 6h advance window produce exact 1 advance alert per user."""
+    _, _, bot, ns, _ = await _make_bill_env()
+    start_check = datetime(2026, 12, 10, 7, 5, tzinfo=timezone.utc)  # drop at 13:00 UTC
+    for i in range(20):
+        await ns.process_lifecycle_notifications(now_utc=start_check + timedelta(minutes=i * 15))
+    assert sum(1 for m in bot.sent_messages if m["chat_id"] == _3_USER_EN) == 1
+    assert sum(1 for m in bot.sent_messages if m["chat_id"] == _3_USER_BN) == 1
+
+
+@pytest.mark.asyncio
+async def test_v225_t02_alpha_mult_drop_across_all_step_boundaries() -> None:
+    """T02: Each step transition (2.0x->1.8x, 1.8x->1.5x, 1.5x->1.3x, 1.3x->1.0x) and R2 triggers once."""
+    _, _, bot, ns, _ = await _make_bill_env()
+    # Day 2 (Dec 10 13:00), Day 4 (Dec 12 13:00), Day 5 (Dec 13 13:00), Day 6 (Dec 14 13:00)
+    check_times = [
+        datetime(2026, 12, 10, 10, 0, tzinfo=timezone.utc),
+        datetime(2026, 12, 12, 10, 0, tzinfo=timezone.utc),
+        datetime(2026, 12, 13, 10, 0, tzinfo=timezone.utc),
+        datetime(2026, 12, 14, 10, 0, tzinfo=timezone.utc),
+    ]
+    for ts in check_times:
+        await ns.process_lifecycle_notifications(now_utc=ts)
+        await ns.process_lifecycle_notifications(now_utc=ts + timedelta(minutes=1))
+    en_drops = [m["text"] for m in bot.sent_messages if m["chat_id"] == _3_USER_EN and "Multiplier Dropping Soon" in m["text"]]
+    assert len(en_drops) == 4
+
+
+@pytest.mark.asyncio
+async def test_v225_t03_alpha_mult_drop_advance_vs_at_drop_distinct_once_each() -> None:
+    """T03: Advance warning ('Dropping Soon') and at-drop ('Multiplier Dropped!') each send once independently."""
+    _, _, bot, ns, _ = await _make_bill_env()
+    await ns.process_lifecycle_notifications(now_utc=datetime(2026, 12, 10, 10, 0, tzinfo=timezone.utc))
+    await ns.process_lifecycle_notifications(now_utc=datetime(2026, 12, 10, 13, 0, tzinfo=timezone.utc))
+    await ns.process_lifecycle_notifications(now_utc=datetime(2026, 12, 10, 13, 5, tzinfo=timezone.utc))
+    en_msgs = [m["text"] for m in bot.sent_messages if m["chat_id"] == _3_USER_EN]
+    bn_msgs = [m["text"] for m in bot.sent_messages if m["chat_id"] == _3_USER_BN]
+    assert len(en_msgs) == 2 and len(bn_msgs) == 2
+    assert "Dropping Soon" in en_msgs[0] and "Multiplier Dropped!" in en_msgs[1]
+    assert "মাল্টিপ্লায়ার কমছে!" in bn_msgs[0] and "মাল্টিপ্লায়ার কমে গেছে!" in bn_msgs[1]
+
+
+@pytest.mark.asyncio
+async def test_v225_t04_alpha_mult_drop_no_stale_advance_warning_after_downtime() -> None:
+    """T04: If bot missed the advance window completely, never send stale advance warning after drop_at."""
+    _, _, bot, ns, _ = await _make_bill_env()
+    # Jump straight past drop_at (+10m): only at_drop fires cleanly, NO advance warning
+    await ns.process_lifecycle_notifications(now_utc=datetime(2026, 12, 10, 13, 10, tzinfo=timezone.utc))
+    en_msgs = [m["text"] for m in bot.sent_messages if m["chat_id"] == _3_USER_EN]
+    assert len(en_msgs) == 1 and "Multiplier Dropped!" in en_msgs[0]
+    # Jump to drop_at + 2h -> zero notifications sent
+    bot.sent_messages.clear()
+    await ns.process_lifecycle_notifications(now_utc=datetime(2026, 12, 10, 15, 0, tzinfo=timezone.utc))
+    assert bot.sent_messages == []
+
+
+def test_v225_t05_alpha_mult_drop_db_identity_stable_across_minutes_and_text_change() -> None:
+    """T05: Canonical identity normalizes Decimal scale & UTC minutes and omits UI text/price."""
+    from bot.formatting import build_alpha_mult_drop_identity
+
+    d1 = datetime(2026, 12, 10, 13, 0, 0, tzinfo=timezone.utc)
+    d2 = datetime(2026, 12, 10, 13, 0, 45, 999999, tzinfo=timezone.utc)
+    k1 = build_alpha_mult_drop_identity(1, "2x", "1.80x", d1, phase="advance")
+    k2 = build_alpha_mult_drop_identity(1, "2.0x", "1.8x", d2, phase="advance")
+    k3 = build_alpha_mult_drop_identity(1, "2.00x", "1.800x", d1, phase="at_drop")
+    assert k1 == k2 == "r1|utc:2026-12-10T13:00Z|2.0x->1.8x|advance"
+    assert k3 == "r1|utc:2026-12-10T13:00Z|2.0x->1.8x|at_drop" and k3 != k1
+
+
+def test_v225_t06_alpha_mult_drop_timezone_midnight_normalized_utc() -> None:
+    """T06: Asia/Dhaka +06:00 and UTC datetimes for exact same instant share identical canonical identity."""
+    from zoneinfo import ZoneInfo
+    from bot.formatting import build_alpha_mult_drop_identity
+
+    dhaka_mid = datetime(2026, 12, 11, 0, 0, tzinfo=ZoneInfo("Asia/Dhaka"))  # 2026-12-10 18:00 UTC
+    utc_equiv = datetime(2026, 12, 10, 18, 0, tzinfo=timezone.utc)
+    assert build_alpha_mult_drop_identity(1, "2.0x", "1.5x", dhaka_mid) == build_alpha_mult_drop_identity(1, "2.0x", "1.5x", utc_equiv)
+
+
+@pytest.mark.asyncio
+async def test_v225_t07_alpha_mult_drop_reparse_jitter_seconds_normalized() -> None:
+    """T07: Re-ingesting event with sub-minute timestamp jitter does not re-fire drop alerts."""
+    store, db, bot, ns, _ = await _make_bill_env()
+    svc = EventService(db=db, notifier=ns)
+    await ns.process_lifecycle_notifications(now_utc=datetime(2026, 12, 10, 10, 0, tzinfo=timezone.utc))
+    assert len(bot.sent_messages) == 2
+
+    bot.sent_messages.clear()
+    # Slight announcement jitter (same competition + round_1 start)
+    jitter_ann = BILL_ANNOUNCEMENT.replace("2026-12-08 13:00 (UTC)", "2026-12-08 13:00:25 (UTC)")
+    cand2 = parse_announcement_to_candidate(
+        "alpha-bill-v225",
+        "Binance Alpha Trading Competition: Trade BILL and Share 25,000,000 BILL",
+        jitter_ann,
+    )
+    if cand2 is not None:
+        await svc.ingest_candidate(cand2, now_utc=datetime(2026, 12, 10, 10, 5, tzinfo=timezone.utc), notify=False)
+    await ns.process_lifecycle_notifications(now_utc=datetime(2026, 12, 10, 10, 6, tzinfo=timezone.utc))
+    assert bot.sent_messages == []
+
+
+@pytest.mark.asyncio
+async def test_v225_t08_alpha_new_round_end_claim_deadline_each_once() -> None:
+    """T08: Alpha round start/end(24h/1h) and claim deadline(48h/24h) fire once across repeated ticks."""
+    _, db, bot, ns, ev = await _make_bill_env()
+    for tick in range(3):
+        await ns.process_lifecycle_notifications(now_utc=datetime(2026, 12, 14, 14, tick, tzinfo=timezone.utc))  # R1 24h end
+        await ns.process_lifecycle_notifications(now_utc=datetime(2026, 12, 15, 12, 15 + tick, tzinfo=timezone.utc))  # R1 1h end
+        await ns.process_lifecycle_notifications(now_utc=datetime(2026, 12, 15, 13, 5 + tick, tzinfo=timezone.utc))  # R2 start
+    en_texts = [m["text"] for m in bot.sent_messages if m["chat_id"] == _3_USER_EN]
+    assert sum("Round 1 Ends in 24 hours!" in t for t in en_texts) == 1
+    assert sum("Round 1 Ends in 1 hour!" in t for t in en_texts) == 1
+    assert sum("Round 2 Started!" in t for t in en_texts) == 1
+
+
+@pytest.mark.asyncio
+async def test_v225_t09_alpha_points_claim_live_phase2_ending_once() -> None:
+    """T09: Alpha Points Claim Live -> Phase 2 -> 1h ending each fire strictly once."""
+    from tests.conftest import InMemoryStore
+
+    store = InMemoryStore()
+    db = InMemoryDatabase(store)
+    bot = FakeBot()
+    await db.upsert_user(_3_USER_EN, "u_en")
+    await db.set_user_language(_3_USER_EN, "en")
+    ns = NotificationService(db=db, bot=bot)
+    sub = await db.get_subcategory_by_key("alpha_points_events")
+    start_at = datetime(2026, 12, 18, 10, 0, tzinfo=timezone.utc)
+    end_at = datetime(2026, 12, 19, 10, 0, tzinfo=timezone.utc)
+    ev = await db.insert_event_with_details(
+        {
+            "source": "binance_announcement",
+            "source_event_id": "alpha-pts-t09",
+            "subcategory_id": sub["id"],
+            "event_type": "alpha_points",
+            "status": "running",
+            "is_hidden": False,
+            "is_manual": False,
+            "needs_review": False,
+            "start_at": start_at,
+            "end_at": end_at,
+            "prize_pool_text": "100 TOKEN",
+            "prize_pool_amount": Decimal("100"),
+            "prize_token": "TOKEN",
+            "official_url": "https://www.binance.com/en/support/announcement/pts-t09",
+            "source_hash": "pts-t09",
+        },
+        {
+            "title": "Alpha Points T09",
+            "short_title": "T09",
+            "how_to_join": "Claim in Alpha",
+            "extra_json": {
+                "token": "T09",
+                "threshold": "240 Points",
+                "phase2_start_at": "2026-12-18T18:00:00Z",
+            },
+        },
+        {"title": "আলফা T09", "short_title": "T09", "how_to_join": "Alpha-তে ক্লেইম", "extra_json": {}},
+    )
+    assert ev is not None
+    for tick in range(3):
+        await ns.process_lifecycle_notifications(now_utc=datetime(2026, 12, 18, 10, tick, tzinfo=timezone.utc))
+        await ns.process_lifecycle_notifications(now_utc=datetime(2026, 12, 18, 18, tick, tzinfo=timezone.utc))
+        await ns.process_lifecycle_notifications(now_utc=datetime(2026, 12, 19, 9, 15 + tick, tzinfo=timezone.utc))
+    assert len(bot.sent_messages) == 3
+
+
+@pytest.mark.asyncio
+async def test_v225_t10_alpha_event_new_once_despite_url_variant_and_reparses() -> None:
+    """T10: Duplicate official URL variant for same Alpha token+Round 1 start merges cleanly (0 second new_event)."""
+    store, db, bot, ns, _ = await _make_bill_env()
+    svc = EventService(db=db, notifier=ns)
+    c1 = parse_announcement_to_candidate(
+        "alpha-bill-v225",
+        "Binance Alpha Trading Competition: Trade BILL and Share 25,000,000 BILL",
+        BILL_ANNOUNCEMENT,
+    )
+    c2 = parse_announcement_to_candidate(
+        "alpha-bill-v225-alt-slug",
+        "Binance Alpha Trading Competition: Trade BILL and Share 25,000,000 BILL",
+        BILL_ANNOUNCEMENT,
+    )
+    assert c1 is not None and c2 is not None
+    _, act = await svc.ingest_candidate(c2, now_utc=datetime(2026, 12, 8, 14, 0, tzinfo=timezone.utc), notify=True)
+    assert act in ("unchanged", "updated")
+    assert len([e for e in store.events.values() if e.get("event_type") == "alpha_trading"]) == 1
+    assert bot.sent_messages == []
+
+
+@pytest.mark.asyncio
+async def test_v225_t11_alpha_mult_drop_midnight_utc_and_midnight_dhaka_boundaries() -> None:
+    """T11: Steps crossing midnight UTC (00:00Z) and midnight Dhaka (18:00Z) trigger once on exact side."""
+    from tests.conftest import InMemoryStore
+
+    store = InMemoryStore()
+    db = InMemoryDatabase(store)
+    bot = FakeBot()
+    await db.upsert_user(_3_USER_EN, "u_en")
+    await db.set_user_language(_3_USER_EN, "en")
+    ns = NotificationService(db=db, bot=bot)
+    sub = await db.get_subcategory_by_key("alpha_trading_competition")
+    r_start = datetime(2026, 12, 10, 0, 0, tzinfo=timezone.utc)
+    r_end = datetime(2026, 12, 17, 0, 0, tzinfo=timezone.utc)
+    ev = await db.insert_event_with_details(
+        {
+            "source": "binance_announcement",
+            "source_event_id": "alpha-mid-t11",
+            "subcategory_id": sub["id"],
+            "event_type": "alpha_trading",
+            "status": "running",
+            "is_hidden": False,
+            "is_manual": False,
+            "needs_review": False,
+            "start_at": r_start,
+            "end_at": r_end,
+            "prize_pool_text": "100 MID",
+            "prize_pool_amount": Decimal("100"),
+            "prize_token": "MID",
+            "official_url": "https://www.binance.com/en/support/announcement/mid-t11",
+            "source_hash": "mid-t11",
+        },
+        {
+            "title": "MID Alpha",
+            "short_title": "MID",
+            "how_to_join": "Trade on Alpha",
+            "extra_json": {
+                "token": "MID",
+                "rounds_schedule": [{"round": 1, "start_at": r_start.isoformat(), "end_at": r_end.isoformat(), "pool": "100 MID"}],
+                "early_bird_multipliers": [
+                    {"day": "Day 1", "multiplier": "2.0x"},
+                    {"day": "Day 2", "multiplier": "1.5x"},
+                ],
+            },
+        },
+        {"title": "MID", "short_title": "MID", "how_to_join": "ট্রেড করুন", "extra_json": {}},
+    )
+    await db.claim_notification(str(ev["id"]), "alpha_round_start", "round_1_start")
+    await ns.process_lifecycle_notifications(now_utc=datetime(2026, 12, 10, 23, 59, tzinfo=timezone.utc))
+    await ns.process_lifecycle_notifications(now_utc=datetime(2026, 12, 11, 0, 1, tzinfo=timezone.utc))
+    msgs = [m["text"] for m in bot.sent_messages]
+    assert len(msgs) == 2 and "Dropping Soon" in msgs[0] and "Multiplier Dropped!" in msgs[1]
+
+
+@pytest.mark.asyncio
+async def test_v225_t12_alpha_hidden_category_sub_off_premium_locked_no_backlog_replay() -> None:
+    """T12: Suppressed category/sub/premium consumes identity or blocks old replay when later re-enabled."""
+    store, db, bot, ns, _ = await _make_bill_env()
+    cat_alpha = next(c for c in store.categories if c["key"] == "binance_alpha")
+    await db.set_category_visibility(cat_alpha["id"], False)
+    await ns.process_lifecycle_notifications(now_utc=datetime(2026, 12, 10, 10, 0, tzinfo=timezone.utc))
+    assert bot.sent_messages == []
+
+    # Unhide 1 hour later: suppressed identity already recorded -> NO backlog replay!
+    await db.set_category_visibility(cat_alpha["id"], True)
+    await ns.process_lifecycle_notifications(now_utc=datetime(2026, 12, 10, 11, 0, tzinfo=timezone.utc))
+    assert bot.sent_messages == []
+
+
+@pytest.mark.asyncio
+async def test_v225_t13_alpha_language_change_never_creates_duplicate() -> None:
+    """T13: Switching EN -> BN -> EN never alters DB identity or causes duplicate sends."""
+    _, db, bot, ns, _ = await _make_bill_env()
+    await ns.process_lifecycle_notifications(now_utc=datetime(2026, 12, 10, 10, 0, tzinfo=timezone.utc))
+    assert sum(1 for m in bot.sent_messages if m["chat_id"] == _3_USER_EN) == 1
+    await db.set_user_language(_3_USER_EN, "bn")
+    await ns.process_lifecycle_notifications(now_utc=datetime(2026, 12, 10, 10, 30, tzinfo=timezone.utc))
+    await db.set_user_language(_3_USER_EN, "en")
+    await ns.process_lifecycle_notifications(now_utc=datetime(2026, 12, 10, 11, 0, tzinfo=timezone.utc))
+    assert sum(1 for m in bot.sent_messages if m["chat_id"] == _3_USER_EN) == 1
+
+
+@pytest.mark.asyncio
+async def test_v225_t14_alpha_mid_broadcast_crash_restart_resumes_remaining_users_zero_dup() -> None:
+    """T14: Crash after 2 of 5 users + restart finishes strictly remaining 3 users (exact 1 msg each)."""
+    import asyncio
+    store, db, bot, ns1, _ = await _make_bill_env(extra_users=3)  # 5 users total
+    orig_send = bot.send_message
+    n_calls = 0
+
+    async def crash_on_3(*a: Any, **kw: Any) -> Any:
+        nonlocal n_calls
+        n_calls += 1
+        if n_calls == 3:
+            raise asyncio.CancelledError("Simulated SIGTERM mid-broadcast")
+        return await orig_send(*a, **kw)
+
+    bot.send_message = crash_on_3  # type: ignore[method-assign]
+    with pytest.raises(asyncio.CancelledError):
+        await ns1.process_lifecycle_notifications(now_utc=datetime(2026, 12, 10, 10, 0, tzinfo=timezone.utc))
+
+    bot.send_message = orig_send  # type: ignore[method-assign]
+    ns2 = NotificationService(db=InMemoryDatabase(store), bot=bot, cache=BotCache())
+    await ns2.resume_incomplete_broadcasts(now_utc=datetime(2026, 12, 10, 10, 1, tzinfo=timezone.utc))
+    await ns2.process_lifecycle_notifications(now_utc=datetime(2026, 12, 10, 10, 2, tzinfo=timezone.utc))
+
+    all_uids = {_3_USER_EN, _3_USER_BN, 7000, 7001, 7002}
+    counts = {u: sum(1 for m in bot.sent_messages if m["chat_id"] == u) for u in all_uids}
+    assert counts == {u: 1 for u in all_uids}
+
+
+@pytest.mark.asyncio
+async def test_v225_t15_alpha_concurrent_two_workers_race_only_one_sends() -> None:
+    """T15: Two NotificationService workers racing simultaneously send strictly ONCE per user."""
+    import asyncio
+    store, db, bot, ns_a, _ = await _make_bill_env()
+    ns_b = NotificationService(db=InMemoryDatabase(store), bot=bot, cache=BotCache())
+    now = datetime(2026, 12, 10, 10, 0, tzinfo=timezone.utc)
+    await asyncio.gather(
+        ns_a.process_lifecycle_notifications(now_utc=now),
+        ns_b.process_lifecycle_notifications(now_utc=now),
+    )
+    assert sum(1 for m in bot.sent_messages if m["chat_id"] == _3_USER_EN) == 1
+    assert sum(1 for m in bot.sent_messages if m["chat_id"] == _3_USER_BN) == 1
+
+
+@pytest.mark.asyncio
+async def test_v225_t16_alpha_429_retry_and_403_blocked_never_duplicate() -> None:
+    """T16: 429 retry succeeds once (no double delivery) and 403 marks user blocked cleanly."""
+    _, db, bot, ns, _ = await _make_bill_env(extra_users=1)
+    bot.retry_once_user_ids.add(_3_USER_EN)
+    bot.blocked_user_ids.add(7000)
+    await ns.process_lifecycle_notifications(now_utc=datetime(2026, 12, 10, 10, 0, tzinfo=timezone.utc))
+    assert sum(1 for m in bot.sent_messages if m["chat_id"] == _3_USER_EN) == 1
+    assert sum(1 for m in bot.sent_messages if m["chat_id"] == _3_USER_BN) == 1
+    assert sum(1 for m in bot.sent_messages if m["chat_id"] == 7000) == 0
+    assert (await db.get_user(7000))["is_blocked"] is True
+
+
+@pytest.mark.asyncio
+async def test_v225_t17_alpha_notifications_log_write_failure_or_check_violation_never_repeats() -> None:
+    """T17: CheckViolation on real Database.claim_notification fails closed (0 messages, never repeats on 60s tick)."""
+    from bot.db import Database
+
+    real_db = Database("postgres://postgres:pw@db.example.supabase.co:5432/postgres?sslmode=require")
+    real_db._pool = _NotifPgPool()  # type: ignore[assignment]
+    real_db._pool.store["inject_kind_check_violation"] = True
+    claim = await real_db.claim_notification("11111111-1111-1111-1111-111111111111", "alpha_mult_drop", "k1")
+    assert claim["claimed"] is False and claim["status"] == "error"
+
+
+@pytest.mark.asyncio
+async def test_v225_t18_alpha_large_user_batch_chunking_exact_once_per_user() -> None:
+    """T18: 75 users across 3 batches receive exact 1 message each even across repeated lifecycle ticks."""
+    _, _, bot, ns, _ = await _make_bill_env(extra_users=73)
+    ns.rate_per_second = 30
+    now = datetime(2026, 12, 10, 10, 0, tzinfo=timezone.utc)
+    await ns.process_lifecycle_notifications(now_utc=now)
+    await ns.process_lifecycle_notifications(now_utc=now + timedelta(minutes=1))
+    assert len(bot.sent_messages) == 75
+    assert len({m["chat_id"] for m in bot.sent_messages}) == 75
+
+
+@pytest.mark.asyncio
+async def test_v225_t19_alpha_deleted_or_hidden_event_never_notifies_and_stops_resume() -> None:
+    """T19: Hidden/deleted Alpha events skip broadcasts and close interrupted claims safely."""
+    store, db, bot, ns, ev = await _make_bill_env()
+    await db.claim_notification(str(ev["id"]), "new_event", "new_event")
+    await db.update_event_fields(str(ev["id"]), {"is_hidden": True})
+    res = await ns.resume_incomplete_broadcasts(now_utc=datetime(2026, 12, 10, 10, 0, tzinfo=timezone.utc))
+    assert res["closed"] == 1 and bot.sent_messages == []
+
+
+@pytest.mark.asyncio
+async def test_v225_t20_real_db_sql_claim_and_per_user_delivery_constraints() -> None:
+    """T20: Real Database SQL claims & per-user constraints reject duplicate claim & double user delivery."""
+    from bot.db import Database
+
+    real_db = Database("postgres://postgres:pw@db.example.supabase.co:5432/postgres?sslmode=require")
+    real_db._pool = _NotifPgPool()  # type: ignore[assignment]
+    eid = "22222222-2222-2222-2222-222222222222"
+    dk = "r1|utc:2026-12-10T13:00Z|2.0x->1.8x|advance"
+
+    c1 = await real_db.claim_notification(eid, "alpha_mult_drop", dk)
+    c2 = await real_db.claim_notification(eid, "alpha_mult_drop", dk)
+    assert c1["claimed"] is True and c2["claimed"] is False
+
+    u1_first = await real_db.claim_user_notification_delivery(
+        claim_id=c1["claim_id"], event_id=eid, kind="alpha_mult_drop", dedupe_key=dk, user_id=101
+    )
+    u1_dup = await real_db.claim_user_notification_delivery(
+        claim_id=c1["claim_id"], event_id=eid, kind="alpha_mult_drop", dedupe_key=dk, user_id=101
+    )
+    assert u1_first is True and u1_dup is False
+    await real_db.mark_user_notification_delivery(event_id=eid, kind="alpha_mult_drop", dedupe_key=dk, user_id=101, status="sent")
+    await real_db.update_notification_claim(c1["claim_id"], status="sent", sent_count=1, failed_count=0)
+
+    sql_text = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
+    assert "CREATE TABLE IF NOT EXISTS public.notification_deliveries" in sql_text
+    assert "idx_notifications_log_unique_global_dedupe" in sql_text
+
+
+@pytest.mark.asyncio
+async def test_v225_t21_alpha_sub_category_visibility_hidden_alpha_no_drop_alert() -> None:
+    """T21: Alpha sub_binance_alpha=False suppresses drop alert without error."""
+    _, db, bot, ns, _ = await _make_bill_env()
+    await db.set_user_category_subscription(_3_USER_EN, "binance_alpha", False)
+    await db.set_user_category_subscription(_3_USER_BN, "binance_alpha", False)
+    await ns.process_lifecycle_notifications(now_utc=datetime(2026, 12, 10, 10, 0, tzinfo=timezone.utc))
+    assert bot.sent_messages == []
+
+
+@pytest.mark.asyncio
+async def test_v225_t22_alpha_ended_event_no_future_step_drop_alerts() -> None:
+    """T22: Ended Alpha event sends only ended notice, never multiplier step-downs."""
+    _, _, bot, ns, _ = await _make_bill_env()
+    await ns.process_lifecycle_notifications(now_utc=datetime(2026, 12, 22, 13, 5, tzinfo=timezone.utc))
+    assert all("Multiplier" not in m["text"] for m in bot.sent_messages)
+
+
+@pytest.mark.asyncio
+async def test_v225_t23_alpha_upgrade_v224_legacy_dedupe_key_blocks_repeat() -> None:
+    """T23: Existing v2.2.4 legacy row ('round_1_day_2_drop') prevents duplicate under v2.2.5 canonical key."""
+    _, db, bot, ns, ev = await _make_bill_env()
+    await db.log_notification(str(ev["id"]), "alpha_mult_drop", "round_1_day_2_drop", 2, 0)
+    await ns.process_lifecycle_notifications(now_utc=datetime(2026, 12, 10, 10, 0, tzinfo=timezone.utc))
+    assert bot.sent_messages == []

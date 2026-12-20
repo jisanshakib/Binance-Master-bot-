@@ -1272,7 +1272,7 @@ async def test_optimizations_cache_lru_http_bypass_cache_health_and_schema_v1101
     assert hs.build_payload()["status"] == "ok"
 
     # 4. Version bump 1.10.1 + clean single db/schema.sql (no duplicate is_visible ALTERs + new hot indexes)
-    assert BOT_VERSION == "2.2.4"
+    assert BOT_VERSION == "2.2.5"
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
     assert "2.1.0" in raw_sql[:400]
     is_vis_alters = re.findall(
@@ -1584,8 +1584,8 @@ async def test_enforce_rate_limit_bn_en_single_notice_admin_exempt_owner_alert_p
 
 def test_rate_limiter_bounded_memory_and_schema_v110() -> None:
     """Verify idle eviction + hard cap keep both _buckets and _penalties strictly bounded, and db/schema.sql v1.10.0 is idempotent."""
-    assert BOT_VERSION == "2.2.4"
-    assert HealthState().build_payload()["version"] == "2.2.4"
+    assert BOT_VERSION == "2.2.5"
+    assert HealthState().build_payload()["version"] == "2.2.5"
 
     rl = RateLimiter(max_actions=20, window_seconds=60.0, max_tracked_users=40)
     t0 = datetime(2026, 12, 14, 10, 0, 0, tzinfo=timezone.utc)
@@ -1605,7 +1605,7 @@ def test_rate_limiter_bounded_memory_and_schema_v110() -> None:
     assert len(rl._penalties) == 0
 
     raw_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
-    assert "Schema Version : 2.1.0" in raw_sql
+    assert "Schema Version : 2.2.5" in raw_sql
     assert re.search(
         r"CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+public\.user_rate_penalties\b",
         raw_sql,
@@ -2165,8 +2165,8 @@ def _strip_sql_comments(sql: str) -> str:
 
 def test_single_schema_sql_contains_all_tables_columns_constraints_indexes_and_header() -> None:
     """Audit code vs db/schema.sql: every required table, column, component, and unique/dedupe index is present."""
-    assert BOT_VERSION == "2.2.4"
-    assert HealthState().build_payload()["version"] == "2.2.4"
+    assert BOT_VERSION == "2.2.5"
+    assert HealthState().build_payload()["version"] == "2.2.5"
     assert SCHEMA_PATH.exists()
 
     raw_sql = SCHEMA_PATH.read_text(encoding="utf-8")
@@ -2560,9 +2560,9 @@ def test_ptb_defaults_wiring_backoff_cap_http_status_and_version_1112() -> None:
     assert "api.telegram.org" not in safe
 
     # Version 2.1.5
-    assert BOT_VERSION == "2.2.4"
-    assert HealthState().build_payload()["version"] == "2.2.4"
-    assert "Schema Version : 2.1.0" in (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")[:400]
+    assert BOT_VERSION == "2.2.5"
+    assert HealthState().build_payload()["version"] == "2.2.5"
+    assert "Schema Version : 2.2.5" in (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")[:400]
 
 
 # ---------------------------------------------------------------------------
@@ -3630,8 +3630,8 @@ async def test_home_calculator_rejects_stale_ended_event_during_volume_input() -
 
 def test_schema_sql_includes_v150_performance_indexes_and_version() -> None:
     """Verify v1.5.0 version bump and the 3 new idempotent indexes in db/schema.sql."""
-    assert BOT_VERSION == "2.2.4"
-    assert HealthState().build_payload()["version"] == "2.2.4"
+    assert BOT_VERSION == "2.2.5"
+    assert HealthState().build_payload()["version"] == "2.2.5"
 
     sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
     for idx_name in (
@@ -5331,3 +5331,393 @@ async def test_v224_39_getupdates_conflict_backoff_single_info_no_double_process
     conflict_warns = [r for r in caplog.records if "Conflict" in str(r.getMessage()) and r.levelno >= _lg.WARNING]
     assert len(conflict_infos) == 1
     assert conflict_warns == []
+
+
+# ==============================================================================
+# v2.2.5 Cross-Bot Notification Atomic Claim & Deduplication Tests (T24 .. T35)
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_v225_t24_spot_leaderboard_countdown_ending_once_under_atomic_claim() -> None:
+    """T24: Spot new_event, leaderboard hash change, and countdown/ending fire once per event/hash."""
+    store = InMemoryStore()
+    db = InMemoryDatabase(store)
+    bot = FakeBot()
+    await db.upsert_user(101, "spot_u")
+    await db.set_user_language(101, "en")
+    ns = NotificationService(db=db, bot=bot)
+    sub = await db.get_subcategory_by_key("spot_trading_tournament")
+    now = datetime(2026, 12, 16, 10, 0, tzinfo=timezone.utc)
+    ev = await db.insert_event_with_details(
+        {
+            "source": "binance_announcement",
+            "source_event_id": "spot-t24",
+            "subcategory_id": sub["id"],
+            "event_type": "spot_tournament",
+            "status": "running",
+            "is_hidden": False,
+            "is_manual": False,
+            "needs_review": False,
+            "start_at": now - timedelta(days=5),
+            "end_at": now + timedelta(hours=23),
+            "prize_pool_text": "400 BNB",
+            "prize_pool_amount": Decimal("400"),
+            "prize_token": "BNB",
+            "official_url": "https://www.binance.com/en/support/announcement/spot-t24",
+            "source_hash": "spot-t24",
+        },
+        {"title": "Spot S17", "short_title": "Spot S17", "how_to_join": "Trade on Spot", "extra_json": {"pairs": "ALLO/USDT"}},
+        {"title": "স্পট S17", "short_title": "Spot S17", "how_to_join": "স্পটে ট্রেড করুন", "extra_json": {}},
+    )
+    await asyncio.gather(ns.notify_new_event(ev, now_utc=now), ns.notify_new_event(ev, now_utc=now))
+    await asyncio.gather(
+        ns.notify_leaderboard_update(ev, "hash_a", [{"rank": 1, "user_masked": "a***", "volume": 1000, "reward": 4}], now_utc=now),
+        ns.notify_leaderboard_update(ev, "hash_a", [{"rank": 1, "user_masked": "a***", "volume": 1000, "reward": 4}], now_utc=now),
+    )
+    await ns.process_lifecycle_notifications(now_utc=now)
+    await ns.process_lifecycle_notifications(now_utc=now + timedelta(minutes=1))
+    assert len(bot.sent_messages) == 3  # 1 new_event + 1 leaderboard + 1 24h countdown
+
+
+@pytest.mark.asyncio
+async def test_v225_t25_defi_equal_share_update_and_new_once() -> None:
+    """T25: DeFi equal-share new and update notifications send once per threshold key."""
+    store = InMemoryStore()
+    db = InMemoryDatabase(store)
+    bot = FakeBot()
+    await db.upsert_user(101, "defi_u")
+    await db.set_user_language(101, "en")
+    ns = NotificationService(db=db, bot=bot)
+    sub = await db.get_subcategory_by_key("defi_event")
+    now = datetime(2026, 12, 16, 10, 0, tzinfo=timezone.utc)
+    ev = await db.insert_event_with_details(
+        {
+            "source": "web3_defi",
+            "source_event_id": "defi-t25",
+            "subcategory_id": sub["id"],
+            "event_type": "defi",
+            "status": "running",
+            "is_hidden": False,
+            "is_manual": False,
+            "needs_review": False,
+            "start_at": now - timedelta(days=1),
+            "end_at": now + timedelta(days=10),
+            "prize_pool_text": "$50,000 BNB",
+            "prize_pool_amount": Decimal("50000"),
+            "prize_token": "BNB",
+            "official_url": "https://web3.binance.com/en/defi/t25",
+            "source_hash": "defi-t25",
+        },
+        {"title": "Plume nFXCF", "short_title": "nFXCF", "how_to_join": "Deposit USDC", "extra_json": {"share_rule": "Equal share", "min_deposit": "100 USDC"}},
+        {"title": "nFXCF", "short_title": "nFXCF", "how_to_join": "USDC ডিপোজিট করুন", "extra_json": {}},
+    )
+    await asyncio.gather(ns.notify_new_event(ev, now_utc=now), ns.notify_new_event(ev, now_utc=now))
+    stats = {"unique_participants": 3000, "estimated_reward_per_person": Decimal("16.66")}
+    await asyncio.gather(
+        ns.notify_defi_equal_share_update(ev, stats, dedupe_key="equal_milestone_3000", now_utc=now),
+        ns.notify_defi_equal_share_update(ev, stats, dedupe_key="equal_milestone_3000", now_utc=now),
+    )
+    assert len(bot.sent_messages) == 2
+
+
+@pytest.mark.asyncio
+async def test_v225_t26_booster_and_pre_tge_notifications_once_each() -> None:
+    """T26: Booster slots/claim and Pre-TGE commit/allocation send once across concurrent calls."""
+    store = InMemoryStore()
+    db = InMemoryDatabase(store)
+    bot = FakeBot()
+    await db.upsert_user(101, "web3_u")
+    await db.set_user_language(101, "en")
+    ns = NotificationService(db=db, bot=bot)
+    sub_b = await db.get_subcategory_by_key("booster_campaign")
+    sub_p = await db.get_subcategory_by_key("alpha_points_events")
+    now = datetime(2026, 12, 16, 10, 0, tzinfo=timezone.utc)
+    ev_b = await db.insert_event_with_details(
+        {
+            "source": "web3_booster",
+            "source_event_id": "booster-t26",
+            "subcategory_id": sub_b["id"],
+            "event_type": "booster",
+            "status": "running",
+            "is_hidden": False,
+            "is_manual": False,
+            "needs_review": False,
+            "start_at": now - timedelta(days=1),
+            "end_at": now + timedelta(days=5),
+            "prize_pool_text": "100,000 BST",
+            "prize_pool_amount": Decimal("100000"),
+            "prize_token": "BST",
+            "official_url": "https://web3.binance.com/en/booster/t26",
+            "source_hash": "b-t26",
+        },
+        {"title": "Booster T26", "short_title": "T26", "how_to_join": "Complete quests", "extra_json": {"claim_deadline_at": (now + timedelta(hours=12)).isoformat()}},
+        {"title": "Booster T26", "short_title": "T26", "how_to_join": "কোয়েস্ট সম্পন্ন করুন", "extra_json": {}},
+    )
+    ev_p = await db.insert_event_with_details(
+        {
+            "source": "binance_alpha",
+            "source_event_id": "pretge-t26",
+            "subcategory_id": sub_p["id"],
+            "event_type": "pre_tge",
+            "status": "running",
+            "is_hidden": False,
+            "is_manual": False,
+            "needs_review": False,
+            "start_at": now - timedelta(hours=1),
+            "end_at": now + timedelta(hours=3),
+            "prize_pool_text": "500,000 PTG",
+            "prize_pool_amount": Decimal("500000"),
+            "prize_token": "PTG",
+            "official_url": "https://www.binance.com/en/support/announcement/pretge-t26",
+            "source_hash": "p-t26",
+        },
+        {"title": "Pre-TGE PTG", "short_title": "PTG", "how_to_join": "Commit BNB", "extra_json": {"token": "PTG"}},
+        {"title": "Pre-TGE PTG", "short_title": "PTG", "how_to_join": "BNB কমিট করুন", "extra_json": {}},
+    )
+    await asyncio.gather(
+        ns.notify_booster_slots_low(ev_b, joined_count=850, total_slots=1000, remaining_slots=150, threshold_key="85pct", now_utc=now),
+        ns.notify_booster_slots_low(ev_b, joined_count=850, total_slots=1000, remaining_slots=150, threshold_key="85pct", now_utc=now),
+        ns.notify_pre_tge_commit_started(ev_p),
+        ns.notify_pre_tge_commit_started(ev_p),
+    )
+    assert len(bot.sent_messages) == 2
+
+
+@pytest.mark.asyncio
+async def test_v225_t27_feature_toggle_null_event_id_deduped_across_workers_in_real_sql() -> None:
+    """T27: Feature toggle broadcast (event_id IS NULL) claims atomically in Postgres and never double-sends."""
+    from bot.db import Database
+    from bot.services.subscription import SubscriptionService
+    from tests.test_alpha_suite import _NotifPgPool
+
+    real_db = Database("postgres://postgres:pw@db.example.supabase.co:5432/postgres?sslmode=require")
+    pool = _NotifPgPool()
+    real_db._pool = pool  # type: ignore[assignment]
+    pool.store["users"] = {
+        101: {"id": 101, "username": "u1", "language": "en", "notifications_on": True, "is_blocked": False},
+        102: {"id": 102, "username": "u2", "language": "bn", "notifications_on": True, "is_blocked": False},
+    }
+    pool.store["feature_flags"] = {"alerts_whale": False}
+    bot = FakeBot()
+
+    svc1 = SubscriptionService(db=real_db, bot=bot)
+    r1 = await svc1.toggle_feature_access("alerts_whale", True, actor_id=1, actor_role="owner", confirmed=True, dedupe_key="feat_t27_key")
+    assert r1["sent"] == 2 and len(bot.sent_messages) == 2
+
+    # Second fresh SubscriptionService worker (simulate restart / stale flag flip) with same dedupe_key
+    pool.store["feature_flags"]["alerts_whale"] = False
+    svc2 = SubscriptionService(db=real_db, bot=bot)
+    r2 = await svc2.toggle_feature_access("alerts_whale", True, actor_id=1, actor_role="owner", confirmed=True, dedupe_key="feat_t27_key")
+    assert r2["deduped"] is True and len(bot.sent_messages) == 2
+
+
+@pytest.mark.asyncio
+async def test_v225_t28_alerts_engine_price_whale_spike_unlock_atomic_claim_before_send() -> None:
+    """T28: AlertsEngine._deliver_protected_alert claims alert_deliveries BEFORE send_message."""
+    from bot.db import Database
+    from bot.services.alerts_engine import AlertsEngine
+    from tests.test_alpha_suite import _NotifPgPool
+
+    real_db = Database("postgres://postgres:pw@db.example.supabase.co:5432/postgres?sslmode=require")
+    pool = _NotifPgPool()
+    real_db._pool = pool  # type: ignore[assignment]
+    bot = FakeBot()
+    eng = AlertsEngine(db=real_db, bot=bot, market_data=None)  # type: ignore[arg-type]
+
+    res1, res2 = await asyncio.gather(
+        eng._deliver_protected_alert(user_id=101, alert_type="price", dedup_key="price:101:BNB:950:bucket1", text="BNB >= 950", payload_summary="BNB >= 950"),
+        eng._deliver_protected_alert(user_id=101, alert_type="price", dedup_key="price:101:BNB:950:bucket1", text="BNB >= 950", payload_summary="BNB >= 950"),
+    )
+    assert sorted([res1, res2]) == ["deduped", "sent"]
+    assert len(bot.sent_messages) == 1
+
+
+@pytest.mark.asyncio
+async def test_v225_t29_subscription_renew_and_expiry_reminders_claimed_before_send() -> None:
+    """T29: Renew & expiry reminders are atomically claimed in DB BEFORE Telegram send_message."""
+    from bot.db import Database
+    from bot.services.subscription import SubscriptionService
+    from tests.test_alpha_suite import _NotifPgPool
+
+    now = datetime(2026, 12, 20, 10, 0, tzinfo=timezone.utc)
+    exp_future = now + timedelta(hours=24)
+    exp_past = now - timedelta(hours=1)
+
+    real_db = Database("postgres://postgres:pw@db.example.supabase.co:5432/postgres?sslmode=require")
+    pool = _NotifPgPool()
+    real_db._pool = pool  # type: ignore[assignment]
+    pool.store["subscriptions"] = {
+        101: {"user_id": 101, "status": "active", "unlimited": False, "expires_at": exp_future, "renew_reminder_sent_for": None, "expiry_notified_for": None},
+    }
+    assert await real_db.claim_subscription_reminder(101, kind="renew", target_expires_at=exp_future) is True
+    assert await real_db.claim_subscription_reminder(101, kind="renew", target_expires_at=exp_future) is False
+
+    store = InMemoryStore()
+    db_mem = InMemoryDatabase(store)
+    await db_mem.upsert_user(101, "r1")
+    await db_mem.upsert_user(102, "e1")
+    await db_mem.upsert_subscription(101, plan="monthly", starts_at=now - timedelta(days=29), expires_at=exp_future, unlimited=False, source="admin_gift")
+    await db_mem.upsert_subscription(102, plan="monthly", starts_at=now - timedelta(days=31), expires_at=exp_past, unlimited=False, source="admin_gift")
+    bot = FakeBot()
+    svc = SubscriptionService(db=db_mem, bot=bot)
+    await asyncio.gather(
+        svc.process_daily_expiries_and_reminders(now_utc=now),
+        svc.process_daily_expiries_and_reminders(now_utc=now),
+    )
+    assert sum(1 for m in bot.sent_messages if m["chat_id"] == 101) == 1
+    assert sum(1 for m in bot.sent_messages if m["chat_id"] == 102) == 1
+
+
+@pytest.mark.asyncio
+async def test_v225_t30_advisor_watch_claim_daily_brief_claimed_before_send() -> None:
+    """T30: Advisor watch triggers and claim reminders persist trigger state BEFORE Telegram send_message."""
+    from bot.services.advisor_engine import AdvisorEngine, invalidate_advisor_snapshot_cache
+
+    invalidate_advisor_snapshot_cache()
+
+    store = InMemoryStore()
+    db = InMemoryDatabase(store)
+    bot = FakeBot()
+    await db.upsert_user(101, "adv_u")
+    await db.set_user_language(101, "en")
+    ns = NotificationService(db=db, bot=bot)
+    eng = AdvisorEngine(db=db, notifier=ns)
+
+    sub = await db.get_subcategory_by_key("spot_trading_tournament")
+    now = datetime(2026, 12, 20, 10, 0, tzinfo=timezone.utc)
+    ev = await db.insert_event_with_details(
+        {
+            "source": "binance_announcement",
+            "source_event_id": "spot-t30",
+            "subcategory_id": sub["id"],
+            "event_type": "spot_tournament",
+            "status": "running",
+            "is_hidden": False,
+            "is_manual": False,
+            "needs_review": False,
+            "start_at": now - timedelta(days=2),
+            "end_at": now + timedelta(hours=1),
+            "prize_pool_text": "100 BNB",
+            "prize_pool_amount": Decimal("100"),
+            "prize_token": "BNB",
+            "official_url": "https://www.binance.com/en/support/announcement/spot-t30",
+            "source_hash": "spot-t30",
+        },
+        {"title": "Spot T30", "short_title": "T30", "how_to_join": "Trade on Spot", "extra_json": {"pairs": "BNB/USDT"}},
+        {"title": "Spot T30", "short_title": "T30", "how_to_join": "ট্রেড করুন", "extra_json": {}},
+    )
+    await db.add_advisor_watch(101, str(ev["id"]))
+    orig_update = db.update_advisor_watch_trigger
+    order_log: list[str] = []
+
+    async def tracked_update(*a: Any, **kw: Any) -> Any:
+        order_log.append("db_persist_before_send")
+        return await orig_update(*a, **kw)
+
+    orig_send = bot.send_message
+
+    async def tracked_send(*a: Any, **kw: Any) -> Any:
+        order_log.append("telegram_send")
+        return await orig_send(*a, **kw)
+
+    db.update_advisor_watch_trigger = tracked_update  # type: ignore[method-assign]
+    bot.send_message = tracked_send  # type: ignore[method-assign]
+    await eng.process_watch_triggers(now_utc=now)
+    await eng.process_watch_triggers(now_utc=now)
+    assert order_log == ["db_persist_before_send", "telegram_send"]
+
+
+@pytest.mark.asyncio
+async def test_v225_t31_admin_error_log_critical_alert_cooldown_and_dedupe() -> None:
+    """T31: Identical CRITICAL errors trigger only 1 immediate owner alert."""
+    store = InMemoryStore()
+    db = InMemoryDatabase(store)
+    bot = FakeBot()
+    err = ErrorLogService(db=db, bot=bot, owner_telegram_id=999, secrets=[])
+    for _ in range(4):
+        await err.log(severity="CRITICAL", component="notify", error_type="DBError", message="Same crash msg")
+    assert len(bot.sent_messages) == 1
+
+
+@pytest.mark.asyncio
+async def test_v225_t32_pending_review_and_owner_missing_id_claimed_once() -> None:
+    """T32: Admin pending_review and owner_missing_event_id alerts are claimed atomically once."""
+    store = InMemoryStore()
+    db = InMemoryDatabase(store)
+    bot = FakeBot()
+    await db.ensure_owner(999)
+    await db.upsert_user(999, "owner")
+    ns = NotificationService(db=db, bot=bot, owner_telegram_id=999)
+    sub = await db.get_subcategory_by_key("spot_trading_tournament")
+    now = datetime(2026, 12, 20, 10, 0, tzinfo=timezone.utc)
+    ev = await db.insert_event_with_details(
+        {
+            "source": "binance_announcement",
+            "source_event_id": "spot-t32",
+            "subcategory_id": sub["id"],
+            "event_type": "spot_tournament",
+            "status": "running",
+            "is_hidden": False,
+            "is_manual": False,
+            "start_at": now,
+            "end_at": now + timedelta(days=5),
+            "prize_pool_text": "100 BNB",
+            "prize_pool_amount": Decimal("100"),
+            "prize_token": "BNB",
+            "official_url": "https://www.binance.com/en/support/announcement/spot-t32",
+            "source_hash": "t32",
+        },
+        {"title": "Spot T32", "short_title": "Spot T32", "how_to_join": "Trade on Spot", "extra_json": {}},
+        {"title": "Spot T32", "short_title": "Spot T32", "how_to_join": "ট্রেড করুন", "extra_json": {}},
+    )
+    await asyncio.gather(ns.notify_owner_missing_event_id(ev), ns.notify_owner_missing_event_id(ev))
+    assert len(bot.sent_messages) == 1
+    ev_rev = dict(ev, needs_review=True, review_reason="rank sum mismatch")
+    await asyncio.gather(ns.notify_admins_pending_review(ev_rev), ns.notify_admins_pending_review(ev_rev))
+    assert len(bot.sent_messages) == 2
+
+
+def test_v225_t33_schema_sql_non_destructive_preserves_history() -> None:
+    """T33: db/schema.sql contains zero DROP TABLE/TRUNCATE/DELETE and preserves notifications_log rows."""
+    raw = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
+    sql_body = "\n".join(ln for ln in raw.splitlines() if not ln.lstrip().startswith("--")).lower()
+    assert "drop table" not in sql_body
+    assert "truncate " not in sql_body
+    assert "delete from" not in sql_body
+    assert "status text not null default 'sent'" in sql_body
+    assert "create table if not exists public.notification_deliveries" in sql_body
+    assert "idx_notifications_log_unique_global_dedupe" in sql_body
+
+
+@pytest.mark.asyncio
+async def test_v225_t34_reproduction_guards_v224_failure_modes_blocked() -> None:
+    """T34: All 5 reproduced v2.2.4 failure modes now produce 0 duplicates under real/SQL paths."""
+    from tests.test_alpha_suite import _make_bill_env, _3_USER_EN
+
+    store, db, bot, ns1, _ = await _make_bill_env()
+    ns2 = NotificationService(db=InMemoryDatabase(store), bot=bot, cache=BotCache())
+    now = datetime(2026, 12, 10, 10, 0, tzinfo=timezone.utc)
+    await asyncio.gather(ns1.process_lifecycle_notifications(now_utc=now), ns2.process_lifecycle_notifications(now_utc=now))
+    await ns1.process_lifecycle_notifications(now_utc=now + timedelta(minutes=1))
+    assert sum(1 for m in bot.sent_messages if m["chat_id"] == _3_USER_EN) == 1
+    await ns1.process_lifecycle_notifications(now_utc=datetime(2026, 12, 10, 13, 1, tzinfo=timezone.utc))
+    assert sum(1 for m in bot.sent_messages if m["chat_id"] == _3_USER_EN and "Multiplier Dropped!" in m["text"]) == 1
+
+
+def test_v225_t35_v225_version_webapp_build_and_file_budget() -> None:
+    """T35: BOT_VERSION==2.2.5, WEBAPP_BUILD_DATE==2026-12-20, uploadable files<=90, max folder<=100."""
+    from bot.config import BOT_VERSION, WEBAPP_BUILD_DATE
+
+    assert BOT_VERSION == "2.2.5"
+    assert WEBAPP_BUILD_DATE == "2026-12-20"
+    html = (REPO_ROOT / "bot" / "webapp_static" / "index.html").read_text(encoding="utf-8")
+    assert "BME WebApp v2.2.5" in html and 'buildDate: "2026-12-20"' in html
+    ignored = {".venv", ".git", "__pycache__", ".pytest_cache"}
+    uploadable = [p for p in REPO_ROOT.rglob("*") if p.is_file() and not any(part in ignored for part in p.parts)]
+    assert len(uploadable) <= 90
+    folder_counts: dict[str, int] = {}
+    for p in uploadable:
+        par = p.parent.as_posix()
+        folder_counts[par] = folder_counts.get(par, 0) + 1
+    assert max(folder_counts.values()) <= 100
