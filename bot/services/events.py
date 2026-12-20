@@ -841,6 +841,8 @@ class EventService:
                 existing = url_match
         if existing is None and candidate_with_bn.event_type == "defi":
             existing = await self._find_matching_defi_event(candidate_with_bn)
+        if existing is None and candidate_with_bn.event_type == "alpha_trading":
+            existing = await self._find_matching_alpha_event(candidate_with_bn)
 
         # Ended-first-seen rule: NEVER add a genuinely already-ended event as new (no card, no needs_review, no notify).
         # Inverted dates (start_at >= end_at) are corrupted parses and still route to needs_review.
@@ -1748,6 +1750,53 @@ class EventService:
                 return ev
 
         return None
+
+    async def _find_matching_alpha_event(
+        self, candidate: EventCandidate
+    ) -> dict[str, Any] | None:
+        """Cross-source Alpha Trading deduplication: match same token + Round 1 start (+/- 60s).
+
+        When both rows share the exact same source (e.g. 'binance_announcement'), require matching
+        per_winner & pool text too so distinct/malformed announcements never silently alias live events.
+        """
+        extra_en = candidate.detail_en.get("extra_json") or {}
+        cand_tok = str(extra_en.get("token") or candidate.prize_token or "").strip().upper()
+        cand_start = _ensure_utc(candidate.start_at)
+        cand_pw = str(extra_en.get("per_winner") or "").strip().upper()
+        cand_pool = str(candidate.prize_pool_text or "").strip().upper()
+        if not cand_tok or cand_start is None:
+            return None
+
+        def _is_match(ev: dict[str, Any], det: dict[str, Any] | None) -> bool:
+            ex_extra = (det or {}).get("extra_json") or {}
+            ev_tok = str(ex_extra.get("token") or ev.get("prize_token") or "").strip().upper()
+            ev_start = _ensure_utc(ev.get("start_at"))
+            if ev_tok != cand_tok or ev_start is None:
+                return False
+            if abs((cand_start - ev_start).total_seconds()) > 60:
+                return False
+            if str(ev.get("source") or "") != str(candidate.source or ""):
+                return True
+            ev_pw = str(ex_extra.get("per_winner") or "").strip().upper()
+            ev_pool = str(ev.get("prize_pool_text") or "").strip().upper()
+            return ev_pw == cand_pw and ev_pool == cand_pool
+
+        candidates: list[dict[str, Any]] = []
+        if hasattr(self.db, "list_events_for_admin"):
+            for st_filter in ("running", "upcoming", "review", "hidden"):
+                try:
+                    rows = await self.db.list_events_for_admin(st_filter, "en")
+                except Exception:  # noqa: BLE001
+                    rows = []
+                for ev, det in rows:
+                    if ev.get("event_type") == "alpha_trading" and _is_match(ev, det):
+                        candidates.append(ev)
+        elif hasattr(self.db, "list_active_events_by_type"):
+            for ev in await self.db.list_active_events_by_type("alpha_trading"):
+                det = await self.db.get_event_detail(ev["id"], "en") or {}
+                if _is_match(ev, det):
+                    candidates.append(ev)
+        return candidates[0] if candidates else None
 
     async def _scrub_garbage_defi_fields(self, event_id: str) -> bool:
         """Remove generic disclaimer fragments (e.g. 'redemption rules, and risk disclosures.') from stored DeFi details."""

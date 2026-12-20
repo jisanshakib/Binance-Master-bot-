@@ -977,6 +977,21 @@ def build_application(
         )
         scheduler.add_job(
             _run_perf_job(
+                "notify_resume",
+                "Resume Incomplete Notification Claims",
+                notifier.resume_incomplete_broadcasts,
+                priority=PRIORITY_P2,
+                lane="checkers",
+                budget_seconds=10.0,
+            ),
+            "date",
+            run_date=boot_dt + timedelta(seconds=6),
+            id="notify_resume",
+            name="Resume Incomplete Notification Claims",
+            max_instances=1,
+        )
+        scheduler.add_job(
+            _run_perf_job(
                 "lifecycle",
                 "Event Lifecycle Notifications",
                 notifier.process_lifecycle_notifications,

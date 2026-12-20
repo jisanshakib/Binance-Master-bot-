@@ -445,11 +445,24 @@ class AlertsEngine:
         text: str,
         payload_summary: str,
     ) -> str:
-        """Send one protected alert message with DB dedup, 429 retry_after, and 403 block handling."""
-        if await self.db.has_alert_delivery(dedup_key):
-            return "deduped"
+        """Send one protected alert message with atomic DB pre-claim, 429 retry_after, and 403 handling."""
         if self.bot is None:
+            if await self.db.has_alert_delivery(dedup_key):
+                return "deduped"
             return "skipped"
+
+        has_claim = hasattr(self.db, "claim_alert_delivery")
+        if has_claim:
+            claimed = await self.db.claim_alert_delivery(
+                user_id=int(user_id),
+                alert_type=alert_type,
+                dedup_key=dedup_key,
+                payload_summary=payload_summary,
+            )
+            if not claimed:
+                return "deduped"
+        elif await self.db.has_alert_delivery(dedup_key):
+            return "deduped"
 
         status = "sent"
         err_cls: str | None = None
@@ -494,14 +507,19 @@ class AlertsEngine:
             status = "failed"
             err_cls = type(exc).__name__
 
-        await self.db.record_alert_delivery(
-            user_id=int(user_id),
-            alert_type=alert_type,
-            dedup_key=dedup_key,
-            payload_summary=payload_summary,
-            delivery_status=status,
-            error_class=err_cls,
-        )
+        if has_claim and hasattr(self.db, "finalize_alert_delivery"):
+            await self.db.finalize_alert_delivery(
+                dedup_key, delivery_status=status, error_class=err_cls
+            )
+        else:
+            await self.db.record_alert_delivery(
+                user_id=int(user_id),
+                alert_type=alert_type,
+                dedup_key=dedup_key,
+                payload_summary=payload_summary,
+                delivery_status=status,
+                error_class=err_cls,
+            )
         return status
 
     # --- 1. Price Alerts Check (60s cadence, 1 shared snapshot, batched DB I/O) ---

@@ -2937,6 +2937,57 @@ def render_alpha_multiplier_drop_alert(
     return "\n\n".join("\n".join(g) for g in (group1, group2, group3) if g)
 
 
+def build_alpha_mult_drop_identity(
+    round_num: int,
+    current_mult: str,
+    next_mult: str,
+    drop_at: datetime,
+    *,
+    phase: str = "advance",
+) -> str:
+    """Canonical DB identity for an Alpha multiplier step transition (UTC whole-minute + Decimal scale)."""
+    dt_utc = ensure_utc(drop_at).replace(second=0, microsecond=0)
+    utc_min = dt_utc.strftime("%Y-%m-%dT%H:%MZ")
+    cur_dec, cur_s = _normalize_alpha_mult(current_mult)
+    nxt_dec, nxt_s = _normalize_alpha_mult(next_mult)
+    cur_canon = _format_alpha_mult_exact(cur_dec) if cur_dec is not None else cur_s
+    nxt_canon = _format_alpha_mult_exact(nxt_dec) if nxt_dec is not None else nxt_s
+    phase_norm = "at_drop" if str(phase or "").strip().lower() == "at_drop" else "advance"
+    return f"r{int(round_num)}|utc:{utc_min}|{cur_canon}->{nxt_canon}|{phase_norm}"
+
+
+def render_alpha_multiplier_at_drop_alert(
+    event: dict[str, Any],
+    detail: dict[str, Any] | None,
+    lang: str,
+    round_num: int,
+    current_mult: str,
+    next_mult: str,
+    drop_at: datetime,
+) -> str:
+    """Alpha Trading Early Bird at-drop alert sent once when a multiplier step-down takes effect."""
+    norm = normalize_lang(lang)
+    det = detail or {}
+    header_title, _ = _alpha_card_header(event, det, norm)
+    drop_str = escape(format_dhaka_date_clock_alpha(drop_at, norm))
+
+    if norm == "bn":
+        group1 = [f"📉 <b>{header_title} — Round {round_num} মাল্টিপ্লায়ার কমে গেছে!</b>"]
+        group2 = [
+            f"⚖️ এখন চলছে: <b>{escape(current_mult)} → {escape(next_mult)}</b>",
+            f"⏰ কার্যকর হয়েছে: {drop_str}",
+        ]
+    else:
+        group1 = [f"📉 <b>{header_title} — Round {round_num} Multiplier Dropped!</b>"]
+        group2 = [
+            f"⚖️ Now active: <b>{escape(current_mult)} → {escape(next_mult)}</b>",
+            f"⏰ Dropped at: {drop_str}",
+        ]
+
+    group3 = [format_official_hyperlink(event.get("official_url"), norm, with_icon=True)]
+    return "\n\n".join("\n".join(g) for g in (group1, group2, group3) if g)
+
+
 def render_alpha_round_end_alert(
     event: dict[str, Any],
     detail: dict[str, Any] | None,

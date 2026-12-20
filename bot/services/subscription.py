@@ -1481,6 +1481,29 @@ class SubscriptionService:
             failed = 0
             skipped = 0
             counters = {"blocked_403": 0, "retried_429": 0}
+            log_key = norm_dedupe or f"feature_toggle:{fk}:{'free' if target_free else 'premium'}:{int(time.time())}"
+            claim_id: int | None = None
+            if norm_dedupe and hasattr(self.db, "claim_notification"):
+                claim = await self.db.claim_notification(None, "feature_toggle", norm_dedupe)
+                if not claim.get("claimed"):
+                    self._recent_feature_dedupes.add(norm_dedupe)
+                    updated_flags = await self.get_feature_flags(bypass_cache=True)
+                    return {
+                        "ok": True,
+                        "changed": True,
+                        "deduped": True,
+                        "feature": fk,
+                        "previous_is_free": prev_free,
+                        "is_free": target_free,
+                        "affected_users": affected_count,
+                        "sent": 0,
+                        "failed": 0,
+                        "skipped": 0,
+                        "blocked_403": 0,
+                        "retried_429": 0,
+                        "feature_flags": updated_flags,
+                    }
+                claim_id = claim.get("claim_id")
 
             targets = (
                 await self.db.list_non_premium_broadcast_targets(now_utc=now_utc)
@@ -1503,15 +1526,33 @@ class SubscriptionService:
             if deliverable and self.bot is not None:
                 batch_size = self._broadcast_rate_per_second
                 sem = asyncio.Semaphore(batch_size)
+                has_user_claim = hasattr(self.db, "claim_user_notification_delivery")
 
                 async def _send_wrapped(u_row: dict[str, Any]) -> str:
                     uid = int(u_row["id"])
+                    if has_user_claim and not await self.db.claim_user_notification_delivery(
+                        claim_id=claim_id,
+                        event_id=None,
+                        kind="feature_toggle",
+                        dedupe_key=log_key,
+                        user_id=uid,
+                    ):
+                        return "skipped"
                     u_lang = normalize_lang(u_row.get("language") or "en")
                     txt, markup = rendered_by_lang[u_lang]
                     async with sem:
-                        return await self._send_feature_notice_one(
+                        res = await self._send_feature_notice_one(
                             uid, txt, markup, counters, cache=eff_cache
                         )
+                    if has_user_claim and hasattr(self.db, "mark_user_notification_delivery"):
+                        await self.db.mark_user_notification_delivery(
+                            event_id=None,
+                            kind="feature_toggle",
+                            dedupe_key=log_key,
+                            user_id=uid,
+                            status=("sent" if res == "sent" else ("blocked" if res == "blocked" else "failed")),
+                        )
+                    return res
 
                 for start_i in range(0, len(deliverable), batch_size):
                     batch = deliverable[start_i : start_i + batch_size]
@@ -1536,9 +1577,17 @@ class SubscriptionService:
                 if len(self._recent_feature_dedupes) > 500:
                     self._recent_feature_dedupes.clear()
 
-            # 5. Best-effort notifications_log record (safe on unmigrated live DBs)
-            if hasattr(self.db, "log_notification"):
-                log_key = norm_dedupe or f"feature_toggle:{fk}:{'free' if target_free else 'premium'}:{int(time.time())}"
+            if claim_id is not None and hasattr(self.db, "update_notification_claim"):
+                try:
+                    await self.db.update_notification_claim(
+                        claim_id,
+                        status=("sent" if (sent > 0 or failed == 0) else "failed"),
+                        sent_count=sent,
+                        failed_count=failed,
+                    )
+                except Exception as log_exc:  # noqa: BLE001
+                    logger.debug("feature_toggle claim update skipped: %s", log_exc)
+            elif hasattr(self.db, "log_notification"):
                 try:
                     await self.db.log_notification(None, "feature_toggle", log_key, sent, failed)
                 except Exception as log_exc:  # noqa: BLE001
@@ -2706,6 +2755,18 @@ class SubscriptionService:
                 f"⏰ Expires: <b>{exp_str} Dhaka</b>\n"
                 f"✨ Renew early and your remaining days will be added on top!"
             )
+            if hasattr(self.db, "claim_subscription_reminder") and exp_dt is not None:
+                claimed_renew = await self.db.claim_subscription_reminder(
+                    uid, kind="renew", target_expires_at=exp_dt
+                )
+                if not claimed_renew:
+                    continue
+            else:
+                await self.db.mark_subscription_status(
+                    uid, "active", renew_reminder_sent_for=exp_dt
+                )
+            self.invalidate_user(uid)
+            reminded += 1
             if self.bot is not None:
                 try:
                     sent = await self.bot.send_message(
@@ -2718,21 +2779,23 @@ class SubscriptionService:
                     mark_protected_notification_message(uid, sent)
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("Renew reminder failed for user=%s: %s", uid, exc)
-            await self.db.mark_subscription_status(
-                uid, "active", renew_reminder_sent_for=exp_dt
-            )
-            self.invalidate_user(uid)
-            reminded += 1
 
         # 2. Deactivate expired subscriptions & notify ONCE
         due_expired = await self.db.list_expired_active_subscriptions(now_dt)
         for row in due_expired:
             uid = int(row["user_id"])
             exp_dt = row.get("expires_at")
-            already_notified = row.get("expiry_notified_for") == exp_dt
-            await self.db.mark_subscription_status(
-                uid, "expired", unlimited=False, expiry_notified_for=exp_dt
-            )
+            if hasattr(self.db, "claim_subscription_reminder") and exp_dt is not None:
+                already_notified = not await self.db.claim_subscription_reminder(
+                    uid, kind="expiry", target_expires_at=exp_dt
+                )
+            else:
+                already_notified = row.get("expiry_notified_for") == exp_dt
+                await self.db.mark_subscription_status(
+                    uid, "expired", unlimited=False, expiry_notified_for=exp_dt
+                )
+            if already_notified:
+                await self.db.mark_subscription_status(uid, "expired", unlimited=False)
             self.invalidate_user(uid)
             expired += 1
             if self.bot is not None and not already_notified:

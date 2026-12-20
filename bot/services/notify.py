@@ -17,6 +17,7 @@ from bot.checkers.leaderboard import extract_proportional_tier
 from bot.formatting import (
     _parse_alpha_rounds,
     _parse_iso_or_utc_dt,
+    build_alpha_mult_drop_identity,
     build_event_countdown_lines,
     escape,
     extract_nonstable_amount_and_token,
@@ -27,6 +28,7 @@ from bot.formatting import (
     get_alpha_early_bird_segments,
     is_defi_equal_share,
     render_alpha_claim_deadline_alert,
+    render_alpha_multiplier_at_drop_alert,
     render_alpha_multiplier_drop_alert,
     render_alpha_points_details_alert,
     render_alpha_points_ending_alert,
@@ -367,6 +369,59 @@ class NotificationService:
         finally:
             GLOBAL_PERF.tg_exit("notification")
 
+    async def _claim_notification_identity(
+        self,
+        event_id: str | None,
+        kind: str,
+        dedupe_key: str,
+        *,
+        legacy_dedupe_keys: list[str] | tuple[str, ...] | None = None,
+        suppressed: bool = False,
+        suppressed_reason: str | None = None,
+        force_resume: bool = False,
+    ) -> dict[str, Any]:
+        if hasattr(self.db, "claim_notification"):
+            return await self.db.claim_notification(
+                event_id,
+                kind,
+                dedupe_key,
+                legacy_dedupe_keys=legacy_dedupe_keys,
+                suppressed=suppressed,
+                suppressed_reason=suppressed_reason,
+                force_resume=force_resume,
+            )
+        # Fallback only for minimal test mocks without claim_notification
+        if legacy_dedupe_keys and event_id is not None:
+            for lk in legacy_dedupe_keys:
+                if await self.db.has_notification_been_sent(event_id, kind, lk):
+                    return {"claimed": False, "claim_id": None, "status": "sent", "resumed": False}
+        if await self.db.has_notification_been_sent(event_id, kind, dedupe_key):
+            return {"claimed": False, "claim_id": None, "status": "sent", "resumed": False}
+        if suppressed:
+            await self.db.log_notification(
+                event_id, kind, dedupe_key, 0, 0, suppressed=True, suppressed_reason=suppressed_reason
+            )
+            return {"claimed": False, "claim_id": None, "status": "suppressed", "resumed": False}
+        return {"claimed": True, "claim_id": None, "status": "sending", "resumed": False}
+
+    async def _finalize_notification_claim(
+        self,
+        claim_id: int | None,
+        event_id: str | None,
+        kind: str,
+        dedupe_key: str,
+        *,
+        status: str,
+        sent_count: int,
+        failed_count: int,
+    ) -> None:
+        if claim_id is not None and hasattr(self.db, "update_notification_claim"):
+            await self.db.update_notification_claim(
+                claim_id, status=status, sent_count=sent_count, failed_count=failed_count
+            )
+        elif not hasattr(self.db, "claim_notification"):
+            await self.db.log_notification(event_id, kind, dedupe_key, sent_count, failed_count)
+
     async def broadcast(
         self,
         event: dict[str, Any],
@@ -375,8 +430,15 @@ class NotificationService:
         message_builder: Any,
         *,
         subcat: dict[str, Any] | None = None,
+        legacy_dedupe_keys: list[str] | tuple[str, ...] | None = None,
+        force_resume: bool = False,
     ) -> tuple[int, int]:
-        """Broadcast localized messages while preserving each user's current reply keyboard."""
+        """Broadcast localized messages while preserving each user's current reply keyboard.
+
+        Atomically claims the (event_id, kind, dedupe_key) identity in Postgres BEFORE any send,
+        and claims per-(identity, user_id) delivery rows before calling Telegram send_message so
+        overlapping cycles, concurrent workers, 429 retries, or crash+restarts send 0 duplicates.
+        """
         event_id = str(event["id"])
         if not self._is_notifiable_event(event):
             logger.info(
@@ -387,8 +449,7 @@ class NotificationService:
             return 0, 0
 
         dedupe_tuple = (event_id, kind, dedupe_key)
-        # Hold _broadcast_lock ONLY for atomic dedupe check & in-flight claim —
-        # NEVER across slow Telegram sends or inter-batch sleeps (so urgent alerts never stall!).
+        # Hold _broadcast_lock ONLY for local in-flight re-entrancy guard (never across sleeps/network)
         async with self._broadcast_lock:
             if dedupe_tuple in self._in_flight_dedupes:
                 logger.debug(
@@ -398,22 +459,20 @@ class NotificationService:
                     dedupe_key,
                 )
                 return 0, 0
-            if await self.db.has_notification_been_sent(event_id, kind, dedupe_key):
-                logger.debug(
-                    "Duplicate notification skipped: event_id=%s kind=%s dedupe=%s",
-                    event_id,
-                    kind,
-                    dedupe_key,
-                )
-                return 0, 0
             self._in_flight_dedupes.add(dedupe_tuple)
 
+        claim_id: int | None = None
+        claim_resumed = False
+        sent = 0
+        failed = 0
+        claim_completed = False
         try:
             cat_visible, cat_key = await self._check_event_category_visibility(
                 event, subcat=subcat
             )
             if cat_visible is None:
-                # Fail closed on DB error — do NOT log to notifications_log so next tick can retry safely
+                # Fail closed on DB error — do NOT claim so next tick retries safely
+                claim_completed = True
                 return 0, 0
             if not cat_visible:
                 logger.info(
@@ -422,16 +481,38 @@ class NotificationService:
                     event_id,
                     cat_key,
                 )
-                await self.db.log_notification(
+                await self._claim_notification_identity(
                     event_id,
                     kind,
                     dedupe_key,
-                    0,
-                    0,
+                    legacy_dedupe_keys=legacy_dedupe_keys,
                     suppressed=True,
                     suppressed_reason=f"category_hidden:{cat_key}",
                 )
+                claim_completed = True
                 return 0, 0
+
+            # DB-enforced atomic claim BEFORE any user loop / Telegram send_message!
+            claim = await self._claim_notification_identity(
+                event_id,
+                kind,
+                dedupe_key,
+                legacy_dedupe_keys=legacy_dedupe_keys,
+                force_resume=force_resume,
+            )
+            if not claim.get("claimed"):
+                logger.debug(
+                    "Skipped duplicate notification (already claimed/sent): event_id=%s kind=%s dedupe=%s status=%s",
+                    event_id,
+                    kind,
+                    dedupe_key,
+                    claim.get("status"),
+                )
+                claim_completed = True
+                return 0, 0
+
+            claim_id = claim.get("claim_id")
+            claim_resumed = bool(claim.get("resumed"))
 
             is_alpha_claim = event.get("event_type") == "alpha_points"
             try:
@@ -461,13 +542,11 @@ class NotificationService:
                         gated_users.append(u_row)
                 users = gated_users
 
-            sent = 0
-            failed = 0
             if not users:
-                try:
-                    await self.db.log_notification(event_id, kind, dedupe_key, 0, 0)
-                except Exception as log_exc:  # noqa: BLE001
-                    logger.warning("notifications_log insert failed for 0-user broadcast: %s", log_exc)
+                await self._finalize_notification_claim(
+                    claim_id, event_id, kind, dedupe_key, status="sent", sent_count=0, failed_count=0
+                )
+                claim_completed = True
                 return 0, 0
 
             # Pre-render ONLY the languages actually present among recipients
@@ -481,24 +560,70 @@ class NotificationService:
 
             batch_size = max(1, int(self.rate_per_second))
             counters = {"blocked_403": 0, "retried_429": 0, "other_err": 0, "html_fallback": 0}
+            has_per_user_claim = hasattr(self.db, "claim_user_notification_delivery")
             for start in range(0, len(users), batch_size):
                 batch = users[start : start + batch_size]
                 loop_start = asyncio.get_running_loop().time()
                 prefetched = await self._prefetch_batch_sessions([int(u["id"]) for u in batch])
 
-                async def _deliver_one(u_row: dict[str, Any]) -> bool:
+                async def _deliver_one(u_row: dict[str, Any]) -> bool | None:
                     uid = int(u_row["id"])
-                    u_lang = normalize_lang(u_row.get("language"))
-                    kb = await self._keyboard_for_user(
-                        uid, u_lang, default_kbs, prefetched_sessions=prefetched
-                    )
-                    async with self._send_sem:
-                        return await self._send_one(
-                            uid, rendered_texts[u_lang], kb, counters=counters
+                    if has_per_user_claim:
+                        can_send = await self.db.claim_user_notification_delivery(
+                            claim_id=claim_id,
+                            event_id=event_id,
+                            kind=kind,
+                            dedupe_key=dedupe_key,
+                            user_id=uid,
+                            retry_failed=claim_resumed,
                         )
+                        if not can_send:
+                            logger.debug(
+                                "Skipped already-delivered user: event_id=%s kind=%s dedupe=%s user_id=%s",
+                                event_id,
+                                kind,
+                                dedupe_key,
+                                uid,
+                            )
+                            return None
+                    delivered = False
+                    try:
+                        u_lang = normalize_lang(u_row.get("language"))
+                        kb = await self._keyboard_for_user(
+                            uid, u_lang, default_kbs, prefetched_sessions=prefetched
+                        )
+                        async with self._send_sem:
+                            ok = await self._send_one(
+                                uid, rendered_texts[u_lang], kb, counters=counters
+                            )
+                        if has_per_user_claim and hasattr(self.db, "mark_user_notification_delivery"):
+                            await self.db.mark_user_notification_delivery(
+                                event_id=event_id,
+                                kind=kind,
+                                dedupe_key=dedupe_key,
+                                user_id=uid,
+                                status=("sent" if ok else "failed"),
+                            )
+                        delivered = True
+                        return ok
+                    except BaseException:
+                        if not delivered and has_per_user_claim and hasattr(self.db, "mark_user_notification_delivery"):
+                            try:
+                                await self.db.mark_user_notification_delivery(
+                                    event_id=event_id,
+                                    kind=kind,
+                                    dedupe_key=dedupe_key,
+                                    user_id=uid,
+                                    status="failed",
+                                )
+                            except Exception:  # noqa: BLE001
+                                pass
+                        raise
 
                 batch_results = await asyncio.gather(*(_deliver_one(u) for u in batch))
                 for ok in batch_results:
+                    if ok is None:
+                        continue
                     if ok:
                         sent += 1
                     else:
@@ -508,19 +633,26 @@ class NotificationService:
                     if elapsed < 1.0:
                         await asyncio.sleep(1.0 - elapsed)
 
-            # Only record in notifications_log if at least one user received it OR no transport failure occurred
-            if sent > 0 or failed == 0:
-                try:
-                    await self.db.log_notification(event_id, kind, dedupe_key, sent, failed)
-                except Exception as log_exc:  # noqa: BLE001
-                    logger.warning(
-                        "notifications_log insert failed after sending %d messages for event_id=%s kind=%s (%s); "
-                        "re-run db/schema.sql in Supabase SQL Editor",
-                        sent,
-                        event_id,
-                        kind,
-                        log_exc,
-                    )
+            final_status = "sent" if (sent > 0 or failed == 0) else "failed"
+            try:
+                await self._finalize_notification_claim(
+                    claim_id,
+                    event_id,
+                    kind,
+                    dedupe_key,
+                    status=final_status,
+                    sent_count=sent,
+                    failed_count=failed,
+                )
+            except Exception as log_exc:  # noqa: BLE001
+                logger.warning(
+                    "notifications_log finalization failed after sending %d messages for event_id=%s kind=%s (%s)",
+                    sent,
+                    event_id,
+                    kind,
+                    log_exc,
+                )
+            claim_completed = True
             if self.error_log is not None and (
                 counters["blocked_403"] > 0
                 or counters["retried_429"] > 0
@@ -548,6 +680,21 @@ class NotificationService:
                 failed,
             )
             return sent, failed
+        except BaseException:
+            if claim_id is not None and not claim_completed:
+                try:
+                    await self._finalize_notification_claim(
+                        claim_id,
+                        event_id,
+                        kind,
+                        dedupe_key,
+                        status="claimed",
+                        sent_count=sent,
+                        failed_count=failed,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            raise
         finally:
             self._in_flight_dedupes.discard(dedupe_tuple)
 
@@ -909,8 +1056,10 @@ class NotificationService:
 
         event_id = str(event["id"])
         dedupe_key = "owner_missing_event_id"
-        if await self.db.has_notification_been_sent(event_id, "new_event", dedupe_key):
+        claim = await self._claim_notification_identity(event_id, "new_event", dedupe_key)
+        if not claim.get("claimed"):
             return False
+        claim_id = claim.get("claim_id")
 
         owner_user = await self.db.get_user(self.owner_telegram_id)
         lang = normalize_lang(owner_user.get("language") if owner_user else "en")
@@ -971,7 +1120,15 @@ class NotificationService:
                 )
                 if self.cache is not None:
                     self.cache.set_session(self.owner_telegram_id, saved)
-            await self.db.log_notification(event_id, "new_event", dedupe_key, 1, 0)
+        await self._finalize_notification_claim(
+            claim_id,
+            event_id,
+            "new_event",
+            dedupe_key,
+            status=("sent" if ok else "failed"),
+            sent_count=(1 if ok else 0),
+            failed_count=(0 if ok else 1),
+        )
         return ok
 
     async def notify_admins_pending_review(
@@ -1003,11 +1160,18 @@ class NotificationService:
         async with self._broadcast_lock:
             if inflight_key in self._in_flight_dedupes:
                 return 0, 0
-            if await self.db.has_notification_been_sent(event_id, "pending_review", dedupe_key):
-                return 0, 0
             self._in_flight_dedupes.add(inflight_key)
 
+        claim_id: int | None = None
+        claim_completed = False
+        sent = 0
+        failed = 0
         try:
+            claim = await self._claim_notification_identity(event_id, "pending_review", dedupe_key)
+            if not claim.get("claimed"):
+                claim_completed = True
+                return 0, 0
+            claim_id = claim.get("claim_id")
             # Collect owner + all appointed admins (NEVER public users)
             admin_ids: list[int] = []
             seen_aids: set[int] = set()
@@ -1105,8 +1269,32 @@ class NotificationService:
                 else:
                     failed += 1
 
-            await self.db.log_notification(event_id, "pending_review", dedupe_key, sent, failed)
+            await self._finalize_notification_claim(
+                claim_id,
+                event_id,
+                "pending_review",
+                dedupe_key,
+                status=("sent" if (sent > 0 or failed == 0) else "failed"),
+                sent_count=sent,
+                failed_count=failed,
+            )
+            claim_completed = True
             return sent, failed
+        except BaseException:
+            if claim_id is not None and not claim_completed:
+                try:
+                    await self._finalize_notification_claim(
+                        claim_id,
+                        event_id,
+                        "pending_review",
+                        dedupe_key,
+                        status="claimed",
+                        sent_count=sent,
+                        failed_count=failed,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            raise
         finally:
             async with self._broadcast_lock:
                 self._in_flight_dedupes.discard(inflight_key)
@@ -1240,12 +1428,20 @@ class NotificationService:
         self,
         event: dict[str, Any],
         round_num: int,
-        end_day: int,
+        end_day: int | None,
         current_mult: str,
         next_mult: str,
         drop_at: datetime,
+        *,
+        force_resume: bool = False,
     ) -> tuple[int, int]:
         event_id = str(event["id"])
+        dedupe_key = build_alpha_mult_drop_identity(
+            round_num, current_mult, next_mult, drop_at, phase="advance"
+        )
+        legacy_keys = (
+            [f"round_{round_num}_day_{end_day}_drop"] if end_day is not None else None
+        )
 
         async def _build(lang: str) -> str:
             detail = await self.db.get_event_detail(event_id, lang) or await self.db.get_event_detail(
@@ -1256,7 +1452,43 @@ class NotificationService:
             )
 
         return await self.broadcast(
-            event, "alpha_mult_drop", f"round_{round_num}_day_{end_day}_drop", _build
+            event,
+            "alpha_mult_drop",
+            dedupe_key,
+            _build,
+            legacy_dedupe_keys=legacy_keys,
+            force_resume=force_resume,
+        )
+
+    async def notify_alpha_multiplier_at_drop(
+        self,
+        event: dict[str, Any],
+        round_num: int,
+        current_mult: str,
+        next_mult: str,
+        drop_at: datetime,
+        *,
+        force_resume: bool = False,
+    ) -> tuple[int, int]:
+        event_id = str(event["id"])
+        dedupe_key = build_alpha_mult_drop_identity(
+            round_num, current_mult, next_mult, drop_at, phase="at_drop"
+        )
+
+        async def _build(lang: str) -> str:
+            detail = await self.db.get_event_detail(event_id, lang) or await self.db.get_event_detail(
+                event_id, "en"
+            )
+            return render_alpha_multiplier_at_drop_alert(
+                event, detail, lang, round_num, current_mult, next_mult, drop_at
+            )
+
+        return await self.broadcast(
+            event,
+            "alpha_mult_drop",
+            dedupe_key,
+            _build,
+            force_resume=force_resume,
         )
 
     async def notify_alpha_round_end(
@@ -1569,7 +1801,9 @@ class NotificationService:
                 if (now_dt - r_start) <= timedelta(hours=12):
                     await self.notify_alpha_round_start(event, r, now_utc=now_dt)
 
-                # 2. Multiplier step-down warning (within 6h before step-down, deduped per drop)
+                # 2. Multiplier step-down alerts:
+                #    (a) Advance warning once inside (drop_at - 6h, drop_at); NEVER fire stale after drop_at!
+                #    (b) At-drop notice once inside [drop_at, min(drop_at + 30m, next_drop_or_round_end))
                 for idx in range(len(segs) - 1):
                     cur_seg = segs[idx]
                     nxt_seg = segs[idx + 1]
@@ -1585,6 +1819,21 @@ class NotificationService:
                                 nxt_seg[3],
                                 drop_at,
                             )
+                        else:
+                            next_boundary = (
+                                r_start + timedelta(days=nxt_seg[1])
+                                if nxt_seg[1] is not None
+                                else r_end
+                            )
+                            drop_window_end = min(drop_at + timedelta(minutes=30), next_boundary, r_end)
+                            if drop_at <= now_dt < drop_window_end:
+                                await self.notify_alpha_multiplier_at_drop(
+                                    event,
+                                    r_num,
+                                    cur_seg[3],
+                                    nxt_seg[3],
+                                    drop_at,
+                                )
 
                 # 3. Round end warnings at 24h and 1h before round end
                 until_end = r_end - now_dt
@@ -1867,3 +2116,74 @@ class NotificationService:
             "items": processed_count,
             "outcome": "yielded_pressure" if yielded_pressure else ("yielded_budget" if yielded_budget else "ok"),
         }
+
+    async def resume_incomplete_broadcasts(
+        self, *, now_utc: datetime | None = None
+    ) -> dict[str, int]:
+        """Resume interrupted 'claimed'/'sending' broadcasts after crash/restart without duplicating sent users."""
+        if not hasattr(self.db, "list_incomplete_notification_claims"):
+            return {"resumed": 0, "closed": 0}
+        now_dt = now_utc or datetime.now(timezone.utc)
+        claims = await self.db.list_incomplete_notification_claims()
+        resumed = 0
+        closed = 0
+        for claim in claims:
+            claim_id = claim.get("id")
+            ev_id = claim.get("event_id")
+            kind = str(claim.get("kind") or "")
+            dedupe_key = str(claim.get("dedupe_key") or "")
+            if not ev_id:
+                continue
+            ev = await self.db.get_event(ev_id)
+            if ev is None or not self._is_notifiable_event(ev):
+                await self.db.update_notification_claim(claim_id, status="suppressed", suppressed=True, suppressed_reason="notifiable_check_failed_on_resume")
+                closed += 1
+                continue
+            # Re-route supported Alpha / event kinds cleanly through force_resume=True
+            if kind == "new_event" and dedupe_key != "owner_missing_event_id":
+                det_en = await self.db.get_event_detail(ev_id, "en")
+                await self.broadcast(
+                    ev,
+                    kind,
+                    dedupe_key,
+                    lambda lang, e=ev, de=det_en: self._render_resume_new_event(e, de, lang, now_dt),
+                    force_resume=True,
+                )
+                resumed += 1
+            elif kind == "alpha_mult_drop" and "|" in dedupe_key:
+                # Parse canonical r<N>|utc:<YYYY-MM-DDTHH:MMZ>|<cur>-><nxt>|<phase>
+                parts = dedupe_key.split("|")
+                if len(parts) == 4 and parts[0].startswith("r") and parts[1].startswith("utc:") and "->" in parts[2]:
+                    try:
+                        r_num = int(parts[0][1:])
+                        drop_dt = datetime.strptime(parts[1][4:], "%Y-%m-%dT%H:%MZ").replace(tzinfo=timezone.utc)
+                        cur_m, nxt_m = parts[2].split("->", 1)
+                        if parts[3] == "at_drop":
+                            await self.notify_alpha_multiplier_at_drop(ev, r_num, cur_m, nxt_m, drop_dt, force_resume=True)
+                        else:
+                            await self.notify_alpha_multiplier_drop(ev, r_num, None, cur_m, nxt_m, drop_dt, force_resume=True)
+                        resumed += 1
+                    except Exception:  # noqa: BLE001
+                        await self.db.update_notification_claim(claim_id, status="failed")
+                        closed += 1
+        return {"resumed": resumed, "closed": closed}
+
+    async def _render_resume_new_event(
+        self,
+        event: dict[str, Any],
+        det_en: dict[str, Any] | None,
+        lang: str,
+        now_dt: datetime,
+    ) -> str:
+        eid = str(event["id"])
+        detail = det_en if lang == "en" else (await self.db.get_event_detail(eid, lang) or det_en)
+        return render_alpha_trading_notification_short(
+            event, detail, lang, kind="new_event", now_utc=now_dt
+        ) if event.get("event_type") == "alpha_trading" else t(
+            lang,
+            "notif_new_event",
+            cat="",
+            title=escape((detail or {}).get("title") or "Event"),
+            pool=escape(event.get("prize_pool_text") or t(lang, "not_published")),
+            end_time=escape(format_utc_dhaka(event.get("end_at"), lang)),
+        )

@@ -4497,13 +4497,13 @@ class AdvisorEngine:
 
             if trig_key:
                 try:
-                    await self.notifier.bot.send_message(chat_id=uid, text=msg, parse_mode="HTML")
                     t_sent[trig_key] = today_s
                     await self.db.update_advisor_watch_trigger(
                         int(w["id"]),
                         trigger_state=t_sent,
                         last_alerted_reward_usdt=cur_rew,
                     )
+                    await self.notifier.bot.send_message(chat_id=uid, text=msg, parse_mode="HTML")
                     sent += 1
                 except Exception:  # noqa: BLE001
                     skipped += 1
@@ -4543,9 +4543,9 @@ class AdvisorEngine:
                     else f"⏳ <b>Claim Reminder ({key})</b>: Claim for {escape(ev.title_for(lang))} closes at {escape(format_utc_dhaka(ev.claim_deadline, lang))}!"
                 )
                 try:
-                    await self.notifier.bot.send_message(chat_id=uid, text=msg, parse_mode="HTML")
                     sent_map[key] = True
                     await self.db.update_advisor_my_event_reminders(int(it["id"]), sent_map)
+                    await self.notifier.bot.send_message(chat_id=uid, text=msg, parse_mode="HTML")
                     sent += 1
                 except Exception:  # noqa: BLE001
                     pass

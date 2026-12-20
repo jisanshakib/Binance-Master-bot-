@@ -2272,20 +2272,31 @@ class Database:
         }
 
     # ------------------------------------------------------------------
-    # Notifications Log & Deduplication
+    # Notifications Log & Atomic Claims / Per-User Delivery Deduplication
     # ------------------------------------------------------------------
     async def has_notification_been_sent(
-        self, event_id: str | UUID, kind: str, dedupe_key: str
+        self, event_id: str | UUID | None, kind: str, dedupe_key: str
     ) -> bool:
+        ev_uuid = _to_uuid_str(event_id)
         async with self._tx() as conn:
-            cur = await conn.execute(
-                """
-                SELECT 1 FROM notifications_log
-                WHERE event_id = %s::uuid AND kind = %s AND dedupe_key = %s
-                LIMIT 1
-                """,
-                (_to_uuid_str(event_id), kind, dedupe_key),
-            )
+            if ev_uuid is None:
+                cur = await conn.execute(
+                    """
+                    SELECT 1 FROM notifications_log
+                    WHERE event_id IS NULL AND kind = %s AND dedupe_key = %s
+                    LIMIT 1
+                    """,
+                    (kind, dedupe_key),
+                )
+            else:
+                cur = await conn.execute(
+                    """
+                    SELECT 1 FROM notifications_log
+                    WHERE event_id = %s::uuid AND kind = %s AND dedupe_key = %s
+                    LIMIT 1
+                    """,
+                    (ev_uuid, kind, dedupe_key),
+                )
             return (await cur.fetchone()) is not None
 
     async def list_sent_notification_keys_for_events(
@@ -2310,6 +2321,370 @@ class Database:
                 for r in await cur.fetchall()
             }
 
+    async def claim_notification(
+        self,
+        event_id: str | UUID | None,
+        kind: str,
+        dedupe_key: str,
+        *,
+        legacy_dedupe_keys: list[str] | tuple[str, ...] | None = None,
+        suppressed: bool = False,
+        suppressed_reason: str | None = None,
+        force_resume: bool = False,
+    ) -> dict[str, Any]:
+        """Atomically claim a notification identity BEFORE sending via unique DB constraint.
+
+        Returns {"claimed": bool, "claim_id": int | None, "status": str, "resumed": bool}.
+        Never fails open on DB/constraint errors: returns claimed=False so duplicates cannot fire.
+        """
+        ev_uuid = _to_uuid_str(event_id)
+        legacy_keys = [str(k) for k in (legacy_dedupe_keys or ()) if k and str(k) != dedupe_key]
+        initial_status = "suppressed" if suppressed else "sending"
+        use_status = self._has_column("notifications_log", "status") and self._has_column(
+            "notifications_log", "updated_at"
+        )
+        use_suppressed = self._has_column("notifications_log", "suppressed") and self._has_column(
+            "notifications_log", "suppressed_reason"
+        )
+
+        for _attempt in range(2):
+            try:
+                async with self._tx() as conn:
+                    # Upgrade-safety: never re-fire if a v2.2.4 legacy dedupe key already exists.
+                    if legacy_keys and ev_uuid is not None:
+                        leg_cur = await conn.execute(
+                            """
+                            SELECT id FROM notifications_log
+                            WHERE event_id = %s::uuid AND kind = %s AND dedupe_key = ANY(%s)
+                            LIMIT 1
+                            """,
+                            (ev_uuid, kind, legacy_keys),
+                        )
+                        leg_row = await leg_cur.fetchone()
+                        if leg_row is not None:
+                            return {
+                                "claimed": False,
+                                "claim_id": int(leg_row["id"]),
+                                "status": "sent",
+                                "resumed": False,
+                            }
+
+                    if use_status and use_suppressed:
+                        cur = await conn.execute(
+                            """
+                            INSERT INTO notifications_log (
+                                event_id, kind, dedupe_key, sent_at, sent_count, failed_count,
+                                suppressed, suppressed_reason, status, updated_at
+                            )
+                            VALUES (%s::uuid, %s, %s, now(), 0, 0, %s, %s, %s, now())
+                            ON CONFLICT DO NOTHING
+                            RETURNING id, status
+                            """,
+                            (
+                                ev_uuid,
+                                kind,
+                                dedupe_key,
+                                bool(suppressed),
+                                suppressed_reason,
+                                initial_status,
+                            ),
+                        )
+                    elif use_suppressed:
+                        cur = await conn.execute(
+                            """
+                            INSERT INTO notifications_log (
+                                event_id, kind, dedupe_key, sent_at, sent_count, failed_count,
+                                suppressed, suppressed_reason
+                            )
+                            VALUES (%s::uuid, %s, %s, now(), 0, 0, %s, %s)
+                            ON CONFLICT DO NOTHING
+                            RETURNING id
+                            """,
+                            (ev_uuid, kind, dedupe_key, bool(suppressed), suppressed_reason),
+                        )
+                    else:
+                        cur = await conn.execute(
+                            """
+                            INSERT INTO notifications_log (
+                                event_id, kind, dedupe_key, sent_at, sent_count, failed_count
+                            )
+                            VALUES (%s::uuid, %s, %s, now(), 0, 0)
+                            ON CONFLICT DO NOTHING
+                            RETURNING id
+                            """,
+                            (ev_uuid, kind, dedupe_key),
+                        )
+
+                    inserted = await cur.fetchone()
+                    if inserted is not None:
+                        return {
+                            "claimed": not suppressed,
+                            "claim_id": int(inserted["id"]),
+                            "status": str(inserted.get("status") or initial_status),
+                            "resumed": False,
+                        }
+
+                    # Row already exists: inspect status for safe skip vs interrupted crash resume
+                    if use_status:
+                        if ev_uuid is None:
+                            ex_cur = await conn.execute(
+                                """
+                                SELECT id, status, updated_at FROM notifications_log
+                                WHERE event_id IS NULL AND kind = %s AND dedupe_key = %s
+                                LIMIT 1
+                                """,
+                                (kind, dedupe_key),
+                            )
+                        else:
+                            ex_cur = await conn.execute(
+                                """
+                                SELECT id, status, updated_at FROM notifications_log
+                                WHERE event_id = %s::uuid AND kind = %s AND dedupe_key = %s
+                                LIMIT 1
+                                """,
+                                (ev_uuid, kind, dedupe_key),
+                            )
+                    else:
+                        if ev_uuid is None:
+                            ex_cur = await conn.execute(
+                                """
+                                SELECT id FROM notifications_log
+                                WHERE event_id IS NULL AND kind = %s AND dedupe_key = %s
+                                LIMIT 1
+                                """,
+                                (kind, dedupe_key),
+                            )
+                        else:
+                            ex_cur = await conn.execute(
+                                """
+                                SELECT id FROM notifications_log
+                                WHERE event_id = %s::uuid AND kind = %s AND dedupe_key = %s
+                                LIMIT 1
+                                """,
+                                (ev_uuid, kind, dedupe_key),
+                            )
+
+                    ex_row = await ex_cur.fetchone()
+                    if ex_row is None:
+                        return {"claimed": False, "claim_id": None, "status": "sent", "resumed": False}
+
+                    ex_id = int(ex_row["id"])
+                    ex_status = str(ex_row.get("status") or "sent") if use_status else "sent"
+                    if suppressed or not use_status or ex_status in ("sent", "suppressed", "failed"):
+                        return {"claimed": False, "claim_id": ex_id, "status": ex_status, "resumed": False}
+
+                    # Candidate for crash-recovery resume ('claimed' = aborted mid-run; stale 'sending' >= 120s; or startup force_resume)
+                    if force_resume:
+                        res_cur = await conn.execute(
+                            """
+                            UPDATE notifications_log
+                            SET status = 'sending', updated_at = now()
+                            WHERE id = %s AND status IN ('claimed', 'sending')
+                            RETURNING id
+                            """,
+                            (ex_id,),
+                        )
+                    else:
+                        res_cur = await conn.execute(
+                            """
+                            UPDATE notifications_log
+                            SET status = 'sending', updated_at = now()
+                            WHERE id = %s
+                              AND (
+                                  status = 'claimed'
+                                  OR (status = 'sending' AND updated_at <= now() - interval '120 seconds')
+                              )
+                            RETURNING id
+                            """,
+                            (ex_id,),
+                        )
+                    res_row = await res_cur.fetchone()
+                    if res_row is not None:
+                        return {"claimed": True, "claim_id": ex_id, "status": "sending", "resumed": True}
+                    return {"claimed": False, "claim_id": ex_id, "status": ex_status, "resumed": False}
+            except Exception as exc:
+                if self._is_undefined_column_error(exc):
+                    self._record_missing_column("notifications_log", "status")
+                    self._record_missing_column("notifications_log", "updated_at")
+                    self._record_missing_column("notifications_log", "suppressed")
+                    self._record_missing_column("notifications_log", "suppressed_reason")
+                    use_status = False
+                    use_suppressed = False
+                    continue
+                if "notifications_log_kind_check" in str(exc).lower():
+                    logger.error(
+                        "notifications_log_kind_check rejected kind=%s during claim; re-run db/schema.sql",
+                        kind,
+                    )
+                    return {"claimed": False, "claim_id": None, "status": "error", "resumed": False}
+                raise
+        return {"claimed": False, "claim_id": None, "status": "error", "resumed": False}
+
+    async def update_notification_claim(
+        self,
+        claim_id: int | None,
+        *,
+        status: str | None = None,
+        sent_count: int | None = None,
+        failed_count: int | None = None,
+        suppressed: bool | None = None,
+        suppressed_reason: str | None = None,
+    ) -> None:
+        if claim_id is None:
+            return
+        use_status = self._has_column("notifications_log", "status") and self._has_column(
+            "notifications_log", "updated_at"
+        )
+        use_suppressed = self._has_column("notifications_log", "suppressed") and self._has_column(
+            "notifications_log", "suppressed_reason"
+        )
+        for _attempt in range(2):
+            sets: list[str] = []
+            params: list[Any] = []
+            if sent_count is not None:
+                sets.append("sent_count = %s")
+                params.append(int(sent_count))
+            if failed_count is not None:
+                sets.append("failed_count = %s")
+                params.append(int(failed_count))
+            if status is not None and use_status:
+                sets.append("status = %s")
+                params.append(str(status))
+            if use_status:
+                sets.append("updated_at = now()")
+            if suppressed is not None and use_suppressed:
+                sets.append("suppressed = %s")
+                params.append(bool(suppressed))
+            if suppressed_reason is not None and use_suppressed:
+                sets.append("suppressed_reason = %s")
+                params.append(suppressed_reason)
+            if not sets:
+                return
+            params.append(int(claim_id))
+            try:
+                async with self._tx() as conn:
+                    await conn.execute(
+                        f"UPDATE notifications_log SET {', '.join(sets)} WHERE id = %s",
+                        tuple(params),
+                    )
+                return
+            except Exception as exc:
+                if self._is_undefined_column_error(exc):
+                    self._record_missing_column("notifications_log", "status")
+                    self._record_missing_column("notifications_log", "updated_at")
+                    self._record_missing_column("notifications_log", "suppressed")
+                    self._record_missing_column("notifications_log", "suppressed_reason")
+                    use_status = False
+                    use_suppressed = False
+                    continue
+                raise
+
+    async def list_incomplete_notification_claims(
+        self, *, max_age_hours: int = 24, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        if not self._has_column("notifications_log", "status"):
+            return []
+        try:
+            async with self._tx() as conn:
+                cur = await conn.execute(
+                    """
+                    SELECT id, event_id::text AS event_id, kind, dedupe_key, status,
+                           sent_count, failed_count, sent_at, updated_at
+                    FROM notifications_log
+                    WHERE status IN ('claimed', 'sending')
+                      AND dedupe_key IS NOT NULL
+                      AND sent_at >= now() - make_interval(hours => %s)
+                    ORDER BY sent_at ASC
+                    LIMIT %s
+                    """,
+                    (max(1, int(max_age_hours)), max(1, int(limit))),
+                )
+                return [dict(r) for r in await cur.fetchall()]
+        except Exception as exc:
+            if self._is_undefined_column_error(exc):
+                self._record_missing_column("notifications_log", "status")
+                return []
+            raise
+
+    async def claim_user_notification_delivery(
+        self,
+        *,
+        claim_id: int | None,
+        event_id: str | UUID | None,
+        kind: str,
+        dedupe_key: str,
+        user_id: int,
+        retry_failed: bool = False,
+    ) -> bool:
+        """Atomically claim per-(identity, user_id) delivery before calling Telegram send_message."""
+        if "notification_deliveries" in self.missing_tables:
+            return True
+        ev_uuid = _to_uuid_str(event_id)
+        scope_key = ev_uuid or "global"
+        uid = int(user_id)
+        try:
+            async with self._tx() as conn:
+                cur = await conn.execute(
+                    """
+                    INSERT INTO notification_deliveries (
+                        claim_id, event_id, scope_key, kind, dedupe_key, user_id,
+                        status, created_at, updated_at
+                    )
+                    VALUES (%s, %s::uuid, %s, %s, %s, %s, 'claimed', now(), now())
+                    ON CONFLICT (scope_key, kind, dedupe_key, user_id) DO NOTHING
+                    RETURNING id
+                    """,
+                    (claim_id, ev_uuid, scope_key, kind, dedupe_key, uid),
+                )
+                if (await cur.fetchone()) is not None:
+                    return True
+                if not retry_failed:
+                    return False
+                r_cur = await conn.execute(
+                    """
+                    UPDATE notification_deliveries
+                    SET status = 'claimed', updated_at = now()
+                    WHERE scope_key = %s AND kind = %s AND dedupe_key = %s AND user_id = %s
+                      AND status = 'failed'
+                    RETURNING id
+                    """,
+                    (scope_key, kind, dedupe_key, uid),
+                )
+                return (await r_cur.fetchone()) is not None
+        except Exception as exc:
+            if self._is_undefined_table_error(exc):
+                self._record_missing_table("notification_deliveries")
+                return True
+            raise
+
+    async def mark_user_notification_delivery(
+        self,
+        *,
+        event_id: str | UUID | None,
+        kind: str,
+        dedupe_key: str,
+        user_id: int,
+        status: str,
+    ) -> None:
+        if "notification_deliveries" in self.missing_tables:
+            return
+        scope_key = _to_uuid_str(event_id) or "global"
+        try:
+            async with self._tx() as conn:
+                await conn.execute(
+                    """
+                    UPDATE notification_deliveries
+                    SET status = %s, updated_at = now()
+                    WHERE scope_key = %s AND kind = %s AND dedupe_key = %s AND user_id = %s
+                    """,
+                    (str(status), scope_key, kind, dedupe_key, int(user_id)),
+                )
+        except Exception as exc:
+            if self._is_undefined_table_error(exc):
+                self._record_missing_table("notification_deliveries")
+                return
+            raise
+
     async def log_notification(
         self,
         event_id: str | UUID | None,
@@ -2320,63 +2695,88 @@ class Database:
         *,
         suppressed: bool = False,
         suppressed_reason: str | None = None,
-    ) -> None:
+    ) -> bool:
         use_suppressed = self._has_column("notifications_log", "suppressed") and self._has_column(
             "notifications_log", "suppressed_reason"
         )
-        if use_suppressed:
+        use_status = self._has_column("notifications_log", "status") and self._has_column(
+            "notifications_log", "updated_at"
+        )
+        final_status = "suppressed" if suppressed else ("sent" if (sent_count > 0 or failed_count == 0) else "failed")
+        ev_uuid = _to_uuid_str(event_id)
+        for _attempt in range(2):
             try:
                 async with self._tx() as conn:
-                    await conn.execute(
-                        """
-                        INSERT INTO notifications_log (
-                            event_id, kind, dedupe_key, sent_at, sent_count, failed_count,
-                            suppressed, suppressed_reason
+                    if use_status and use_suppressed:
+                        await conn.execute(
+                            """
+                            INSERT INTO notifications_log (
+                                event_id, kind, dedupe_key, sent_at, sent_count, failed_count,
+                                suppressed, suppressed_reason, status, updated_at
+                            )
+                            VALUES (%s::uuid, %s, %s, now(), %s, %s, %s, %s, %s, now())
+                            ON CONFLICT DO NOTHING
+                            """,
+                            (
+                                ev_uuid,
+                                kind,
+                                dedupe_key,
+                                sent_count,
+                                failed_count,
+                                bool(suppressed),
+                                suppressed_reason,
+                                final_status,
+                            ),
                         )
-                        VALUES (%s::uuid, %s, %s, now(), %s, %s, %s, %s)
-                        ON CONFLICT DO NOTHING
-                        """,
-                        (
-                            _to_uuid_str(event_id),
-                            kind,
-                            dedupe_key,
-                            sent_count,
-                            failed_count,
-                            bool(suppressed),
-                            suppressed_reason,
-                        ),
-                    )
-                return
+                    elif use_suppressed:
+                        await conn.execute(
+                            """
+                            INSERT INTO notifications_log (
+                                event_id, kind, dedupe_key, sent_at, sent_count, failed_count,
+                                suppressed, suppressed_reason
+                            )
+                            VALUES (%s::uuid, %s, %s, now(), %s, %s, %s, %s)
+                            ON CONFLICT DO NOTHING
+                            """,
+                            (
+                                ev_uuid,
+                                kind,
+                                dedupe_key,
+                                sent_count,
+                                failed_count,
+                                bool(suppressed),
+                                suppressed_reason,
+                            ),
+                        )
+                    else:
+                        await conn.execute(
+                            """
+                            INSERT INTO notifications_log (
+                                event_id, kind, dedupe_key, sent_at, sent_count, failed_count
+                            )
+                            VALUES (%s::uuid, %s, %s, now(), %s, %s)
+                            ON CONFLICT DO NOTHING
+                            """,
+                            (ev_uuid, kind, dedupe_key, sent_count, failed_count),
+                        )
+                return True
             except Exception as exc:
                 if self._is_undefined_column_error(exc):
+                    self._record_missing_column("notifications_log", "status")
+                    self._record_missing_column("notifications_log", "updated_at")
                     self._record_missing_column("notifications_log", "suppressed")
                     self._record_missing_column("notifications_log", "suppressed_reason")
-                elif "notifications_log_kind_check" in str(exc).lower():
-                    logger.warning(
+                    use_status = False
+                    use_suppressed = False
+                    continue
+                if "notifications_log_kind_check" in str(exc).lower():
+                    logger.error(
                         "notifications_log_kind_check missing kind=%s; re-run db/schema.sql",
                         kind,
                     )
-                    return
-                else:
-                    raise
-
-        async with self._tx() as conn:
-            await conn.execute(
-                """
-                INSERT INTO notifications_log (
-                    event_id, kind, dedupe_key, sent_at, sent_count, failed_count
-                )
-                VALUES (%s::uuid, %s, %s, now(), %s, %s)
-                ON CONFLICT DO NOTHING
-                """,
-                (
-                    _to_uuid_str(event_id),
-                    kind,
-                    dedupe_key,
-                    sent_count,
-                    failed_count,
-                ),
-            )
+                    return False
+                raise
+        return False
 
     # ------------------------------------------------------------------
     # Audit Log & Checker State
@@ -3749,6 +4149,42 @@ class Database:
             )
             row = await cur.fetchone()
             return dict(row) if row else None
+
+    async def claim_subscription_reminder(
+        self,
+        user_id: int,
+        *,
+        kind: str,
+        target_expires_at: datetime,
+    ) -> bool:
+        """Atomically claim one-time renew/expiry reminder BEFORE calling Telegram send_message."""
+        uid = int(user_id)
+        async with self._tx() as conn:
+            if kind == "renew":
+                cur = await conn.execute(
+                    """
+                    UPDATE subscriptions
+                    SET renew_reminder_sent_for = %s, updated_at = now()
+                    WHERE user_id = %s
+                      AND (renew_reminder_sent_for IS DISTINCT FROM %s)
+                    RETURNING user_id
+                    """,
+                    (target_expires_at, uid, target_expires_at),
+                )
+            elif kind == "expiry":
+                cur = await conn.execute(
+                    """
+                    UPDATE subscriptions
+                    SET status = 'expired', expiry_notified_for = %s, updated_at = now()
+                    WHERE user_id = %s
+                      AND (expiry_notified_for IS DISTINCT FROM %s)
+                    RETURNING user_id
+                    """,
+                    (target_expires_at, uid, target_expires_at),
+                )
+            else:
+                raise ValueError(f"Unknown subscription reminder kind: {kind}")
+            return (await cur.fetchone()) is not None
 
     async def list_subscriptions(self, *, limit: int = 200) -> list[dict[str, Any]]:
         async with self._tx() as conn:
@@ -5596,6 +6032,52 @@ class Database:
                 (int(user_id), str(alert_type), str(dedup_key), str(payload_summary)[:400], str(delivery_status), error_class),
             )
             return (await cur.fetchone()) is not None
+
+    async def claim_alert_delivery(
+        self,
+        *,
+        user_id: int,
+        alert_type: str,
+        dedup_key: str,
+        payload_summary: str,
+    ) -> bool:
+        """Atomically claim alert_deliveries BEFORE sending; falls back safely on older CHECK constraint."""
+        try:
+            return await self.record_alert_delivery(
+                user_id=user_id,
+                alert_type=alert_type,
+                dedup_key=dedup_key,
+                payload_summary=payload_summary,
+                delivery_status="claimed",
+            )
+        except Exception as exc:
+            if "alert_deliveries_delivery_status_check" in str(exc).lower():
+                logger.warning("alert_deliveries_delivery_status_check missing 'claimed'; re-run db/schema.sql")
+                return await self.record_alert_delivery(
+                    user_id=user_id,
+                    alert_type=alert_type,
+                    dedup_key=dedup_key,
+                    payload_summary=payload_summary,
+                    delivery_status="sent",
+                )
+            raise
+
+    async def finalize_alert_delivery(
+        self,
+        dedup_key: str,
+        *,
+        delivery_status: str,
+        error_class: str | None = None,
+    ) -> None:
+        async with self._tx() as conn:
+            await conn.execute(
+                """
+                UPDATE alert_deliveries
+                SET delivery_status = %s, error_class = %s, sent_at = now()
+                WHERE dedup_key = %s
+                """,
+                (str(delivery_status), error_class, str(dedup_key)),
+            )
 
     async def get_alerts_overview_stats(self, *, now_utc: datetime | None = None) -> dict[str, int]:
         now_dt = now_utc or datetime.now(timezone.utc)
